@@ -17,8 +17,10 @@ from tests.builders import config_file, site_cfg
 from tests.timing import budget
 
 KEY = "c1d84387cf25a7a5|1.0"
+MARK_EVERY = 20  # 1 row in 20 of the synthetic corpus is contains junk
 DIM = 16  # the synthetic corpus' embedding width
 N_SERIES, PER = 20, 30  # the synthetic corpus: series of rows, the first 16 series train
+NO_WORDS: ocr.WordLists = {"keywords": [], "weak": [], "paired": [], "suppress": []}
 
 
 @budget()
@@ -61,7 +63,7 @@ def test_thresholds_are_picked_on_eligible_rows_only():
     y = np.concatenate([(np.linspace(0.0, 1.0, 40) > 0.5).astype(np.int8), np.r_[np.ones(100), np.zeros(100)]])
     y = y.astype(np.int8)
     eligible = np.r_[np.ones(40, dtype=bool), np.zeros(200, dtype=bool)]
-    junk_t, keep_t = tr.thresholds(oof, y, eligible, eligible, (1.0, 1.0))
+    junk_t, keep_t = tr.thresholds(tr.OofSplit(oof, y, y, eligible, eligible, eligible), (1.0, 1.0))
     want = (tr.pick_threshold_high(oof[:40], y[:40], 1.0), tr.pick_threshold_low(oof[:40], y[:40], 1.0))
     assert (junk_t, keep_t) == want
     assert (junk_t, keep_t) != (
@@ -76,10 +78,25 @@ def test_the_keep_threshold_is_picked_on_acted_like_rows():
     y = np.r_[(np.linspace(0.0, 1.0, 40) > 0.5), np.zeros(40)].astype(np.int8)
     eligible = np.ones(80, dtype=bool)
     acted_like = np.r_[np.ones(40, dtype=bool), np.zeros(40, dtype=bool)]
-    junk_t, keep_t = tr.thresholds(oof, y, eligible, acted_like, (0.9, 0.9))
+    junk_t, keep_t = tr.thresholds(tr.OofSplit(oof, y, y, eligible, acted_like, eligible), (0.9, 0.9))
     assert keep_t == tr.pick_threshold_low(oof[:40], y[:40], 0.9)
     assert keep_t < tr.pick_threshold_low(oof, y, 0.9)
     assert junk_t == tr.pick_threshold_high(oof, y, 0.9)
+
+
+@budget()
+def test_a_contains_junk_row_is_not_junk_and_an_error_when_kept():
+    oof = np.linspace(0.0, 1.0, 60)
+    y = (oof > 0.6).astype(np.int8)
+    not_content = (oof > 0.4).astype(np.int8)  # 0.4 to 0.6: contains junk
+    every = np.ones(60, dtype=bool)
+    split = tr.OofSplit(oof, y, not_content, every, every, every)
+    junk_t, keep_t = tr.thresholds(split, (1.0, 1.0))
+    assert 0.6 < junk_t < 0.7, "contains junk is an error when auto-junked"
+    assert keep_t == tr.pick_threshold_low(oof, not_content, 1.0), "and an error when auto-kept"
+    assert keep_t < tr.pick_threshold_low(oof, y, 1.0)
+    run = next(line for line in tr.keep_lines(split, oof, not_content, every, 0.95) if line.run)
+    assert run.hits > run.ok == int((not_content == 0).sum()), "the report counts the kept contains junk rows as errors"
 
 
 def _folder(root, name, info):
@@ -346,7 +363,7 @@ def test_main_passes_rebuild_cache_flag_to_cached_rows(tmp_path, monkeypatch):
     clip_path.write_bytes(b"fake")
     seen_rebuild = []
     rows = [_row(1, "s1", "junk", images="u1")]
-    loaded = tr.LoadedRows(rows, rows, tr.IndexData([], []), [])
+    loaded = tr.LoadedRows(rows, rows, tr.IndexData([], []))
     c = _cached(np.array([1], dtype=np.int64), np.ones((1, DIM), dtype=np.float32))
 
     monkeypatch.setattr(tr, "hf_hub_download", lambda **_kw: str(clip_path))
@@ -428,7 +445,7 @@ def _cached(ids, emb, *, text=None, span=100, unit_kind="block"):
 @budget()
 def test_tabular_reads_the_index_and_the_current_words():
     rows = [_row(1, "s1", "content", images="u1")]
-    cp = tr.corpus(_cached([1], np.zeros((1, DIM)), text=["join our discord"]), rows)
+    cp = tr.corpus(_cached([1], np.zeros((1, DIM)), text=["join our discord"]), rows, NO_WORDS)
     words = ocr.word_lists(config.load()["junk"])
     idx_own = decision_store.index_of([_drow(1, "s1", "content", images="u1")], [(1, "signature", KEY, None)])
     idx_with_junk = decision_store.index_of(
@@ -440,8 +457,7 @@ def test_tabular_reads_the_index_and_the_current_words():
     assert without[0, -4] == 64.0
     assert with_import[0, -4] == 0.0
     assert with_import[0, -2] == 1.0
-    no_words: ocr.WordLists = {"keywords": [], "weak": [], "paired": [], "suppress": []}
-    assert tr.tabular(cp, idx_own, no_words)[0, 25] != without[0, 25]
+    assert tr.tabular(cp, idx_own, NO_WORDS)[0, 25] != without[0, 25]
 
 
 @budget()
@@ -464,17 +480,21 @@ def test_corpus_marks_d61_eligible_norm_height_rest_and_no_context():
         unit_height=np.array([-1, -1, -1, -1, -1, -1, -1], dtype=np.int32),
         rest=np.array([0, 0, 0, 1, 0, 0, 0], dtype=np.int8),
     )
-    cp = tr.corpus(c, rows)
+    cp = tr.corpus(c, rows, NO_WORDS)
     assert cp.eligible.tolist() == [True, False, True, False, True, True, False]
     assert cp.junk_eligible.tolist() == [True, False, False, False, True, True, False], (
         "800-1600 px block (row 2, 1125 px) is eligible for Auto-KEEP but excluded from junk_eligible"
     )
     assert cp.acted_like[2]
     # Explicit stored unit_height overrides pixel size.
-    cp_ov = tr.corpus(c._replace(unit_height=np.array([1700, 1200, -1, -1, -1, -1, -1], dtype=np.int32)), rows)
+    cp_ov = tr.corpus(
+        c._replace(unit_height=np.array([1700, 1200, -1, -1, -1, -1, -1], dtype=np.int32)), rows, NO_WORDS
+    )
     assert cp_ov.eligible[:2].tolist() == [False, True]
     assert cp_ov.junk_eligible[:2].tolist() == [False, False]
-    cp_edge = tr.corpus(c._replace(unit_height=np.array([800, 801, -1, -1, -1, -1, -1], dtype=np.int32)), rows)
+    cp_edge = tr.corpus(
+        c._replace(unit_height=np.array([800, 801, -1, -1, -1, -1, -1], dtype=np.int32)), rows, NO_WORDS
+    )
     assert cp_edge.junk_eligible[:2].tolist() == [True, False]
     assert cp.no_context.tolist() == [False, True, True, True, False, False, False]
     ctx = tr.context(cp)
@@ -487,13 +507,31 @@ def test_corpus_marks_the_rows_auto_keep_acts_on():
     c = _cached(range(5), np.zeros((5, DIM)), unit_kind="leaf")
     c = c._replace(chapters=np.array([0, 2, 3, -1, 1], dtype=np.int32))
     c = c._replace(keep_skipped=np.array([0, 0, 0, 0, 1], dtype=np.int8))
-    assert tr.corpus(c, rows).acted_like.tolist() == [True, True, False, False, False]
+    assert tr.corpus(c, rows, NO_WORDS).acted_like.tolist() == [True, True, False, False, False]
     c = c._replace(
         unit_kind=np.array(["block", "probe", "block", "probe", "page_end"], dtype=object),
         chapters=np.zeros(5, dtype=np.int32),
         keep_skipped=np.zeros(5, dtype=np.int8),
     )
-    assert tr.corpus(c, rows).acted_like.tolist() == [True, False, True, False, True]
+    assert tr.corpus(c, rows, NO_WORDS).acted_like.tolist() == [True, False, True, False, True]
+
+
+@budget()
+def test_a_row_whose_text_names_junk_is_not_acted_like():
+    rows = [_row(i, "s1", "content", images=f"u{i}") for i in range(4)]
+    words = ocr.WordLists(keywords=["discord", "chapter"], weak=["chapter"], paired=[], suppress=[])
+    texts = ["the end", "join our discord", "next chapter", "asuracomic.net"]
+    c = _cached(range(4), np.zeros((4, DIM)), text=texts, span=1000)
+    assert tr.corpus(c, rows, words).acted_like.tolist() == [True, False, False, False], (
+        "a listed word at any unit height or a pure-junk domain: Auto-KEEP holds the unit at runtime"
+    )
+
+
+@budget()
+def test_corpus_labels_contains_junk_as_not_junk_not_content_and_outside_the_bank():
+    rows = [_row(i, "s1", n, images=f"u{i}") for i, n in enumerate(("content", "junk", "contains junk"))]
+    cp = tr.corpus(_cached(range(3), np.zeros((3, DIM))), rows, NO_WORDS)
+    assert (cp.y.tolist(), cp.not_content.tolist(), cp.in_bank.tolist()) == ([0, 1, 0], [0, 1, 1], [True, True, False])
 
 
 def _tiny_clip(path):
@@ -565,25 +603,55 @@ def _synthetic():
     rng = np.random.default_rng(11)
     n = N_SERIES * PER
     y = (np.arange(n) % 2).astype(np.int8)
+    natures = ["junk" if y[i] else "contains junk" if i % MARK_EVERY == 6 else "content" for i in range(n)]
     rows = [
         _row(
             i + 1,
             f"s{i // PER:02d}",
-            "junk" if y[i] else "content",
+            natures[i],
             images=f"u{i}",
             decided_at=f"2026-01-{1 + i // PER:02d}",
         )
         for i in range(n)
     ]
-    decs = [_drow(i + 1, f"s{i // PER:02d}", "junk" if y[i] else "content", images=f"u{i}") for i in range(n)]
+    decs = [_drow(i + 1, f"s{i // PER:02d}", natures[i], images=f"u{i}") for i in range(n)]
     keys = [(i + 1, "signature", KEY, None) for i in range(n)]
     e = rng.standard_normal((n, DIM)).astype(np.float32)
     e[:, 0] += 3 * y
     e /= np.linalg.norm(e, axis=1, keepdims=True)
-    texts = ["read more at scans.com" if y[i] else ("the end" if i % 4 else "") for i in range(n)]
+    texts = [
+        "read more at scans.com"
+        if y[i]
+        else "to be continued scans.com"
+        if natures[i] == "contains junk"
+        else "the end"
+        for i in range(n)
+    ]
+    texts[::4] = [""] * len(texts[::4])
     c = _cached(np.arange(1, n + 1), e.astype(np.float16).astype(np.float32), text=texts)
     c = c._replace(stats=(c.stats + y[:, None]).astype(np.float32))
-    return tr.LoadedRows(rows, rows, tr.IndexData(decs, keys), []), c
+    return tr.LoadedRows(rows, rows, tr.IndexData(decs, keys)), c
+
+
+@budget(seconds=30.0, load="pool")
+def test_contains_junk_rows_are_trained_on_but_never_in_the_knn_bank(trained, monkeypatch):
+    tmp_path, cache, loaded, cfg_path = trained
+    c = tr.load_cache(next(cache.glob("*.npz")))
+    marks = {e.tobytes() for e, r in zip(c.emb, loaded.train_rows, strict=True) if r["nature"] == "contains junk"}
+    banks, queries = [], []
+    real = tr.knn
+
+    def spy(e_q, c_q, e_b, y_b, c_b):
+        queries.append({e.tobytes() for e in e_q})
+        banks.append({e.tobytes() for e in e_b})
+        return real(e_q, c_q, e_b, y_b, c_b)
+
+    monkeypatch.setattr(tr, "knn", spy)
+    args = ["--config", str(cfg_path), "--cache", str(cache), "--out", str(tmp_path / "b"), *SEPARABLE_TARGETS]
+    assert tr.main(args) == 0
+    assert len(banks) == 3, "the evaluation's train and test rows, and the bundle"
+    assert all(marks.isdisjoint(b) for b in banks), "the runtime bank holds content and junk only"
+    assert marks <= queries[-1], "the bundle's head trains on them"
 
 
 SEPARABLE_TARGETS = ("--junk-oof-target", "1.0", "--keep-oof-target", "1.0")
@@ -691,9 +759,10 @@ def test_compare_counts_errors_at_the_base_heads_counts():
     base = np.array([0.1, 0.2, 0.3, 0.4, 0.6, 0.7, 0.8, 0.9])
     new = np.array([0.1, 0.2, 0.5, 0.15, 0.6, 0.7, 0.95, 0.9])
     every = np.ones(8, dtype=bool)
-    line = tr.compare(tr.Compared(new, base, y, every, every), junk_t=0.75, keep_t=0.35)
+    not_content = np.r_[1, y[1:]].astype(np.int8)  # row 0: contains junk
+    line = tr.compare(tr.Compared(new, base, y, not_content, every, every), junk_t=0.75, keep_t=0.35)
     assert line == (
-        "Equal-count vs the 40-input head: keep errors at 3 auto-keeps 0 (40-input 1); "
+        "Equal-count vs the 40-input head: keep errors at 3 auto-keeps 1 (40-input 2); "
         "junk errors at 2 auto-junks 1 (40-input 1)"
     )
 
@@ -814,8 +883,9 @@ def test_knn_matrix_edge_banks(bank_ser, bank_y):
 def test_keep_lines_judge_every_threshold_on_the_acted_like_test_rows():
     oof = np.r_[np.linspace(0.0, 1.0, 30), np.linspace(0.0, 0.9, 30)]
     y = np.r_[(np.linspace(0.0, 1.0, 30) > 0.5), np.zeros(30)].astype(np.int8)
-    split = tr.KeepSplit(
+    split = tr.OofSplit(
         oof,
+        y,
         y,
         np.ones(60, dtype=bool),
         np.r_[np.ones(30, dtype=bool), np.zeros(30, dtype=bool)],
@@ -838,37 +908,6 @@ def test_keep_lines_judge_every_threshold_on_the_acted_like_test_rows():
     assert today.hits > run[0].hits
 
 
-@budget(seconds=30.0, load="pool")
-def test_evaluate_3class_runs_and_skips_cleanly(trained, capsys, monkeypatch):
-    _tmp_path, cache, loaded, cfg_path = trained
-    c = tr.load_cache(next(cache.glob("full_dataset_*.npz")))
-    cp = tr.corpus(c, loaded.train_rows)
-    words = ocr.word_lists(config.load()["junk"])
-    eval_idx = tr.build_phash_index(loaded.index_data, exclude_series={str(s) for s in cp.series[cp.is_test].tolist()})
-    ectx = tr.EvalContext(eval_idx, tr.tabular(cp, eval_idx, words), words)
-
-    # 1. All 'contains junk' rows in test series -> skip instead of fitting 2-class model.
-    ex_test_only = [_row(9002, "s19", "contains junk", images="cj2")]
-    ex_cache_1 = _cached([9002], np.ones((1, DIM), dtype=np.float32) / np.sqrt(DIM))
-    tr.evaluate_3class(cp, ex_test_only, ex_cache_1, ectx)
-    assert "0 training 'contains junk' rows" in capsys.readouterr().out
-
-    # 2. Both train and test 'contains junk' rows -> runs 3-class report.
-    extra_rows = [_row(9001, "s00", "contains junk", images="cj1"), _row(9002, "s19", "contains junk", images="cj2")]
-    ex_cache = _cached([9001, 9002], np.ones((2, DIM), dtype=np.float32) / np.sqrt(DIM))
-    tr.evaluate_3class(cp, extra_rows, ex_cache, ectx)
-    out_text = capsys.readouterr().out
-    assert "3-class evaluation (train contains_junk=1, test contains_junk=1)" in out_text
-    assert "contains junk" in out_text
-    assert "junk vs non-junk precision:" in out_text
-
-    # 3. Unreadable extra_3class images in main() skip cleanly without crashing.
-    loaded_bad = loaded._replace(extra_3class=[_row(9003, "s00", "contains junk", images="missing-cj")])
-    monkeypatch.setattr(tr, "load_rows", lambda _cfg, **_kw: loaded_bad)
-    assert tr.main(["--config", str(cfg_path), "--cache", str(cache), "--evaluate-3class"]) == 0
-    assert "0 readable 'contains junk' images" in capsys.readouterr().out
-
-
 @budget()
 def test_report_uses_junk_eligible_for_auto_junk_and_eligible_for_auc_and_today(capsys):
     n = 60
@@ -877,7 +916,9 @@ def test_report_uses_junk_eligible_for_auto_junk_and_eligible_for_auc_and_today(
     oof_tr = np.r_[np.linspace(0.0, 0.4, 20), np.linspace(0.6, 0.95, 20), np.full(20, 0.99)]
     el_tr = np.ones(n, dtype=bool)
     je_tr = np.r_[np.ones(40, dtype=bool), np.zeros(20, dtype=bool)]
-    split = tr.KeepSplit(oof_tr, y_tr, el_tr, el_tr, je_tr)
+    mark = np.arange(n) == 5  # contains junk, kept
+    not_content = np.where(mark, 1, y_tr).astype(np.int8)
+    split = tr.OofSplit(oof_tr, y_tr, not_content, el_tr, el_tr, je_tr)
 
     c = _cached(np.arange(1, n + 1), np.zeros((n, DIM)))
     cp = tr.Corpus(
@@ -886,6 +927,8 @@ def test_report_uses_junk_eligible_for_auto_junk_and_eligible_for_auc_and_today(
         np.array([KEY] * n, dtype=object),
         np.array(["s1"] * n, dtype=object),
         y_tr,
+        not_content,
+        ~mark,
         el_tr,
         el_tr,
         el_tr,
@@ -902,23 +945,31 @@ def test_report_uses_junk_eligible_for_auto_junk_and_eligible_for_auc_and_today(
     # AUC sees eligible (including the 20 misranked 800-1600 rows), so Eligible AUC < 1.0.
     auc_line = next(line for line in text.splitlines() if "Test ROC-AUC" in line)
     assert "Eligible: 1.00000" not in auc_line
+    run = next(line for line in text.splitlines() if "OOF>= 95.0%" in line and "run target" in line)
+    assert "  19/  20 (95.00%" in run
+    assert "1 err, 1 contains junk" in run
+    assert "block:19/20" in run
+    tr.report_block_heights(cp, oof_tr, 0.6, 0.4)
+    assert "Auto-KEEP 19/20" in capsys.readouterr().out, "a kept contains junk block is an error"
 
 
 @budget(seconds=30.0, load="pool")
 def test_write_bundle_passes_junk_eligible_to_thresholds(trained, monkeypatch):
     tmp_path, cache, _, cfg_path = trained
     seen_masks: list[tuple[np.ndarray, np.ndarray]] = []
+    seen_labels: list[tuple[np.ndarray, np.ndarray]] = []
     real_thresholds = tr.thresholds
 
-    def spy_thresholds(oof, y, junk_eligible, acted_like, targets):
-        seen_masks.append((junk_eligible.copy(), acted_like.copy()))
-        return real_thresholds(oof, y, junk_eligible, acted_like, targets)
+    def spy_thresholds(split, targets):
+        seen_masks.append((split.junk_eligible.copy(), split.acted_like.copy()))
+        seen_labels.append((split.y, split.not_content))
+        return real_thresholds(split, targets)
 
     real_corpus = tr.corpus
     flipped: list[np.ndarray] = []
 
-    def wrap_corpus(c, train_rows):
-        cp = real_corpus(c, train_rows)
+    def wrap_corpus(*args):
+        cp = real_corpus(*args)
         je = cp.junk_eligible.copy()
         assert cp.eligible[0]
         assert cp.acted_like[0]
@@ -933,6 +984,7 @@ def test_write_bundle_passes_junk_eligible_to_thresholds(trained, monkeypatch):
     assert tr.main(["--config", str(cfg_path), "--cache", str(cache), "--out", str(out), *SEPARABLE_TARGETS]) == 0
     assert seen_masks, "thresholds called during evaluate and write_bundle"
     assert np.array_equal(seen_masks[-1][0], flipped[0]), "write_bundle passed cp.junk_eligible"
+    assert all((nc != y).any() for y, nc in seen_labels), "each caller passes not_content: contains junk is an error"
     assert seen_masks[-1][1][0], "write_bundle kept cp.acted_like[0] True"
 
 
@@ -946,6 +998,7 @@ def test_load_rows_excludes_no_train_and_dedups_dual_key(tmp_path):
             ("S3", "junk", "own", ()),
             ("S4", "contains junk", "cj", ()),
             ("S5", "contains junk", None, ()),
+            ("S6", "contains junk", "cj-out", (decision_store.NO_TRAIN,)),
         ):
             decision_store.upsert(
                 conn,
@@ -962,8 +1015,9 @@ def test_load_rows_excludes_no_train_and_dedups_dual_key(tmp_path):
                     images=img,
                 ),
             )
-    loaded = tr.load_rows(cfg, include_3class=True)
-    assert len(loaded.rows) == 3, "DISTINCT ON (d.id) keeps 1 row per binary decision"
-    assert [r["images"] for r in loaded.train_rows] == ["own"], "both rows sharing no-train image leave training"
-    assert [r["images"] for r in loaded.extra_3class] == ["cj"], "NULL-image contains junk row excluded"
-    assert len(loaded.index_data.decisions) == 5, "index keeps all active non-ML decisions"
+    loaded = tr.load_rows(cfg)
+    assert len(loaded.rows) == 6, "DISTINCT ON (d.id) keeps 1 row per decision"
+    assert [r["images"] for r in loaded.train_rows] == ["own", "cj"], (
+        "contains junk trains; rows without an image or sharing a no-train image do not"
+    )
+    assert len(loaded.index_data.decisions) == 6, "index keeps all active non-ML decisions"

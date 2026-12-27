@@ -1,18 +1,19 @@
 """Offline trainer of the local ML junk gate's v3 bundle (SPEC "Junk decisions"): CLIP-ViT-B/32 + LightGBM head.
 
 Reads active non-`ml` `decision` rows with active `signature` keys in 1 read-only snapshot:
-- `content` and `junk` rows with readable images (across `<paths.candidates>/decided/` and optional
-  `--extra-decided-dir`) are trained on;
+- rows with readable images (across `<paths.candidates>/decided/` and optional `--extra-decided-dir`) are trained on:
+  `junk` against `content` and `contains junk`; `contains junk` rows are never in the kNN bank, as at runtime, and an
+  auto-kept one is an error;
 - all active non-`ml` `signature` decisions build the pHash index (`decision_store.index_of`).
 Each readable unit's pixel statistics, parsed `info.json` fields (isolated dual parser supporting redesigned
 `QuestionInfo` and legacy `info.json`), and CLIP embedding go into a cache (`--cache`) keyed by CLIP revision,
 `CACHE_VERSION`, and training rows. Reports held-out precision on the newest 20% of series, A2 `leaf` linear probe
-metrics at `ml_scorer.SEMANTIC_PAGE_LIN_MIN`, `block` `<= 800 px` vs `800-1600 px` breakdown (D6.1), and optional
-3-class evaluation (`--evaluate-3class`). With `--out`, writes a bundle built in `<out>.part/`, verified by
-`ml_scorer.open_bundle`, then renamed. Read only, no lock. Needs the `train` dependency group.
+metrics at `ml_scorer.SEMANTIC_PAGE_LIN_MIN`, and the `block` `<= 800 px` vs `800-1600 px` breakdown (D6.1). With
+`--out`, writes a bundle built in `<out>.part/`, verified by `ml_scorer.open_bundle`, then renamed. Read only, no lock.
+Needs the `train` dependency group.
 
 python -m scripts.train_junk_ml [--config PATH] [--cache DIR] [--rebuild-cache] [--out DIR]
-                                [--extra-decided-dir DIR ...] [--evaluate-3class]
+                                [--extra-decided-dir DIR ...]
                                 [--keep-oof-target F] [--junk-oof-target F]
 """
 
@@ -42,7 +43,16 @@ from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import GroupKFold
 
 from manga_pipeline import config, db, status
-from manga_pipeline.junk import decision_store, ml_features, ml_scorer, ocr, propose, question_store
+from manga_pipeline.junk import (
+    auto_rules,
+    decision_store,
+    junk_domains,
+    ml_features,
+    ml_scorer,
+    ocr,
+    propose,
+    question_store,
+)
 
 CACHE_DEFAULT = "state/ml-cache"
 CLIP_REPO = "Xenova/clip-vit-base-patch32"
@@ -102,23 +112,7 @@ FROM (
       ON k.decision_id = d.id AND k.series_key = d.series_key AND k.active AND k.key_kind = 'signature'
     WHERE d.active
       AND d.determiner <> 'ml'
-      AND d.nature IN ('content', 'junk')
-    ORDER BY d.id, k.key_value
-) sub
-ORDER BY decided_at, id
-"""
-
-_CONTAINS_JUNK_SQL = """
-SELECT id, series_key, nature, determiner, command, decided_at, images, key_value
-FROM (
-    SELECT DISTINCT ON (d.id)
-           d.id, d.series_key, d.nature, d.determiner, d.command, d.decided_at, d.images, k.key_value
-    FROM decision d
-    JOIN decision_key k
-      ON k.decision_id = d.id AND k.series_key = d.series_key AND k.active AND k.key_kind = 'signature'
-    WHERE d.active
-      AND d.determiner <> 'ml'
-      AND d.nature = 'contains junk'
+      AND d.nature IN ('content', 'junk', 'contains junk')
     ORDER BY d.id, k.key_value
 ) sub
 ORDER BY decided_at, id
@@ -255,13 +249,15 @@ class Cached(NamedTuple):
 
 
 class Corpus(NamedTuple):
-    """The cached rows joined to their decision rows: v3 kind, key, series, label, eligibility, and split."""
+    """The cached rows joined to their decision rows: v3 kind, key, series, labels, eligibility, and split."""
 
     cached: Cached
     kinds: Obj
     keys: Obj
     series: Obj
-    y: I8
+    y: I8  # 1: junk
+    not_content: I8  # 1: junk or contains junk, an error when auto-kept
+    in_bank: Mask  # contains junk is never in the kNN bank (`decision_store.embeddings`)
     eligible: Mask
     acted_like: Mask
     is_test: Mask
@@ -277,12 +273,11 @@ class IndexData(NamedTuple):
 
 
 class LoadedRows(NamedTuple):
-    """Snapshot result from `load_rows`: binary rows, training rows, index rows, and optional 3-class rows."""
+    """Snapshot result from `load_rows`: decision rows, training rows, and index rows."""
 
     rows: list[db.Row]
     train_rows: list[db.Row]
     index_data: IndexData
-    extra_3class: list[db.Row]
 
 
 def out(line: str) -> None:
@@ -673,8 +668,8 @@ def _to_decision_row(r: db.Row) -> decision_store.DecisionRow:
     )
 
 
-def load_rows(cfg: config.Config, *, include_3class: bool = False) -> LoadedRows:
-    """Load active non-ML signature `decision` rows, pHash index rows, and optional `contains junk` rows."""
+def load_rows(cfg: config.Config) -> LoadedRows:
+    """Load active non-ML signature `decision` rows and pHash index rows."""
     t0 = time.perf_counter()
     with db.read_only_snapshot(cfg) as conn:
         rows = conn.execute(_DECISION_ROWS_SQL).fetchall()
@@ -684,22 +679,13 @@ def load_rows(cfg: config.Config, *, include_3class: bool = False) -> LoadedRows
             (int(r[0]), str(r[1]), str(r[2]), int(r[3]) if r[3] is not None else None)
             for r in conn.execute(_INDEX_KEYS_SQL).fetchall()
         ]
-        extra_3class = (
-            [
-                r
-                for r in conn.execute(_CONTAINS_JUNK_SQL).fetchall()
-                if r["images"] is not None and str(r["images"]) not in marked
-            ]
-            if include_3class
-            else []
-        )
     with_images = [r for r in rows if r["images"] is not None]
     train_rows = [r for r in with_images if str(r["images"]) not in marked]
     out(
         f"Loaded {len(rows)} active non-ML rows ({len(with_images)} with images, "
         f"{len(with_images) - len(train_rows)} of them no-train) in {time.perf_counter() - t0:.1f}s"
     )
-    return LoadedRows(rows, train_rows, IndexData(idx_decisions, idx_keys), extra_3class)
+    return LoadedRows(rows, train_rows, IndexData(idx_decisions, idx_keys))
 
 
 def build_phash_index(idx_data: IndexData, *, exclude_series: set[str] | None = None) -> decision_store.Index:
@@ -734,8 +720,15 @@ def _block_norm_heights(c: Cached) -> I32:
     return out_h
 
 
-def corpus(c: Cached, train_rows: Sequence[db.Row]) -> Corpus:
-    """Join cached rows to their `decision` rows: v3 kind, key, series, label, eligibility, and split."""
+def _names_junk(text: str, words: ocr.WordLists) -> bool:
+    """Return whether the text holds a unit from Auto-KEEP (`determine.names_junk`; the cache keeps no QR codes)."""
+    return bool(ocr.text_hits(text, 1, words)) or (
+        auto_rules.domain_or_qr_junk(text, (), words, junk_domains.PURE_JUNK_DOMAINS) is not None
+    )
+
+
+def corpus(c: Cached, train_rows: Sequence[db.Row], words: ocr.WordLists) -> Corpus:
+    """Join cached rows to their `decision` rows: v3 kind, key, series, labels, eligibility, and split."""
     by_id = {int(r["id"]): r for r in train_rows}
     rows = [by_id[int(i)] for i in c.ids]
     train_series = train_series_of(train_rows)
@@ -756,12 +749,15 @@ def corpus(c: Cached, train_rows: Sequence[db.Row]) -> Corpus:
         dtype=np.bool_,
     )
     acted_like = eligible & (c.chapters >= 0) & (c.chapters < propose.RECURRING_MIN) & (c.keep_skipped == 0)
+    acted_like &= np.array([not _names_junk(str(t), words) for t in c.text.tolist()], dtype=np.bool_)
     return Corpus(
         c,
         kinds,
         np.array([str(r["key_value"]) for r in rows], dtype=object),
         np.array([str(r["series_key"]) for r in rows], dtype=object),
-        np.array([1 if r["nature"] == "junk" else 0 for r in rows], dtype=np.int8),
+        np.array([r["nature"] == "junk" for r in rows], dtype=np.int8),
+        np.array([r["nature"] != "content" for r in rows], dtype=np.int8),
+        np.array([r["nature"] != "contains junk" for r in rows], dtype=np.bool_),
         eligible,
         acted_like,
         np.array([str(r["series_key"]) not in train_series for r in rows], dtype=np.bool_),
@@ -898,25 +894,6 @@ def classifier() -> lgb.LGBMClassifier:
     )
 
 
-def classifier_3class() -> lgb.LGBMClassifier:
-    """Return the experimental 3-class LightGBM classifier (`content=0`, `junk=1`, `contains junk=2`)."""
-    return lgb.LGBMClassifier(
-        objective="multiclass",
-        metric="multi_logloss",
-        learning_rate=0.04,
-        num_leaves=31,
-        min_child_samples=20,
-        subsample=0.8,
-        colsample_bytree=0.8,
-        reg_alpha=1.0,
-        reg_lambda=5.0,
-        n_estimators=400,
-        random_state=42,
-        verbose=-1,
-        n_jobs=4,
-    )
-
-
 def linear() -> LogisticRegression:
     """Return the CLIP linear probe, untrained."""
     return LogisticRegression(alpha=LINEAR_ALPHA, max_iter=LINEAR_ITER)
@@ -938,13 +915,11 @@ def oof_head(x: F32, y: I8, groups: Obj) -> F64:
     return oof
 
 
-def thresholds(
-    oof: F64, y: I8, junk_eligible: Mask, acted_like: Mask, targets: tuple[float, float]
-) -> tuple[float, float]:
+def thresholds(tr: "OofSplit", targets: tuple[float, float]) -> tuple[float, float]:
     """Return `(junk_t, keep_t)` at the `(junk, keep)` precision targets."""
     return (
-        pick_threshold_high(oof[junk_eligible], y[junk_eligible], targets[0]),
-        pick_threshold_low(oof[acted_like], y[acted_like], targets[1]),
+        pick_threshold_high(tr.oof[tr.junk_eligible], tr.y[tr.junk_eligible], targets[0]),
+        pick_threshold_low(tr.oof[tr.acted_like], tr.not_content[tr.acted_like], targets[1]),
     )
 
 
@@ -993,14 +968,15 @@ def _report_leaf_probe(prob_lin_te: F32, y_te: I8, k_te: Obj) -> None:
     )
 
 
-def _report_block_heights(
+def report_block_heights(
     cp: Corpus,
     probs_te: F64,
     junk_t: float,
     keep_t: float,
 ) -> None:
+    """Print Auto-JUNK and Auto-KEEP of held-out blocks up to 800 px beside 800 to 1600 px."""
     te = cp.is_test
-    y_te, k_te, el_te, al_te = cp.y[te], cp.kinds[te], cp.eligible[te], cp.acted_like[te]
+    y_te, nc_te, k_te, el_te, al_te = cp.y[te], cp.not_content[te], cp.kinds[te], cp.eligible[te], cp.acted_like[te]
     nh_te = _block_norm_heights(cp.cached)[te]
     is_blk = k_te == "block"
     out("\n--- D6.1 block height breakdown (<= 800 px vs 800-1600 px; 800-1600 Auto-JUNK held at runtime) ---")
@@ -1011,7 +987,7 @@ def _report_block_heights(
         j_hit = mask & el_te & (probs_te >= junk_t)
         k_hit = mask & al_te & (probs_te <= keep_t)
         jn, jok = int(j_hit.sum()), int((y_te[j_hit] == 1).sum())
-        kn, kok = int(k_hit.sum()), int((y_te[k_hit] == 0).sum())
+        kn, kok = int(k_hit.sum()), int((nc_te[k_hit] == 0).sum())
         out(
             f"  block {label:8s}: n={int(mask.sum()):4d} | Auto-JUNK {jok}/{jn} ({_bound(jok, jn)}) | "
             f"Auto-KEEP {kok}/{kn} ({_bound(kok, kn)})"
@@ -1026,7 +1002,10 @@ def evaluate(cp: Corpus, x_tab: F32, targets: tuple[float, float]) -> None:
     y_tr, g_tr, e_tr = cp.y[tr], cp.series[tr], e[tr]
     y_te, e_te = cp.y[te], e[te]
     el_tr, al_tr, je_tr = cp.eligible[tr], cp.acted_like[tr], cp.junk_eligible[tr]
-    out(f"Split counts: train={len(y_tr)} (junk={(y_tr == 1).sum()}), test={len(y_te)} (junk={(y_te == 1).sum()})")
+    out(
+        f"Split counts: train={len(y_tr)} (junk={y_tr.sum()}, contains junk={(~cp.in_bank[tr]).sum()}), "
+        f"test={len(y_te)} (junk={y_te.sum()}, contains junk={(~cp.in_bank[te]).sum()})"
+    )
     n_al_te = cp.acted_like[te].sum()
     out(
         f"Acted-like (keep threshold rows): train={al_tr.sum()} of {el_tr.sum()} eligible "
@@ -1037,104 +1016,38 @@ def evaluate(cp: Corpus, x_tab: F32, targets: tuple[float, float]) -> None:
     prob_lin_te = linear().fit(e_tr, y_tr).predict_proba(e_te)[:, 1].astype(np.float32)
     codes, _ = decision_store.series_codes(cp.series)
     c_tr, c_te = codes[tr], codes[te]
-    base_tr = np.hstack([x_tab[tr], oof_lin[:, None], knn(e_tr, c_tr, e_tr, y_tr, c_tr)]).astype(np.float32)
-    base_te = np.hstack([x_tab[te], prob_lin_te[:, None], knn(e_te, c_te, e_tr, y_tr, c_tr)]).astype(np.float32)
+    bank = tr & cp.in_bank
+    e_b, y_b, c_b = e[bank], cp.y[bank], codes[bank]
+    base_tr = np.hstack([x_tab[tr], oof_lin[:, None], knn(e_tr, c_tr, e_b, y_b, c_b)]).astype(np.float32)
+    base_te = np.hstack([x_tab[te], prob_lin_te[:, None], knn(e_te, c_te, e_b, y_b, c_b)]).astype(np.float32)
     ctx = context(cp)
     txt_te = text_probs(text_model(*fit_text(c.text[tr], y_tr)), c.text[te])
     full_tr = np.hstack([base_tr, ctx[tr], oof_text(c.text[tr], y_tr, g_tr)[:, None]]).astype(np.float32)
     full_te = np.hstack([base_te, ctx[te], txt_te[:, None]]).astype(np.float32)
 
-    heads: list[tuple[F64, F64]] = []
+    heads: list[tuple[OofSplit, F64]] = []
     for label, x_tr, x_te in ((f"{ml_features.HEAD_DIM} inputs", full_tr, full_te), ("40 inputs", base_tr, base_te)):
-        oof = oof_head(x_tr, y_tr, g_tr)
+        split = OofSplit(oof_head(x_tr, y_tr, g_tr), y_tr, cp.not_content[tr], el_tr, al_tr, je_tr)
         clf = classifier().fit(x_tr, y_tr)
         probs_te = clf.predict_proba(x_te)[:, 1]
         if x_tr.shape[1] == ml_features.HEAD_DIM:
             check_parity(head_onnx(clf, x_tr.shape[1]), x_te, probs_te)
-        report(label, cp, KeepSplit(oof, y_tr, el_tr, al_tr, je_tr), probs_te, targets)
-        heads.append((oof, probs_te))
-    (oof_full, probs_full), (oof_base, probs_base) = heads
-    junk_t_full, keep_t_full = thresholds(oof_full, y_tr, je_tr, al_tr, targets)
+        report(label, cp, split, probs_te, targets)
+        heads.append((split, probs_te))
+    (split_full, probs_full), (split_base, probs_base) = heads
+    junk_t_full, keep_t_full = thresholds(split_full, targets)
     _report_leaf_probe(prob_lin_te, y_te, cp.kinds[te])
-    _report_block_heights(cp, probs_full, junk_t_full, keep_t_full)
-    junk_t, keep_t = thresholds(oof_base, y_tr, je_tr, al_tr, targets)
-    out("\n" + compare(Compared(probs_full, probs_base, y_te, cp.junk_eligible[te], cp.acted_like[te]), junk_t, keep_t))
+    report_block_heights(cp, probs_full, junk_t_full, keep_t_full)
+    junk_t, keep_t = thresholds(split_base, targets)
+    compared = Compared(probs_full, probs_base, y_te, cp.not_content[te], cp.junk_eligible[te], cp.acted_like[te])
+    out("\n" + compare(compared, junk_t, keep_t))
 
 
-class EvalContext(NamedTuple):
-    """Precomputed evaluation index, binary tabular matrix, and OCR word lists shared with `evaluate_3class`."""
-
-    eval_idx: decision_store.Index
-    x_tab: F32
-    words: ocr.WordLists
-
-
-def evaluate_3class(
-    cp: Corpus,
-    extra_rows: Sequence[db.Row],
-    extra_cache: Cached,
-    ectx: EvalContext,
-) -> None:
-    """Evaluate an experimental 3-class LightGBM (`content=0`, `junk=1`, `contains junk=2`) on the same split."""
-    if not extra_rows or len(extra_cache.ids) == 0:
-        out("\n--- 3-class evaluation skipped: 0 readable 'contains junk' rows ---")
-        return
-    train_series = set(cp.series[~cp.is_test].tolist())
-    test_series = set(cp.series[cp.is_test].tolist())
-    by_id = {int(r["id"]): r for r in extra_rows}
-    ex_rows = [by_id[int(i)] for i in extra_cache.ids]
-    ex_series = np.array([str(r["series_key"]) for r in ex_rows], dtype=object)
-    ex_is_test = np.array([s in test_series for s in ex_series.tolist()], dtype=np.bool_)
-    tr_ex = np.array([s in train_series for s in ex_series.tolist()], dtype=np.bool_)
-    if not np.any(tr_ex):
-        out("\n--- 3-class evaluation skipped: 0 training 'contains junk' rows ---")
-        return
-    ex_y = np.full(len(ex_rows), 2, dtype=np.int8)
-    x_bin = np.hstack([ectx.x_tab, cp.cached.emb]).astype(np.float32)
-    ex_vecs = [
-        ml_features.tabular_vector(
-            ml_features.TabularInput(
-                unit_kind=str(extra_cache.unit_kind[i]),
-                pix=ml_features.Pixels(
-                    int(extra_cache.size[i, 0]), int(extra_cache.size[i, 1]), tuple(extra_cache.stats[i].tolist())
-                ),
-                zone=str(extra_cache.zone[i]),
-                page_end=str(extra_cache.page_end[i]) if extra_cache.page_end[i] is not None else None,
-                text=str(extra_cache.text[i]),
-                phash=ml_features.phash_features(str(ex_rows[i]["key_value"]), str(ex_series[i]), ectx.eval_idx),
-                has_info=bool(extra_cache.has_info[i]),
-            ),
-            ectx.words,
-        )
-        for i in range(len(ex_rows))
-    ]
-    x_ex = np.hstack([np.stack(ex_vecs, axis=0).astype(np.float32), extra_cache.emb]).astype(np.float32)
-    tr_bin = ~cp.is_test
-    te_bin = cp.is_test
-    x_tr = np.vstack([x_bin[tr_bin], x_ex[tr_ex]])
-    y_tr = np.concatenate([cp.y[tr_bin], ex_y[tr_ex]])
-    x_te = np.vstack([x_bin[te_bin], x_ex[ex_is_test]]) if np.any(ex_is_test) else x_bin[te_bin]
-    y_te = np.concatenate([cp.y[te_bin], ex_y[ex_is_test]]) if np.any(ex_is_test) else cp.y[te_bin]
-    clf = classifier_3class().fit(x_tr, y_tr)
-    pred = np.argmax(clf.predict_proba(x_te), axis=1).astype(np.int64)
-    out(
-        f"\n--- 3-class evaluation (train contains_junk={int(tr_ex.sum())}, "
-        f"test contains_junk={int(ex_is_test.sum())}) ---"
-    )
-    for cls_id, name in ((0, "content"), (1, "junk"), (2, "contains junk")):
-        m = y_te == cls_id
-        n = int(m.sum())
-        ok = int((pred[m] == cls_id).sum())
-        out(f"  {name:14s}: recall {ok}/{n} ({100.0 * ok / max(n, 1):5.1f}%)")
-    j_ok = int(((pred == 1) & (y_te == 1)).sum())
-    j_n = int((pred == 1).sum())
-    out(f"  junk vs non-junk precision: {j_ok}/{j_n} ({_bound(j_ok, j_n)})")
-
-
-def report(label: str, cp: Corpus, tr: "KeepSplit", probs_te: F64, targets: tuple[float, float]) -> None:
+def report(label: str, cp: Corpus, tr: "OofSplit", probs_te: F64, targets: tuple[float, float]) -> None:
     """Print 1 head's held-out lines: ROC-AUC, Auto-JUNK sweep, and Auto-KEEP lines."""
     te = cp.is_test
     y_te, k_te, el_te, al_te, je_te = cp.y[te], cp.kinds[te], cp.eligible[te], cp.acted_like[te], cp.junk_eligible[te]
+    nc_te, cj_te = cp.not_content[te], ~cp.in_bank[te]
     out(
         f"\n================ HELD-OUT TEST RESULTS, {label} "
         f"(n={len(y_te)}, eligible={el_te.sum()}, junk_eligible={je_te.sum()}) ================"
@@ -1152,19 +1065,20 @@ def report(label: str, cp: Corpus, tr: "KeepSplit", probs_te: F64, targets: tupl
         mark = "  <- run target" if target == targets[0] else ""
         out(
             f"  OOF>={target * 100:5.1f}% (t={t:.4f}) | {ok:4d}/{n_hit:4d} ({prec:5.2f}%, {_bound(ok, n_hit)}, "
-            f"{n_hit - ok:2d} FP) rec {100 * ok / max(tot, 1):5.1f}% | {_by_kind(m, y_te, k_te, 1)}{mark}"
+            f"{n_hit - ok:2d} FP, {int((m & cj_te).sum())} contains junk) "
+            f"rec {100 * ok / max(tot, 1):5.1f}% | {_by_kind(m, y_te, k_te, 1)}{mark}"
         )
 
     out("\n--- Auto-KEEP on ACTED-LIKE unseen-series items ---")
     n_al = int(al_te.sum())
-    for line in keep_lines(tr, probs_te, y_te, al_te, targets[1]):
+    for line in keep_lines(tr, probs_te, nc_te, al_te, targets[1]):
         m = (probs_te <= line.threshold) & al_te
         prec = 100.0 * line.ok / line.hits if line.hits else 0.0
         mark = "  <- run target" if line.run else ""
         out(
             f"  {line.label} (t={line.threshold:.4f}) | {line.ok:4d}/{line.hits:4d} ({prec:5.2f}%, "
-            f"{_bound(line.ok, line.hits)}, {line.hits - line.ok:2d} err) share {100 * line.hits / max(n_al, 1):5.1f}% "
-            f"| {_by_kind(m, y_te, k_te, 0)}{mark}"
+            f"{_bound(line.ok, line.hits)}, {line.hits - line.ok:2d} err, {int((m & cj_te).sum())} contains junk) "
+            f"share {100 * line.hits / max(n_al, 1):5.1f}% | {_by_kind(m, nc_te, k_te, 0)}{mark}"
         )
 
 
@@ -1174,6 +1088,7 @@ class Compared(NamedTuple):
     new: F64
     base: F64
     y: I8
+    not_content: I8
     junk_eligible: Mask
     acted_like: Mask
 
@@ -1183,24 +1098,23 @@ def compare(c: Compared, junk_t: float, keep_t: float) -> str:
     n_keep = int(((c.base <= keep_t) & c.acted_like).sum())
     n_junk = int(((c.base >= junk_t) & c.junk_eligible).sum())
 
-    def wrong(p: F64, mask: Mask, n: int, label: int, *, low: bool) -> int:
-        yy, pp = c.y[mask], p[mask]
-        order = np.argsort(pp if low else -pp, kind="stable")[:n]
-        return int((yy[order] == label).sum())
+    def wrong(score: F64, mask: Mask, n: int, errors: Mask) -> int:
+        return int(errors[mask][np.argsort(score[mask], kind="stable")[:n]].sum())
 
-    keep_new, keep_base = (wrong(p, c.acted_like, n_keep, 1, low=True) for p in (c.new, c.base))
-    junk_new, junk_base = (wrong(p, c.junk_eligible, n_junk, 0, low=False) for p in (c.new, c.base))
+    keep_new, keep_base = (wrong(p, c.acted_like, n_keep, c.not_content == 1) for p in (c.new, c.base))
+    junk_new, junk_base = (wrong(-p, c.junk_eligible, n_junk, c.y == 0) for p in (c.new, c.base))
     return (
         f"Equal-count vs the 40-input head: keep errors at {n_keep} auto-keeps {keep_new} (40-input {keep_base}); "
         f"junk errors at {n_junk} auto-junks {junk_new} (40-input {junk_base})"
     )
 
 
-class KeepSplit(NamedTuple):
+class OofSplit(NamedTuple):
     """Train rows' OOF probabilities, labels, and eligible/acted-like/junk-eligible masks."""
 
     oof: F64
     y: I8
+    not_content: I8
     eligible: Mask
     acted_like: Mask
     junk_eligible: Mask
@@ -1216,30 +1130,34 @@ class KeepLine(NamedTuple):
     run: bool
 
 
-def keep_lines(tr: KeepSplit, probs_te: F64, y_te: I8, al_te: Mask, run_target: float) -> list[KeepLine]:
+def keep_lines(tr: OofSplit, probs_te: F64, nc_te: I8, al_te: Mask, run_target: float) -> list[KeepLine]:
     """Return the held-out keep lines, all judged on the acted-like test rows (`al_te`)."""
     picks = [
-        (f"OOF>={t * 100:5.1f}%", pick_threshold_low(tr.oof[tr.acted_like], tr.y[tr.acted_like], t), t == run_target)
+        (
+            f"OOF>={t * 100:5.1f}%",
+            pick_threshold_low(tr.oof[tr.acted_like], tr.not_content[tr.acted_like], t),
+            t == run_target,
+        )
         for t in sorted({*KEEP_TARGETS, run_target}, reverse=True)
     ]
     picks.append(
         (
             f"today {TODAY_KEEP * 100:4.1f}%",
-            pick_threshold_low(tr.oof[tr.eligible], tr.y[tr.eligible], TODAY_KEEP),
+            pick_threshold_low(tr.oof[tr.eligible], tr.not_content[tr.eligible], TODAY_KEEP),
             False,
         )
     )
     lines: list[KeepLine] = []
     for label, t, run in picks:
         m = (probs_te <= t) & al_te
-        lines.append(KeepLine(label, t, int(m.sum()), int((y_te[m] == 0).sum()), run))
+        lines.append(KeepLine(label, t, int(m.sum()), int((nc_te[m] == 0).sum()), run))
     return lines
 
 
 def write_bundle(cp: Corpus, x_tab: F32, dest: Path, targets: tuple[float, float], clip_src: Path) -> None:
     """Train on every row, write bundle into `<dest>.part/`, verify with `ml_scorer.open_bundle`, then rename."""
     model_id = dest.name
-    e, y, ser = cp.cached.emb, cp.y, cp.series
+    e, y, ser, bank = cp.cached.emb, cp.y, cp.series, cp.in_bank
     codes, _ = decision_store.series_codes(ser)
     out(f"\nTraining final deployment bundle on all {len(y)} items -> {dest}")
     oof_lin_all = oof_linear(e, y, ser)
@@ -1250,7 +1168,7 @@ def write_bundle(cp: Corpus, x_tab: F32, dest: Path, targets: tuple[float, float
         [
             x_tab,
             oof_lin_all[:, None],
-            knn(e, codes, e, y, codes),
+            knn(e, codes, e[bank], y[bank], codes[bank]),
             context(cp),
             oof_text(cp.cached.text, y, ser)[:, None],
         ]
@@ -1259,7 +1177,8 @@ def write_bundle(cp: Corpus, x_tab: F32, dest: Path, targets: tuple[float, float
     clf_final = classifier().fit(x_all_f, y)
     head_bytes = head_onnx(clf_final, x_all_f.shape[1])
     check_parity(head_bytes, x_all_f, clf_final.predict_proba(x_all_f)[:, 1])
-    junk_t, keep_t = thresholds(oof_all, y, cp.junk_eligible, cp.acted_like, targets)
+    split = OofSplit(oof_all, y, cp.not_content, cp.eligible, cp.acted_like, cp.junk_eligible)
+    junk_t, keep_t = thresholds(split, targets)
 
     part = dest.with_name(f"{dest.name}.part")
     part.mkdir(parents=True)
@@ -1345,20 +1264,9 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=[],
         help="Additional read-only decided/ image root(s) (repeatable)",
     )
-    ap.add_argument("--evaluate-3class", action="store_true", help="Evaluate experimental 3-class LightGBM head")
     ap.add_argument("--keep-oof-target", type=float, default=0.98)
     ap.add_argument("--junk-oof-target", type=float, default=0.995)
     return ap
-
-
-def _build_optional_cache(rows: Sequence[db.Row], decided_roots: Sequence[Path], clip: Path) -> Cached | None:
-    try:
-        return build_cache(rows, decided_roots, _open_clip_session(clip))
-    except ValueError as err:
-        if "has a readable unit" not in str(err):
-            raise
-        out("\n--- 3-class evaluation skipped: 0 readable 'contains junk' images ---")
-        return None
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1383,25 +1291,21 @@ def main(argv: list[str] | None = None) -> int:
     cache_dir.mkdir(parents=True, exist_ok=True)
     clip = Path(hf_hub_download(repo_id=CLIP_REPO, filename=CLIP_HF_FILE, revision=CLIP_REVISION))
     out(f"CLIP ONNX ready: {clip} ({clip.stat().st_size / 1e6:.1f} MB)")
-    loaded = load_rows(cfg, include_3class=bool(args.evaluate_3class))
+    loaded = load_rows(cfg)
     roots: list[Path] = [
         config.abs_path(cfg["paths"]["candidates"]) / question_store.DECIDED,
         *args.extra_decided_dir,
     ]
+    words = ocr.word_lists(cfg["junk"])
     cp = corpus(
         cached_rows(roots, loaded.train_rows, CacheTarget(cache_dir, clip, bool(args.rebuild_cache))),
         loaded.train_rows,
+        words,
     )
-    words = ocr.word_lists(cfg["junk"])
     test_series = {str(s) for s in cp.series[cp.is_test].tolist()}
     try:
         eval_idx = build_phash_index(loaded.index_data, exclude_series=test_series)
-        x_tab_eval = tabular(cp, eval_idx, words)
-        evaluate(cp, x_tab_eval, targets)
-        if args.evaluate_3class and loaded.extra_3class:
-            ex_cache = _build_optional_cache(loaded.extra_3class, roots, clip)
-            if ex_cache is not None:
-                evaluate_3class(cp, loaded.extra_3class, ex_cache, EvalContext(eval_idx, x_tab_eval, words))
+        evaluate(cp, tabular(cp, eval_idx, words), targets)
         if dest is not None:
             write_bundle(cp, tabular(cp, build_phash_index(loaded.index_data), words), dest, targets, clip)
     except (ParityError, BundleError) as e:
