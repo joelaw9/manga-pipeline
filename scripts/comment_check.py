@@ -42,8 +42,13 @@ LEXERS = {  # the pygments lexer of each kind of file but Python and the plain l
     "static-checks": "bash",
 }
 PYTHON = {".py", ".pyi"}
-LISTS = {".txt", ".gitignore", ".gitattributes"}  # 1 entry per line, a comment a line that starts with #
-MARKERS = re.compile(r'^[ \t]*(?:#+|--+|//+|/\*+|\*+/?|<!--|[rR]?"""|[rR]?\'\'\')?[ \t]*', re.MULTILINE)
+LISTS = {
+    ".txt",
+    ".gitignore",
+    ".gitattributes",
+    ".gitleaksignore",
+}  # 1 entry per line; a line starting with # is a comment
+MARKERS = re.compile(r'^[ \t]*(?:#+|;+|--+|//+|/\*+|\*+/?|<!--|[rR]?(?:"""|\'\'\'|"|\'))?[ \t]*', re.MULTILINE)
 
 
 class Rule(NamedTuple):
@@ -57,8 +62,8 @@ RULES = (
     Rule(
         "names the work that made the code, not the code",
         (
-            r"\b[Pp]hases? ?\d",
-            r"\bPRs? ?#?\d",
+            r"\b[Pp]hases?\s*\d",
+            r"\bPRs?\s*#?\d",
             r"\([Pp]lan (?:[A-Z]|[a-z0-9]+-)",
             r"\b[Pp]lan (?:phase-|[a-z0-9]+(?:-[a-z0-9]+){2,})",
             r"\bOption [A-C]\b",
@@ -136,7 +141,7 @@ class Finding(NamedTuple):
 
 
 class Comment(NamedTuple):
-    """A comment or docstring as written: its first line, its text, and whether only white space precedes it there."""
+    """A comment as written: its first line, its text, and whether only white space precedes it there."""
 
     line: int
     text: str
@@ -144,18 +149,21 @@ class Comment(NamedTuple):
 
 
 def _python(text: str) -> Iterator[Comment]:
-    """Yield the comments and docstrings of Python source; another string is none."""
-    lines = text.splitlines(keepends=True)
+    """Yield the comments of Python source."""
     for token in tokenize.generate_tokens(io.StringIO(text).readline):
         if token.type == tokenize.COMMENT:
             yield Comment(token.start[0], token.string, not token.line[: token.start[1]].strip())
+
+
+def _docstrings(text: str) -> Iterator[tuple[int, str]]:
+    """Yield (line, text without markers) of each docstring of Python source."""
     for node in ast.walk(ast.parse(text)):
         if (
             isinstance(node, ast.Module | ast.ClassDef | ast.FunctionDef | ast.AsyncFunctionDef)
             and ast.get_docstring(node, clean=False) is not None
         ):
             doc = node.body[0]
-            yield Comment(doc.lineno, "".join(lines[doc.lineno - 1 : doc.end_lineno]), alone=True)
+            yield doc.lineno, MARKERS.sub("", ast.get_source_segment(text, doc) or "")
 
 
 def _lexed(text: str, lexer: str) -> Iterator[Comment]:
@@ -176,9 +184,13 @@ def _list(text: str) -> Iterator[Comment]:
 
 
 def comments(path: str, text: str) -> Iterator[tuple[int, str]]:
-    """Yield (line, text without markers) of a file's comments; those alone on following lines are 1 text."""
+    """Yield (line, text without markers) of a file's docstrings and comments.
+
+    A comment alone on the line after another continues it.
+    """
     kind = _kind(path)
     if kind in PYTHON:
+        yield from _docstrings(text)
         found = _python(text)
     elif kind in LISTS:
         found = _list(text)
@@ -228,15 +240,23 @@ def _git(*args: str) -> bytes:
     return subprocess.run([git, *args], cwd=ROOT, capture_output=True, check=True).stdout
 
 
-def files(*, staged: bool) -> Iterator[tuple[str, str]]:
-    """Yield (path, text) of the files to check: the staged ones as staged, else every tracked one on disk."""
+def files(*, staged: bool) -> Iterator[tuple[str, bytes]]:
+    """Yield (path, content) of the files to check: the staged ones as staged, else every tracked one on disk."""
     if staged:
         for path in _paths("diff", "--cached", "--name-only", "--diff-filter=d", "-z"):
-            yield path, _git("show", f":{path}").decode("utf-8")
+            yield path, _git("show", f":{path}")
         return
     for path in _paths("ls-files", "-z"):
         if (ROOT / path).exists():  # a file deleted on disk is listed until its deletion is staged
-            yield path, (ROOT / path).read_text(encoding="utf-8")
+            yield path, (ROOT / path).read_bytes()
+
+
+def _checked(path: str, content: bytes) -> list[Finding]:
+    """Return check's findings, or 1 naming the file when it cannot be read as what it is."""
+    try:
+        return check(path, content.decode("utf-8-sig"))
+    except (UnicodeDecodeError, SyntaxError, tokenize.TokenError) as e:
+        return [Finding(path, 1, str(e), "cannot be parsed")]
 
 
 def _paths(*args: str) -> list[str]:
@@ -249,7 +269,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Refuse comments that do not describe the code as it is.")
     parser.add_argument("--staged", action="store_true", help="check only the files staged for commit, as staged")
     args = parser.parse_args(argv)
-    found = [f for path, text in files(staged=args.staged) for f in check(path, text)]
+    found = [f for path, content in files(staged=args.staged) for f in _checked(path, content)]
     sys.stdout.write("".join(f"{f.path}:{f.line}: {f.why}: {f.phrase!a}\n" for f in found))
     if found:
         sys.stderr.write("comment_check: a comment describes the code as it is: reword it, or remove it\n")

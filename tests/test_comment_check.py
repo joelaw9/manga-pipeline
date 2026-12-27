@@ -16,6 +16,7 @@ from tests.timing import budget
     [
         "Phase 7c adds from_kavita",
         "settled in PR 4.5b",
+        "settled in PR#385",
         "the cap (D21)",
         "D6.1: blocks stay scorable",
         "M14: build strips control characters",
@@ -97,6 +98,10 @@ def test_every_kind_of_file_is_read(path, text):
 @budget(load="pure")
 def test_a_blank_line_or_code_ends_a_comment():
     assert comment_check.check("a.sql", "-- copied\n\n-- from here\n") == [], "a blank line parts 2 comments"
+    text = '# h\n"""One. Copied\n"""\n\n# from here\n'
+    assert comment_check.check("a.py", text) == [], "a blank line ends a docstring too"
+    text = 'def f():\n    """Copied\n    """\n    # from here\n'
+    assert comment_check.check("a.py", text) == [], "a docstring and a comment are 2 texts"
     assert comment_check.check("a.py", "# Copied\nx = 1  # from here\n") == [], "code parts 2 comments"
 
 
@@ -104,6 +109,12 @@ def test_a_blank_line_or_code_ends_a_comment():
 @pytest.mark.parametrize("text", ["#  M14: x\n", "def f():\n    '''M14: x'''\n", 'def f():\n    r"""M14: x"""\n'])
 def test_a_label_is_found_after_any_marker(text):
     assert len(comment_check.check("a.py", text)) == 1, "a label that opens a comment is refused"
+
+
+@budget(load="pure")
+def test_a_docstring_is_read_at_its_own_lines():
+    text = 'x = 1\n\f\ndef f(a="TODO"):\n    """Phase 7"""\n'
+    assert [f.line for f in comment_check.check("a.py", text)] == [4], "a form feed ends no line; a default is code"
 
 
 @budget(load="pure")
@@ -136,3 +147,7 @@ def test_staged_reads_the_index(tmp_path, monkeypatch, capsys):
     git("add", "c.py")
     (tmp_path / "c.py").unlink()
     assert comment_check.main([]) == 0, "a tracked file deleted on disk is passed over"
+    (tmp_path / "c.py").write_text("def (\n", encoding="utf-8")
+    capsys.readouterr()
+    assert comment_check.main([]) == 1, "a file that does not parse is refused"
+    assert "c.py:1: cannot be parsed" in capsys.readouterr().out, "and named"
