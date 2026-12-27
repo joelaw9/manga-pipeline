@@ -12,7 +12,7 @@ from datetime import timedelta
 import psycopg
 import pytest
 
-from manga_pipeline import config, db, errors, status, workflow
+from manga_pipeline import config, db, errors, pause, status, workflow
 from manga_pipeline.db import sql
 from manga_pipeline.junk import ocr, scan_store, segment
 from manga_pipeline.metadata import sources as metadata_sources
@@ -516,6 +516,68 @@ def test_drain_ends_when_between_returns_false(ctx):
     assert workflow.drain(ctx, {"junk": stage}, between=lambda: False) == 0
     assert worked == [], "a False from between ends the drain before its claim"
     assert ctx.conn.execute("SELECT status FROM chapter WHERE id = %s", (chapter,)).fetchone()[0] == "ready"
+
+
+@budget(load="db")
+def test_drain_scheduled_stops_after_current_chapter_when_paused(ctx, caplog):
+    """A scheduled drain stops before between and the next claim once pause is set during a chapter."""
+    series = add_series(ctx.conn, "S")
+    first = add_chapter(ctx.conn, series, "a", "junk", number=1)
+    second = add_chapter(ctx.conn, series, "b", "junk", number=2)
+    scheduled_ctx = workflow.context(ctx.cfg, ctx.conn, "process", scheduled=True)
+    events = []
+
+    def stage(_ctx, row):
+        events.append(f"work {row['id']}")
+        pause.set_pause(ctx.conn)
+        return Done()
+
+    def between():
+        events.append("between")
+        return True
+
+    with caplog.at_level("INFO", logger="manga_pipeline.workflow"):
+        done = workflow.drain(scheduled_ctx, {"junk": stage}, between=between)
+    assert done == 1, "the chapter in hand finishes and counts as done"
+    assert events == ["between", f"work {first}"], "pause stops drain before the next between call and claim"
+    assert chapter(ctx.conn, second)["status"] == "ready", "the next chapter stays ready for after resume"
+    assert "automation paused since" in caplog.text
+
+
+@budget(load="db")
+def test_drain_scheduled_already_paused_claims_nothing(ctx):
+    """A scheduled drain that starts while paused skips between and claims nothing."""
+    series = add_series(ctx.conn, "S")
+    cid = add_chapter(ctx.conn, series, "a", "junk", number=1)
+    pause.set_pause(ctx.conn)
+    scheduled_ctx = workflow.context(ctx.cfg, ctx.conn, "process", scheduled=True)
+    between_calls = []
+
+    def between():
+        between_calls.append(1)
+        return True
+
+    done = workflow.drain(scheduled_ctx, {"junk": returns(Done())}, between=between)
+    assert done == 0
+    assert between_calls == [], "pause is checked before between"
+    assert chapter(ctx.conn, cid)["status"] == "ready"
+
+
+@budget(load="db")
+def test_drain_unscheduled_ignores_pause(ctx):
+    """A manual (unscheduled) drain keeps claiming chapters even when automation is paused."""
+    series = add_series(ctx.conn, "S")
+    add_chapter(ctx.conn, series, "a", "junk", number=1)
+    add_chapter(ctx.conn, series, "b", "junk", number=2)
+    worked = []
+
+    def stage(_ctx, row):
+        worked.append(row["id"])
+        pause.set_pause(ctx.conn)
+        return Done()
+
+    assert workflow.drain(ctx, {"junk": stage}) == 2, "unscheduled run drains every chapter despite pause"
+    assert len(worked) == 2
 
 
 @budget(load="db")

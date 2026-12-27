@@ -14,9 +14,9 @@ log = logging.getLogger(__name__)
 STAGES = {"discover": discover.run, "validate": validate.run}
 
 
-def run(cfg: config.Config, conn: db.Connection) -> None:
+def run(cfg: config.Config, conn: db.Connection, *, scheduled: bool = False) -> None:
     """conn: the command's connection, holding its run lock (cli.main)."""
-    workflow.run_part(workflow.context(cfg, conn, "intake"), work)
+    workflow.run_part(workflow.context(cfg, conn, "intake", scheduled=scheduled), work)
 
 
 def work(ctx: workflow.Context) -> None:

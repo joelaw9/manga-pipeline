@@ -21,7 +21,7 @@ from datetime import datetime, timedelta
 from pathlib import PurePosixPath
 from typing import Literal, NamedTuple, TypedDict, final
 
-from manga_pipeline import config, db, errors, lock, notify, strip
+from manga_pipeline import config, db, errors, lock, notify, pause, strip
 from manga_pipeline.clients import discord as discord_client
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
@@ -184,6 +184,8 @@ class Context:
     kavita_cache: KavitaCache = field(default_factory=KavitaCache)
     # What the run learnt from Suwayomi once: shared across discovery, metadata step, and re-downloads.
     suwayomi_cache: SuwayomiCache = field(default_factory=SuwayomiCache)
+    # True for a --scheduled part run: drain stops before the next claim once the automation is paused.
+    scheduled: bool = False
 
 
 def suwayomi_library(ctx: Context) -> list[suwayomi_replies.Manga]:
@@ -193,7 +195,7 @@ def suwayomi_library(ctx: Context) -> list[suwayomi_replies.Manga]:
     return ctx.suwayomi_cache.library
 
 
-def context(cfg: config.Config, conn: db.Connection, part: str) -> Context:
+def context(cfg: config.Config, conn: db.Connection, part: str, *, scheduled: bool = False) -> Context:
     """Build the part's run state from cfg: its owner and its 1 client of each service and metadata source."""
     return Context(
         cfg,
@@ -204,7 +206,28 @@ def context(cfg: config.Config, conn: db.Connection, part: str) -> Context:
         kavita=kavita_client.from_config(cfg),
         sources=metadata_sources.new_sources(),
         discord=discord_client.from_config(cfg),
+        scheduled=scheduled,
     )
+
+
+def paused(ctx: Context) -> bool:
+    """Return whether this scheduled run should stop because the automation is paused."""
+    return ctx.scheduled and pause.paused(ctx.conn) is not None
+
+
+def _stop_if_paused(ctx: Context, stages: Collection[str]) -> bool:
+    if not ctx.scheduled:
+        return False
+    since = pause.paused(ctx.conn)
+    if since is None:
+        return False
+    log.info(
+        "%s: automation paused since %s: stopping before the next %s claim",
+        ctx.owner,
+        since,
+        "/".join(stages),
+    )
+    return True
 
 
 @dataclass(frozen=True)
@@ -646,11 +669,14 @@ def drain(
 ) -> int:
     """Work chapters until none is ready at the stages of `stages` ({stage: stage function}).
 
-    Claims again by priority after each one; `between`, when given, runs before every claim and ends the drain when it
+    Claims again by priority after each one; a scheduled run (`ctx.scheduled`) stops before `between` and the next
+    claim once the automation is paused. `between`, when given, runs before every claim and ends the drain when it
     returns False. Returns how many ended Done.
     """
     done = 0
     while True:
+        if _stop_if_paused(ctx, stages):
+            return done
         if between is not None and not between():
             return done
         if not (chapter := claim(ctx, tuple(stages), series_id, clip_sha=clip_sha)):
