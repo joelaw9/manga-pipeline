@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 from PIL import Image
@@ -11,6 +12,7 @@ from manga_pipeline.junk import (
     junk_domains,
     ocr,
     propose,
+    seams,
     segment,
     staff_credits,
     subsplit,
@@ -45,11 +47,13 @@ def _textured(h: int, w: int, seed_bias: int = 0) -> np.ndarray:
     return np.stack([base, ((base.astype(np.int32) + 25) % 200).astype(np.uint8), base], axis=-1)
 
 
-def _make_strip(tmp_path: Path, arr: np.ndarray, name: str = "001.png") -> segment.SegmentResult:
+def _make_strip(
+    tmp_path: Path, arr: np.ndarray, name: str = "001.png", *, layout: Literal["strip", "pages"] = "strip"
+) -> segment.SegmentResult:
     p = tmp_path / name
     Image.fromarray(arr, "RGB").save(p, "PNG")
     h, w = arr.shape[:2]
-    return segment.segment_chapter([p], [name], [(w, h)], layout="strip")
+    return segment.segment_chapter([p], [name], [(w, h)], layout=layout)
 
 
 def _ev(
@@ -188,7 +192,9 @@ def test_top_and_bottom_gutter_and_break_border_splits(tmp_path):
         (0, 800),
         _ev("join our discord\nhello there", 800),
     )
-    assert got_top == subsplit.SubsplitCandidate(192, "top", (0, 180), "strong_keyword", "gutter")
+    assert got_top == subsplit.SubsplitCandidate(
+        192, "top", (0, 180), "strong_keyword", "gutter", (204, 800), remainder_clean=False
+    )
 
     # Bottom gutter at [596, 620) -> split_row 608.
     arr_bot = _textured(800, 1000)
@@ -199,7 +205,9 @@ def test_top_and_bottom_gutter_and_break_border_splits(tmp_path):
         (0, 800),
         _ev("chapter ends\njoin our discord", 800),
     )
-    assert got_bot == subsplit.SubsplitCandidate(608, "bottom", (620, 800), "strong_keyword", "gutter")
+    assert got_bot == subsplit.SubsplitCandidate(
+        608, "bottom", (620, 800), "strong_keyword", "gutter", (0, 596), remainder_clean=False
+    )
 
     # Break + horizontal border (solid dark banner meeting solid bright panel at row 200).
     arr_bb = np.full((800, 1000, 3), 240, dtype=np.uint8)
@@ -363,3 +371,301 @@ def test_short_unit_single_ocr_call_and_body_zone_rejected_before_ocr(tmp_path):
     # Scan [1500, 1800): first_end=1600, so seam at 1622 puts rem_rows [1625, 1800) in "body".
     assert subsplit.find_subsplit(_ctx(seg_tall, ocr_never), (1500, 1800), _ev("discord", 1500)) is None
     assert body_calls == 0, "seams producing body-zone banner or remainder must be rejected before OCR"
+
+
+@budget(load="fs")
+def test_pages_prefilter_admits_weak_only_without_dialogue_keywords(tmp_path):
+    """On pages, weak-only OCR hits pass prefilter while dialogue-only keywords remain rejected."""
+    arr = _textured(1000, 1000)
+    seg_pages = _make_strip(tmp_path, arr, "pages.png", layout="pages")
+    seg_strip = _make_strip(tmp_path, arr, "strip.png", layout="strip")
+    words_with_scans: ocr.WordLists = {
+        **WORDS,
+        "keywords": [*WORDS["keywords"], "*scans", "asura"],
+        "weak": [*WORDS["weak"], "*scans"],
+    }
+    ctx_pages = _ctx(seg_pages, lambda _im: [], words=words_with_scans)
+    ctx_strip = _ctx(seg_strip, lambda _im: [], words=words_with_scans)
+
+    assert subsplit.passes_prefilter(ctx_pages, 1000, _ev("read at foo.com", 1000))[0] is True
+    assert subsplit.passes_prefilter(ctx_pages, 1000, _ev("NightScans", 1000))[0] is True
+    assert subsplit.passes_prefilter(ctx_pages, 1000, _ev("clean translate recruit typeset upload", 1000))[0] is False
+    assert subsplit.passes_prefilter(ctx_strip, 1000, _ev("NightScans", 1000))[0] is False
+
+
+@budget(load="fs")
+def test_pages_stamp_only_banner_gates_on_height_and_plainness(tmp_path):
+    """Textured 250px/350px corner-stamped panels are rejected (even under known_wording); plain <=250px splits."""
+    words_stamp: ocr.WordLists = {
+        **WORDS,
+        "keywords": [*WORDS["keywords"], "*scans", "asura", "read on"],
+        "weak": [*WORDS["weak"], "*scans"],
+    }
+    dec = _decisions(wordings=[("s1", "asuracomic.net", 220), ("s1", "asuracomic.net", 320)])
+
+    # Textured 250 px panel with known_wording stamp -> rejected (plain_frac < 0.75).
+    arr_250 = _textured(1000, 1000)
+    arr_250[235:255] = 255
+    seg_250 = _make_strip(tmp_path, arr_250, "t250.png", layout="pages")
+    assert (
+        subsplit.find_subsplit(
+            _ctx(
+                seg_250,
+                lambda _im: [(40, 70, "asuracomic.net"), (400, 440, "Story")],
+                decisions=dec,
+                words=words_stamp,
+            ),
+            (0, 1000),
+            _ev("asuracomic.net\nStory", 1000, wording="asuracomic.net"),
+        )
+        is None
+    )
+
+    # Textured 350 px panel with stamp -> rejected (> 250 px).
+    arr_350 = _textured(1000, 1000)
+    arr_350[335:355] = 255
+    seg_350 = _make_strip(tmp_path, arr_350, "t350.png", layout="pages")
+    assert (
+        subsplit.find_subsplit(
+            _ctx(
+                seg_350,
+                lambda _im: [(40, 70, "asuracomic.net"), (500, 540, "Story")],
+                decisions=dec,
+                words=words_stamp,
+            ),
+            (0, 1000),
+            _ev("asuracomic.net\nStory", 1000, wording="asuracomic.net"),
+        )
+        is None
+    )
+
+    # Plain white 180 px stamp-only header (plain_frac >= 0.75) -> splits cleanly with remainder_clean=True.
+    arr_plain = _textured(1000, 1000)
+    arr_plain[:180] = 255
+    arr_plain[180:200] = 255
+    arr_plain[180:184] = 30  # thin border line so gutter runs [184, 200)
+    seg_plain = _make_strip(tmp_path, arr_plain, "plain.png", layout="pages")
+    got = subsplit.find_subsplit(
+        _ctx(
+            seg_plain,
+            lambda _im: [(60, 95, "LIKEMANGA.NET"), (450, 490, "Dialogue")],
+            words=words_stamp,
+        ),
+        (0, 1000),
+        _ev("LIKEMANGA.NET\nDialogue", 1000),
+    )
+    assert got is not None
+    assert (got.side, got.reason, got.remainder_clean) == ("top", "url_keyword", True)
+
+
+@budget(load="pure")
+def test_split_compact_stamps_handles_dedup_interleaved_two_line_and_excludes_discord():
+    """Tile duplicates dedup; 2-line stamp pairs past an interleaved bubble; discord banners stay non-stamp."""
+    lines: list[ocr.Line] = [
+        (20, 50, "READ ONLY AT"),
+        (20, 50, "READ ONLY AT"),
+        (28, 60, "Whoa, look out!"),
+        (58, 90, "MADARASCANS.COM"),
+        (120, 150, "Join discord.gg/abc123"),
+    ]
+    stamps, non_stamps = subsplit.split_compact_stamps(lines)
+    assert [t for _, _, t in stamps] == ["READ ONLY AT", "MADARASCANS.COM"]
+    assert [t for _, _, t in non_stamps] == ["Whoa, look out!", "Join discord.gg/abc123"]
+
+
+@budget(load="fs")
+def test_pages_remainder_outside_ocr_band_marks_remainder_not_clean(tmp_path):
+    """A >1800 px page whose remainder extends past the read band gets remainder_clean=False."""
+    arr = _textured(2200, 1000)
+    arr[400:424] = 255
+    seg = _make_strip(tmp_path, arr, "tall.png", layout="pages")
+    got = subsplit.find_subsplit(
+        _ctx(
+            seg,
+            lambda _im: [(100, 150, "JOIN OUR DISCORD"), (900, 940, "Hello")],
+        ),
+        (0, 2200),
+        _ev("join our discord\nhello", 2200),
+    )
+    assert got is not None
+    assert (got.side, got.split_row, got.remainder_rows, got.remainder_clean) == ("top", 412, (424, 2200), False)
+
+
+@budget(load="fs")
+def test_pages_high_banner_share_splits_on_pages_and_is_rejected_on_strip(tmp_path):
+    """0.843 share / 1450 norm-px card splits on pages and is rejected on strip."""
+    # Scale at width=500 -> height=860 (1720 norm-px), gutter [725, 737) (1450 norm-px banner).
+    arr_big = _textured(860, 500)
+    arr_big[725:737] = 255
+    seg_pages_big = _make_strip(tmp_path, arr_big, "big_p.png", layout="pages")
+    seg_strip_big = _make_strip(tmp_path, arr_big, "big_s.png", layout="strip")
+    ev_big = _ev("join our discord", 1720)
+    got_p = subsplit.find_subsplit(
+        _ctx(seg_pages_big, lambda _im: [(100, 130, "JOIN OUR DISCORD"), (775, 800, "Story")]),
+        (0, 860),
+        ev_big,
+    )
+    assert got_p is not None
+    assert got_p.side == "top"
+    assert (
+        subsplit.find_subsplit(
+            _ctx(seg_strip_big, lambda _im: [(100, 130, "JOIN OUR DISCORD"), (775, 800, "Story")]),
+            (0, 860),
+            ev_big,
+        )
+        is None
+    )
+
+
+@budget(load="fs")
+def test_pages_pure_border_seam_and_strict_gutter_edge_exclusion(tmp_path, monkeypatch):
+    """Pure border (>=0.60) and gutter-edge break+border are accepted on pages and rejected on strip."""
+    arr_bd = _textured(500, 500)
+    seg_pages_bd = _make_strip(tmp_path, arr_bd, "bd_p.png", layout="pages")
+    seg_strip_bd = _make_strip(tmp_path, arr_bd, "bd_s.png", layout="strip")
+    pure_border: list[seams.Seam] = [{"row": 130, "start": 130, "end": 130, "kinds": ("border",), "score": 0.62}]
+    monkeypatch.setattr(seams, "interior_seams", lambda *_args, **_kwargs: pure_border)
+    got_bd = subsplit.find_subsplit(
+        _ctx(seg_pages_bd, lambda _im: [(40, 65, "JOIN OUR DISCORD"), (250, 270, "Story")]),
+        (0, 500),
+        _ev("join our discord\nstory", 1000),
+    )
+    assert got_bd is not None
+    assert (got_bd.split_row, got_bd.seam_kind) == (130, "border")
+    assert (
+        subsplit.find_subsplit(
+            _ctx(seg_strip_bd, lambda _im: [(40, 65, "JOIN OUR DISCORD"), (250, 270, "Story")]),
+            (0, 500),
+            _ev("join our discord\nstory", 1000),
+        )
+        is None
+    )
+
+    # Break+border at exact gutter edge row==ge (130): kept on pages (strict interior), suppressed on strip (inclusive).
+    edge_seams: list[seams.Seam] = [
+        {"row": 124, "start": 118, "end": 130, "kinds": ("gutter",), "score": 12.0},
+        {"row": 130, "start": 130, "end": 130, "kinds": ("break", "border"), "score": 5.0},
+    ]
+    monkeypatch.setattr(seams, "interior_seams", lambda *_args, **_kwargs: edge_seams)
+
+    # Banner credit guard rejects the gutter's (0, 118) banner so only the row-130 break+border survives on pages.
+    def only_edge_credit(_cv, br, _c):
+        return [staff_credits.CreditRun(0, 10, ("원작",))] if br[1] == 118 else []
+
+    got_edge = subsplit.find_subsplit(
+        _ctx(
+            seg_pages_bd,
+            lambda _im: [(40, 65, "JOIN OUR DISCORD"), (250, 270, "Story")],
+            staff_credits_fn=only_edge_credit,
+        ),
+        (0, 500),
+        _ev("join our discord\nstory", 1000),
+    )
+    assert got_edge is not None
+    assert (got_edge.split_row, got_edge.seam_kind) == (130, "break+border")
+    assert (
+        subsplit.find_subsplit(
+            _ctx(
+                seg_strip_bd,
+                lambda _im: [(40, 65, "JOIN OUR DISCORD"), (250, 270, "Story")],
+                staff_credits_fn=only_edge_credit,
+            ),
+            (0, 500),
+            _ev("join our discord\nstory", 1000),
+        )
+        is None
+    )
+
+
+@budget(load="fs")
+def test_pages_blank_remainder_rejected_and_gutter_straddle_pad(tmp_path):
+    """Blank remainder (plain_frac >= 0.94) is rejected on pages; RapidOCR box grazing gutter edge still splits."""
+    # Blank white remainder below a top card -> rejected.
+    arr_blank = np.full((1000, 1000, 3), 255, dtype=np.uint8)
+    arr_blank[:260] = 30
+    arr_blank[260:284] = 255
+    seg_blank = _make_strip(tmp_path, arr_blank, "blank.png", layout="pages")
+    assert (
+        subsplit.find_subsplit(
+            _ctx(seg_blank, lambda _im: [(80, 120, "JOIN OUR DISCORD")]),
+            (0, 1000),
+            _ev("join our discord", 1000),
+        )
+        is None
+    )
+
+    # Box ending at gs + 4 (inside gutter [200, 224)) does NOT straddle the full gutter -> splits cleanly.
+    arr_gut = _textured(800, 1000)
+    arr_gut[200:224] = 255
+    seg_gut = _make_strip(tmp_path, arr_gut, "gut.png", layout="strip")
+    got = subsplit.find_subsplit(
+        _ctx(seg_gut, lambda _im: [(100, 204, "JOIN OUR DISCORD"), (400, 440, "Story")]),
+        (0, 800),
+        _ev("join our discord\nstory", 800),
+    )
+    assert got is not None
+    assert got.split_row == 212
+
+
+@budget(load="fs")
+def test_pages_weak_prefilter_excludes_safe_tlds_and_remainder_guards_scans_and_paired(tmp_path):
+    """Safe TLDs stay out of pages prefilter; remainder *scans clears clean flag; cross-stamp paired rejected."""
+    arr = _textured(1000, 1000)
+    arr[220:240] = 255
+    seg = _make_strip(tmp_path, arr, "guards.png", layout="pages")
+    words_full: ocr.WordLists = {
+        **WORDS,
+        "keywords": [*WORDS["keywords"], "*scans", "asura", "read on"],
+        "weak": [*WORDS["weak"], "*scans"],
+    }
+    ctx = _ctx(
+        seg,
+        lambda _im: [(40, 70, "READ ON ASURACOMIC.NET"), (90, 120, "Support us!"), (400, 440, "Story")],
+        words=words_full,
+    )
+    # Safe TLD / email must not pass weak-only prefilter; *scans must pass.
+    assert subsplit.passes_prefilter(ctx, 1000, _ev("follow me at twitter.com/author", 1000))[0] is False
+    assert subsplit.passes_prefilter(ctx, 1000, _ev("mail me@gmail.com", 1000))[0] is False
+    assert subsplit.passes_prefilter(ctx, 1000, _ev("NightScans", 1000))[0] is True
+    # Textured panel with corner stamp + paired dialogue 'Support us!' must NOT bypass plainness gate.
+    assert (
+        subsplit.find_subsplit(
+            ctx,
+            (0, 1000),
+            _ev("READ ON ASURACOMIC.NET\nSupport us!\nStory", 1000),
+        )
+        is None
+    )
+    # Plain >250 px panel with corner stamp + paired dialogue 'Support us!' must NOT bypass 250 px height gate.
+    arr_tall_plain = _textured(1000, 1000)
+    arr_tall_plain[:280] = 255
+    arr_tall_plain[280:300] = 255
+    arr_tall_plain[276:280] = 30
+    seg_tall_plain = _make_strip(tmp_path, arr_tall_plain, "tall_plain.png", layout="pages")
+    assert (
+        subsplit.find_subsplit(
+            _ctx(
+                seg_tall_plain,
+                lambda _im: [(40, 70, "READ ON ASURACOMIC.NET"), (90, 120, "Support us!"), (450, 490, "Story")],
+                words=words_full,
+            ),
+            (0, 1000),
+            _ev("READ ON ASURACOMIC.NET\nSupport us!\nStory", 1000),
+        )
+        is None
+    )
+    # Longer *scans sentence in remainder marks remainder_clean=False.
+    got_rem = subsplit.find_subsplit(
+        _ctx(
+            seg,
+            lambda _im: [
+                (40, 80, "JOIN OUR DISCORD"),
+                (400, 440, "Chapter brought to you by NightScans"),
+            ],
+            words=words_full,
+        ),
+        (0, 1000),
+        _ev("JOIN OUR DISCORD\nChapter brought to you by NightScans", 1000),
+    )
+    assert got_rem is not None
+    assert got_rem.remainder_clean is False
