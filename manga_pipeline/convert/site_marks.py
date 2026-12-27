@@ -64,7 +64,7 @@ RIM = np.ones((5, 5), np.uint8)  # the rim: 2 px each side of the outline, where
 PLATE, LETTER = 63, 230  # luma of the picture's black plate, which adds no light, and of its white letters
 DIM, LIT = 170, 10  # luma: a letter's light (255 * (1 - THROUGH) = 179) is at least DIM, the plate's at most LIT
 TOO_LIT = 190  # luma: the letters' median light is at most this (175-181 in 18 real groups), else the stamp is opaque
-WRONG_MAX = 0.02  # the share of the letters or of the plate with another light (at most .012 in 18 real groups)
+WRONG_MAX = 0.02  # the share of the letters or of the plate with another light (at most .014 in 18 real groups)
 KNOWN_MIN = 40  # px of letters, and of plate, to tell by
 PLACE_OFF = 0.25  # px a found place may be off: only what is letter, or plate, at each corner of that counts
 FAR_OUT = 30  # levels outside 0-255 that make a lifted pixel out of range
