@@ -232,6 +232,8 @@ class _LoopState:
     ml_score_cache: dict[tuple[int, tuple[tuple[int, int], ...]], ml_scorer.Score] = field(default_factory=dict)
     extra_splits: list[int] = field(default_factory=list)
     subsplit_attempted: set[tuple[int, int]] = field(default_factory=set)
+    subsplit_cj_uids: set[int] = field(default_factory=set)
+    subsplit_clean_remainders: set[tuple[int, int]] = field(default_factory=set)
     subsplits_done: int = 0
     stamp_rows: dict[int, tuple[int, int]] = field(default_factory=dict)
     ml_kept_ids: set[int] = field(default_factory=set)
@@ -1378,6 +1380,7 @@ def _run_round(state: _LoopState) -> bool:
         prior_units=tuple(state.all_units_by_id.values()),
         prior_credit_start=state.credit_start,
         offered_ids=frozenset(state.offered_by_id),
+        subsplit_clean_remainders=state.subsplit_clean_remainders,
     )
     p_res = propose.run(state.seg.cv, state.active_units, state.decisions, p_opts)
     state.margined_leaves.update(p_res.lookup.margined_leaves)
@@ -1655,7 +1658,52 @@ def _maybe_resolve_ocr_stamps(state: _LoopState) -> None:
         state.final_proposals.pop(uid, None)
 
 
+def _is_unresolved_cj(state: _LoopState, uid: int) -> bool:
+    res = state.all_resolutions.get(uid)
+    return res is not None and res.nature == "contains junk" and res.resolution == "kept"
+
+
+def _cj_clear_ready(state: _LoopState, cj_uid: int) -> bool:
+    cj_u = state.all_units_by_id.get(cj_uid)
+    if cj_u is None:
+        return False
+    lo, hi = cj_u["rows"]
+    has_removed = any(
+        uid != cj_uid
+        and res.resolution == "removed"
+        and (u := state.all_units_by_id.get(uid)) is not None
+        and u["kind"] == "block"
+        and lo <= u["rows"][0]
+        and u["rows"][1] <= hi
+        for uid, res in state.all_resolutions.items()
+    )
+    if not has_removed:
+        return False
+    for au in state.active_units:
+        aid = au["id"]
+        if aid == cj_uid or au["kind"] != "block" or not (lo <= au["rows"][0] and au["rows"][1] <= hi):
+            continue
+        if aid in state.final_proposals:
+            return False
+        ares = state.all_resolutions.get(aid)
+        decided_ok = ares is not None and (
+            ares.nature == "content" or ares.resolution in ("removed", "blanked", "infilled")
+        )
+        if not decided_ok and au["rows"] not in state.subsplit_clean_remainders:
+            return False
+    return True
+
+
+def _maybe_clear_subsplit_cj(state: _LoopState) -> None:
+    """Clear `contains junk` (`kept`) resolutions on sub-split parents once >=1 child removed and others clean."""
+    for cj_uid in sorted(state.subsplit_cj_uids):
+        if _is_unresolved_cj(state, cj_uid) and _cj_clear_ready(state, cj_uid):
+            old = state.all_resolutions[cj_uid]
+            state.all_resolutions[cj_uid] = old._replace(resolution=None, note=None)
+
+
 def _run_to_result(state: _LoopState, rounds_run: int) -> RunResult:
+    _maybe_clear_subsplit_cj(state)
     if state.refused_offers:
         return _d18_result(state, rounds_run)
     if state.final_proposals:
@@ -1717,10 +1765,12 @@ def _subsplit_leaf_target(
     work: _SubsplitWork,
 ) -> _SubsplitTarget | None:
     uid = u["id"]
+    allow_cj = state.seg.cv.layout == "pages"
     if uid in work.live_margined:
         sole_id = work.live_margined[uid]
         sole = work.by_id.get(sole_id)
-        if sole is None or sole_id in state.all_judgements:
+        sole_blocked = sole_id in state.all_judgements and not (allow_cj and _is_unresolved_cj(state, sole_id))
+        if sole is None or sole_id in state.offered_by_id or sole_blocked:
             return None
         ev = state.evidence_cache.get(sole_id) or state.evidence_cache.get(uid)
         return _SubsplitTarget(uid, "leaf", sole["rows"], ev, sole_id)
@@ -1731,36 +1781,64 @@ def _subsplit_leaf_target(
 
 def _subsplit_target(state: _LoopState, uid: int, work: _SubsplitWork) -> _SubsplitTarget | None:
     u = work.by_id.get(uid)
-    if u is None or u["zone"] == "body" or uid in state.all_judgements or uid in state.offered_by_id:
+    is_cj = state.seg.cv.layout == "pages" and _is_unresolved_cj(state, uid)
+    if u is None or u["zone"] == "body" or (uid in state.all_judgements and not is_cj) or uid in state.offered_by_id:
         return None
-    if propose.REASON_OFFERED in state.final_proposals[uid].reasons:
+    prop = state.final_proposals.get(uid)
+    if prop is not None and propose.REASON_OFFERED in prop.reasons:
         return None
     if u["kind"] == "leaf":
         return _subsplit_leaf_target(state, u, work)
     return _SubsplitTarget(uid, "block", u["rows"], state.evidence_cache.get(uid), uid)
 
 
+def _record_subsplit_cj_uids(
+    state: _LoopState,
+    work: _SubsplitWork,
+    target: _SubsplitTarget,
+    children: Sequence[segment.Unit],
+) -> None:
+    target_unit = work.by_id.get(target.retire_id if target.retire_id is not None else target.uid)
+    candidates = [
+        target.uid,
+        target.retire_id,
+        target_unit["parent"] if target_unit is not None else None,
+        *(child["parent"] for child in children),
+    ]
+    for uid in candidates:
+        if uid is not None and _is_unresolved_cj(state, uid):
+            state.subsplit_cj_uids.add(uid)
+
+
+def _retire_subsplit_unit(state: _LoopState, work: _SubsplitWork, target: _SubsplitTarget, retire_id: int) -> None:
+    state.retired_ids.add(retire_id)
+    work.out_units = [unit for unit in work.out_units if unit["id"] != retire_id]
+    work.by_id.pop(retire_id, None)
+    for unit in work.out_units:
+        if retire_id in unit["members"]:
+            unit["members"] = [m for m in unit["members"] if m != retire_id]
+    if target.unit_kind == "leaf":
+        state.margined_leaves.pop(target.uid, None)
+    for leaf_id in [lid for lid, sole_id in state.margined_leaves.items() if sole_id == retire_id]:
+        state.margined_leaves.pop(leaf_id, None)
+
+
 def _commit_subsplit(
     state: _LoopState,
     work: _SubsplitWork,
     target: _SubsplitTarget,
-    split_row: int,
+    cand: subsplit.SubsplitCandidate,
     children: Sequence[segment.Unit],
 ) -> None:
-    if split_row not in state.extra_splits:
-        state.extra_splits.append(split_row)
-    retire_id = target.retire_id
-    if retire_id is not None:
-        state.retired_ids.add(retire_id)
-        work.out_units = [unit for unit in work.out_units if unit["id"] != retire_id]
-        work.by_id.pop(retire_id, None)
-        for unit in work.out_units:
-            if retire_id in unit["members"]:
-                unit["members"] = [m for m in unit["members"] if m != retire_id]
-        if target.unit_kind == "leaf":
-            state.margined_leaves.pop(target.uid, None)
-        for leaf_id in [lid for lid, sole_id in state.margined_leaves.items() if sole_id == retire_id]:
-            state.margined_leaves.pop(leaf_id, None)
+    if cand.split_row not in state.extra_splits:
+        state.extra_splits.append(cand.split_row)
+    _record_subsplit_cj_uids(state, work, target, children)
+    if target.retire_id is not None:
+        _retire_subsplit_unit(state, work, target, target.retire_id)
+    is_pages = state.seg.cv.layout == "pages"
+    if is_pages:
+        state.subsplit_clean_remainders.discard(target.scan_rows)
+    rem_lo, rem_hi = cand.remainder_rows
     for child in children:
         work.next_id = max(work.next_id, child["id"] + 1)
         work.out_units.append(child)
@@ -1768,6 +1846,8 @@ def _commit_subsplit(
         state.all_units_by_id[child["id"]] = child
         if child["parent"] is not None and child["parent"] in work.by_id:
             work.by_id[child["parent"]]["members"].append(child["id"])
+        if is_pages and cand.remainder_clean and rem_lo <= child["rows"][0] and child["rows"][1] <= rem_hi:
+            state.subsplit_clean_remainders.add(child["rows"])
     state.final_proposals.pop(target.uid, None)
     state.subsplits_done += 1
     work.changed = True
@@ -1802,13 +1882,79 @@ def _try_subsplit_unit(
     if target.retire_id is None and any(c["rows"] in existing_rows for c in children):
         return
     new_children = [c for c in children if c["rows"] not in existing_rows]
-    _commit_subsplit(state, work, target, cand.split_row, new_children)
+    _commit_subsplit(state, work, target, cand, new_children)
+
+
+def _pages_unit_eligible(
+    state: _LoopState,
+    work: _SubsplitWork,
+    sub_ctx: subsplit.SubsplitContext,
+    u: segment.Unit,
+) -> bool:
+    uid = u["id"]
+    if u["zone"] == "body":
+        return False
+    if _is_unresolved_cj(state, uid):
+        return True
+    if uid in state.all_judgements:
+        return False
+
+    def passes(scan_rows: tuple[int, int], ev: propose.UnitEvidence | None) -> bool:
+        nh = propose.norm_height(scan_rows[1] - scan_rows[0], state.seg.cv.width)
+        return subsplit.passes_prefilter(sub_ctx, nh, ev)[0]
+
+    if u["kind"] == "leaf":
+        if uid in work.live_margined:
+            sole_id = work.live_margined[uid]
+            sole = work.by_id.get(sole_id)
+            ev = state.evidence_cache.get(sole_id) or state.evidence_cache.get(uid)
+            return sole is not None and passes(sole["rows"], ev)
+        return passes(u["rows"], state.evidence_cache.get(uid))
+    parent = work.by_id.get(u["parent"]) if u["parent"] is not None else None
+    return (
+        parent is not None
+        and parent["kind"] == "leaf"
+        and len(parent["members"]) > 1
+        and passes(u["rows"], state.evidence_cache.get(uid))
+    )
+
+
+def _pages_subsplit_candidates(
+    state: _LoopState,
+    work: _SubsplitWork,
+    sub_ctx: subsplit.SubsplitContext,
+) -> list[int]:
+    ordered: list[int] = sorted(state.final_proposals)
+    seen: set[int] = set(ordered)
+
+    def add(uid: int) -> None:
+        if uid not in seen:
+            seen.add(uid)
+            ordered.append(uid)
+
+    for u in work.out_units:
+        if _pages_unit_eligible(state, work, sub_ctx, u):
+            add(u["id"])
+    if state.seg.cv.split is not None:
+        blocks = sorted((u for u in work.out_units if u["kind"] == "block"), key=lambda u: u["rows"])
+        for u in (*blocks[:3], *blocks[-3:]):
+            uid = u["id"]
+            nh = propose.norm_height(u["rows"][1] - u["rows"][0], state.seg.cv.width)
+            if (
+                u["zone"] != "body"
+                and uid not in state.all_judgements
+                and subsplit.passes_prefilter(sub_ctx, nh, state.evidence_cache.get(uid))[0]
+            ):
+                add(uid)
+    return ordered
 
 
 def _maybe_subsplit(state: _LoopState) -> bool:
-    """Split qualifying undecided end-zone proposals at clean edge seams before ML scoring or question opening."""
+    """Split qualifying end-zone units at clean edge seams before ML scoring or question opening."""
     ocr_lines_fn = state.opts.ocr_lines_fn
-    if ocr_lines_fn is None or state.subsplits_done >= MAX_SUBSPLITS or not state.final_proposals:
+    if ocr_lines_fn is None or state.subsplits_done >= MAX_SUBSPLITS:
+        return False
+    if state.seg.cv.layout != "pages" and not state.final_proposals:
         return False
     out_units: list[segment.Unit] = [{**unit, "members": list(unit["members"])} for unit in state.active_units]
     work = _SubsplitWork(
@@ -1828,7 +1974,12 @@ def _maybe_subsplit(state: _LoopState) -> bool:
         staff_credits_fn=state.opts.staff_credits_fn,
         render_cache=state.render_cache,
     )
-    for uid in sorted(state.final_proposals):
+    candidate_ids = (
+        _pages_subsplit_candidates(state, work, sub_ctx)
+        if state.seg.cv.layout == "pages"
+        else sorted(state.final_proposals)
+    )
+    for uid in candidate_ids:
         if state.subsplits_done >= MAX_SUBSPLITS:
             break
         _try_subsplit_unit(state, work, sub_ctx, uid)

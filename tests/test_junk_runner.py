@@ -1310,13 +1310,15 @@ def test_runner_subsplit_margined_leaf_skips_judged_sole_block_and_offered(tmp_p
     dec_empty = decision_store.Decisions.of_index(decision_store.Index([], []), "s")
     base_opts = _opts(write_nothing=False)._replace(words=words, ocr_fn=_ocr, ocr_lines_fn=ocr_lines_spy)
 
-    # Already-judged sole block (`contains junk`) -> margined leaf must NOT sub-split or retire sole block.
+    # Already-judged sole block (`contains junk`) -> on `pages`, sub-splits into a waiting banner question.
     dec_judged = decision_store.Decisions.of_index(
         decision_store.Index([_dec_row(99, "contains junk")], [(99, "signature", sole["signature"], None)]), "s"
     )
     res_judged = runner.run_chapter(seg, dec_judged, base_opts)
     assert res_judged.status == "waiting"
-    assert calls == 0
+    assert calls == 1
+    assert any(q.unit_kind == "block" and q.rows == (60, 150) for q in res_judged.questions)
+    calls = 0
 
     # Lifted offer on sole block -> never sub-split.
     sole_offer = offer.OfferRow(1, 1, None, "abc", 0, offer.OfferRegion("rows", 60, 440), "2026-01-01T00:00:00Z")
@@ -1749,3 +1751,228 @@ def test_runner_ocr_stamps_proactive_respects_ml_and_proposal_gates(tmp_path: Pa
         ).status
         == "waiting"
     )
+
+
+@budget(load="fs")
+def test_runner_pages_subsplit_runs_with_empty_final_proposals(tmp_path: Path):
+    """On pages, an undecided glued-card leaf with weak-only OCR splits even when final_proposals is empty."""
+    # Plain white 120px header with small textured LIKEMANGA.NET logo (signable, plain_frac >= 0.75); gutter [120, 136).
+    a0 = _make_art(900, 600, seed=71)
+    a0[:120] = 255
+    a0[30:85, 220:380] = _make_art(55, 160, seed=79)
+    a0[120:136] = 255
+    a0[116:120] = 30
+    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
+    seg = segment.segment_chapter([p0], [n0], [s0], layout="pages", aspects=(1.5,))
+    words: ocr.WordLists = {"keywords": [".net"], "weak": [".net"], "paired": [], "suppress": []}
+    opts = _opts(write_nothing=False)._replace(
+        words=words,
+        ocr_fn=lambda ims: ["LIKEMANGA.NET\nStory" if im.height > 300 else "LIKEMANGA.NET" for im in ims],
+        ocr_lines_fn=lambda _im: [(40, 75, "LIKEMANGA.NET"), (300, 340, "Story")],
+    )
+    dec_empty = decision_store.Decisions.of_index(decision_store.Index([], []), "s")
+    res = runner.run_chapter(seg, dec_empty, opts)
+    assert res.status == "waiting"
+    assert any(q.unit_kind == "block" and q.rows[1] <= 120 for q in res.questions)
+    assert not any(q.rows[0] >= 136 for q in res.questions)
+
+
+@budget(load="fs")
+def test_runner_pages_subsplit_cj_clears_when_banner_removed_and_remainder_clean(tmp_path: Path):
+    """CJ leaf splits on pages; banner removed + clean remainder suppresses remainder and clears kept note."""
+    a0 = _make_art(800, 500, seed=72)
+    a0[160:180] = 255
+    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
+    seg = segment.segment_chapter([p0], [n0], [s0], layout="pages", aspects=(1.6,))
+    leaf = next(u for u in seg.units if u["kind"] == "leaf")
+    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        return ["discord" if im.height < 220 else ("hello" if im.height < 700 else "discord\nhello") for im in ims]
+
+    def _lines(_im: Image.Image) -> list[ocr.Line]:
+        return [(40, 80, "discord"), (350, 390, "hello")]
+
+    base_opts = _opts(write_nothing=False)._replace(words=words, ocr_fn=_ocr, ocr_lines_fn=_lines)
+    dec_cj = decision_store.Decisions.of_index(
+        decision_store.Index([_dec_row(201, "contains junk")], [(201, "signature", leaf["signature"], None)]), "s"
+    )
+    res_wait = runner.run_chapter(seg, dec_cj, base_opts)
+    assert res_wait.status == "waiting"
+    banner_q = next(q for q in res_wait.questions if q.rows == (0, 160))
+    assert not any(q.rows == (180, 800) for q in res_wait.questions)
+
+    dec_both = decision_store.Decisions.of_index(
+        decision_store.Index(
+            [_dec_row(201, "contains junk"), _dec_row(202, "junk")],
+            [(201, "signature", leaf["signature"], None), (202, "signature", banner_q.key_value, None)],
+        ),
+        "s",
+    )
+    res_done = runner.run_chapter(seg, dec_both, base_opts)
+    assert res_done.status == "done", res_done.reason
+    assert res_done.kept_notes == ()
+    assert res_done.dossier is not None
+    cj_ju = [ju for ju in res_done.dossier.judged_units if ju.nature == "contains junk"]
+    assert cj_ju
+    assert all(ju.resolution is None for ju in cj_ju)
+
+
+@budget(load="fs", seconds=1.5)
+def test_runner_pages_subsplit_cj_keeps_when_remainder_not_clean(tmp_path: Path):
+    """When remainder is outside the 1800 norm-px OCR band, remainder_clean=False keeps CJ parent kept."""
+    # Width=500, height=1100 -> 2200 norm-px (exceeds PAGES_EDGE_OCR_PX=1800).
+    a0 = _make_art(1100, 500, seed=73)
+    a0[160:180] = 255
+    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
+    seg = segment.segment_chapter([p0], [n0], [s0], layout="pages", aspects=(2.2,))
+    leaf = next(u for u in seg.units if u["kind"] == "leaf")
+    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        return ["discord" if im.height < 220 else ("story" if im.height < 1000 else "discord\nstory") for im in ims]
+
+    def _lines(_im: Image.Image) -> list[ocr.Line]:
+        return [(40, 80, "discord"), (350, 390, "story")]
+
+    base_opts = _opts(write_nothing=False)._replace(words=words, ocr_fn=_ocr, ocr_lines_fn=_lines)
+    dec_cj = decision_store.Decisions.of_index(
+        decision_store.Index([_dec_row(211, "contains junk")], [(211, "signature", leaf["signature"], None)]), "s"
+    )
+    res_wait = runner.run_chapter(seg, dec_cj, base_opts)
+    assert res_wait.status == "waiting"
+    banner_q = next(q for q in res_wait.questions if q.rows == (0, 160))
+
+    dec_both = decision_store.Decisions.of_index(
+        decision_store.Index(
+            [_dec_row(211, "contains junk"), _dec_row(212, "junk")],
+            [(211, "signature", leaf["signature"], None), (212, "signature", banner_q.key_value, None)],
+        ),
+        "s",
+    )
+    res_rem = runner.run_chapter(seg, dec_both, base_opts)
+    assert res_rem.status == "waiting"
+    rem_q = next(q for q in res_rem.questions if q.rows == (180, 1100))
+    # Deciding the uncovered remainder `contains junk` keeps the parent `contains junk` (`kept`) too.
+    dec_rem_cj = decision_store.Decisions.of_index(
+        decision_store.Index(
+            [_dec_row(211, "contains junk"), _dec_row(212, "junk"), _dec_row(213, "contains junk")],
+            [
+                (211, "signature", leaf["signature"], None),
+                (212, "signature", banner_q.key_value, None),
+                (213, "signature", rem_q.key_value, None),
+            ],
+        ),
+        "s",
+    )
+    res_rem_done = runner.run_chapter(seg, dec_rem_cj, base_opts)
+    assert res_rem_done.status == "done"
+    assert res_rem_done.dossier is not None
+    assert any(
+        ju.decision_id == 211 and ju.nature == "contains junk" and ju.resolution == "kept"
+        for ju in res_rem_done.dossier.judged_units
+    )
+
+
+@budget(load="fs", seconds=2.0)
+def test_runner_pages_subsplit_cascading_top_and_bottom_clears_parent(tmp_path: Path):
+    """A >1800 norm-px CJ leaf with both top and bottom glued cards cascades both splits and clears parent."""
+    # Width=500, height=1050 -> 2100 norm-px. Top gutter [150, 170), bottom gutter [880, 900).
+    # After top card [0, 170) removed, remaining (170, 1050) is 880 px = 1760 norm-px <= 1800 norm-px.
+    a0 = _make_art(1050, 500, seed=74)
+    a0[0:150, :, 0] = 200
+    a0[150:170] = 255
+    a0[880:900] = 255
+    a0[900:1050, :, 2] = 200
+    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
+    seg = segment.segment_chapter([p0], [n0], [s0], layout="pages", aspects=(2.2,))
+    leaf = next(u for u in seg.units if u["kind"] == "leaf")
+    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        out: list[str] = []
+        for im in ims:
+            arr = np.asarray(im.convert("RGB"))
+            top_hit = bool((arr[:40, :, 0] == 200).all())
+            bot_hit = bool((arr[-40:, :, 2] == 200).all())
+            parts = [p for p, ok in (("discord top", top_hit), ("story", True), ("discord bot", bot_hit)) if ok]
+            out.append("\n".join(parts))
+        return out
+
+    def _lines_ctx(im: Image.Image) -> list[ocr.Line]:
+        arr = np.asarray(im.convert("RGB"))
+        lines: list[ocr.Line] = []
+        if bool((arr[:40, :, 0] == 200).all()):
+            lines.append((30, 70, "discord top"))
+        lines.append((im.height // 2 - 20, im.height // 2 + 20, "story"))
+        if bool((arr[-40:, :, 2] == 200).all()):
+            lines.append((im.height - 90, im.height - 50, "discord bot"))
+        return lines
+
+    base_opts = _opts(write_nothing=False)._replace(words=words, ocr_fn=_ocr, ocr_lines_fn=_lines_ctx)
+    dec_cj = decision_store.Decisions.of_index(
+        decision_store.Index([_dec_row(221, "contains junk")], [(221, "signature", leaf["signature"], None)]), "s"
+    )
+    res_1 = runner.run_chapter(seg, dec_cj, base_opts)
+    assert res_1.status == "waiting"
+    top_qs = [q for q in res_1.questions if q.rows == (0, 150)]
+    assert top_qs, f"expected top banner (0, 150), got {[(q.unit_kind, q.rows) for q in res_1.questions]}"
+    top_q = top_qs[0]
+
+    dec_2 = decision_store.Decisions.of_index(
+        decision_store.Index(
+            [_dec_row(221, "contains junk"), _dec_row(222, "junk")],
+            [(221, "signature", leaf["signature"], None), (222, "signature", top_q.key_value, None)],
+        ),
+        "s",
+    )
+    res_2 = runner.run_chapter(seg, dec_2, base_opts)
+    assert res_2.status == "waiting"
+    bot_q = next(q for q in res_2.questions if q.rows == (900, 1050))
+
+    dec_3 = decision_store.Decisions.of_index(
+        decision_store.Index(
+            [_dec_row(221, "contains junk"), _dec_row(222, "junk"), _dec_row(223, "junk")],
+            [
+                (221, "signature", leaf["signature"], None),
+                (222, "signature", top_q.key_value, None),
+                (223, "signature", bot_q.key_value, None),
+            ],
+        ),
+        "s",
+    )
+    res_done = runner.run_chapter(seg, dec_3, base_opts)
+    assert res_done.status == "done", [(q.unit_kind, q.rows, q.reasons) for q in res_done.questions]
+    assert res_done.kept_notes == ()
+    assert res_done.dossier is not None
+    assert all(ju.resolution is None for ju in res_done.dossier.judged_units if ju.nature == "contains junk")
+
+
+@budget(load="fs")
+def test_runner_strip_subsplit_never_populates_clean_remainders(tmp_path: Path):
+    """Strip layout keeps subsplit_clean_remainders empty and never splits unresolved contains-junk blocks."""
+    a0 = _make_art(800, 500, seed=75)
+    a0[160:180] = 255
+    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
+    seg = segment.segment_chapter([p0], [n0], [s0], layout="strip")
+    blk = seg.units[0]
+    calls = 0
+
+    def _lines(_im: Image.Image) -> list[ocr.Line]:
+        nonlocal calls
+        calls += 1
+        return [(40, 80, "discord"), (350, 390, "story")]
+
+    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
+    dec_cj = decision_store.Decisions.of_index(
+        decision_store.Index([_dec_row(231, "contains junk")], [(231, "signature", blk["signature"], None)]), "s"
+    )
+    opts = _opts(write_nothing=False)._replace(
+        words=words,
+        ocr_fn=lambda ims: ["discord\nstory" for _ in ims],
+        ocr_lines_fn=_lines,
+    )
+    res = runner.run_chapter(seg, dec_cj, opts)
+    assert res.status == "done"
+    assert calls == 0
+    assert res.kept_notes
