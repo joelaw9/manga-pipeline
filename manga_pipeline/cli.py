@@ -994,7 +994,7 @@ def junk_blank(cfg: config.Config, args: argparse.Namespace, conn: db.Connection
     if args.record is not None and args.apply_if_clean:
         msg = "--record and --apply-if-clean go apart"
         raise workflow.Refused(msg)
-    opts = blank.BlankOptions(infill=args.infill, resolves=args.resolves, is_file=args.file)
+    opts = blank.BlankOptions(infill=args.infill, solid=args.solid, resolves=args.resolves, is_file=args.file)
     request = blank.parse(args.where, args.box, args.shape, args.fill, opts)
     if args.apply_if_clean:
         act, lines = blank.apply_if_clean(cfg, locked_connection(conn), request)
@@ -1535,6 +1535,11 @@ def _junk_blank_command(blank_: argparse.ArgumentParser) -> None:
     )
     blank_.add_argument("--fill", metavar="R,G,B", help="the blank's colour (default: the ring around each match)")
     blank_.add_argument("--infill", action="store_true", help="allow infill on art ground (gated by infill_safety)")
+    blank_.add_argument(
+        "--solid",
+        action="store_true",
+        help="paint the full grown box/polygon mask without luma-agreement holes (requires --infill or --fill)",
+    )
     blank_.add_argument("--resolves", type=int, metavar="ID", help="active same-series decision this paint resolves")
     blank_.add_argument("--file", action="store_true", help="target ID is a confirmed published file id")
     blank_.add_argument("--record", metavar="DIGEST", help="record the proposal its digest names")

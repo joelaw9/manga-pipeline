@@ -27,7 +27,8 @@ Run exactly these commands, nothing else, written out in full, 1 command per Bas
 - Propose and apply a remembered cut when clean:
   {prefix} cut --file FILE_ID[:PAGE] START:END [--box X0,Y0,X1,Y1] [--resolves DECISION_ID] --apply-if-clean
 - Propose and apply a paint template when clean:
-  {prefix} blank --file FILE_ID[:PAGE] X0,Y0,X1,Y1 [--fill R,G,B] [--infill] [--resolves DECISION_ID] --apply-if-clean
+  {prefix} blank --file FILE_ID[:PAGE] X0,Y0,X1,Y1 [--fill R,G,B] [--infill] [--solid] [--resolves DECISION_ID] --apply-if-clean
+  {prefix} blank --file FILE_ID[:PAGE] --shape X,Y X,Y X,Y... [--fill R,G,B] [--infill] [--solid] [--resolves DECISION_ID] --apply-if-clean
 - Record the outcome for each item in the manifest:
   {prefix} resolve-record ITEM_ID resolved|no_safe_geometry|failed
 
@@ -45,8 +46,10 @@ This is a non-interactive headless run: never ask whether to continue, and proce
    Then, per item:
    - The picture shows a banner or card standing apart from the art: draw the seams around the place once, and `cut` it
      if the rows on both sides are clear.
-   - It shows a mark on the art: try `blank` on it once. If refused, record `no_safe_geometry`. Never `cut` it, and
-     never widen a box to get past a check.
+   - It shows a mark on the art: try `blank` on it once (with `--infill` for LaMa inpainting, `--shape` to trace a
+     non-rectangular polygon tightly around the mark, and `--solid` when a translucent/textured mark needs the full
+     grown mask without luma-agreement holes). If refused, record `no_safe_geometry`. Never `cut` it, and never widen a
+     box to get past a check.
    - It shows no mark, or the item says `place: not found`: inspect `decided_unit`/`decided_context`, then call
      `cut --file --seams` using the manifest's `target:` line: on `pages` layout pass `page=N` (same chapter) or
      `head`/`tail` matching `zone=first`/`zone=last`; on `strip` layout pass `rows=START:END` (for same-chapter

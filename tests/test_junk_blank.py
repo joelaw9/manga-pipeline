@@ -77,11 +77,11 @@ def test_a_box_on_art_is_refused_unless_filled(site):
 @budget(load="db", seconds=20)
 def test_infill_accepts_safe_art_match_and_refuses_unsafe(site, monkeypatch):
     args = blank.parse(f"{chapter_id(site)}:1", BOX, None, None, blank.BlankOptions(infill=True))
-    monkeypatch.setattr(outcome, "infill_safety", lambda *_a, **_kw: (False, "too busy", 0.30, 5))
-    with pytest.raises(workflow.Refused, match="--infill refused"):
+    monkeypatch.setattr(outcome, "infill_safety", lambda *_a, **_kw: (False, "too busy"))
+    with pytest.raises(workflow.Refused, match=r"--infill refused \(too busy\)"):
         blank.propose(site.cfg, args)
 
-    monkeypatch.setattr(outcome, "infill_safety", lambda *_a, **_kw: (True, None, 0.90, 1))
+    monkeypatch.setattr(outcome, "infill_safety", lambda *_a, **_kw: (True, None))
     lines = blank.propose(site.cfg, args)
     assert any("infill enabled" in x for x in lines), lines
     with closing(db.connect(site.cfg)) as conn:
@@ -90,6 +90,45 @@ def test_infill_accepts_safe_art_match_and_refuses_unsafe(site, monkeypatch):
     assert act > 0
     geom = json.loads(row["geometry"])
     assert geom == {"kind": "paint", "fill": None, "shape": False, "infill": True}
+
+
+@budget(load="db", seconds=20)
+def test_solid_box_and_shape_record_solid_and_preview_uses_inpaint(site, monkeypatch):
+    """--solid requires --infill/--fill, writes shape+solid geometry, and uses inpainter in unit.png."""
+    with pytest.raises(workflow.Refused, match="--solid requires --infill or --fill"):
+        blank.parse(f"{chapter_id(site)}:1", BOX, None, None, blank.BlankOptions(solid=True))
+
+    calls: list[int] = []
+
+    def _stub_inpainter(patch_rgb, patch_mask):
+        calls.append(1)
+        out = patch_rgb.copy()
+        out[patch_mask] = (12, 34, 56)
+        return out
+
+    monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: _stub_inpainter)
+    args = blank.parse(f"{chapter_id(site)}:1", BOX, None, None, blank.BlankOptions(infill=True, solid=True))
+    assert "--solid" in blank.command_text(args)
+    lines = blank.propose(site.cfg, args)
+    assert calls, "propose matches sheet renders LaMa preview"
+    calls.clear()
+    with closing(db.connect(site.cfg)) as conn:
+        _, _ = blank.record(site.cfg, conn, args, digest_of(lines))
+        row = db.one_row(conn, "SELECT geometry, images FROM decision WHERE found_by = 'search'")
+    assert json.loads(row["geometry"]) == {"kind": "paint", "fill": None, "shape": True, "infill": True, "solid": True}
+    assert len(calls) == 1, "record renders unit.png with inpainter and builds 0 matches-sheet tiles"
+
+
+@budget(load="db", seconds=20)
+def test_apply_if_clean_on_plain_ground_skips_preview_tiles(site, monkeypatch):
+    """Clean --apply-if-clean builds 0 preview tiles and never loads the inpainter."""
+    calls: list[int] = []
+    monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: calls.append(1))
+    args = blank.parse(f"{chapter_id(site)}:1", BOX, None, "0,0,0", blank.BlankOptions(infill=True))
+    with closing(db.connect(site.cfg)) as conn:
+        act, _ = blank.apply_if_clean(site.cfg, conn, args)
+    assert act is not None
+    assert calls == []
 
 
 @budget(load="db", seconds=20)

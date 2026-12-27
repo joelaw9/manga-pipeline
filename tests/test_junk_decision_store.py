@@ -802,6 +802,81 @@ def test_set_infill_toggles_via_undoable_act_and_refuses_invalid(tmp_path):
 
 
 @budget(load="db")
+def test_solid_paint_geometry_round_trips_validates_and_survives_set_infill(tmp_path):
+    """Optional geometry.solid round-trips into Badge.solid, rejects invalid combos, and survives set_infill."""
+    cfg = site_cfg(tmp_path)
+    arr = np.full((80, 80, 3), 255, np.uint8)
+    arr[20:60, 20:60] = 20
+    tpl = badges.make_shape(arr, [(18, 18), (62, 18), (62, 62), (18, 62)], 800, None, solid=True)
+    tpl_key = badges.search_key(tpl)
+    solid_geom = '{"kind":"paint","fill":null,"shape":true,"infill":true,"solid":true}'
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            at = db.now(conn)
+            act = decision_store.new_act(conn, "solid paint", at)
+            res = decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key="s1",
+                    nature="junk",
+                    determiner="human",
+                    decided_at=at,
+                    keys=(KeySpec("template", tpl_key),),
+                    found_by="search",
+                    geometry=solid_geom,
+                ),
+                act_id=act,
+            )
+            solid_id = res.decision_id
+            assert solid_id is not None
+        parsed = decision_store.Decisions(conn, "s1").search_templates()[decision_store.search_template_id(tpl_key)]
+        assert parsed.badge.solid is True
+
+        with db.transaction(conn):
+            act2 = decision_store.new_act(conn, "disable solid infill", db.now(conn))
+            new_id = decision_store.set_infill(conn, solid_id, on=False, act_id=act2)
+        new_row = decision_store.get(conn, new_id)
+        assert new_row is not None
+        assert new_row.geometry is not None
+        assert json.loads(new_row.geometry) == {
+            "kind": "paint",
+            "fill": None,
+            "shape": True,
+            "infill": False,
+            "solid": True,
+        }
+        assert decision_store.parse_search_template(new_row, tpl_key).badge.solid is True
+
+    bad_cut = decision_store.DecisionRow(
+        1,
+        "s1",
+        "junk",
+        "human",
+        None,
+        None,
+        (),
+        None,
+        "search",
+        None,
+        None,
+        "t",
+        None,
+        None,
+        active=True,
+        geometry='{"kind":"cut","solid":true}',
+    )
+    bad_box = bad_cut._replace(geometry='{"kind":"paint","fill":null,"shape":false,"infill":true,"solid":true}')
+    bad_type = bad_cut._replace(geometry='{"kind":"paint","fill":null,"shape":true,"infill":true,"solid":"yes"}')
+    for bad_row, match in (
+        (bad_cut, "cut geometry"),
+        (bad_box, "without shape=True"),
+        (bad_type, "must be bools"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            decision_store.parse_search_template(bad_row, tpl_key)
+
+
+@budget(load="db")
 def test_infilled_judged_unit_writes_infill_audit_row(tmp_path):
     cfg = site_cfg(tmp_path)
     arr = np.full((60, 60, 3), 255, np.uint8)

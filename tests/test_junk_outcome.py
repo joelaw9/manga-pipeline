@@ -130,20 +130,36 @@ def test_paint_mask_covers_search_and_infill_safety():
     small_mask = images.mask_text(np.zeros((14, 14), dtype=bool))
     assert not outcome.paint_mask_covers_search(small_mask, full_box, badge.mask, (42, 42, 52, 52))
 
-    plain_rgb = np.full((100, 100, 3), 240, dtype=np.uint8)
-    ok, why, frac, crossings = outcome.infill_safety(plain_rgb, full_box, full_mask)
-    assert ok
-    assert why is None
-    assert frac == 1.0
-    assert crossings == 0
-
-    busy_rgb = plain_rgb.copy()
+    # Complex textured art within LaMa caps now passes (old Telea plainness/crossings limits dropped).
+    busy_rgb = np.full((100, 100, 3), 240, dtype=np.uint8)
     for x in (41, 44, 47, 50):
         busy_rgb[30:70, x] = 0
-    ok_busy, why_busy, _, crossings_busy = outcome.infill_safety(busy_rgb, full_box, full_mask)
-    assert not ok_busy
-    assert why_busy is not None
-    assert crossings_busy > outcome.INFILL_CROSSINGS_MAX
+    assert outcome.infill_safety(busy_rgb, full_box, full_mask) == (True, None)
+
+    # Rejects tiny page (< 32 px), out-of-bounds box, empty mask, full-page mask, oversized width/height/area.
+    tiny_mask = images.mask_text(np.ones((10, 10), dtype=bool))
+    assert not outcome.infill_safety(np.zeros((20, 40, 3), dtype=np.uint8), (0, 0, 10, 10), tiny_mask)[0]
+    assert not outcome.infill_safety(busy_rgb, (90, 90, 110, 110), images.mask_text(np.ones((20, 20), dtype=bool)))[0]
+    assert not outcome.infill_safety(busy_rgb, full_box, small_mask)[0]
+    whole = images.mask_text(np.ones((100, 100), dtype=bool))
+    assert not outcome.infill_safety(busy_rgb, (0, 0, 100, 100), whole)[0]
+    wide_mask = images.mask_text(np.ones((10, 65), dtype=bool))
+    ok_w, why_w = outcome.infill_safety(busy_rgb, (10, 10, 75, 20), wide_mask)
+    assert not ok_w
+    assert why_w is not None
+    assert "width" in why_w
+    tall_mask = images.mask_text(np.ones((40, 10), dtype=bool))
+    ok_t, why_t = outcome.infill_safety(busy_rgb, (10, 10, 20, 50), tall_mask)
+    assert not ok_t
+    assert why_t is not None
+    assert "height" in why_t
+    # Width-normalized height cap clamps against short wide slices too.
+    short_slice = np.full((40, 400, 3), 240, dtype=np.uint8)
+    big_mask = images.mask_text(np.ones((35, 120), dtype=bool))
+    ok_a, why_a = outcome.infill_safety(short_slice, (10, 2, 130, 37), big_mask)
+    assert not ok_a
+    assert why_a is not None
+    assert "area" in why_a
 
 
 @budget(load="fs")

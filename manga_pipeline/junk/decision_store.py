@@ -20,6 +20,7 @@ Cross-series agreement (Decisions 3.1(a), 3.2(a), 3.3(a)):
 - `wording`: `junk` only, >= 2 other series, `within_height=True`, `len(wording) >= 16`.
 """
 
+import dataclasses
 import functools
 import hashlib
 import json
@@ -184,6 +185,7 @@ class _SearchGeometry(NamedTuple):
     fill: tuple[int, int, int] | None = None
     shape: bool = False
     infill: bool = False
+    solid: bool = False
     pad_top: int = 0
     pad_bottom: int = 0
 
@@ -306,8 +308,8 @@ def _parse_search_geometry(geometry: str | None) -> _SearchGeometry:
         raise ValueError(msg)
     kind = raw.get("kind", "paint")
     if kind == "cut":
-        if raw.get("shape", False):
-            msg = "cut geometry cannot set shape=True"
+        if raw.get("shape", False) or raw.get("solid", False):
+            msg = "cut geometry cannot set shape=True or solid=True"
             raise ValueError(msg)
         pad_top = _require_nonneg_int(raw.get("pad_top", 0), "cut geometry pad_top")
         pad_bottom = _require_nonneg_int(raw.get("pad_bottom", 0), "cut geometry pad_bottom")
@@ -318,10 +320,16 @@ def _parse_search_geometry(geometry: str | None) -> _SearchGeometry:
     fill = _parse_paint_fill(raw.get("fill"))
     shape = raw.get("shape", False)
     infill = raw.get("infill", False)
-    if not isinstance(shape, bool) or not isinstance(infill, bool):
-        msg = f"search template shape/infill must be bools, got shape={shape!r}, infill={infill!r}"
+    solid = raw.get("solid", False)
+    if not isinstance(shape, bool) or not isinstance(infill, bool) or not isinstance(solid, bool):
+        msg = (
+            f"search template shape/infill/solid must be bools, got shape={shape!r}, infill={infill!r}, solid={solid!r}"
+        )
         raise ValueError(msg)
-    return _SearchGeometry(kind="paint", fill=fill, shape=shape, infill=infill)
+    if solid and not shape:
+        msg = "paint geometry cannot set solid=True without shape=True"
+        raise ValueError(msg)
+    return _SearchGeometry(kind="paint", fill=fill, shape=shape, infill=infill, solid=solid)
 
 
 def parse_search_template(row: DecisionRow, key_value: str) -> SearchTemplate:
@@ -330,6 +338,8 @@ def parse_search_template(row: DecisionRow, key_value: str) -> SearchTemplate:
     fill_text = badges.RING_FILL if geom.fill is None else ",".join(str(v) for v in geom.fill)
     suffix = f"|{badges.SHAPE}" if geom.shape else ""
     badge = badges.Badge.from_key(f"{key_value}|{fill_text}{suffix}")
+    if geom.solid:
+        badge = dataclasses.replace(badge, solid=True)
     return SearchTemplate(
         row,
         search_template_id(key_value),
@@ -1179,15 +1189,15 @@ def set_infill(conn: db.Connection, decision_id: int, *, on: bool, act_id: int) 
         raise ValueError(msg)
     if geom.infill == on:
         return old.id
-    new_geometry = json.dumps(
-        {
-            "kind": "paint",
-            "fill": None if geom.fill is None else list(geom.fill),
-            "shape": geom.shape,
-            "infill": on,
-        },
-        separators=(",", ":"),
-    )
+    geom_obj: dict[str, Json] = {
+        "kind": "paint",
+        "fill": None if geom.fill is None else list(geom.fill),
+        "shape": geom.shape,
+        "infill": on,
+    }
+    if geom.solid:
+        geom_obj["solid"] = True
+    new_geometry = json.dumps(geom_obj, separators=(",", ":"))
     old_keys = keys_of(conn, old.id)
     conn.execute("UPDATE decision SET retired_by = %s, active = FALSE WHERE id = %s", (act_id, old.id))
     _log_act_row(conn, act_id, old.id, "retired")

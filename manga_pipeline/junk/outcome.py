@@ -6,7 +6,7 @@ Implements Phase 4.2 resolution rules (`junk-redesign-spec.md` "Outcome" / `phas
   Per Decision 4.10, plain-ground masks from `badges.find` (`mask_source="adaptive"`) are exempt from
   `paint_mask_covers_search`; stored or resolver paint masks (`mask_source="stored"`) must pass the check.
 - `ground == "art"` (paint template): `infilled` when `infill=True`, `determiner != "ml"`, paint mask covers search
-  mask, exterior contour `ring_frac >= INFILL_PLAIN_MIN`, and `art_crossings <= INFILL_CROSSINGS_MAX`; else `kept`.
+  mask, and `infill_safety` passes (LaMa geometry caps + non-empty exterior contour); else `kept`.
 - `subtract` is deferred (D40).
 - `contains junk` units are `kept` with note unless a remembered-geometry placement resolving their `decision_id`
   resolved inside the unit's page and rows.
@@ -26,21 +26,20 @@ from manga_pipeline.junk import (
     badges,
     canvas,
     decision_store,
-    marks,
     propose,
     propose_lookup,
     segment,
 )
 
-INFILL_PLAIN_MIN = 0.70
-INFILL_CROSSINGS_MAX = 2
+INFILL_MIN_PAGE_DIM = 32
+INFILL_MAX_W_FRAC = 0.60
+INFILL_MAX_H_FRAC = 0.35
+INFILL_MAX_AREA_FRAC = 0.12
 INFILL_AUDIT_RATE = 1.0  # Decision 4.3: settled Phase 6 default (0 infill hits in batch; revisit in Phase 7+).
 CUT_BLANK_TOL = badges.MASK_TOL  # JPEG ringing tolerance outside remembered-cut search mask
 BLANK_STD = 3
 BLANK_INK = 40
-CROSSING_EDGE_DELTA = 45  # luma delta from contour median marking an art line crossing the exterior contour
 _RESOLVABLE_ERRORS = (ValueError, KeyError, IndexError, OSError, cv2.error)
-_NEIGHBORS_8 = ((-1, -1), (-1, 0), (-1, 1), (0, -1), (0, 1), (1, -1), (1, 0), (1, 1))
 
 
 class UnitResolution(NamedTuple):
@@ -93,26 +92,6 @@ def _luma(rgb: NDArray[np.uint8]) -> NDArray[np.float32]:
     return badges.luma(rgb).astype(np.float32)
 
 
-def _count_components(mask: NDArray[np.bool_]) -> int:
-    """Count 8-connected components of True pixels in a 2D boolean mask."""
-    ys, xs = np.nonzero(mask)
-    if ys.size == 0:
-        return 0
-    remaining: set[tuple[int, int]] = {(int(y), int(x)) for y, x in zip(ys, xs, strict=True)}
-    count = 0
-    while remaining:
-        count += 1
-        stack = [remaining.pop()]
-        while stack:
-            cy, cx = stack.pop()
-            for dy, dx in _NEIGHBORS_8:
-                nb = (cy + dy, cx + dx)
-                if nb in remaining:
-                    remaining.remove(nb)
-                    stack.append(nb)
-    return count
-
-
 def paint_mask_covers_search(
     paint_mask_str: str,
     paint_box: tuple[int, int, int, int],
@@ -141,40 +120,58 @@ def paint_mask_covers_search(
     return bool(paint_mask[gy - py0, gx - px0].all())
 
 
+def _infill_bounds_error(w_img: int, h_img: int, paint_box: tuple[int, int, int, int]) -> str | None:
+    if h_img < INFILL_MIN_PAGE_DIM or w_img < INFILL_MIN_PAGE_DIM:
+        return f"page too small for infill ({w_img}x{h_img} < {INFILL_MIN_PAGE_DIM})"
+    x0, y0, x1, y1 = paint_box
+    if not (0 <= x0 < x1 <= w_img and 0 <= y0 < y1 <= h_img):
+        return "infill box out of bounds"
+    return None
+
+
+def _infill_size_error(w_img: int, h_img: int, bw: int, bh: int, mask_px: int) -> str | None:
+    if mask_px == 0:
+        return "empty infill mask"
+    max_w = INFILL_MAX_W_FRAC * w_img
+    max_h = min(INFILL_MAX_H_FRAC * w_img, h_img - 1)
+    max_area = INFILL_MAX_AREA_FRAC * min(w_img * w_img, w_img * h_img)
+    if bw > max_w:
+        return f"infill width {bw}px exceeds {INFILL_MAX_W_FRAC:.0%} of page width ({max_w:.0f}px)"
+    if bh > max_h:
+        return f"infill height {bh}px exceeds limit ({max_h:.0f}px)"
+    if mask_px > max_area:
+        return f"infill area {mask_px}px exceeds limit ({max_area:.0f}px)"
+    return None
+
+
 def infill_safety(
     rgb: NDArray[np.uint8],
     paint_box: tuple[int, int, int, int],
     paint_mask_str: str,
-) -> tuple[bool, str | None, float, int]:
-    """Measure exterior-contour plainness and art-line crossings for an `infill` overlay."""
+) -> tuple[bool, str | None]:
+    """Validate LaMa geometry bounds and exterior contour presence for an `infill` overlay.
+
+    Caps are expressed in page-width units (`w_img`) so long strip height does not inflate allowed stamp extent,
+    while clamping to `h_img` for short wide slices.
+    """
     h_img, w_img = rgb.shape[:2]
+    bounds_err = _infill_bounds_error(w_img, h_img, paint_box)
+    if bounds_err is not None:
+        return False, bounds_err
     x0, y0, x1, y1 = paint_box
-    if not (0 <= x0 < x1 <= w_img and 0 <= y0 < y1 <= h_img):
-        return False, "infill box out of bounds", 0.0, 0
     paint_mask = images.mask_of(paint_mask_str, paint_box)
-    if not bool(paint_mask.any()):
-        return False, "empty infill mask", 0.0, 0
+    size_err = _infill_size_error(w_img, h_img, x1 - x0, y1 - y0, int(paint_mask.sum()))
+    if size_err is not None:
+        return False, size_err
 
     rx0, ry0 = max(0, x0 - 1), max(0, y0 - 1)
     rx1, ry1 = min(w_img, x1 + 1), min(h_img, y1 + 1)
     full_mask = np.zeros((ry1 - ry0, rx1 - rx0), dtype=np.uint8)
     full_mask[y0 - ry0 : y1 - ry0, x0 - rx0 : x1 - rx0] = paint_mask.astype(np.uint8)
-    kernel = np.ones((3, 3), dtype=np.uint8)
-    contour = (cv2.dilate(full_mask, kernel) > 0) & (full_mask == 0)
+    contour = (cv2.dilate(full_mask, np.ones((3, 3), dtype=np.uint8)) > 0) & (full_mask == 0)
     if not bool(contour.any()):
-        return False, "empty infill contour", 0.0, 0
-
-    roi_luma = _luma(rgb[ry0:ry1, rx0:rx1])
-    vals = roi_luma[contour]
-    med = float(np.median(vals))
-    ring_frac = float((np.abs(vals - med) <= marks.RING_TOL).mean())
-    crossings = _count_components(contour & (np.abs(roi_luma - med) > CROSSING_EDGE_DELTA))
-
-    if ring_frac < INFILL_PLAIN_MIN:
-        return False, f"infill ring too busy ({ring_frac:.2f} < {INFILL_PLAIN_MIN:.2f})", ring_frac, crossings
-    if crossings > INFILL_CROSSINGS_MAX:
-        return False, f"infill has {crossings} art crossings (max {INFILL_CROSSINGS_MAX})", ring_frac, crossings
-    return True, None, ring_frac, crossings
+        return False, "empty infill contour"
+    return True, None
 
 
 def cut_rows_blank_outside_mask(
@@ -301,7 +298,7 @@ def _resolve_infill_placement(
         return _kept_res(pid, key, j, "on art with infill disabled"), None
     if j.determiner == decision_store.ML:
         return _kept_res(pid, key, j, "infill is disallowed for ML decisions"), None
-    ok, why, _, _ = infill_safety(rgb, p["box"], p["mask"])
+    ok, why = infill_safety(rgb, p["box"], p["mask"])
     if not ok:
         return _kept_res(pid, key, j, why or "infill safety check failed"), None
     i_op: edit.InfillOp = {
