@@ -1141,6 +1141,10 @@ def _score_proposals_for_ml(
             cached = score_fn(inp)
             state.ml_score_cache[cache_key] = cached
         sem_ev = _question_semantic_ev(state, uid, u, prop.reasons, ev)
+        texts = [ev.ocr_text] if ev is not None else []
+        block_id = state.margined_leaves.get(uid)
+        if block_id in by_id and (blk_ev := state.evidence_cache.get(block_id)) is not None:  # not one already cut
+            texts.append(blk_ev.ocr_text)
         out.append(
             determine.MlScoreCandidate(
                 unit=u,
@@ -1156,6 +1160,7 @@ def _score_proposals_for_ml(
                     uctx,
                     norm_height=determine.unit_norm_height(state.seg.cv, u, ev),
                 ),
+                junk_text=determine.names_junk(prop, texts, state.opts.words),
             )
         )
     return out
