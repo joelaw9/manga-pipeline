@@ -63,6 +63,7 @@ BRIGHT, BRIGHT_SEEN = 235, 3  # luma of art bright enough to read the rim from, 
 RIM = np.ones((5, 5), np.uint8)  # the rim: 2 px each side of the outline, where the stamp's edge fades
 PLATE, LETTER = 63, 230  # luma of the picture's black plate, which adds no light, and of its white letters
 DIM, LIT = 170, 10  # luma: a letter's light (255 * (1 - THROUGH) = 179) is at least DIM, the plate's at most LIT
+TOO_LIT = 190  # luma: the letters' median light is at most this (175-181 in 18 real groups), else the stamp is opaque
 WRONG_MAX = 0.02  # the share of the letters or of the plate with another light (at most .012 in 18 real groups)
 KNOWN_MIN = 40  # px of letters, and of plate, to tell by
 FAR_OUT = 30  # levels outside 0-255 that make a lifted pixel out of range
@@ -298,7 +299,7 @@ class _Size:
     lumas: list[Gray]
     on_page: list[Mask]
     outline: Mask
-    known: Gray  # the light the shipped picture says it adds
+    ratio: float  # the stamp's size over the picture's
     at: Point = field(init=False)  # n x 2: where each stamp lies in its box, off the size's common place
 
     def __post_init__(self) -> None:
@@ -365,16 +366,13 @@ def _boxes(places: list[Place], ratio: float) -> _Size:
     fit = np.array([[ratio / 2, 0, offset], [0, ratio / 2, offset]], dtype=np.float32)
     shape = np.pad(stamp.outline, 1).astype(np.float32)
     outline = cv2.warpAffine(shape, fit, (w, h), flags=cv2.INTER_LINEAR) * 2 > 1
-    fit = np.array([[ratio, 0, MARGIN], [0, ratio, MARGIN]], dtype=np.float32)
-    known = ((stamp.picture.astype(np.float32) - PLATE) / (LETTER - PLATE)).clip(0, 1) * 255 * (1 - THROUGH)
-    known = cv2.warpAffine(known, fit, (w, h), flags=cv2.INTER_LINEAR)
     return _Size(
         places,
         corners,
         [_luma(p.crop)[box] for p, box in zip(places, boxes, strict=True)],
         [p.on_page[box] for p, box in zip(places, boxes, strict=True)],
         np.asarray(outline, dtype=bool),
-        np.asarray(known, dtype=np.float32),
+        ratio,
     )
 
 
@@ -547,17 +545,18 @@ def _light_is_right(size: _Size, group: _Group) -> bool:
     light, and the lifted art is wrong, all inside 0-255.
     """
     on_page = np.any([cv2.erode(size.on_page[i].astype(np.uint8), _K3) > 0 for i in group.members], axis=0)
-    off = [
-        size.places[i].affine[:, 2] - np.array(size.corners[i]) - MARGIN - group.at[i] for i in group.members
-    ]  # where the stamp lies in the group's light, less than 1 px off
-    known = _shift(size.known, np.median(off, axis=0))
+    known = ((_stamp().picture.astype(np.float32) - PLATE) / (LETTER - PLATE)).clip(0, 1) * 255 * (1 - THROUGH)
+    x, y = np.median([size.places[i].affine[:, 2] - size.corners[i] - group.at[i] for i in group.members], axis=0)
+    fit = np.array([[size.ratio, 0, x], [0, size.ratio, y]], dtype=np.float64)
+    h, w = size.outline.shape
+    known = cv2.warpAffine(known, fit, (w, h), flags=cv2.INTER_LINEAR)
     letters = (known >= DIM) & size.outline & on_page
     plate = (cv2.dilate(known, _K3) < LIT) & (cv2.erode(size.outline.astype(np.uint8), RIM) > 0) & on_page
     if min(letters.sum(), plate.sum()) < KNOWN_MIN:
         return False
     dim = (cv2.dilate(group.light, _K3)[letters] < DIM).mean()
     lit = (cv2.erode(group.light, _K3)[plate] > LIT).mean()
-    return bool(max(dim, lit) <= WRONG_MAX)
+    return bool(max(dim, lit) <= WRONG_MAX and np.median(group.light[letters]) <= TOO_LIT)
 
 
 def _through(size: _Size, group: _Group) -> tuple[Gray, Mask]:

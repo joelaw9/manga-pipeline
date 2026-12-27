@@ -164,6 +164,7 @@ def test_a_stamp_with_nothing_of_it_on_the_page_is_left():
 @pytest.mark.parametrize(
     ("tone", "dark"),
     [
+        (205, (0, 1, 0, 1)),
         (170, (0, 1, 0, 1)),
         (40, (0, 1, 0, 1)),
         (170, (0, 1, 0.5, 1)),
@@ -171,7 +172,7 @@ def test_a_stamp_with_nothing_of_it_on_the_page_is_left():
         (40, (0.7, 1, 0, 1)),
         (0, (0.9, 1, 0, 1)),
     ],
-    ids=["all gray", "all dark", "right half", "top", "bottom", "a border under the plate"],
+    ids=["all light gray", "all gray", "all dark", "right half", "top", "bottom", "a border under the plate"],
 )
 def test_stamps_with_the_same_dark_art_under_all_of_them_are_left(monkeypatch, tone, dark, ratio):
     monkeypatch.setattr(sp, "RATIO", ratio)
@@ -192,12 +193,32 @@ def test_stamps_with_the_same_dark_art_under_all_of_them_are_left(monkeypatch, t
 @budget(15.0)
 @pytest.mark.parametrize(
     ("ratio", "at"),
-    [(0.45, (150, 180)), (0.55, (150, 180)), (0.7, (150.45, 180)), (1.0, (150, 180)), (1.0, (150.45, 180))],
+    [
+        (0.45, (150, 180)),
+        (0.55, (150, 180)),
+        (0.45, (150.45, 180)),
+        (0.7, (150.45, 180)),
+        (1.0, (150, 180.45)),
+        (1.0, (150.49, 180.49)),
+    ],
 )
 def test_stamps_of_any_size_and_place_are_lifted(monkeypatch, ratio, at):
     monkeypatch.setattr(sp, "RATIO", ratio)
     solution = site_marks.solve([sp.place(i, one, at) for i, one in enumerate(sp.stamped(8, at))])
     assert len(solution.lifts) == 8
+
+
+@budget(15.0)
+def test_opaque_stamps_are_left():
+    white = np.full((420, 500, 3), 255, np.uint8)
+    letters = (sp.stamp(np.zeros_like(white)).page / (1 - site_marks.THROUGH)).clip(0, 255).astype(np.uint8)
+    pages = []
+    for i in range(1, 9):
+        one = sp.stamp(sp.art(i))
+        pages.append(one._replace(page=np.where(one.covered[..., None], letters, one.art).astype(np.uint8)))
+    solution = site_marks.solve([sp.place(i, one) for i, one in enumerate(pages)])
+    assert solution.lifts == [], "no art shows through: a lift would paint the stamp black"
+    assert len(solution.left) == len(pages)
 
 
 @budget(15.0)
