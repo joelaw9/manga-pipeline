@@ -1515,7 +1515,7 @@ def _stamp_ev(text: str, height: int) -> propose.UnitEvidence:
 @budget(load="fs", seconds=1.5)
 @pytest.mark.parametrize("drop_ev", [False, True], ids=["with-ev", "body-ev-none"])
 def test_runner_ocr_stamps_reactive_resolves_contains_junk_and_audits(tmp_path: Path, *, drop_ev: bool):
-    """Reactive ocr_stamps resolves kept contains-junk units (even with ev=None) and emits null-decision audit rows."""
+    """Reactive ocr_stamps resolves kept contains-junk units (even body ev=None) and emits null-decision audit rows."""
     p1, n1, s1 = _save_page(tmp_path, "001.png", _make_art(1200, 600, seed=55))
     seg = segment.segment_chapter([p1], [n1], [s1], layout="strip")
     u = seg.units[0]
@@ -1539,7 +1539,12 @@ def test_runner_ocr_stamps_reactive_resolves_contains_junk_and_audits(tmp_path: 
         inpaint_fn=_fake_inpaint_rgb,
         ocr_boxes_fn=lambda _im: [((350, 200, 520, 232), "asurascans.com")],
     )
-    res = runner.run_chapter(seg, dec, opts, scan=scan)
+    if drop_ev:
+        # Leave evidence_cache truly empty (no placeholder OCR) to mimic body-zone skip.
+        u["zone"] = "body"
+        res = runner.run_chapter(seg, dec, opts, scan=scan)
+    else:
+        res = runner.run_chapter(seg, dec, opts, scan=scan)
     assert res.status == "done", res.reason
     assert res.dossier is not None
     assert res.edit is not None
@@ -1553,6 +1558,116 @@ def test_runner_ocr_stamps_reactive_resolves_contains_junk_and_audits(tmp_path: 
     assert rules[0].resolution == "infilled"
     assert len(res.dossier.infill_audits) == 1
     assert res.dossier.infill_audits[0].decision_id is None
+
+
+@budget(load="fs", seconds=1.5)
+def test_runner_ocr_stamps_reactive_skips_qr_and_empty_ev(tmp_path: Path):
+    """Reactive ocr_stamps skips units with qr_junk or empty cached ocr_text."""
+    p1, n1, s1 = _save_page(tmp_path, "001.png", _make_art(1200, 600, seed=56))
+    seg = segment.segment_chapter([p1], [n1], [s1], layout="strip")
+    u = seg.units[0]
+    dec = decision_store.Decisions.of_index(
+        decision_store.index_of([_dec_row(41, "contains junk")], [(41, "signature", u["signature"], None)]), "s"
+    )
+    base_opts = _opts(write_nothing=True)._replace(
+        words=_stamp_words(),
+        ocr_boxes_fn=lambda _im: [((350, 200, 520, 232), "asurascans.com")],
+    )
+    qr_ev = _stamp_ev("asurascans.com", 1200)._replace(qr_junk=True)
+    empty_ev = _stamp_ev("", 1200)
+    for ev_obj in (qr_ev, empty_ev):
+        scan = runner.ScanChapterResult(
+            seg=seg,
+            extras=propose_lookup.PageScanExtras((), (), (), {}),
+            evidence={u["id"]: ev_obj},
+            sightings=(),
+            repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+            skipped_ocr_ids=frozenset(),
+        )
+        res = runner.run_chapter(seg, dec, base_opts, scan=scan)
+        assert res.edit is not None
+        assert not any(op["op"] == "infill" for op in res.edit["ops"])
+        assert res.dossier is not None
+        assert any(j.nature == "contains junk" and j.resolution == "kept" for j in res.dossier.judged_units)
+
+
+@budget(load="fs", seconds=1.5)
+def test_runner_ocr_stamps_proactive_blocks_short_recurring_offered_and_protects_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Proactive ocr_stamps skips <800 px, recurring, and offered units; stamp_rows protects resolved rows."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    empty_dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s")
+    p_short, n_short, s_short = _save_page(tmp_path, "short.png", _make_art(600, 600, seed=71))
+    seg_short = segment.segment_chapter([p_short], [n_short], [s_short], layout="pages")
+    u_short = seg_short.units[0]
+    opts = _opts(write_nothing=True)._replace(
+        words=_stamp_words(),
+        ml_score_fn=lambda _inp: ml_scorer.Score(0.05, "keep"),
+        ocr_boxes_fn=lambda _im: [((350, 200, 520, 232), "asurascans.com")],
+    )
+    scan_short = runner.ScanChapterResult(
+        seg=seg_short,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={u_short["id"]: _stamp_ev("asurascans.com", 600)},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    assert runner.run_chapter(seg_short, empty_dec, opts, scan=scan_short).status == "waiting"
+
+    p_leaf, n_leaf, s_leaf = _save_page(tmp_path, "leaf2.png", _make_art(1000, 600, seed=72))
+    seg_leaf = segment.segment_chapter([p_leaf], [n_leaf], [s_leaf], layout="pages")
+    u_leaf = seg_leaf.units[0]
+    scan_leaf = runner.ScanChapterResult(
+        seg=seg_leaf,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={u_leaf["id"]: _stamp_ev("asurascans.com", 1000)},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    rec_opts = opts._replace(
+        sightings=scan_store.SightingIndex([(f"ch-{i}", "signature", u_leaf["signature"]) for i in range(4)]),
+        current_identity="ch-cur",
+    )
+    assert runner.run_chapter(seg_leaf, empty_dec, rec_opts, scan=scan_leaf).status == "waiting"
+
+    off_opts = opts._replace(
+        offers=[offer.OfferRow(1, 1, None, opts.content_digest, 0, offer.WHOLE_PAGE, "2026-01-01T00:00:00Z")]
+    )
+    assert runner.run_chapter(seg_leaf, empty_dec, off_opts, scan=scan_leaf).status == "waiting"
+
+    # Strip with [junk_top, stamped_unit, junk_bot]: cleanup.inter_taken must NOT remove stamped_unit's rows.
+    arr = np.full((3000, 600, 3), 255, dtype=np.uint8)
+    arr[0:200] = _make_art(200, 600, seed=81)
+    arr[250:2650] = _make_art(2400, 600, seed=82)
+    arr[2700:2900] = _make_art(200, 600, seed=83)
+    p_st, n_st, s_st = _save_page(tmp_path, "strip_guard.png", arr)
+    seg_st = segment.segment_chapter([p_st], [n_st], [s_st], layout="strip")
+    u_top = next(u for u in seg_st.units if u["rows"] == (0, 200))
+    u_mid = next(u for u in seg_st.units if u["rows"] == (250, 2650))
+    u_bot = next(u for u in seg_st.units if u["rows"] == (2700, 2900))
+    dec_st = decision_store.Decisions.of_index(
+        decision_store.index_of(
+            [_dec_row(50, "junk"), _dec_row(51, "junk")],
+            [(50, "signature", u_top["signature"], None), (51, "signature", u_bot["signature"], None)],
+        ),
+        "s",
+    )
+    scan_st = runner.ScanChapterResult(
+        seg=seg_st,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={u_mid["id"]: _stamp_ev("asurascans.com", 2400)},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    res_st = runner.run_chapter(seg_st, dec_st, opts, scan=scan_st)
+    assert res_st.status == "done", res_st.reason
+    assert res_st.edit is not None
+    assert any(op["op"] == "infill" for op in res_st.edit["ops"])
+    assert not _removed(res_st, (250, 2650)), "stamp_rows must shield stamped unit from cleanup.inter_taken"
 
 
 @budget(load="fs", seconds=1.5)

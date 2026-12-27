@@ -132,6 +132,25 @@ def test_apply_if_clean_on_plain_ground_skips_preview_tiles(site, monkeypatch):
 
 
 @budget(load="db", seconds=20)
+@pytest.mark.parametrize("use_shape", [True, False], ids=["shape-solid-infill", "box-solid-fill"])
+def test_solid_variants_record_shape_and_solid_geometry(site, *, use_shape: bool):
+    """--shape --solid --infill and box --solid --fill both persist shape=true, solid=true."""
+    if use_shape:
+        args = blank.parse(
+            f"{chapter_id(site)}:1", None, corners(BOX), None, blank.BlankOptions(infill=True, solid=True)
+        )
+        want = {"kind": "paint", "fill": None, "shape": True, "infill": True, "solid": True}
+    else:
+        args = blank.parse(f"{chapter_id(site)}:1", BOX, None, "0,0,0", blank.BlankOptions(solid=True))
+        want = {"kind": "paint", "fill": [0, 0, 0], "shape": True, "infill": False, "solid": True}
+    lines = blank.propose(site.cfg, args)
+    with closing(db.connect(site.cfg)) as conn:
+        _, _ = blank.record(site.cfg, conn, args, digest_of(lines))
+        row = db.one_row(conn, "SELECT geometry FROM decision WHERE found_by = 'search'")
+    assert json.loads(row["geometry"]) == want
+
+
+@budget(load="db", seconds=20)
 def test_a_proposal_finds_the_mark_and_records_decision_with_images_and_resolves(site):
     target_id = _seed_cut_decision(site)
     args = blank.parse(f"{chapter_id(site)}:1", BOX, None, "0,0,0", blank.BlankOptions(resolves=target_id))

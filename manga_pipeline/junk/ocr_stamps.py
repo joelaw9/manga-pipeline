@@ -17,17 +17,16 @@ from dataclasses import dataclass
 from typing import Literal, NamedTuple
 
 import numpy as np
-from PIL import Image
 
-from manga_pipeline import images, strip
+from manga_pipeline import images
 from manga_pipeline.junk import auto_rules, canvas, ocr, outcome, segment
 
 DEDUP_IOU_MIN = 0.5
 LINE_DILATE_PX = 6
 STORY_OCR_MARGIN = 4
 COMPANION_H_GAP = 0.5
-COMPANION_V_ABOVE = 0.5
-COMPANION_V_BELOW = 1.2
+COMPANION_V_OVERLAP = 0.5
+COMPANION_V_GAP = 1.2
 MAX_STAMP_W_FRAC = 0.55
 MAX_STAMP_H_FRAC = 0.25
 MAX_STAMP_AREA_FRAC = 0.08
@@ -135,11 +134,10 @@ PROFILES: tuple[StampProfile, ...] = (
 
 
 class StampContext(NamedTuple):
-    """Word lists, native page cache, and exclusion ranges for `find_stamps`."""
+    """Word lists and exclusion ranges for `find_stamps`."""
 
     words: ocr.WordLists
     domains: Sequence[str]
-    native_cache: dict[str, Image.Image]
     taken_ranges: Sequence[tuple[int, int]] = ()
     existing_overlays: Mapping[int, Sequence[images.Box]] | None = None
 
@@ -179,7 +177,6 @@ class _NativeBox(NamedTuple):
 
 class _StampBuildCtx(NamedTuple):
     cv: canvas.Canvas
-    native_cache: dict[str, Image.Image]
     page_items: Sequence[_NativeBox]
 
 
@@ -265,7 +262,8 @@ def _is_companion(anchor: _NativeBox, cand: _NativeBox, profile: StampProfile) -
     h_gap = max(cx0 - ax1, ax0 - cx1)
     if h_gap > COMPANION_H_GAP * bh:
         return False
-    return cy1 >= ay0 - COMPANION_V_ABOVE * bh and cy0 <= ay1 + COMPANION_V_BELOW * bh
+    v_gap = max(ay0 - cy1, cy0 - ay1)
+    return -COMPANION_V_OVERLAP * bh <= v_gap <= COMPANION_V_GAP * bh
 
 
 def _anchor_pad(box: images.Box, profile: StampProfile) -> tuple[float, float, float, float]:
@@ -382,7 +380,8 @@ def _build_one_stamp(
     ctx: _StampBuildCtx,
 ) -> StampMatch | str:
     lp = ctx.cv.pages[anchor.pos]
-    bounds = _PageBounds(lp["w"], lp["h"], anchor.pos > 0, anchor.pos + 1 < len(ctx.cv.pages))
+    stitched = ctx.cv.layout == "strip" or ctx.cv.split is not None
+    bounds = _PageBounds(lp["w"], lp["h"], stitched and anchor.pos > 0, stitched and anchor.pos + 1 < len(ctx.cv.pages))
     built = _build_stamp_geometry(anchor, companions, profile, bounds)
     if isinstance(built, str):
         return built
@@ -397,12 +396,7 @@ def _build_one_stamp(
             and _boxes_overlap(box, other.box, STORY_OCR_MARGIN)
         ):
             return f"{profile.name} stamp overlaps non-stamp OCR text"
-    im = ctx.native_cache.get(lp["path"])
-    if im is None:
-        im = strip.open_page(lp["path"])
-        ctx.native_cache[lp["path"]] = im
-    rgb = np.asarray(im.convert("RGB"), dtype=np.uint8)
-    ok, why = outcome.infill_safety(rgb, box, mask_str)
+    ok, why = outcome.infill_safety_for_size(lp["w"], lp["h"], box, mask_str)
     if not ok:
         return why or "infill safety check failed"
     sy = lp["th"] / lp["h"]
@@ -453,7 +447,7 @@ def find_stamps(
     if residual_err is not None:
         return StampResult((), residual_err)
 
-    build_ctx = _StampBuildCtx(cv, ctx.native_cache, items)
+    build_ctx = _StampBuildCtx(cv, items)
     matches: list[StampMatch] = []
     for anchor, prof, comps in clusters:
         built = _build_one_stamp(anchor, comps, prof, used_indices, build_ctx)

@@ -118,15 +118,17 @@ def inpaint_patch(
         sq_mask = patch_mask.astype(np.uint8)
 
     model_size = images.INPAINT_MODEL_SIZE
-    if side != model_size:
+    if side > model_size:
         in_rgb = np.asarray(cv2.resize(sq_rgb, (model_size, model_size), interpolation=cv2.INTER_AREA), dtype=np.uint8)
+        in_mask_u8 = np.asarray(
+            cv2.resize(sq_mask.astype(np.float32), (model_size, model_size), interpolation=cv2.INTER_AREA) > 0,
+            dtype=np.uint8,
+        )
+    elif side < model_size:
+        in_rgb = np.asarray(cv2.resize(sq_rgb, (model_size, model_size), interpolation=cv2.INTER_CUBIC), dtype=np.uint8)
         in_mask_u8 = np.asarray(
             cv2.resize(sq_mask, (model_size, model_size), interpolation=cv2.INTER_NEAREST), dtype=np.uint8
         )
-        if not bool(in_mask_u8.any()):
-            in_mask_u8 = np.asarray(
-                cv2.resize(sq_mask, (model_size, model_size), interpolation=cv2.INTER_LINEAR) > 0, dtype=np.uint8
-            )
     else:
         in_rgb = sq_rgb
         in_mask_u8 = sq_mask

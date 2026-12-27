@@ -42,7 +42,6 @@ def _ctx(
     return ocr_stamps.StampContext(
         words=_WORDS,
         domains=junk_domains.PURE_JUNK_DOMAINS,
-        native_cache={},
         taken_ranges=taken_ranges,
         existing_overlays=existing_overlays,
     )
@@ -50,18 +49,18 @@ def _ctx(
 
 @budget(load="fs")
 @pytest.mark.parametrize(
-    ("profile", "boxes", "want_mode"),
+    ("profile", "boxes", "mask_is_full"),
     [
-        ("asura", [((4, 100, 180, 134), "ASURACOMIC.NET")], "pill"),
-        ("asura", [((400, 100, 580, 134), "asurascans.com")], "pill"),
-        ("asura", [((300, 100, 460, 132), "ASURA.GG")], "pill"),
-        ("lua", [((400, 110, 580, 140), "LUACOMIC.NET"), ((420, 82, 510, 104), "READ AT")], "pill"),
+        ("asura", [((4, 100, 180, 134), "ASURACOMIC.NET")], True),
+        ("asura", [((400, 100, 580, 134), "asurascans.com")], True),
+        ("asura", [((300, 100, 460, 132), "ASURA.GG")], True),
+        ("lua", [((400, 110, 580, 140), "LUACOMIC.NET"), ((420, 82, 510, 104), "READ AT")], True),
         (
             "violet",
             [((380, 120, 580, 152), "VIOLETSCANS.org"), ((370, 96, 590, 122), "READ THIS SERIES ONLY AT:")],
-            "pill",
+            True,
         ),
-        ("madara", [((380, 120, 580, 152), "madarascans.com")], "pill"),
+        ("madara", [((380, 120, 580, 152), "madarascans.com")], True),
         (
             "drake",
             [
@@ -69,10 +68,10 @@ def _ctx(
                 ((300, 68, 410, 94), "READ AT"),
                 ((290, 138, 480, 162), "TO SUPPORT US!"),
             ],
-            "lines",
+            False,
         ),
-        ("harimanga", [((300, 100, 520, 132), "harimanga.com"), ((320, 72, 410, 94), "READ AT")], "lines"),
-        ("likemanga", [((300, 100, 520, 132), "likemanga.io")], "lines"),
+        ("harimanga", [((300, 100, 520, 132), "harimanga.com"), ((320, 72, 410, 94), "READ AT")], False),
+        ("likemanga", [((300, 100, 520, 132), "likemanga.io")], True),
     ],
     ids=[
         "asura-flush-left",
@@ -86,70 +85,104 @@ def _ctx(
         "likemanga-lines",
     ],
 )
-def test_all_7_profiles_match_and_respect_icon_side_and_mask_mode(
-    tmp_path: Path, profile: str, boxes: list[ocr.TextBox], want_mode: str
+def test_all_7_profiles_match_and_build_expected_mask(
+    tmp_path: Path, profile: str, boxes: list[ocr.TextBox], *, mask_is_full: bool
 ):
-    """All 7 stamp profiles match anchored lines, join companions (including 2px overlap), and build proper masks."""
+    """All 7 stamp profiles match anchored lines, join companions, and produce filled-pill or sparse masks."""
     seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
-    unit = seg.units[0]
-    res = ocr_stamps.find_stamps(seg.cv, unit, boxes, _ctx())
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], boxes, _ctx())
     assert res.refused is None
     assert len(res.matches) == 1
     m = res.matches[0]
     assert m.profile == profile
     assert m.page == 0
     mask = images.mask_of(m.mask, m.box)
-    if want_mode == "pill":
-        assert bool(mask.all()), "pill mode fills the full padded rectangle"
-    else:
-        assert bool(mask.any())
-        if len(boxes) > 1:
-            assert not bool(mask.all()), "multi-line sparse mode keeps gaps between dilated OCR lines"
-    if profile == "asura" and boxes[0][0][0] < (boxes[0][0][3] - boxes[0][0][1]):
-        # Flush-left icon sits on the RIGHT (pad_r=2.0*bh > pad_l=0.5*bh).
-        ax0, _, ax1, _ = boxes[0][0]
-        assert (m.box[2] - ax1) > (ax0 - m.box[0])
-    elif profile == "asura":
-        # Non-flush-left icon sits on the LEFT (pad_l=1.6*bh > pad_r=0.5*bh).
-        ax0, _, ax1, _ = boxes[0][0]
-        assert (ax0 - m.box[0]) > (m.box[2] - ax1)
+    assert bool(mask.any())
+    assert bool(mask.all()) is mask_is_full
 
 
 @budget(load="fs")
-def test_cover_prefixed_chapter_uses_archive_page_index(tmp_path: Path):
-    """Archive page index (1) differs from cv.pages position (0) when 000_cover.jpg leads the chapter."""
-    seg = _make_seg(tmp_path, [("000_cover.jpg", (800, 1200)), ("001.png", (800, 1200))], layout="pages")
+@pytest.mark.parametrize(
+    ("anchor_box", "expect_right_larger"),
+    [
+        ((4, 100, 180, 134), True),
+        ((400, 100, 580, 134), False),
+    ],
+    ids=["flush-left-icon-right", "non-flush-icon-left"],
+)
+def test_asura_icon_side_padding_uses_flush_left_rule(
+    tmp_path: Path, anchor_box: images.Box, *, expect_right_larger: bool
+):
+    """Flush-left Asura pills pad further right (icon on right); others pad further left (icon on left)."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [(anchor_box, "ASURASCANS.COM")], _ctx())
+    assert len(res.matches) == 1
+    m = res.matches[0]
+    ax0, _, ax1, _ = anchor_box
+    assert ((m.box[2] - ax1) > (ax0 - m.box[0])) is expect_right_larger
+
+
+@budget(load="fs")
+def test_companion_vertical_gap_above_anchor_symmetric(tmp_path: Path):
+    """Companion line 0.8*bh above anchor joins the stamp; 1.5*bh above does not join."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    anchor: ocr.TextBox = ((300, 200, 500, 230), "LUACOMIC.NET")  # bh = 30
+    # Gap = 200 - 176 = 24 = 0.8 * bh -> joins.
+    joined = ocr_stamps.find_stamps(seg.cv, seg.units[0], [anchor, ((320, 156, 430, 176), "READ AT")], _ctx())
+    assert joined.refused is None
+    assert len(joined.matches) == 1
+    assert joined.matches[0].box[1] <= 150
+
+    # Gap = 200 - 155 = 45 = 1.5 * bh -> stays separate (not joined into stamp box).
+    apart = ocr_stamps.find_stamps(seg.cv, seg.units[0], [anchor, ((320, 135, 430, 155), "READ AT")], _ctx())
+    assert apart.refused is None
+    assert len(apart.matches) == 1
+    assert apart.matches[0].box[1] > 170
+
+
+@budget(load="fs")
+def test_cover_prefixed_chapter_and_unsplit_interior_page_edges(tmp_path: Path):
+    """Cover-prefixed archive index stays exact, and unsplit interior pages allow flush-bottom stamps."""
+    pages = [
+        ("000_cover.jpg", (800, 1200)),
+        ("001.png", (800, 1200)),
+        ("002.png", (800, 1200)),
+        ("003.png", (800, 1200)),
+    ]
+    seg = _make_seg(tmp_path, pages, layout="pages")
     assert seg.cv.pages[0]["page"] == 1
-    unit = next(u for u in seg.units if u["page_index"] == 1)
-    res = ocr_stamps.find_stamps(seg.cv, unit, [((400, 200, 580, 232), "asurascans.com")], _ctx())
+    u_mid = next(u for u in seg.units if u["page_index"] == 2)
+    # Flush-bottom stamp on interior unsplit page 2: padding goes past 1200, must NOT be treated as cross-page.
+    res = ocr_stamps.find_stamps(seg.cv, u_mid, [((400, 1165, 580, 1197), "asurascans.com")], _ctx())
     assert res.refused is None
     assert len(res.matches) == 1
-    assert res.matches[0].page == 1
+    assert res.matches[0].page == 2
 
 
 @budget(load="fs")
-def test_refuses_story_overlap_residual_weak_keyword_and_full_promo_sentence(tmp_path: Path):
-    """Refuses 4px story-OCR overlap, weak residual keywords on tall panels (height=0), and full promo sentences."""
+@pytest.mark.parametrize("weak", ["flamescans.org", "manhwaclan.com"])
+def test_refuses_residual_weak_keyword_on_tall_panel(tmp_path: Path, weak: str):
+    """Residual weak domain keywords are caught on tall 2400 px panels (height=0 passed to ocr.text_hits)."""
     seg = _make_seg(tmp_path, [("001.png", (800, 2400))])
-    unit = seg.units[0]
     anchor: ocr.TextBox = ((400, 200, 580, 232), "asurascans.com")
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [anchor, ((40, 2000, 220, 2030), weak)], _ctx())
+    assert res.matches == ()
+    assert res.refused is not None
+    assert "residual" in res.refused
 
-    # Story bubble within 4 px of padded pill box.
-    touch = ocr_stamps.find_stamps(seg.cv, unit, [anchor, ((598, 200, 720, 230), "hey there!")], _ctx())
+
+@budget(load="fs")
+def test_refuses_story_overlap_and_full_promo_sentence(tmp_path: Path):
+    """Refuses 4px story-OCR overlap and does not match multi-word promo sentences as anchors or companions."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 2400))])
+    anchor: ocr.TextBox = ((400, 200, 580, 232), "asurascans.com")
+    touch = ocr_stamps.find_stamps(seg.cv, seg.units[0], [anchor, ((598, 200, 720, 230), "hey there!")], _ctx())
     assert touch.matches == ()
     assert touch.refused is not None
     assert "overlaps" in touch.refused
 
-    # Residual weak keyword on tall 2400 px panel (caught because height=0 is passed to ocr.text_hits).
-    for weak in ("flamescans.org", "manhwaclan.com"):
-        resid = ocr_stamps.find_stamps(seg.cv, unit, [anchor, ((40, 2000, 220, 2030), weak)], _ctx())
-        assert resid.matches == ()
-        assert resid.refused is not None
-        assert "residual" in resid.refused
-
-    # Full promo sentence must NOT match anchor or companion.
     promo = ocr_stamps.find_stamps(
-        seg.cv, unit, [((100, 200, 700, 240), "READ AT LUACOMIC.NET TO SUPPORT US!")], _ctx()
+        seg.cv, seg.units[0], [((100, 200, 700, 240), "READ AT LUACOMIC.NET TO SUPPORT US!")], _ctx()
     )
     assert promo.matches == ()
 
@@ -161,19 +194,16 @@ def test_refuses_cross_page_split_sliver_padded_seam_and_oversized_stamp(tmp_pat
     unit = seg.units[0]
     unit["rows"] = (0, 1000)
 
-    # 85% on page 0 (466..500), 15% on page 1 (500..506): min_share=0.0 catches the sliver.
     split = ocr_stamps.find_stamps(seg.cv, unit, [((300, 466, 520, 506), "asurascans.com")], _ctx())
     assert split.matches == ()
     assert split.refused is not None
     assert "multiple pages" in split.refused
 
-    # Box wholly inside page 0 (465..495) whose 0.45*bh pad crosses y=500 onto page 1.
     seam = ocr_stamps.find_stamps(seg.cv, unit, [((300, 465, 520, 495), "madarascans.com")], _ctx())
     assert seam.matches == ()
     assert seam.refused is not None
     assert "page boundary" in seam.refused
 
-    # Oversized anchor exceeding profile width/height/area caps.
     huge = ocr_stamps.find_stamps(seg.cv, unit, [((50, 100, 750, 350), "madarascans.com")], _ctx())
     assert huge.matches == ()
     assert huge.refused is not None
@@ -184,19 +214,20 @@ def test_refuses_cross_page_split_sliver_padded_seam_and_oversized_stamp(tmp_pat
 def test_dedups_tile_overlap_and_skips_taken_or_existing_overlays(tmp_path: Path):
     """Tile-overlap duplicates collapse cleanly; boxes inside taken_ranges or existing overlays are ignored."""
     seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
-    unit = seg.units[0]
     dups: list[ocr.TextBox] = [
         ((400, 200, 580, 232), "asurascans.com"),
         ((402, 201, 582, 233), "ASURASCANS.COM"),
     ]
-    res = ocr_stamps.find_stamps(seg.cv, unit, dups, _ctx())
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], dups, _ctx())
     assert res.refused is None
     assert len(res.matches) == 1
 
-    taken = ocr_stamps.find_stamps(seg.cv, unit, dups[:1], _ctx(taken_ranges=((190, 240),)))
+    taken = ocr_stamps.find_stamps(seg.cv, seg.units[0], dups[:1], _ctx(taken_ranges=((190, 240),)))
     assert taken.matches == ()
     assert taken.refused is None
 
-    covered = ocr_stamps.find_stamps(seg.cv, unit, dups[:1], _ctx(existing_overlays={0: [(390, 190, 590, 240)]}))
+    covered = ocr_stamps.find_stamps(
+        seg.cv, seg.units[0], dups[:1], _ctx(existing_overlays={0: [(390, 190, 590, 240)]})
+    )
     assert covered.matches == ()
     assert covered.refused is None

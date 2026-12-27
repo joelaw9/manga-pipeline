@@ -144,17 +144,17 @@ def _infill_size_error(w_img: int, h_img: int, bw: int, bh: int, mask_px: int) -
     return None
 
 
-def infill_safety(
-    rgb: NDArray[np.uint8],
+def infill_safety_for_size(
+    w_img: int,
+    h_img: int,
     paint_box: tuple[int, int, int, int],
     paint_mask_str: str,
 ) -> tuple[bool, str | None]:
-    """Validate LaMa geometry bounds and exterior contour presence for an `infill` overlay.
+    """Validate LaMa geometry bounds and exterior contour presence from page dimensions alone.
 
     Caps are expressed in page-width units (`w_img`) so long strip height does not inflate allowed stamp extent,
     while clamping to `h_img` for short wide slices.
     """
-    h_img, w_img = rgb.shape[:2]
     bounds_err = _infill_bounds_error(w_img, h_img, paint_box)
     if bounds_err is not None:
         return False, bounds_err
@@ -172,6 +172,16 @@ def infill_safety(
     if not bool(contour.any()):
         return False, "empty infill contour"
     return True, None
+
+
+def infill_safety(
+    rgb: NDArray[np.uint8],
+    paint_box: tuple[int, int, int, int],
+    paint_mask_str: str,
+) -> tuple[bool, str | None]:
+    """Validate LaMa geometry bounds and exterior contour presence for an `infill` overlay."""
+    h_img, w_img = rgb.shape[:2]
+    return infill_safety_for_size(w_img, h_img, paint_box, paint_mask_str)
 
 
 def cut_rows_blank_outside_mask(

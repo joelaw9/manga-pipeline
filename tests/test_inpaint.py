@@ -122,6 +122,47 @@ def test_inpaint_patch_pads_non_square_resizes_and_validates_inputs():
         inpaint.inpaint_patch(_FakeSession(), threading.Lock(), patch[:10, :10], mask[:20, :20])
 
 
+@budget(load="pure")
+def test_inpaint_patch_downscale_mask_never_leaks_and_upscales_small_patch():
+    """Downscaling side>512 preserves every masked border/1px-stroke pixel; side<512 upscales cleanly."""
+    captured: list[NDArray[np.float32]] = []
+
+    class _CaptureSession:
+        def run(
+            self,
+            output_names: Sequence[str] | None,
+            input_feed: Mapping[str, NDArray[np.float32]],
+        ) -> list[NDArray[np.float32]]:
+            del output_names
+            captured.append(input_feed["mask"].copy())
+            return [input_feed["image"] * 255.0]
+
+    # side = 612 > 512: 292x30 box + isolated 1px horizontal stroke.
+    patch_lg = np.zeros((512, 612, 3), dtype=np.uint8)
+    mask_lg = np.zeros((512, 612), dtype=bool)
+    mask_lg[100:130, 160:452] = True
+    mask_lg[300, 100:200] = True
+    out_lg = inpaint.inpaint_patch(_CaptureSession(), threading.Lock(), patch_lg, mask_lg)
+    assert out_lg.shape == patch_lg.shape
+    m_down = captured[0][0, 0]
+    # Every source masked pixel maps into at least one True cell under conservative INTER_AREA > 0 downscale.
+    scale = 512 / 612
+    assert float(m_down[int(100 * scale), int(160 * scale)]) == 1.0
+    assert float(m_down[int(129 * scale), int(451 * scale)]) == 1.0
+    assert float(m_down[int(300 * scale), int(100 * scale)]) == 1.0
+    assert float(m_down[int(300 * scale), int(150 * scale)]) == 1.0
+    assert float(m_down[int(300 * scale), int(199 * scale)]) == 1.0
+    assert float(m_down[int(300 * scale), int(100 * scale) : int(200 * scale)].min()) == 1.0
+
+    # side = 300 < 512: upscales and returns original shape.
+    patch_sm = np.full((240, 300, 3), 90, dtype=np.uint8)
+    mask_sm = np.zeros((240, 300), dtype=bool)
+    mask_sm[50:70, 80:120] = True
+    out_sm = inpaint.inpaint_patch(_CaptureSession(), threading.Lock(), patch_sm, mask_sm)
+    assert out_sm.shape == patch_sm.shape
+    assert out_sm.dtype == np.uint8
+
+
 @budget(seconds=60.0, load="fs")
 @pytest.mark.real_inpaint
 @pytest.mark.skipif(not REPO_MODEL.is_file(), reason="LaMa ONNX model not fetched into models/")

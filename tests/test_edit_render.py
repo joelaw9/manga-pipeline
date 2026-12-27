@@ -1,7 +1,7 @@
 """Exact-pixel render and plan tests for every edit operation, old and new (Phase 4 PR 4.5a).
 
 Uses lossless PNG sources with hand-made solid colour row bands so every surviving pixel, stack order, crop, merge,
-stitched/resliced divide, blank, and Telea infill is verified exactly on both the rendered-AVIF input PNGs and the
+stitched/resliced divide, blank, and LaMa infill is verified exactly on both the rendered-AVIF input PNGs and the
 rendered-lossless output PNGs (A7, Decision 4.4).
 """
 
@@ -370,7 +370,7 @@ def test_blank_box_and_masked_flat_match_hand_made_pixels_on_avif_and_lossless(t
 
 
 @budget(load="pool")
-def test_infill_applies_telea_and_preserves_outside_mask_on_avif_and_lossless(tmp_path, monkeypatch):
+def test_infill_applies_lama_and_preserves_outside_mask_on_avif_and_lossless(tmp_path, monkeypatch):
     monkeypatch.setattr(image, "MAX_SIZE_RATIO", 100.0)
     rng = np.random.default_rng(7)
     base_arr = np.repeat(np.linspace(40, 200, 24, dtype=np.uint8)[:, None], 24, axis=1)

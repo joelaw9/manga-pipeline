@@ -1588,20 +1588,20 @@ def _maybe_resolve_ocr_stamps(state: _LoopState) -> None:
     stamp_ctx = ocr_stamps.StampContext(
         words=state.opts.words,
         domains=state.opts.domains,
-        native_cache=state.native_cache,
         taken_ranges=merged_taken,
         existing_overlays=existing_boxes,
     )
+    by_id = {u["id"]: u for u in state.active_units}
 
     reactive_ids = [
         uid
         for uid, res in sorted(state.all_resolutions.items())
-        if res.nature == "contains junk" and res.resolution == "kept" and uid in state.all_units_by_id
+        if res.nature == "contains junk" and res.resolution == "kept" and uid in by_id
     ]
     for uid in reactive_ids:
-        u = state.all_units_by_id[uid]
+        u = by_id[uid]
         ev = state.evidence_cache.get(uid)
-        if ev is not None and ev.ocr_text and not ocr_stamps.might_contain_stamp(ev.ocr_text):
+        if ev is not None and (ev.qr_junk or not ocr_stamps.might_contain_stamp(ev.ocr_text)):
             continue
         im = canvas.render_rows(state.seg.cv, u["rows"][0], u["rows"][1], state.render_cache)
         res = ocr_stamps.find_stamps(state.seg.cv, u, boxes_fn(im), stamp_ctx)
@@ -1611,7 +1611,6 @@ def _maybe_resolve_ocr_stamps(state: _LoopState) -> None:
         old = state.all_resolutions[uid]
         state.all_resolutions[uid] = old._replace(resolution=None, note=None)
 
-    by_id = {u["id"]: u for u in state.active_units}
     for uid in sorted(state.final_proposals):
         u = by_id.get(uid)
         if u is None or not _proactive_stamp_allowed(state, u, state.final_proposals[uid], removed_spans):
