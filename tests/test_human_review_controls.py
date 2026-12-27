@@ -1295,7 +1295,7 @@ sandbox.document.getElementById = (id) => {
     let cur = "";
     Object.defineProperty(el, "value", {
       get: () => cur,
-      set: (v) => { if (validSortValues.has(v)) cur = v; },
+      set: (v) => { cur = validSortValues.has(v) ? v : ""; },
     });
   }
   return el;
@@ -1312,9 +1312,9 @@ const out = vm.runInContext(`(() => {
       // Cluster 10: rep is id=10 (own image, older), member id=11 (twin, newest overall).
       { ...base, id: 10, u: "u10", cl: 10, img: "own", tc: 50, cc: 50, at: "2026-12-01T10:00:00+00:00" },
       { ...base, id: 11, u: "u11", cl: 10, img: "twin", tc: 1, cc: 50, at: "2026-12-03T12:00:00+00:00" },
-      // Same UTC instant via offset (+02:00): id=21 vs id=20 test deterministic tie-break by id.
-      { ...base, id: 20, u: "u20", cl: 20, img: "own", at: "2026-12-02T10:00:00+00:00" },
-      { ...base, id: 21, u: "u21", cl: 21, img: "own", at: "2026-12-02T12:00:00+02:00" },
+      // Same UTC instant via offset (+02:00 on lower id): string/offset-naive compare would invert the tie-break.
+      { ...base, id: 20, u: "u20", cl: 20, img: "own", at: "2026-12-02T12:00:00+02:00" },
+      { ...base, id: 21, u: "u21", cl: 21, img: "own", at: "2026-12-02T10:00:00+00:00" },
       // Missing/invalid timestamps must sink to the bottom in BOTH directions.
       { ...base, id: 30, u: "u30", cl: 30, img: "own", at: "" },
       { ...base, id: 31, u: "u31", cl: 31, img: "own", at: "not-a-date" },
