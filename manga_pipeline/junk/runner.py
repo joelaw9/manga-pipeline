@@ -8,7 +8,7 @@ Single owner of the junk loop:
 """
 
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -236,6 +236,7 @@ class _LoopState:
     subsplit_clean_remainders: set[tuple[int, int]] = field(default_factory=set)
     subsplits_done: int = 0
     stamp_rows: dict[int, tuple[int, int]] = field(default_factory=dict)
+    ml_kept_ids: set[int] = field(default_factory=set)
 
 
 def overlay_start_id(seg: segment.SegmentResult) -> int:
@@ -790,14 +791,9 @@ def _build_questions(state: _LoopState) -> tuple[WaitingQuestion, ...]:
     return tuple(out)
 
 
-def _waiting_keys(
-    proposals: Mapping[int, propose.Proposal],
-    active_units: Sequence[segment.Unit],
-    extras: propose_lookup.PageScanExtras,
-    evidence: Mapping[int, propose.UnitEvidence],
-) -> tuple[tuple[tuple[str, str], ...], tuple[WaitingUnit, ...]]:
-    by_id = {u["id"]: u for u in active_units}
-    s_by_id = {s["id"]: s for s in extras.spots}
+def _waiting_keys(state: _LoopState) -> tuple[tuple[tuple[str, str], ...], tuple[WaitingUnit, ...]]:
+    by_id = {u["id"]: u for u in state.active_units}
+    s_by_id = {s["id"]: s for s in state.extras.spots}
     keys_out: list[tuple[str, str]] = []
     units_out: list[WaitingUnit] = []
     seen: set[tuple[str, str]] = set()
@@ -807,8 +803,8 @@ def _waiting_keys(
             seen.add(pair)
             keys_out.append(pair)
 
-    for uid in sorted(proposals):
-        ev = evidence.get(uid)
+    for uid in sorted(state.final_proposals):
+        ev = state.evidence_cache.get(uid)
         wording = ev.wording if ev is not None else None
         unit_height = ev.unit_height if ev is not None else None
         if (u := by_id.get(uid)) is not None:
@@ -821,6 +817,10 @@ def _waiting_keys(
                     unit_height=unit_height if wording is not None else None,
                 )
             )
+            # A margined leaf is settled by its sole block's decision too.
+            sole_sig = _sole_block_sig(state, u)
+            if sole_sig is not None and state.margined_leaves[uid] not in state.all_judgements:
+                units_out.append(WaitingUnit(unit_kind="block", signature=sole_sig))
             if wording is not None:
                 _add(("wording", wording))
         elif (s := s_by_id.get(uid)) is not None:
@@ -1001,7 +1001,13 @@ def _protected_ranges(state: _LoopState) -> list[tuple[int, int]]:
         for u in state.active_units
         if u["id"] not in state.all_resolutions and propose.body_block(u, state.seg.cv.width)
     ]
-    return kept + undecided
+    # A page that lost rows is no longer the unit ML kept: protecting it would publish what is left of a junk page.
+    ml_kept = [
+        rows_by_id[uid]
+        for uid in sorted(state.ml_kept_ids)
+        if not any(_ranges_overlap(rows_by_id[uid], taken) for taken in state.all_taken)
+    ]
+    return kept + undecided + ml_kept
 
 
 def _accumulate_unique(
@@ -1134,6 +1140,7 @@ def _score_proposals_for_ml(
         state.last_members_of,
         state.margined_leaves,
         state.final_proposals,
+        state.all_judgements,
     )
     out: list[determine.MlScoreCandidate] = []
     for uid, prop in sorted(state.final_proposals.items()):
@@ -1321,8 +1328,31 @@ def _maybe_run_ml(state: _LoopState) -> bool:
         _note_ml_prediction(state.ml_predictions, p)
     for uid in suppressed:
         state.final_proposals.pop(uid, None)
+    # A margined leaf is asked about in its sole block's place, e.g. for the line between 2 cut ads.
+    state.ml_kept_ids |= suppressed | {b for leaf, b in state.margined_leaves.items() if leaf in suppressed}
     _flush_held_keeps(state)
     return False
+
+
+def lift_offers(offered: dict[int, offer.OfferRow], margined: Mapping[int, int], judged: Container[int]) -> None:
+    """Move an offer on the sole block of an undecided margined leaf to the leaf, which is asked about in its place."""
+    for leaf_id, block_id in margined.items():
+        moved = offered.get(block_id)
+        if moved is None or leaf_id in judged or block_id in judged:
+            continue
+        del offered[block_id]
+        own = offered.get(leaf_id)
+        if own is None or moved.offered_at > own.offered_at:
+            offered[leaf_id] = moved
+
+
+def _drop_leaves_of_junk_blocks(state: _LoopState, det: determine.DetermineResult) -> None:
+    """Ask nothing about a margined leaf whose sole block is `junk`: nothing is left on the page."""
+    for leaf_id, block_id in state.margined_leaves.items():
+        # A block removed in an earlier round is no longer active: only `all_judgements` holds it.
+        block_j = det.judgements.get(block_id) or state.all_judgements.get(block_id)
+        if block_j is not None and block_j.nature == "junk":
+            det.remaining_proposals.pop(leaf_id, None)
 
 
 def _run_round(state: _LoopState) -> bool:
@@ -1355,9 +1385,11 @@ def _run_round(state: _LoopState) -> bool:
     p_res = propose.run(state.seg.cv, state.active_units, state.decisions, p_opts)
     state.margined_leaves.update(p_res.lookup.margined_leaves)
     state.last_members_of = dict(p_res.lookup.members_of)
+    lift_offers(state.offered_by_id, p_res.lookup.margined_leaves, p_res.lookup.judgements)
     det = determine.apply_rules(
         state.seg.cv, state.active_units, p_res, opts.words, known_repeating=state.known_repeating
     )
+    _drop_leaves_of_junk_blocks(state, det)
     _apply_acted_ml_sigs(state, det, p_res.lookup.members_of)
     _check_d18_offers(state, det)
     state.evidence_cache.update(p_res.evidence)
@@ -1446,7 +1478,7 @@ OFFER_HOLD_SUFFIX = " (D18)"
 
 
 def _d18_result(state: _LoopState, rounds_run: int) -> RunResult:
-    wait_keys, wait_units = _waiting_keys(state.final_proposals, state.active_units, state.extras, state.evidence_cache)
+    wait_keys, wait_units = _waiting_keys(state)
     questions = _build_questions(state)
     first = min(state.refused_offers.values(), key=lambda r: r.offer_id)
     reason = (
@@ -1470,7 +1502,7 @@ def _d18_result(state: _LoopState, rounds_run: int) -> RunResult:
 
 
 def _waiting_result(state: _LoopState, rounds_run: int) -> RunResult:
-    wait_keys, wait_units = _waiting_keys(state.final_proposals, state.active_units, state.extras, state.evidence_cache)
+    wait_keys, wait_units = _waiting_keys(state)
     questions = _build_questions(state)
     partial_edit: edit_mod.Edit | None = None
     reason: str | None = None

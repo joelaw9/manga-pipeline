@@ -465,23 +465,11 @@ def _sig_match(decisions: decision_store.Decisions, row: QuestionRow) -> decisio
         if ek.key_kind == "wording":
             wording, unit_height = ek.key_value, ek.unit_height
             break
-    m = decisions.decide_unit(row.meta.unit_kind, sig=sig, wording=wording, unit_height=unit_height)
-    if m is not None:
-        return m
-    for ek in row.meta.extra_keys:
-        if ek.key_kind != "signature":
-            continue
-        try:
-            esig = images.sig_from_str(ek.key_value)
-        except ValueError:
-            continue
-        em = decisions.decide_unit("block", sig=esig, wording=wording, unit_height=unit_height)
-        if em is not None:
-            return em
-    return None
+    return decisions.decide_unit(row.meta.unit_kind, sig=sig, wording=wording, unit_height=unit_height)
 
 
-def _question_match(decisions: decision_store.Decisions, row: QuestionRow) -> decision_store.DecisionMatch | None:
+def question_match(decisions: decision_store.Decisions, row: QuestionRow) -> decision_store.DecisionMatch | None:
+    """Return the decision that answers `row`, by its own key or by any of a spot's templates, `content` first."""
     if row.key_kind == "template" and row.meta.found_by == "spot":
         return _spot_match(decisions, row)
     if row.key_kind == "signature":
@@ -513,7 +501,7 @@ def _matches_open_rule(
     decisions: decision_store.Decisions,
     offer_state: ActiveOfferState | None,
 ) -> bool:
-    m = _question_match(decisions, row)
+    m = question_match(decisions, row)
     if m is None:
         return True
     if row.offered and row.unsure and m.row.nature == "content" and offer_state is not None:

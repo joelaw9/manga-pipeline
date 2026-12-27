@@ -4,12 +4,12 @@
 Claude) is review_run. Operates on the `question`, `offer`, `decision`, `decision_key`, and `act` tables.
 """
 
-from collections.abc import Sequence
+from collections.abc import Container, Sequence
 from typing import Literal, NamedTuple
 
 from manga_pipeline import config, db, images
 from manga_pipeline.errors import Refused
-from manga_pipeline.junk import decision_store, groups, marks, question_store, reach
+from manga_pipeline.junk import decision_store, groups, question_store, reach
 
 REVIEW_ID_VARIABLE = "MANGA_JUNK_REVIEW_ID"  # set by junk review in Claude's environment
 NATURES = decision_store.NATURES
@@ -196,44 +196,10 @@ def format_listing(
     return out
 
 
-def _match_question(
-    decisions: decision_store.Decisions,
-    row: question_store.QuestionRow,
-) -> decision_store.DecisionMatch | None:
-    if row.key_kind == "signature":
-        try:
-            sig = images.sig_from_str(row.key_value)
-        except ValueError:
-            return None
-        wording: str | None = None
-        unit_height: int | None = None
-        for ek in row.meta.extra_keys:
-            if ek.key_kind == "wording":
-                wording, unit_height = ek.key_value, ek.unit_height
-                break
-        return decisions.decide_unit(row.meta.unit_kind, sig=sig, wording=wording, unit_height=unit_height)
-    if row.key_kind == "template" and row.meta.found_by == "spot":
-        for rep in row.meta.spot_reps or (row.key_value,):
-            try:
-                tpl = marks.Template.from_key(rep)
-            except (ValueError, OSError):
-                continue
-            if (m := decisions.decide_unit("spot", spot=tpl)) is not None:
-                return m
-    return None
-
-
-def _covered_reason(
-    conn: db.Connection,
-    row: question_store.QuestionRow,
-    decisions: decision_store.Decisions,
-) -> str:
+def _covered_reason(row: question_store.QuestionRow, decisions: decision_store.Decisions) -> str:
     if row.closed_at is not None:
         return f"closed at {row.closed_at}"
-    for k in _lookup_unit_keys(row):
-        if (existing := decision_store.active_on(conn, row.series_key, k.key_kind, k.key_value)) is not None:
-            return f"decided by decision {existing.id} ({existing.nature})"
-    if (hit := _match_question(decisions, row)) is not None:
+    if (hit := question_store.question_match(decisions, row)) is not None:
         return f"decided by decision {hit.row.id} ({hit.row.nature})"
     return "no chapter waits on it"
 
@@ -255,7 +221,7 @@ def _get_open(
     offer_state = question_store.active_d18_offers(conn, [row.id]).get(row.id) if row.offered and row.unsure else None
     decisions = decision_store.Decisions.of_index(idx, row.series_key)
     if row.id not in waited or not question_store.is_open(row, decisions, offer_state=offer_state):
-        msg = f"junk question {question_id} is not open: {_covered_reason(conn, row, decisions)}"
+        msg = f"junk question {question_id} is not open: {_covered_reason(row, decisions)}"
         raise Refused(msg)
     if review_id and (row.review_id != review_id or row.review_open != 1):
         msg = f"junk question {question_id} was not listed by this review"
@@ -309,6 +275,19 @@ def _lookup_unit_keys(row: question_store.QuestionRow) -> tuple[decision_store.K
         if ek.key_kind != "wording":
             add(ek.key_kind, ek.key_value)
     return tuple(out)
+
+
+def _sole_block_keys(
+    decisions: decision_store.Decisions, row: question_store.QuestionRow, nature: str
+) -> list[decision_store.KeySpec]:
+    """Return the signatures of a leaf question's sole block that a decision, near ones too, makes `nature`."""
+    return [
+        ek
+        for ek in row.meta.extra_keys
+        if ek.key_kind == "signature"
+        and (hit := decisions.decide_unit("block", sig=images.sig_from_str(ek.key_value))) is not None
+        and hit.row.nature == nature
+    ]
 
 
 def _keys_for(row: question_store.QuestionRow, nature: str) -> tuple[decision_store.KeySpec, ...]:
@@ -386,6 +365,12 @@ def _record_one(
     determiner = "claude" if review_id else "human"
     supersede = review_id is None
     keys = _keys_for(row, nature)
+    decisions = decision_store.Decisions.of_index(opts.pre_index, row.series_key)
+    if nature == "content":
+        # The page is to be kept; its block, whose text is the page's, still has the mark a decision found on it.
+        marked = {k.key_value for k in _sole_block_keys(decisions, row, "contains junk")}
+        if marked:
+            keys = tuple(k for k in keys if k.key_kind != "wording" and k.key_value not in marked)
     act_id = opts.act_id
     if act_id is None and (supersede or _would_supersede(conn, row.series_key, keys, determiner, supersede=supersede)):
         cmd = f"junk decide {row.id} {nature.replace(' ', '-')}"
@@ -405,7 +390,7 @@ def _record_one(
     )
     overrode_agreement = False
     if nature == "content":
-        hit = _match_question(decision_store.Decisions.of_index(opts.pre_index, row.series_key), row)
+        hit = question_store.question_match(decisions, row)
         overrode_agreement = hit is not None and hit.matched_by == "agreement"
     try:
         res = decision_store.upsert(conn, write, act_id=act_id, supersede=supersede)
@@ -497,8 +482,9 @@ def _check_batch_conflicts(
     conn: db.Connection,
     rows: Sequence[question_store.QuestionRow],
     items: Sequence[BatchItem],
+    written: Container[int],
 ) -> None:
-    """Refuse when 2 items in a batch assign conflicting natures to matching keys of the same series."""
+    """Refuse when 2 items of a batch, whose decisions are `written`, conflict on matching keys of 1 series."""
     by_series: dict[str, list[tuple[question_store.QuestionRow, BatchItem]]] = {}
     for row, item in zip(rows, items, strict=True):
         if item.verdict == "unsure":
@@ -515,14 +501,14 @@ def _check_batch_conflicts(
         for row, item in entries:
             for k in _lookup_unit_keys(row):
                 active = decision_store.active_on(conn, series_key, k.key_kind, k.key_value)
-                if active is not None and active.nature != item.verdict:
+                if active is not None and active.id in written and active.nature != item.verdict:
                     msg = (
                         f"junk question {row.id} conflicts with another verdict in this batch: "
                         f"decision {active.id} ({active.nature})"
                     )
                     raise Refused(msg)
-            hit = _match_question(decisions, row)
-            if hit is not None and hit.row.nature != item.verdict:
+            hit = question_store.question_match(decisions, row)
+            if hit is not None and hit.row.id in written and hit.row.nature != item.verdict:
                 msg = (
                     f"junk question {row.id} conflicts with another verdict in this batch: "
                     f"decision {hit.row.id} ({hit.row.nature})"
@@ -576,7 +562,7 @@ def decide_batch(
                 written.append(did)
         if unsure_ids:
             conn.execute("UPDATE question SET unsure = TRUE WHERE id = ANY(%s)", (unsure_ids,))
-        _check_batch_conflicts(conn, rows, normalized)
+        _check_batch_conflicts(conn, rows, normalized, set(written))
         _flush_reach(conn, reach_queue)
     return written
 
@@ -622,7 +608,7 @@ def decide_junk_keeping_rest(
         kept = [
             r
             for r in question_store.open_by_ids(conn, rest_ids)
-            if r.id in waited and question_store.is_open(r, decisions)
+            if r.id in waited and question_store.is_open(r, decisions) and not _sole_block_keys(decisions, r, "junk")
         ]
         written.extend(_record(conn, kept, "content", review_id, _RecordOpts(at, kept_idx)))
     return kept, written

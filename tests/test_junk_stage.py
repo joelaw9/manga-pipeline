@@ -1097,6 +1097,51 @@ def test_unsure_question_answered_without_closed_at_ends_wait_instead_of_needs_h
         assert junk_stage.junk_decision_over(ctx, ch) is True
 
 
+@budget(load="db", seconds=10)
+@pytest.mark.parametrize("unsure", [False, True])
+@pytest.mark.parametrize("watches", [True, False], ids=["its own block", "another chapter's block"])
+def test_a_wait_ends_when_the_block_of_its_own_page_is_decided(site, *, unsure, watches):
+    """2 chapters can share a page's question, still open: only the one whose `waiting_units` hold the block goes on."""
+    site.download("Alpha", 2, cbz(credit=True))
+    site.parts()
+    (q, *_) = open_questions(site)
+    block = "0f0f0f0f0f0f0f0f|0.7"
+    with closing(db.connect(site.cfg)) as conn:
+        with db.transaction(conn):
+            conn.execute("UPDATE question SET unsure = %s", (unsure,))
+            if watches:
+                doc = json.loads(one(conn, "SELECT document FROM scan"))
+                doc["waiting_units"].append(["block", block, None, None, None])
+                conn.execute("UPDATE scan SET document = %s", (json.dumps(doc),))
+        ctx = site.world.context(conn, "process")
+        ch = db.one_row(conn, "SELECT * FROM chapter")
+        assert junk_stage.junk_decision_over(ctx, ch) is not True, "fixture: it waits"
+    decide_question_rows(site, [q._replace(key_kind="signature", key_value=block)], "content")
+    with closing(db.connect(site.cfg)) as conn:
+        assert (junk_stage.junk_decision_over(site.world.context(conn, "process"), ch) is True) is watches
+        assert q.id in {r.id for r in question_store.open_rows(conn)}, "the shared question stays listed"
+
+
+@budget(load="db", seconds=10)
+def test_confirm_lists_the_file_for_a_decision_stored_while_it_was_published(site):
+    site.download("Alpha", 2, cbz())
+    site.parts()
+    run_part(site.cfg, export)
+    assert site.chapters() == [("confirm", "waiting", "kavita_scan")], "fixture: published, not confirmed"
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        series_key, sig = db.one_row(
+            conn, "SELECT series_key, key_value FROM sighting WHERE key_kind = 'signature' ORDER BY key_value LIMIT 1"
+        )
+        write = decision_store.DecisionWrite(
+            series_key, "junk", "claude", db.now(conn), (decision_store.KeySpec("signature", sig),)
+        )
+        did = decision_store.upsert(conn, write).decision_id
+    site.world.kavita.run_scans()
+    run_part(site.cfg, export)
+    assert site.chapters() == [("confirm", "done", None)]
+    assert site.rows("SELECT decision_id FROM reach") == [(did,)]
+
+
 # ---------------------------------------------------------------- an override's layout change (SPEC "State")
 
 

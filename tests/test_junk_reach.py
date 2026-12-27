@@ -680,3 +680,118 @@ def test_answer_infill_audit_rule_infill_records_and_removes_pngs(tmp_path, caps
         )
         assert not folder.exists()
         assert db.one_row(conn, "SELECT count(*) FROM reach")[0] == 0
+
+
+# ---------------------------------------------------------------- the look back at confirm
+
+
+BEFORE, RUN, AFTER = "2026-01-01T00:00:00+00:00", "2026-01-02T00:00:00+00:00", "2026-01-03T00:00:00+00:00"
+SEEN = _sig(0x1234_5678_9ABC_DEF0)
+
+
+def _decide(conn: db.Connection, nature: str, determiner: str, at: str, *, supersede: bool = False) -> int:
+    """Store a decision on `SEEN`; no act unless it may supersede, as a review's plain answer has none."""
+    write = decision_store.DecisionWrite("Alpha", nature, determiner, at, (decision_store.KeySpec("signature", SEEN),))
+    with db.transaction(conn):
+        act = decision_store.new_act(conn, "junk decide", at) if supersede else None
+        did = decision_store.upsert(conn, write, act_id=act, supersede=supersede).decision_id
+    assert did is not None
+    return did
+
+
+def _dossier(conn: db.Connection, unit: dossier_store.JudgedUnitDraft | None = None) -> int:
+    draft = dossier_store.DossierDraft(
+        series_key="Alpha",
+        chapter_id=None,
+        content_digest="dig",
+        decided_at=RUN,
+        rounds=1,
+        units=1,
+        proposals=0,
+        natures={},
+        resolutions={},
+        segment_version=1,
+        ocr_version=None,
+        document={"edit": {"version": edit.EDIT_VERSION, "ops": []}},
+        judged_units=() if unit is None else (unit,),
+        infill_audits=(),
+    )
+    return dossier_store.save_dossier(conn, draft)
+
+
+AGREED = dossier_store.JudgedUnitDraft(0, "signature", SEEN, "junk", "agreement", None, resolution="removed")
+
+
+def _claude_junk(conn):
+    _decide(conn, "junk", "claude", AFTER)
+
+
+def _junk_at_the_runs_start(conn):
+    _decide(conn, "junk", "human", RUN)
+
+
+def _ml_redecided(conn):
+    redecide.redecide(conn, [_decide(conn, "junk", "ml", BEFORE)], "content", AFTER)
+
+
+def _ml_retired(conn):
+    redecide.retire(conn, [_decide(conn, "junk", "ml", BEFORE)], AFTER)
+
+
+def _undo_restores(conn):
+    did = _decide(conn, "junk", "human", BEFORE)
+    redecide.undo(conn, redecide.retire(conn, [did], BEFORE), AFTER)
+
+
+def _review_superseded(conn):
+    _decide(conn, "junk", "ml", BEFORE)
+    _decide(conn, "content", "human", AFTER, supersede=True)
+
+
+def _content_over_nothing(conn):
+    _decide(conn, "content", "claude", AFTER)
+
+
+def _new_ml(conn):
+    _decide(conn, "junk", "ml", AFTER)
+
+
+def _junk_before_the_run(conn):
+    _decide(conn, "junk", "human", BEFORE)
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    ("change", "unit", "listed"),
+    [
+        (_claude_junk, None, True),
+        (_junk_at_the_runs_start, None, True),
+        (_ml_redecided, None, True),
+        (_ml_retired, None, True),
+        (_undo_restores, None, True),
+        (_review_superseded, None, True),
+        (_content_over_nothing, AGREED, True),
+        (_content_over_nothing, None, False),
+        (_content_over_nothing, AGREED._replace(resolution="kept"), False),
+        (_new_ml, None, False),
+        (_junk_before_the_run, None, False),
+    ],
+)
+def test_a_confirmed_file_is_listed_for_the_decisions_changed_since_its_junk_run(tmp_path, change, unit, listed):
+    """The file was unconfirmed while they changed, so only its confirm can list it; another file is left alone."""
+    cfg = adopted(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = _series(conn, "Alpha")
+        with db.transaction(conn):
+            pf = _pub_file(conn, cfg, sid, _ident("1"), state="unconfirmed")
+            other = _pub_file(conn, cfg, sid, _ident("2"), state="unconfirmed")
+            conn.execute("UPDATE published_file SET junk_dossier = %s WHERE id = %s", (_dossier(conn, unit), pf))
+            for num in ("1", "2"):
+                _sighting(conn, "Alpha", _ident(num), "signature", SEEN)
+        change(conn)
+        assert reach.list_open(conn) == [], "fixture: nothing lists an unconfirmed file"
+        with db.transaction(conn):
+            conn.execute("UPDATE published_file SET state = 'confirmed'")
+            reach.record_since_dossier(conn, pf)
+            assert reach.record_since_dossier(conn, other) == 0, "no dossier: skipped"
+        assert {e.published_file_id for e in reach.list_open(conn)} == ({pf} if listed else set())
