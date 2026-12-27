@@ -139,6 +139,12 @@ def test_companion_vertical_gap_above_anchor_symmetric(tmp_path: Path):
     assert len(apart.matches) == 1
     assert apart.matches[0].box[1] > 170
 
+    # Same-baseline side-by-side split companion (v_gap = -bh) must still join into 1 stamp.
+    beside = ocr_stamps.find_stamps(seg.cv, seg.units[0], [anchor, ((190, 200, 290, 230), "READ AT")], _ctx())
+    assert beside.refused is None
+    assert len(beside.matches) == 1
+    assert beside.matches[0].box[0] <= 190
+
 
 @budget(load="fs")
 def test_cover_prefixed_chapter_and_unsplit_interior_page_edges(tmp_path: Path):

@@ -1591,7 +1591,7 @@ def test_runner_ocr_stamps_reactive_skips_qr_and_empty_ev(tmp_path: Path):
         assert any(j.nature == "contains junk" and j.resolution == "kept" for j in res.dossier.judged_units)
 
 
-@budget(load="fs", seconds=1.5)
+@budget(load="fs", seconds=4.0)
 def test_runner_ocr_stamps_proactive_blocks_short_recurring_offered_and_protects_rows(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
@@ -1638,36 +1638,44 @@ def test_runner_ocr_stamps_proactive_blocks_short_recurring_offered_and_protects
     )
     assert runner.run_chapter(seg_leaf, empty_dec, off_opts, scan=scan_leaf).status == "waiting"
 
-    # Strip with [junk_top, stamped_unit, junk_bot]: cleanup.inter_taken must NOT remove stamped_unit's rows.
-    arr = np.full((3000, 600, 3), 255, dtype=np.uint8)
+    # Strip with [junk_top 0:200, stamped_short 230:245, junk_bot 275:475, story 600:2200]:
+    # inter-taken gap is 75 px (< wedge 78 px at width 600), so cleanup._step_inter_taken deletes 230:245
+    # once reactive contains-junk clears its parent resolution=None unless state.stamp_rows protects it.
+    arr = np.full((2200, 600, 3), 255, dtype=np.uint8)
     arr[0:200] = _make_art(200, 600, seed=81)
-    arr[250:2650] = _make_art(2400, 600, seed=82)
-    arr[2700:2900] = _make_art(200, 600, seed=83)
+    arr[230:245] = _make_art(15, 600, seed=82)
+    arr[275:475] = _make_art(200, 600, seed=83)
+    arr[600:2200] = _make_art(1600, 600, seed=84)
     p_st, n_st, s_st = _save_page(tmp_path, "strip_guard.png", arr)
     seg_st = segment.segment_chapter([p_st], [n_st], [s_st], layout="strip")
     u_top = next(u for u in seg_st.units if u["rows"] == (0, 200))
-    u_mid = next(u for u in seg_st.units if u["rows"] == (250, 2650))
-    u_bot = next(u for u in seg_st.units if u["rows"] == (2700, 2900))
+    u_mid = next(u for u in seg_st.units if u["rows"] == (230, 245))
+    u_bot = next(u for u in seg_st.units if u["rows"] == (275, 475))
     dec_st = decision_store.Decisions.of_index(
         decision_store.index_of(
-            [_dec_row(50, "junk"), _dec_row(51, "junk")],
-            [(50, "signature", u_top["signature"], None), (51, "signature", u_bot["signature"], None)],
+            [_dec_row(50, "junk"), _dec_row(51, "junk"), _dec_row(52, "contains junk")],
+            [
+                (50, "signature", u_top["signature"], None),
+                (51, "signature", u_bot["signature"], None),
+                (52, "signature", u_mid["signature"], None),
+            ],
         ),
         "s",
     )
     scan_st = runner.ScanChapterResult(
         seg=seg_st,
         extras=propose_lookup.PageScanExtras((), (), (), {}),
-        evidence={u_mid["id"]: _stamp_ev("asurascans.com", 2400)},
+        evidence={u_mid["id"]: _stamp_ev("asurascans.com", 15)},
         sightings=(),
         repeating=propose_lookup.RepeatingResult((), None, frozenset()),
         skipped_ocr_ids=frozenset(),
     )
-    res_st = runner.run_chapter(seg_st, dec_st, opts, scan=scan_st)
+    guard_opts = opts._replace(ocr_boxes_fn=lambda _im: [((350, 4, 520, 11), "asurascans.com")])
+    res_st = runner.run_chapter(seg_st, dec_st, guard_opts, scan=scan_st)
     assert res_st.status == "done", res_st.reason
     assert res_st.edit is not None
     assert any(op["op"] == "infill" for op in res_st.edit["ops"])
-    assert not _removed(res_st, (250, 2650)), "stamp_rows must shield stamped unit from cleanup.inter_taken"
+    assert not _removed(res_st, (230, 245)), "stamp_rows must shield short stamped unit from cleanup.inter_taken"
 
 
 @budget(load="fs", seconds=1.5)

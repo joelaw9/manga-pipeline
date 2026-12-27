@@ -7,7 +7,7 @@ per-line dilated masks ready for LaMa ONNX inpainting.
 All-or-nothing refusal per unit: refuses the entire unit if any anchor splits across pages (including <20% slivers via
 `canvas.box_to_pages(..., min_share=0.0)`), any padded stamp crosses onto a neighboring page, any non-stamp OCR line
 hits a junk keyword (`ocr.text_hits(residual, 0, words)`) or pure-junk domain, any stamp overlaps a non-stamp OCR box
-within `STORY_OCR_MARGIN` px, exceeds its profile's size/area cap, or fails `outcome.infill_safety`.
+within `STORY_OCR_MARGIN` px, exceeds its profile's size/area cap, or fails `outcome.infill_safety_for_size`.
 """
 
 import math
@@ -25,7 +25,6 @@ DEDUP_IOU_MIN = 0.5
 LINE_DILATE_PX = 6
 STORY_OCR_MARGIN = 4
 COMPANION_H_GAP = 0.5
-COMPANION_V_OVERLAP = 0.5
 COMPANION_V_GAP = 1.2
 MAX_STAMP_W_FRAC = 0.55
 MAX_STAMP_H_FRAC = 0.25
@@ -263,7 +262,7 @@ def _is_companion(anchor: _NativeBox, cand: _NativeBox, profile: StampProfile) -
     if h_gap > COMPANION_H_GAP * bh:
         return False
     v_gap = max(ay0 - cy1, cy0 - ay1)
-    return -COMPANION_V_OVERLAP * bh <= v_gap <= COMPANION_V_GAP * bh
+    return v_gap <= COMPANION_V_GAP * bh
 
 
 def _anchor_pad(box: images.Box, profile: StampProfile) -> tuple[float, float, float, float]:
