@@ -1,13 +1,13 @@
-"""The library snapshot (agent-workspace/plans/phase-10-16-recording.md): each published file's bytes and formats.
+"""The library snapshot (SPEC "CLI"): each published file's bytes and formats.
 
 Read only, no lock, while the automation is paused (nothing renames, joins or adopts a file meanwhile). Every
 `published_file` row (any state, every series), or the rows of the listed series, with its file on disk: the file's
 bytes and {format: [pages, bytes]} over its pages (`archive.archive_pages`; bytes uncompressed; the format by
-`images.detect` on a page's first bytes, the whole page when they leave a WebP unknown). The run report's sizes and
-formats before (10.18 runs it before converting, and after). A file missing on disk is listed as missing, one that is
-not a zip as unreadable; any other read error (a dropped share among them) is tried once more at the end, and one
-failing again stops the script, exit 1, nothing written. The plain connection's session is read only (the live
-database may be at an older schema than this program's, which `db.read_only` refuses).
+`images.detect` on a page's first bytes, the whole page when they leave a WebP unknown). 2 snapshots, 1
+taken before a run of conversions and 1 after, give its change in sizes and formats. A file missing on disk is
+listed as missing, one that is not a zip as unreadable; any other read error (a dropped share among them) is tried once
+more at the end, and one failing again stops the script, exit 1, nothing written. The plain connection's session is
+read only (the live database may be at an older schema than this program's, which `db.read_only` refuses).
 
 Usage, from the project root: python -m scripts.library_snapshot OUT [--series ID...] [--config PATH]
 Exit 0 written, 1 a file could not be read, 2 refused (not paused, or OUT in a refused folder).
@@ -26,7 +26,7 @@ from typing import TypedDict
 
 from manga_pipeline import archive, config, db, errors, images, pause
 
-THREADS = 8  # share reads at once (plan step 0: 0.045 s per file from Celestia over SMB)
+THREADS = 8  # share reads at once (0.045 s per file from Celestia over SMB)
 HEAD = 64  # a page's first bytes: enough for images.detect but a VP8X WebP with a large chunk first
 REFUSED_UNDER = ("retention", "library", "staging", "scratch", "candidates")  # purged, emptied or scanned
 MISSING, UNREADABLE = "missing", "unreadable"

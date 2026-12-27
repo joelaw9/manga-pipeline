@@ -1,8 +1,8 @@
-"""Redesigned question store (Phase 5.1; `manga_pipeline/junk/question_store.py`, schema step `0113_junk_redesign.sql`).
+"""The question store (`manga_pipeline/junk/question_store.py`, schema step `0113_junk_redesign.sql`).
 
 Covers `open_or_join` (exact, near signature/template, monotonic `meta` merge, `question_open_unit` safety), `is_open`
-(including D18 guard and Option A `extra_keys`/`spot_reps`), `waited_on`, JSON validators, image rendering, `cleanup`
-(`CLOSED_KEEP`, `ORPHAN_KEEP_S`, `RESERVED_DIRS`), and `state.reset` preservation.
+(an `offer` newer than a `content` decision, and `extra_keys`/`spot_reps`, included), `waited_on`, JSON validators,
+image rendering, `cleanup` (`CLOSED_KEEP`, `ORPHAN_KEEP_S`, `RESERVED_DIRS`), and `state.reset` preservation.
 """
 
 import json
@@ -220,7 +220,7 @@ def test_open_or_join_allows_new_row_after_previous_closed(site):
 
 @budget(load="db")
 def test_is_open_d18_guard_keeps_offered_unsure_open_while_content_predates_offer(site):
-    """D18: offered+unsure question stays open while active `content` decision predates the offer."""
+    """An offered+unsure question stays open while active `content` decision predates the offer."""
     _cfg, conn = site
     sig = _noise_sig(6)
     key = decision_store.KeySpec("signature", sig)
@@ -235,7 +235,7 @@ def test_is_open_d18_guard_keeps_offered_unsure_open_while_content_predates_offe
     decisions = decision_store.Decisions(conn, "S")
     assert question_store.is_open(q, decisions, offer_state=question_store.ActiveOfferState(OFFERED_LATER)) is True
     assert question_store.is_open(q, decisions, offer_state=None) is False
-    # A newer content decision resolves the D18 conflict.
+    # A newer content decision resolves the conflict with the offer.
     _insert_decision(
         conn,
         decision_store.DecisionWrite(
@@ -251,7 +251,7 @@ def test_is_open_d18_guard_keeps_offered_unsure_open_while_content_predates_offe
 
 @budget(load="db")
 def test_is_open_matches_extra_keys_and_spot_reps(site):
-    """A decision on an Option A `extra_keys` signature/wording or `spot_reps` template closes the question."""
+    """A decision on an `extra_keys` signature/wording or `spot_reps` template closes the question."""
     _cfg, conn = site
     primary = _noise_sig(7)
     extra_sig = _noise_sig(8)
@@ -404,7 +404,7 @@ def test_write_images_and_context_renderers_produce_expected_files(site, tmp_pat
 
 @budget(load="fs")
 def test_read_info_defaults_and_write_decided_images_dest_root(tmp_path):
-    """`read_info` defaults missing D58 fields on older JSON; `write_decided_images` accepts a custom `Path` root."""
+    """`read_info` defaults the fields an `info.json` lacks; `write_decided_images` accepts a custom `Path` root."""
     folder = tmp_path / "legacy-q"
     folder.mkdir()
     raw = {
@@ -492,7 +492,7 @@ def test_cleanup_never_unstamps_duplicate_when_other_row_stays_open(site):
 @budget(load="db")
 @pytest.mark.parametrize("status", ["ready", "claimed"])
 def test_cleanup_spares_questions_of_ready_and_claimed_junk_chapters(site, status):
-    """Opus #1: `waited_on` covers `stage='junk' AND status <> 'done'` so retried/claimed chapters keep questions."""
+    """`waited_on` covers `stage='junk' AND status <> 'done'` so retried/claimed chapters keep questions."""
     cfg, conn = site
     sid = add_series(conn, "S")
     ch = add_chapter(conn, sid, "c1", "junk", number=1)
@@ -508,7 +508,7 @@ def test_cleanup_spares_questions_of_ready_and_claimed_junk_chapters(site, statu
 
 @budget(load="db")
 def test_cleanup_preserves_d18_question_until_newer_decision_lands(site):
-    """Opus #4: `cleanup` keeps an `offered AND unsure` question open while `content` predates `offer.offered_at`."""
+    """`cleanup` keeps an `offered AND unsure` question open while `content` predates `offer.offered_at`."""
     cfg, conn = site
     sid = add_series(conn, "S")
     ch = add_chapter(conn, sid, "c1", "junk", number=1)
@@ -546,7 +546,7 @@ def test_cleanup_preserves_d18_question_until_newer_decision_lands(site):
 
 @budget(load="db")
 def test_cleanup_orphan_sweep_spares_legacy_candidate_and_decision_folders(site):
-    """Neon #3 / Opus #2: `question_store.cleanup` spares `junk_candidate.folder` and `junk_decision.images`."""
+    """`question_store.cleanup` spares `junk_candidate.folder` and `junk_decision.images`."""
     cfg, conn = site
     root = config.abs_path(cfg["paths"]["candidates"])
     cand_dir = root / "legacy-cand-1"
@@ -572,7 +572,7 @@ def test_cleanup_orphan_sweep_spares_legacy_candidate_and_decision_folders(site)
 
 @budget(load="fs")
 def test_render_page_context_washes_removed_ranges_and_refuses_unknown_page(tmp_path):
-    """Opus #3 / #6: `render_page_context` washes removed rows grey and raises `ValueError` for missing page."""
+    """`render_page_context` washes removed rows grey and raises `ValueError` for missing page."""
     p0 = tmp_path / "p0.png"
     bright = Image.new("RGB", (200, 400), (255, 0, 0))
     bright.save(p0, "PNG")

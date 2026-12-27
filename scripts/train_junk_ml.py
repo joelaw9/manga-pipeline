@@ -5,10 +5,10 @@ Reads active non-`ml` `decision` rows with active `signature` keys in 1 read-onl
   `junk` against `content` and `contains junk`; `contains junk` rows are never in the kNN bank, as at runtime, and an
   auto-kept one is an error;
 - all active non-`ml` `signature` decisions build the pHash index (`decision_store.index_of`).
-Each readable unit's pixel statistics, parsed `info.json` fields (isolated dual parser supporting redesigned
-`QuestionInfo` and legacy `info.json`), and CLIP embedding go into a cache (`--cache`) keyed by CLIP revision,
-`CACHE_VERSION`, and training rows. Reports held-out precision on the newest 20% of series, A2 `leaf` linear probe
-metrics at `ml_scorer.SEMANTIC_PAGE_LIN_MIN`, and the `block` `<= 800 px` vs `800-1600 px` breakdown (D6.1). With
+Each readable unit's pixel statistics, parsed `info.json` fields (a `QuestionInfo`, or a legacy
+`info.json`: `parse_info_file`), and CLIP embedding go into a cache (`--cache`) keyed by CLIP revision,
+`CACHE_VERSION`, and training rows. Reports held-out precision on the newest 20% of series, `leaf` linear probe
+metrics at `ml_scorer.SEMANTIC_PAGE_LIN_MIN`, and the `block` `<= 800 px` vs `800-1600 px` breakdown. With
 `--out`, writes a bundle built in `<out>.part/`, verified by `ml_scorer.open_bundle`, then renamed. Read only, no lock.
 Needs the `train` dependency group.
 
@@ -61,7 +61,7 @@ CLIP_REVISION = "6b7c523703ae26e39be4b03774966f8571c7f523"  # serves sha256 583f
 CLIP_OUT_NAME = "clip_b32_int8.onnx"
 HEAD_OUT_NAME = "junk_head.onnx"
 TEXT_OUT_NAME = "text_model.npz"
-CACHE_VERSION = 5  # v3 features: unit_kind, zone, page_end replacing legacy where
+CACHE_VERSION = 5  # v3 features: unit_kind, zone, page_end
 TRAIN_SHARE = 0.80  # earliest series by first decision train; rest test
 BATCH_SIZE = 64
 IO_WORKERS = 12
@@ -87,7 +87,7 @@ KEEP_SKIPPED_REASONS = (
     *REWRITE_SOURCES,
 )
 
-# LEGACY: mapping of pre-redesign info.json fields to v3 unit_kind/zone/page_end.
+# A legacy info.json's `kind` and `position.where` as v3 unit_kind/zone/page_end.
 _LEGACY_KIND_MAP: dict[str, str] = {
     "block": "block",
     "piece": "block",
@@ -185,7 +185,7 @@ class ClipSession(Protocol):
 
 
 class ParsedInfo(NamedTuple):
-    """Normalized `info.json` fields extracted by the redesigned or isolated legacy parser."""
+    """Normalized `info.json` fields of a `QuestionInfo` or a legacy `info.json`."""
 
     unit_kind: str
     zone: str
@@ -238,9 +238,9 @@ class Cached(NamedTuple):
     page_end: Obj
     text: Obj
     has_info: I8
-    rows: I32  # (n, 2) [start, end); -1: none stored (or leaf/page_end per D6.2)
-    height: I32  # -1: none stored (or leaf/page_end per D6.2)
-    unit_height: I32  # -1: none stored; used by _block_norm_heights (D6.1 train/serve parity)
+    rows: I32  # (n, 2) [start, end); -1: none stored, or a leaf/page_end
+    height: I32  # -1: none stored, or a leaf/page_end
+    unit_height: I32  # -1: none stored; used by _block_norm_heights (train/serve parity)
     removed: Obj  # per row a tuple of (start, end) ranges
     chapters: I32  # -1: none stored
     rest: I8
@@ -365,7 +365,7 @@ def _parse_block_rows_height(
     unit_kind: str,
     pos: Mapping[str, object] | None,
 ) -> tuple[tuple[int, int], int]:
-    """D6.2: store canvas `rows` and `height` ONLY on `block` units; `leaf`/`page_end` use `(-1, -1)` and `-1`."""
+    """Return a `block`'s stored canvas `rows` and `height`; `(-1, -1)` and `-1` for a `leaf` or `page_end`."""
     if unit_kind != "block" or pos is None:
         return (-1, -1), -1
     rows = (-1, -1)
@@ -376,7 +376,7 @@ def _parse_block_rows_height(
     return rows, height
 
 
-# LEGACY: isolated parser for pre-redesign `info.json` (`kind` / `position.where` / `reason`).
+# A legacy `info.json` holds `kind`, `position.where` and `reason` in place of `unit_kind`, `zone` and `reasons`.
 def _parse_legacy_info(raw: Mapping[str, object], path: Path) -> ParsedInfo:
     raw_kind = str(raw.get("kind") or "")
     unit_kind = _LEGACY_KIND_MAP.get(raw_kind, raw_kind)
@@ -448,7 +448,7 @@ def _parse_redesigned_info(raw: Mapping[str, object], path: Path) -> ParsedInfo:
 
 
 def parse_info_file(info_path: Path) -> ParsedInfo:
-    """Read and normalize either a redesigned `QuestionInfo` or legacy `info.json` snapshot."""
+    """Read and normalize either a `QuestionInfo` or a legacy `info.json` snapshot."""
     raw: object = json.loads(info_path.read_text(encoding="utf-8"))
     if not _is_obj_dict(raw):
         msg = f"{info_path}: info.json must be a JSON object"

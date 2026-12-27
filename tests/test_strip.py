@@ -1,9 +1,8 @@
-"""Strip model, gaps, cuts, layout, slices (strip; contracts section 1/5), and strip segmentation.
+"""Strip model, gaps, cuts, layout, slices (strip; SPEC "State", Layout; "Conversion"), and strip segmentation.
 
 On synthetic chapters shaped like the library's: panels separated by gutters and uploaded as fixed-height slices, pages
 cut into page + sliver, stitched pages; and strip segmentation (spans, walkable runs, edge regions) on the real cached
-blank-row profiles of two chapters (tests/fixtures_pages/junk/). Ported from the bulk converter's tests/test_restitch.py
-and tests/test_segmentation.py (the tests of its junk modules are not ported).
+blank-row profiles of two chapters (tests/fixtures_pages/junk/).
 """
 
 import base64
@@ -321,7 +320,7 @@ def test_colour_uniform_slices_stay_strip(tmp_path):
 
 @budget(2.0, load="fs")
 def test_one_colour_chapter_keeps_geometry(tmp_path):
-    """A sample with 1 colour chapter (a colour opening) is no book sample: geometry decides, as before."""
+    """A sample with 1 colour chapter (a colour opening) is no book sample: geometry decides."""
     im = fx.webtoon_page((400, 600 * 5), seed=0)
     colour = save_pages(tmp_path / "c", [im.crop((0, 600 * k, 400, 600 * k + 600)) for k in range(5)])
     books = [book_chapter(tmp_path / str(c), [(700, 1000)] * 6) for c in range(2)]
@@ -1090,7 +1089,7 @@ def test_edge_indexes_are_the_first_2_and_last_3(n, want):
 
 
 def unpack_rows(d):
-    """Decode a page's blank-row profile as the bulk converter's plan scan cached it (bits, base64)."""
+    """Decode a page's blank-row profile from its fixture form (bits, base64)."""
     return np.unpackbits(np.frombuffer(base64.b64decode(d["bits"]), np.uint8))[: d["n"]].astype(bool)
 
 
@@ -1211,7 +1210,7 @@ def test_ensure_series_layout_keeps_a_stored_layout_and_stores_a_computed_one(tm
 
 @budget(load="pure")
 def test_strip_layout_and_find_gaps_handle_empty_page_list():
-    """Minor #19: strip_layout([]) and find_gaps on an empty strip return empty results cleanly."""
+    """strip_layout([]) and find_gaps on an empty strip return empty results cleanly."""
     assert strip.strip_layout([]) == (0, [], 0)
     assert strip.strip_layout([], width=800) == (800, [], 0)
     empty = strip.make_strip([], [], [])

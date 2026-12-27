@@ -1,6 +1,6 @@
 -- Schema step 0020 (SPEC "Junk decisions"): the junk decision store, the chapters' junk scans and the open candidates.
 -- A series key is the series folder's name ('' = a global decision). A key is a unit's signature text
--- (images.sig_to_str) or, for a frame, junk.frames.key_text.
+-- (images.sig_to_str) or, for a frame, the frame's own key text.
 
 -- Knowledge: every decision, imported or made by the pipeline.
 CREATE TABLE junk_decision (
@@ -15,7 +15,7 @@ CREATE TABLE junk_decision (
 );
 
 -- Knowledge: which chapters of a series showed a unit (recurrence, the first 3 chapters); first_seen orders them.
--- origin: 'pipeline' (a scan) or 'import' (the bulk converter's sightings, rebuilt by every store import).
+-- origin: 'pipeline' (a scan) or 'import' (the imported sightings, rebuilt by every store import).
 CREATE TABLE junk_seen (
     series_key TEXT NOT NULL,
     kind TEXT NOT NULL,

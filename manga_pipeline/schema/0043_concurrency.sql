@@ -7,8 +7,8 @@ ALTER TABLE chapter ADD COLUMN claim_count BIGINT NOT NULL DEFAULT 0 CHECK (clai
 ALTER TABLE chapter ADD COLUMN retry_after TEXT;
 ALTER TABLE junk_candidate ADD COLUMN closed_at TEXT;
 
--- A database holding paths an older version stored (absolute, not <share root>/<path>) is refused (SPEC "State"):
--- the new code would take its downloads again and delete its staged files. Build a new database.
+-- A database holding absolute paths (not <share root>/<path>) is refused (SPEC "State"): the program would take its
+-- downloads again and delete its staged files. A new database must be built.
 DO $$
 DECLARE
     form CONSTANT text := '^(downloads|library|staging|retention|candidates|covers)(/|$)';

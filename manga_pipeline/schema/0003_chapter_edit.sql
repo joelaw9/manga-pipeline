@@ -1,4 +1,4 @@
--- Schema step 0003 (SPEC "Parts", hand-off between parts): what 2 or more of the stage phases share.
+-- Schema step 0003 (SPEC "Parts", hand-off between parts): what 2 or more stages share.
 --
 -- chapter_edit: the junk stage's edit of a chapter, which convert applies. Workflow state, emptied by state reset
 -- through the cascade from chapter. edit is a JSON object; its keys are the junk stage's to define (SPEC "Junk

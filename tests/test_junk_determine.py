@@ -1,4 +1,4 @@
-"""Tests for `manga_pipeline.junk.determine` (Phase 3.5)."""
+"""Tests for `manga_pipeline.junk.determine`."""
 
 from collections.abc import Sequence
 
@@ -102,12 +102,12 @@ def test_rule1_all_guards_pixel_break_qr_suppress_members_and_body(tmp_path):
     # Colour-coded bands so OCR/QR stubs are order-independent and unambiguously verify every single guard.
     arr = np.full((4200, 1000, 3), 255, dtype=np.uint8)
     _paint_band(arr, 0, 200, (255, 0, 10))  # u0: text domain -> rule:domain-junk
-    _paint_band(arr, 200, 400, (255, 0, 20))  # u1: QR junk ONLY (non-domain text) -> rule:domain-junk (D35)
+    _paint_band(arr, 200, 400, (255, 0, 20))  # u1: QR junk ONLY (non-domain text) -> rule:domain-junk
     _paint_band(arr, 400, 1250, (255, 0, 30))  # u2: height 850 > 800 -> skip
     _paint_band(arr, 1250, 1450, (255, 0, 40))  # u3: interior gutter in seams -> skip
     _paint_band(arr, 1450, 1650, (255, 0, 50))  # u4: has decided content child u5 + domain hit -> skip
     _paint_band(arr, 1650, 1850, (255, 0, 60))  # u6: suppressed domain hit -> skip
-    _paint_band(arr, 1850, 2050, (255, 0, 70))  # u7: body proposed via near + domain hit -> Decision 3.6(a) skip
+    _paint_band(arr, 1850, 2050, (255, 0, 70))  # u7: body proposed via near + domain hit -> body skip
     _paint_band(arr, 2050, 2250, (255, 0, 80))  # u8: stored content beats rule
     # u9: hard-joined pixel break seam (top dark / bottom light, u["seams"] == []) -> interior_seams blocks Rule 1!
     _paint_band(arr, 2250, 2350, (15, 0, 90))
@@ -147,7 +147,7 @@ def test_rule1_all_guards_pixel_break_qr_suppress_members_and_body(tmp_path):
         (255, 0, 40): "visit discord.gg/abc123",
         (255, 0, 50): "visit discord.gg/abc123",  # has decided child u5 -> has_members must block Rule 1
         (255, 0, 60): "official release discord.gg/abc123",  # suppressed -> must block Rule 1
-        (255, 0, 70): "visit discord.gg/abc123",  # body -> Decision 3.6(a) must block Rule 1
+        (255, 0, 70): "visit discord.gg/abc123",  # zone body -> must block Rule 1
         (255, 0, 80): "visit discord.gg/abc123",
         (15, 0, 90): "visit discord.gg/abc123",  # hard-joined pixel break -> interior_seams must block Rule 1
     }
@@ -225,7 +225,7 @@ def test_rule1_pages_page_end_and_rule2_guards(tmp_path):
     arr = np.full((1800, 1200, 3), 255, dtype=np.uint8)
     _paint_band(arr, 0, 200, (240, 240, 10))  # u0: strong kw + plain -> Rule 2
     _paint_band(arr, 200, 400, (240, 240, 20))  # u1: weak+paired only -> skip
-    _paint_band(arr, 400, 600, (240, 240, 30))  # u3: body page_end with domain hit -> Decision 3.6(a) skip
+    _paint_band(arr, 400, 600, (240, 240, 30))  # u3: body page_end with domain hit -> body skip
     _paint_band(arr, 600, 800, (240, 240, 40))  # u4: non-page_end on pages with domain hit -> skip
     _paint_band(arr, 800, 1000, (240, 240, 50))  # u5: end-zone page_end with domain hit -> Rule 1!
     rng = np.random.default_rng(7)

@@ -1,4 +1,4 @@
-"""Tests for `manga_pipeline.junk.scan_store` (Phase 3.2)."""
+"""Tests for `manga_pipeline.junk.scan_store`."""
 
 import math
 from contextlib import closing
@@ -115,7 +115,7 @@ def test_scan_roundtrip_validation_and_freshness(tmp_path):
         assert scan_store.is_current(conn, cid, segment_version=2, ocr_version=ocr.OCR_VERSION) is False
 
         # Layout, rules_key, and content_digest changes invalidate scan freshness;
-        # adding a search template does NOT (spec line 81).
+        # adding a search template does NOT.
         with db.transaction(conn):
             tid = one(
                 conn,
@@ -290,21 +290,21 @@ def test_delete_from_scan_live_paths(tmp_path):
             for cid in (c_offer, c_drop, c_dropped, c_own):
                 scan_store.save_scan(conn, _scan_row(cid, sid))
 
-            # 1. junk/offer.py:117
+            # 1. offer.rescan
             offer.rescan(conn, c_offer)
             assert scan_store.load_scan(conn, c_offer) is None
             conn.execute("UPDATE chapter SET status = 'needs_human' WHERE id = %s", (c_offer,))
 
-        # 2. workflow.py:1488 (drop_chapter)
+        # 2. workflow.drop_chapter
         workflow.drop_chapter(conn, c_drop, lambda _c, _r: None)
         assert scan_store.load_scan(conn, c_drop) is None
 
-        # 3. workflow.py:1507 (drop_own_conversion)
+        # 3. workflow.drop_own_conversion
         with db.transaction(conn):
             workflow.drop_own_conversion(conn, pf_id)
         assert scan_store.load_scan(conn, c_own) is None
 
-        # 4. workflow.py:1611 (workflow.work returning Dropped)
+        # 4. workflow.work on a Dropped outcome
         ctx = workflow.context(cfg, conn, "process")
         claimed = workflow.claim(ctx, ["junk"])
         assert claimed is not None

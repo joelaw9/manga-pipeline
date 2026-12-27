@@ -620,7 +620,7 @@ def _gap_chapters(conn: db.Connection) -> dict[int, list[naming.GapChapter]]:
 
 
 def _numbering_gaps(conn: db.Connection) -> list[str]:
-    """Return A5 volume and numbering gaps across confirmed published main chapters of ok series."""
+    """Return the volume and numbering gaps across confirmed published main chapters of ok series."""
     lines = ["Numbering and volume gaps:"]
     series_rows = conn.execute("SELECT id, name FROM series WHERE status = 'ok' ORDER BY id").fetchall()
     if not series_rows:

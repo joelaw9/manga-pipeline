@@ -1,9 +1,9 @@
 """The calibration spread (SPEC "Calibration"): a series' groups fixed from a spread of its files.
 
-As the bulk converter calibrated: 3 of the series' files picked spread over them (first, middle and last), each planned
-as convert plans it with no junk edit, its AVIF pages its units; per group, 40 units shared among the 3 and probed, the
-fix rule (calibrate.choose) applied to 20 or more, q80 under 20. The convert stage spreads a series at its first
-conversion (`due`); scripts/calibrate_spread.py spreads series in bulk ahead of it.
+3 of the series' files are picked spread over them (first, middle and last), each planned as convert plans it with no
+junk edit, its AVIF pages its units; per group, 40 units shared among the 3 and probed, the fix rule (calibrate.choose)
+applied to 20 or more, q80 under 20. The convert stage spreads a series at its first conversion (`due`);
+scripts/calibrate_spread.py spreads series in bulk ahead of it.
 
 A picked file that is missing (while the share is mounted), cannot be read, decoded, planned or rendered, gives no unit,
 or is the first whose unit an encode tool fails on, is left out and the 3 are picked again over the rest; with fewer
@@ -23,8 +23,8 @@ from manga_pipeline import archive, config, db, edit, images, strip, workflow
 from manga_pipeline.convert import calibrate, image, pages, plan, tools
 from manga_pipeline.junk import canvas
 
-PICKED = 3  # files picked per series (the bulk converter's calibration_max_chapters)
-PAGES = 40  # sample pages per group, shared among them (its calibration_pages)
+PICKED = 3  # files picked per series
+PAGES = 40  # sample pages per group, shared among them
 WHY = "spread: "  # the why of every group a spread fixes
 NO_EDIT: edit.Edit = edit.empty_edit()
 # A file that cannot be read, decoded, planned or rendered: archive.UNREADABLE (plan.NeedsHuman and plan.EditError are
@@ -79,7 +79,7 @@ def due(stored: Mapping[str, calibrate.Group], n_files: int) -> bool:
 
 
 def spread(n: int, m: int = PICKED) -> list[int]:
-    """Return the indexes of at most m of n items, spread evenly from the first to the last (the bulk converter's)."""
+    """Return the indexes of at most m of n items, spread evenly from the first to the last."""
     if n <= m:
         return list(range(n))
     if m == 1:
@@ -88,7 +88,7 @@ def spread(n: int, m: int = PICKED) -> list[int]:
 
 
 def share[T](per: Sequence[Sequence[T]], total: int = PAGES) -> list[list[T]]:
-    """Share total items among the lists, the shortest first, evenly spaced in each (the bulk converter's sample)."""
+    """Share total items among the lists, the shortest first, evenly spaced in each."""
     left, chosen = total, dict[int, list[T]]()
     order = sorted(range(len(per)), key=lambda k: len(per[k]))
     for i, k in enumerate(order):

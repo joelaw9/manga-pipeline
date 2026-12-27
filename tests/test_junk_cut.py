@@ -1,4 +1,4 @@
-"""`junk cut` (PR 5.2; junk-redesign-spec "Geometry commands"): unified strip & pages remembered cuts."""
+"""`junk cut` (SPEC "Junk decisions", decision commands): unified strip & pages remembered cuts."""
 
 import io
 import json
@@ -521,8 +521,8 @@ def test_seams_pages_draws_thin_gutter_and_clipped_void_when_downscaled(site):
     page0 = textured.copy()
     page0[350:400, :] = 255  # 50-px white tail continues into row 0 of page1 (51-px void across seam)
     page1 = textured.copy()
-    page1[0:1, :] = 255  # clipped void 0:1 on page1 (pre-fix bottom was -1 at scale 0.5)
-    page1[200:201, :] = 255  # 1-px interior gutter on page1 (pre-fix bottom was y0 - 1)
+    page1[0:1, :] = 255  # clipped void 0:1 on page1 (under 1 sheet px at scale 0.5)
+    page1[200:201, :] = 255  # 1-px interior gutter on page1 (under 1 sheet px at scale 0.5)
     ch = _download_chapter(site, _cbz([page0, page1]), series="WideBook", layout="pages")
 
     lines = cut.seams_sheet(site.cfg, [str(ch), "1"])
@@ -540,7 +540,7 @@ def test_seams_strip_draws_thin_gutter_and_clipped_void_when_downscaled(site):
     stripe = np.where(((np.arange(800) // 40) % 2) == 0, 20, 220).astype(np.uint8)
     page = np.broadcast_to(stripe[None, :, None], (1200, 800, 3)).copy()
     page[241:301, :] = 255  # 60-px white void; window 600:900 starts at row 300 so only 300:301 shows
-    page[400:401, :] = 255  # 1-px interior gutter (pre-fix bottom was y0 - 1 at scale 0.5)
+    page[400:401, :] = 255  # 1-px interior gutter (under 1 sheet px at scale 0.5)
     ch = _download_chapter(site, _cbz([page]), series="WideLong", layout="strip")
 
     lines = cut.seams_sheet(site.cfg, [str(ch), "600:900"])

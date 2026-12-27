@@ -34,7 +34,7 @@ MANIFEST_NAME = "manifest.json"
 SERVICE = "ml_model"
 MIN_BANK = 1000  # scoring refuses below this many bank rows: the kNN features would be the empty bank's
 # The audit sample (SPEC "Junk decisions", Candidates): 1 in AUDIT_KEEP_EVERY of the keeps Auto-KEEP would suppress
-# and 1 in AUDIT_JUNK_EVERY of the junk hits Auto-JUNK would write stay candidates for review (plan ml-audit, D2).
+# and 1 in AUDIT_JUNK_EVERY of the junk hits Auto-JUNK would write stay candidates for review.
 AUDIT_KEEP_EVERY = 10
 AUDIT_JUNK_EVERY = 20
 # Semantic CLIP candidate trigger thresholds (SPEC "Junk decisions", Candidates): candidate sourcing only, never direct
@@ -85,7 +85,7 @@ class Manifest(TypedDict):
 
 
 class ScoreInput(NamedTuple):
-    """Inputs needed to score 1 undecided candidate unit (v3, D6.2; optional precomputed `emb`)."""
+    """Inputs needed to score 1 undecided candidate unit (v3; optional precomputed `emb`)."""
 
     unit_kind: str
     key: str
@@ -342,7 +342,7 @@ def read_semantic_spec(cfg: config.Config) -> SemanticSpec | None:
 
 
 def encode_embedding(raw_f16: bytes) -> str:
-    """Encode raw float16 embedding bytes into an ASCII base64 string for `junk_scan` storage."""
+    """Encode raw float16 embedding bytes into an ASCII base64 string for `scan` storage."""
     if not raw_f16 or len(raw_f16) % 2 != 0:
         msg = f"float16 embedding byte length must be positive and even, got {len(raw_f16)}"
         raise ValueError(msg)

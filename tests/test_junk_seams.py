@@ -1,4 +1,4 @@
-"""Unit tests for `manga_pipeline.junk.seams` (Phase 1: Segment)."""
+"""Unit tests for `manga_pipeline.junk.seams`."""
 
 import itertools
 
@@ -118,7 +118,7 @@ def test_find_seams_single_pass_classifies_voids_gutters_and_junctions(tmp_path)
 def test_interior_seams_detects_break_within_40px_edge_and_ranks_strength(tmp_path):
     rng = np.random.default_rng(19)
     p = tmp_path / "001.png"
-    # 10 px dark promo glued straight onto 100 px bright story panel: break at row 10 (< old 40 px blind zone)
+    # 10 px dark promo glued straight onto 100 px bright story panel: break at row 10, found this near the edge
     arr = np.concatenate(
         [
             np.full((10, 200, 3), 20, dtype=np.uint8),

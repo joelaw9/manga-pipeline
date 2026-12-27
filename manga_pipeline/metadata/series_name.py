@@ -1,10 +1,10 @@
 """A series' name and romanized name, the free-name test, what a rename must do (SPEC "Retroactive updates").
 
-Pure: callers read the records, Kavita's names and the folders. The rule is the old metadata tool's (kavita_enrich): a
-person's name first (the override file's `name`, then `series new --name`); else AniList's English title less "@COMIC"
-and any space before it; else the series' own Kavita name, then its localized name, that MangaDex's English alternative
-titles, else MangaBaka's English titles, else MangaDex's main English title list, holds, that no romanized title is and
-that is not AniList's romaji; else the ComicInfo name as it is. Names are compared under Kavita's normalising.
+Pure: callers read the records, Kavita's names and the folders. The rule: a person's name first (the override file's
+`name`, then `series new --name`); else AniList's English title less "@COMIC" and any space before it; else the series'
+own Kavita name, then its localized name, that MangaDex's English alternative titles, else MangaBaka's English titles,
+else MangaDex's main English title list, holds, that no romanized title is and that is not AniList's romaji; else the
+ComicInfo name as it is. Names are compared under Kavita's normalising.
 """
 
 from collections.abc import Collection, Iterable

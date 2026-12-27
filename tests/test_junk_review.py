@@ -1,6 +1,6 @@
 """`junk review` with a fake claude (SPEC "Junk decisions", review; "CLI" exit codes).
 
-What Claude's process gets, when Claude is started at all, and how reviews are counted (determiner-only, PR 5.3).
+What Claude's process gets, when Claude is started at all, and how reviews are counted (determiner-only).
 """
 
 import copy
@@ -122,7 +122,7 @@ def test_the_command_line_needs_an_executable_claude(tmp_path):
 
 @budget(load="pure")
 def test_the_child_config_holds_no_secret_and_absolute_paths(world):
-    """T6: child_config scrubs all 4 explicit secrets and absolutizes relative logging/paths entries."""
+    """`child_config` scrubs all 4 explicit secrets and absolutizes relative logging/paths entries."""
     cfg = copy.deepcopy(world.cfg)
     for section, key, val in (
         ("database", "password", "dummy"),

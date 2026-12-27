@@ -1,16 +1,16 @@
 """Outcome phase: resolve decided junk units into edit operations (SPEC "Junk decisions", Outcome).
 
-Implements Phase 4.2 resolution rules (`junk-redesign-spec.md` "Outcome" / `phase4/plan.md` §2):
+Resolution rules:
 - `ground == "own"` (`block`, `leaf`, passing remembered `cut` placement): `removed` (`remove_rows`).
 - `ground == "plain"` (paint template or spot overlay): `blanked` (under paint mask for template, padded box for spot).
-  Per Decision 4.10, plain-ground masks from `badges.find` (`mask_source="adaptive"`) are exempt from
+  Plain-ground masks from `badges.find` (`mask_source="adaptive"`) are exempt from
   `paint_mask_covers_search`; stored or resolver paint masks (`mask_source="stored"`) must pass the check.
 - `ground == "art"` (paint template): `infilled` when `infill=True`, `determiner != "ml"`, paint mask covers search
   mask, and `infill_safety` passes (LaMa geometry caps + non-empty exterior contour); else `kept`.
-- `subtract` is deferred (D40).
+- No rule resolves a unit as `subtracted`.
 - `contains junk` units are `kept` with note unless a remembered-geometry placement resolving their `decision_id`
   resolved inside the unit's page and rows.
-- Chapter notes report `kept` units only (`junk: kept <desc>: <reason>`, A6); no badge-blank notes.
+- Chapter notes report `kept` units only (`junk: kept <desc>: <reason>`); no badge-blank notes.
 """
 
 from collections.abc import Mapping, Sequence
@@ -35,7 +35,7 @@ INFILL_MIN_PAGE_DIM = 32
 INFILL_MAX_W_FRAC = 0.60
 INFILL_MAX_H_FRAC = 0.35
 INFILL_MAX_AREA_FRAC = 0.12
-INFILL_AUDIT_RATE = 1.0  # Decision 4.3: settled Phase 6 default (0 infill hits in batch; revisit in Phase 7+).
+INFILL_AUDIT_RATE = 1.0  # above 0 every surviving infill gets an `infill_audit` row; at 0 none does
 CUT_BLANK_TOL = badges.MASK_TOL  # JPEG ringing tolerance outside remembered-cut search mask
 BLANK_STD = 3
 BLANK_INK = 40
@@ -452,7 +452,7 @@ def format_kept_notes(
     placements: Mapping[int, propose_lookup.Placement],
     spots: Mapping[int, propose_lookup.Spot],
 ) -> list[str]:
-    """Format 1 chapter note per `kept` resolution (`junk: kept <desc>: <reason>`, A6)."""
+    """Format 1 chapter note per `kept` resolution (`junk: kept <desc>: <reason>`)."""
     return [
         f"junk: kept {_describe_unit(uid, by_id, placements, spots)}: {res.note or 'no safe resolution'}"
         for uid, res in sorted(resolutions.items())

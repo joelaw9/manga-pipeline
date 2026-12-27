@@ -1,11 +1,12 @@
 """Canvas seams: voids, gutters, agreed/lone junctions, scored breaks, and horizontal borders (SPEC "Junk decisions").
 
-Implements the junk redesign's seam detection in 1 streaming pass over the stacked canvas:
-- Blank rows use the exact 2-step resize (`(width, th)` -> `(analysis_width, th)`) so blank profiles match `fu.py`.
+Seam detection in 1 streaming pass over the stacked canvas:
+- Blank rows use the exact 2-step resize (`(width, th)` -> `(analysis_width, th)`) so the profile holds 1 row per
+  canvas row.
 - Junctions are recorded from page tops and marked agreed when width changes, a blank row lies within +-2 rows, or a
   local peak break lies within +-3 rows (computed on a rolling ~31-row grayscale buffer with zero re-decoding).
 - Interior seams (gutters, breaks, borders, lone junctions) are computed on demand for a unit with a 6 px break margin
-  so 1-3 line promos near unit edges are never blinded by `strip.hard_joins`'s 40 px margin.
+  so 1-3 line promos near unit edges are found (a 40 px margin would miss them).
 """
 
 from collections import deque
@@ -96,9 +97,9 @@ def break_scores(
 ) -> list[tuple[int, float]]:
     """Return `(row, score)` for local-peak breaks in global row range `[bounds.lo, bounds.hi)`.
 
-    Matches `strip.hard_joins`'s seam-score and `+-SEAM_ROWS` peak logic exactly. `bounds.offset` is the global row
+    A break scores at least `max_seam` and is the peak of its `+-SEAM_ROWS` rows. `bounds.offset` is the global row
     index of `gray[0]`; `global_lo` / `global_hi` (defaulting to `lo` / `hi`) define the zero-padding boundary so local
-    slices around junctions match full-canvas `strip.hard_joins` identically.
+    slices around junctions score exactly as the full canvas does.
     """
     seam_r = strip.SEAM_ROWS
     glo = bounds.lo if bounds.global_lo is None else bounds.global_lo

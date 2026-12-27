@@ -1,4 +1,4 @@
-"""Restores (SPEC "Retroactive updates"; plan phase-10-9b): a file's previous version put back from retention.
+"""Restores (SPEC "Retroactive updates"): a file's previous version put back from retention.
 
 Each test starts from a real replace through the parts (a conversion, a better copy, a rebuild), then restores it.
 """

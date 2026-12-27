@@ -1,4 +1,4 @@
-"""Tests for scripts/train_junk_ml.py (v3 features, redesigned decision store, dual info.json parser)."""
+"""Tests for scripts/train_junk_ml.py (v3 features, decision store, both `info.json` forms)."""
 
 import json
 
@@ -111,7 +111,7 @@ def _folder(root, name, info):
 @pytest.mark.parametrize(
     ("info", "want"),
     [
-        # Redesigned QuestionInfo: block keeps rows/height/unit_height; leaf/page_end drop rows/height (D6.2)
+        # QuestionInfo: block keeps rows/height/unit_height; leaf/page_end drop rows/height
         (
             {
                 "unit_kind": "block",

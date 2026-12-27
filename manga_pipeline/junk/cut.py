@@ -1,4 +1,4 @@
-"""`junk cut` (PR 5.2; junk-redesign-spec "Geometry commands", D4, O7): unified strip & pages remembered cuts.
+"""`junk cut` (SPEC "Junk decisions", decision commands): unified strip & pages remembered cuts.
 
 - `junk cut --seams QUESTION_ID`
 - `junk cut --seams CHAPTER`
@@ -9,7 +9,7 @@ Writes `found_by='search'` decisions with `geometry={"kind": "cut", "pad_top": .
 `decision_store.upsert` and snapshots under `<paths.candidates>/decided/` via `question_store.write_decided_images`.
 Overlap refusal is scoped strictly to active `tpl.kind == "cut"` templates of the series. Performs a 2-stage pre-store
 check across all open chapters and confirmed published files of the series (`original` when usable and present, else
-`library_path`; no `reach` inserts per D5.3) and warns/blocks `--apply-if-clean` on `staff_credits.runs_over` hits.
+`library_path`; no `reach` row is inserted) and warns/blocks `--apply-if-clean` on `staff_credits.runs_over` hits.
 """
 
 import contextlib

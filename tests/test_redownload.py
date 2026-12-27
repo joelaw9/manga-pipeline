@@ -525,7 +525,7 @@ def test_the_path_rebuilt_for_a_download_is_where_suwayomi_wrote_it(world):
     manga = world.suwayomi.add_manga("A Martial Master Wakes Up as a Concubine", source, in_library=False)
     chapter_id = world.suwayomi.add_chapter(manga, "Chapter 141", scanlator="Articuno")
     found = _target(world, chapter_id)
-    # Observed on the real Suwayomi 2026-11-13: a non-library download landed exactly here.
+    # As the real Suwayomi does: a non-library download landed exactly here.
     real = "Manga Ball (EN)/A Martial Master Wakes Up as a Concubine/Articuno_Chapter 141.cbz"
     assert found["path"] == config.to_stored(world.cfg, world.mangas / real)
     assert found["source"] == "Manga Ball (EN)"
@@ -897,7 +897,7 @@ def test_exact_title_ties_are_disambiguated_by_chapter_neighbours(world, both_ma
 
 @budget(load="db")
 def test_missing_original_chapter_falls_back_to_suwayomi_manga_and_reference_manga(world):
-    """M20: when suwayomi_chapter_id disappeared before first validate, new_state/pick still find fallback source."""
+    """When suwayomi_chapter_id disappeared before first validate, new_state/pick still find fallback source."""
     orig_cid, _ = world.download(world.manga_id, "Chapter 12", data=BAD)
     # Remove the original chapter from Suwayomi before validate runs
     del world.suwayomi.chapter_rows[orig_cid]
@@ -908,7 +908,7 @@ def test_missing_original_chapter_falls_back_to_suwayomi_manga_and_reference_man
 
 @budget(load="pure")
 def test_pick_manga_ignores_symbol_only_known_names_and_empty_known_list():
-    """M24: symbol-only known names do not match empty-key hits, and empty known returns None."""
+    """Symbol-only known names do not match empty-key hits, and empty known returns None."""
     hits: list[suwayomi_replies.Manga] = [
         {
             "id": 1,
@@ -928,7 +928,7 @@ def test_pick_manga_ignores_symbol_only_known_names_and_empty_known_list():
 
 @budget(load="db")
 def test_held_elsewhere_checks_expected_chapter_id_chosen_and_remove(world):
-    """Minor #15: held_elsewhere matches expected.chapter_id, chosen, and remove entries on other open chapters."""
+    """held_elsewhere matches expected.chapter_id, chosen, and remove entries on other open chapters."""
     bad_download(world)
     ((sid,),) = world.rows("SELECT id FROM series")
     with WorldConn(world) as conn:
@@ -986,7 +986,7 @@ def test_held_elsewhere_checks_expected_chapter_id_chosen_and_remove(world):
 
 @budget(load="db")
 def test_pick_from_hit_reads_stored_chapters_for_in_library_completed_manga(world, monkeypatch):
-    """Minor #15: redownload.pick calls chapters() instead of fetch_manga_and_chapters() for in-library COMPLETED."""
+    """redownload.pick calls chapters() instead of fetch_manga_and_chapters() for in-library COMPLETED."""
     bad_download(world)
     world.suwayomi.manga_rows[world.other]["inLibrary"] = True
     world.suwayomi.manga_rows[world.other]["status"] = "COMPLETED"
@@ -1021,7 +1021,7 @@ def test_pick_from_hit_reads_stored_chapters_for_in_library_completed_manga(worl
 
 @budget(load="pure")
 def test_download_volume_accepts_unnumbered_download(tmp_path):
-    """Minor #15: chapter_names.download_volume reads volume from an unnumbered download's ComicInfo."""
+    """chapter_names.download_volume reads volume from an unnumbered download's ComicInfo."""
     cfg = config.load(None)
     cfg["paths"]["downloads"] = str(tmp_path)
     p = tmp_path / "Src" / "S" / "Oneshot.cbz"

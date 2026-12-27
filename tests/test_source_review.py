@@ -1019,7 +1019,7 @@ def test_every_locked_source_command_holds_the_idle_lock_shared_so_state_reset_w
 
 @budget(load="db", seconds=4)
 def test_source_search_disambiguates_exact_title_ties_by_chapter_numbering(world, capsys):
-    """M24/R8: source search breaks exact-title ties using chapter numbering (wrong first), else reports ambiguous."""
+    """Source search breaks exact-title ties using chapter numbering (wrong first), else reports ambiguous."""
     src_id = world.suwayomi.add_source("TiedSrc")
     both_id = world.suwayomi.add_source("TiedBoth")
     world.cfg["sources"]["ranking"] = ["TiedSrc (EN)", "TiedBoth (EN)"]

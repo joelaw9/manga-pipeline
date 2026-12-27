@@ -1,4 +1,4 @@
-"""Randomly sample confirmed published files for visual review (Phase 8b 48h and 14d gates).
+"""Randomly sample confirmed published files for visual review.
 
 Read-only (`db.read_only_snapshot`). Uses `np.random.default_rng(seed)` for deterministic sampling and writes output
 via `sys.stdout.write`.

@@ -56,7 +56,7 @@ def jpeg(width=64, colour=(40, 40, 200)):
 
 
 def bulk_file(name, number, *, cover=False, mixed=False):
-    """Return a bulk-converted CBZ (its ComicInfo as the bulk converter wrote it, with Page entries).
+    """Return a bulk file's CBZ (its ComicInfo with Page entries).
 
     A 000_cover page first when cover, a JPEG page among its PNG pages when mixed.
     """
@@ -789,7 +789,7 @@ def test_a_volume_whose_1st_file_is_still_to_be_converted_gets_no_cover_elsewher
 
 @budget(load="db", seconds=15)
 def test_refetch_covers_resets_series_naming_hash_and_marks_dirty(world):
-    """M9: human.refetch_covers clears series_naming.naming_hash and marks dirty so export re-compares."""
+    """human.refetch_covers clears series_naming.naming_hash and marks dirty so export re-compares."""
     library(world)
     world.run(export)
     ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)

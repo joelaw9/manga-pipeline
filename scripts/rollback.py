@@ -1,7 +1,8 @@
-"""Phase 8b rollback script: return the database cleanly to pre-merge `main` before redeploying old code.
+"""Rollback script: return the database to the state a program that reads the legacy junk tables runs on.
 
-Run from the deployed NEW checkout while paused. Holds `lock.IDLE` exclusive on non-`--dry-run` invocations, writes 0
-rows to legacy `junk_*` or `chapter_edit`, lists window decisions and published files (excluding journal replay acts),
+Run while paused, from a checkout that reads the decision store, before the other program is deployed.
+Holds `lock.IDLE` exclusive on non-`--dry-run` invocations, writes 0 rows to legacy `junk_*` or `chapter_edit`,
+lists window decisions and published files (excluding journal replay acts),
 drops open rework and window rebuild chapters, rewinds remaining in-flight downloads via `cutover.apply_inflight_rule`,
 retires `junk-resolve` owner keys if present, and records `meta['junk_redesign.rolled_back_at']`.
 

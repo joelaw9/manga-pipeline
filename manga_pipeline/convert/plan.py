@@ -1,8 +1,5 @@
 """The chapter plan (SPEC "Conversion"): what convert.image.process_chapter executes for 1 chapter.
 
-A slim builder in place of the bulk converter's planner: its route table and render specs are copied from
-optimizer/plan_routes.py (volume covers and force_avif included), its page entry from optimizer/plan.py page_entry.
-
 Inputs: the download's measured pages (images.measure_pages), the extracted page files, the junk stage's edit
 (`edit.Edit`), the series' layout and page aspect, and the AVIF quality per encode group.
 """
@@ -99,7 +96,7 @@ class StripSpec(strip.RenderStrip):
 
 
 class PlannedEdits(TypedDict):
-    """The edit in page names (the bulk converter's planned-edit shape); split and strip None when not planned."""
+    """The edit in page names; split and strip None when not planned."""
 
     drop: list[Drop]
     crop: list[Crop]
@@ -541,7 +538,7 @@ def _collect_edit_ops(
 def _edits_from_ops(
     entries: Sequence[EditPage], ch_edit: edit.Edit, layout: SeriesLayout, files: Sequence[Path]
 ) -> PlannedEdits:
-    """Convert a redesigned `edit.Edit` into `PlannedEdits` (page names, multi-slice crops, infill, strip/divide)."""
+    """Convert an `edit.Edit` into `PlannedEdits` (page names, multi-slice crops, infill, strip/divide)."""
     edit.validate_against_pages(ch_edit, entries, layout.kind)
     by_index = {q["index"]: q for q in entries}
     content = [q for q in entries if not q["cover"]]
@@ -781,7 +778,7 @@ def build(
     """Build the ChapterPlan of 1 chapter.
 
     measured: images.measure_pages of the download; files: its pages' extracted files (pages.extract_members), in the
-    same order; ch_edit: redesigned `edit.Edit`; layout: the series' SeriesLayout. Raises NeedsHuman (an EXIF rotation,
+    same order; ch_edit: its `edit.Edit`; layout: the series' SeriesLayout. Raises NeedsHuman (an EXIF rotation,
     a strip/split edit that removes every row) and EditError. Route and outcomes are set after, by routes: they depend
     on the volume cover's AVIF encode; the quality is set by the caller once calibration chose it.
     """
@@ -837,8 +834,8 @@ def _mostly_in(blank: PlannedBlank, one: site_marks.Lift) -> bool:
 def reshaped(pages: Sequence[images.MeasuredPage], ch_edit: edit.Edit, page_aspect: list[float] | None) -> int:
     """Return how many fewer pages a page-layout edit's joins and split make than the images they are made of.
 
-    pages: a download's measured pages (page rows), in order; ch_edit: redesigned `edit.Edit`; page_aspect: the series'.
-    A join's sliver is no page; a split chapter's kept images become its cut pages (a stitched one's more pages than
+    pages: a download's measured pages (page rows), in order; ch_edit: its `edit.Edit`; page_aspect: the series'. A
+    join's sliver is no page; a split chapter's kept images become its cut pages (a stitched one's more pages than
     images: negative). Drops and crops change no count here (SPEC "Library copies"). Through `_edits_from_ops`, as
     convert plans it: EditError for an edit convert would refuse, NeedsHuman for one that drops every image.
     """

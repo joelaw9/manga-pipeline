@@ -1,7 +1,7 @@
 """The junk commands Claude and a person use (SPEC "Junk decisions", review; "CLI").
 
 `junk list`, `junk show`, `junk decide`. No lock; 1 short transaction each. `junk review` (the command that starts
-Claude) is review_run. Operates on the redesigned `question`, `offer`, `decision`, `decision_key`, and `act` tables.
+Claude) is review_run. Operates on the `question`, `offer`, `decision`, `decision_key`, and `act` tables.
 """
 
 from collections.abc import Sequence
@@ -312,7 +312,7 @@ def _lookup_unit_keys(row: question_store.QuestionRow) -> tuple[decision_store.K
 
 
 def _keys_for(row: question_store.QuestionRow, nature: str) -> tuple[decision_store.KeySpec, ...]:
-    """Return Option A multi-key specs for writing `row` as `nature`, stripping wording on `contains junk` (D72)."""
+    """Return the key specs for writing `row` as `nature`, stripping wording on `contains junk`."""
     keys: list[decision_store.KeySpec] = list(_lookup_unit_keys(row))
     if nature == "contains junk":
         return tuple(keys)

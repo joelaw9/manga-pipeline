@@ -1,4 +1,4 @@
-"""Tests for `manga_pipeline.junk.propose_lookup` (Phase 3.3)."""
+"""Tests for `manga_pipeline.junk.propose_lookup`."""
 
 import json
 
@@ -87,9 +87,9 @@ def test_margined_leaves_and_d19_d63_propagation():
     sig_pe = _sig(0x0F0F_1234_5678_9ABC)
     wording = "official copyright notice story block"
 
-    # Leaf 0: 1 margined block 1 (page_end=None) -> Option A margined leaf.
+    # Leaf 0: 1 margined block 1 (page_end=None) -> margined leaf.
     # Leaf 2: 2 blocks (3, 4); block 3 has own content wording -> leaf 2 becomes 'contains junk', block 4 takes junk.
-    # Leaf 5: 1 page_end block 6 -> NOT an Option A margined leaf.
+    # Leaf 5: 1 page_end block 6 -> NOT a margined leaf.
     units = [
         _unit(0, "leaf", (0, 500), sig_leaf, page=0, members=[1]),
         _unit(1, "block", (20, 480), sig_b1, page=0, parent=0),
@@ -215,7 +215,7 @@ def test_scan_page_extras_single_decode_and_split_guards(tmp_path):
 def test_d19_d34_d63_edge_overrides():
     # Leaf 0: own non-ml content leaf overrides ml junk child 1.
     # Leaf 2: own junk leaf upgraded to 'contains junk' by own 'contains junk' child 3.
-    # Leaf 4: own junk leaf overrides agreement content child 5 (D34).
+    # Leaf 4: own junk leaf overrides agreement content child 5.
     # Leaf 6: own ml content leaf does NOT override own/agreement child 7.
     # Leaf 8: own claude junk leaf is NOT upgraded by own ml content child 9; leaf stays junk and overrides child 9.
     sig_l0 = _sig(0x1111_2222_3333_0001)
@@ -324,7 +324,7 @@ def test_ml_junk_leaf_propagates_to_undecided_and_upgrades_on_agreement_content(
 
 @budget(load="pure")
 def test_option_a_child_body_watermark_and_diff_decision_children_repeat():
-    # Option A leaf (sig_leaf, last zone) whose sole block (sig_block) matches a body block:
+    # Margined leaf (sig_leaf, last zone) whose sole block (sig_block) matches a body block:
     # both block and leaf become watermarks and credit_start is None (leaf sig not added to repeating_keys).
     sig_leaf = _sig(0xAAAA_1111_2222_3333)
     sig_block = _sig(0xBBBB_4444_5555_6666)
@@ -376,7 +376,7 @@ def test_repeating_option_a_ml_and_parent_watermark_guard():
     sig_wm_leaf = _sig(0x1212_3434_5656_7878)
     sig_wm_child = _sig(0x9898_7676_5454_3232)
 
-    # Option A margined leaf + sole block directly matching decision_id 100 (from_parent=None on both)
+    # Margined leaf + sole block directly matching decision_id 100 (from_parent=None on both)
     # must NOT double-count as a repeating watermark, and anchors credit_start at 1000.
     units_opt_a = [
         _unit(1, "leaf", (1000, 1400), sig_opt_a_leaf, zone="last", page=0, members=[2]),

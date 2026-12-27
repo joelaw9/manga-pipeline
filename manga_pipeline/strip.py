@@ -1,9 +1,8 @@
-"""Strip model, gaps, cuts, layout, slices (contracts section 1/5): restitch strips and repair sliced pages.
+"""Strip model, gaps, cuts, layout, slices (SPEC "State", Layout; "Conversion"): restitch strips, repair sliced pages.
 
-Restitch long-strip chapters and repair sliced pages in page-format chapters. Copied from the bulk converter's
-optimizer/restitch.py; reads no config: its settings are the frozen RESTITCH and SLICE_REPAIR values (the bulk
-converter's config.yaml.example), and every function that took a config section takes it as an optional argument
-defaulting to them.
+Restitch long-strip chapters and repair sliced pages in page-format chapters. Reads no config: its settings are the
+frozen RESTITCH and SLICE_REPAIR values, and a function that needs them takes them as an optional argument defaulting
+to them.
 
 Everything is planned with the whole chapter known first (all page sizes, every gap, every junk
 block); only then are output pages rendered, one at a time, from the source rows they need.
@@ -33,7 +32,7 @@ from manga_pipeline import archive, db, edit, images
 
 
 class Restitch(TypedDict):
-    """The restitch settings (the bulk converter's config `restitch:`), read only: px at target width, rows, levels."""
+    """The restitch settings, read only: px at target width, rows, levels."""
 
     min_page: ReadOnly[int]
     max_page: ReadOnly[int]
@@ -44,7 +43,7 @@ class Restitch(TypedDict):
 
 
 class SliceRepair(TypedDict):
-    """The slice-repair settings (the bulk converter's config `slice_repair:`), read only: ratios, scores, counts."""
+    """The slice-repair settings, read only: ratios, scores, counts."""
 
     max_sliver_ratio: ReadOnly[float]
     max_seam_score: ReadOnly[float]
@@ -68,8 +67,7 @@ class GeometryConfig(TypedDict):
     slice_repair: ReadOnly[SliceRepair]
 
 
-# The bulk converter's config.yaml.example `restitch:` and `slice_repair:` values (frozen: plans and tests depend on
-# them). A caller passes its own mapping to override them.
+# Frozen: plans and tests depend on these values. A caller passes its own mapping to override them.
 RESTITCH: Restitch = {
     "min_page": 1500,  # px at target width; limits trigger re-cutting
     "max_page": 5000,  # no gap in range -> cut through art at exactly this height
@@ -87,7 +85,7 @@ SLICE_REPAIR: SliceRepair = {
     "fallback_page_aspect": 1.42,  # page shape when a series has no unstitched pages to learn from
     "snap_window": 0.06,  # stitched image within +-6% of a whole number of pages; else flagged irregular
     "band_tolerance": 0.01,  # credit bands: page taller than the series shape by more than this is band-scanned
-    # re-sliced chapters (plan phase-10-27, step 0: the data separate at 0.04 / 0.20 of cuts on a boundary)
+    # re-sliced chapters (the data separate at 0.04 / 0.20 of cuts on a boundary)
     "reslice_fraction": 0.15,  # an image this near a whole number of pages holds whole pages
     "reslice_align": 0.15,  # share of inner image boundaries a re-slice's page cuts must fall on
     "reslice_stack_window": 0.03,  # the stack within this many pages of a whole number
@@ -104,8 +102,8 @@ STRIP_SHARE = 0.75  # continuous page joins at or above this share: long strip (
 BOOK_MIN_PAGES = 3  # a book chapter: at least this many pages ...
 BOOK_GRAY = 0.5  # ... at least this share of its pages not colour ...
 BOOK_UNIFORM = 0.5  # ... and at least this share of them of 1 size ...
-BOOK_ASPECT = (1.30, 2.0)  # ... whose height / width is a printed page's (1.41-1.44; narrow trims 1.88, plan
-# layout-book-pages: every stored strip measured, webtoon slices of 1 size are colour or claim strip)
+BOOK_ASPECT = (1.30, 2.0)  # ... whose height / width is a printed page's (1.41-1.44; narrow trims 1.88;
+# over every stored strip measured, webtoon slices of 1 size are colour or claim strip)
 SAMPLE_CHAPTERS = 3  # spread-out chapters sampled for the geometry check ...
 SAMPLE_PAGES = 25  # ... first pages of each
 MIN_EDGE_BLOCK_PX = (
@@ -275,8 +273,8 @@ def seam_score(bottom_rows: NDArray[np.float32], top_rows: NDArray[np.float32]) 
 def geometry_share(chapter_pages: Iterable[Sequence[str | Path]], cfg: GeometryConfig = CONFIG) -> float:
     """Return the median share of continuous page joins (webtoon slices) over the sampled chapters' first pages.
 
-    Over the first SAMPLE_PAGES pages; a join is continuous with both edge rows blank (restitch.gap_row_std) or a seam
-    as smooth as a slice (slice_repair.max_seam_score). cfg: {"restitch", "slice_repair"} sections.
+    Over the first SAMPLE_PAGES pages; a join is continuous with both edge rows blank (gap_row_std) or a seam as smooth
+    as a slice (max_seam_score). cfg: {"restitch", "slice_repair"} sections.
     """
     gap_std, max_seam = cfg["restitch"]["gap_row_std"], cfg["slice_repair"]["max_seam_score"]
     shares: list[float] = []
@@ -1028,7 +1026,7 @@ def content_indexes(pages: Sequence[str | Path]) -> list[int]:
 def junk_width(sizes: Sequence[Size], names: Sequence[str | Path]) -> int:
     """Return the strip target width (strip_layout) over a chapter's content pages (content_indexes), or 0 if none.
 
-    The width a legacy strip's removed rows were measured at (used by `baseline.chapter_junk` for bulk records). Raises
+    The width an `.optimizer.json` record's removed strip rows are measured at (`baseline.chapter_junk`). Raises
     ValueError when sizes and names differ in length.
     """
     if len(sizes) != len(names):
@@ -1102,9 +1100,9 @@ def edge_indexes(n: int) -> list[int]:
 def ensure_series_layout(
     conn: db.Connection, series_id: int, chapter_pages: Iterable[Sequence[str | Path]], genres: Iterable[str]
 ) -> str:
-    """Return the series' layout ("strip" or "pages", contracts section 5), computing and storing it when missing.
+    """Return the series' layout ("strip" or "pages"), computing and storing it when missing.
 
-    The stored one (from the bulk converter's record at the baseline, or computed earlier), else classify_layout over
+    The stored one (from the `.optimizer.json` record at the baseline, or computed earlier), else classify_layout over
     chapter_pages (the sampled chapters' extracted page paths) and genres (its stored genres), stored with origin
     "computed". The caller holds no transaction.
     """

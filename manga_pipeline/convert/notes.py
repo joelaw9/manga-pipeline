@@ -1,7 +1,6 @@
 """Convert's chapter notes (SPEC "Conversion", Result): the unusual cases of an encode, as status shows them.
 
-Pure: built from the plan and image.process_chapter's record. The bulk converter's flags (optimizer/report.py,
-optimizer/image.py, optimizer/plan.py, optimizer/pipeline.py), each as 1 note.
+Pure: built from the plan and image.process_chapter's record, each case as 1 note.
 """
 
 import statistics

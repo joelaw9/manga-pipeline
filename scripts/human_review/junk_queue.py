@@ -2,7 +2,7 @@
 
 Lists open `question` rows (`question_store.open_rows`) with their state, waiting chapters, and the junk-stage
 `needs_human` chapters. A person decides questions as `content`, `junk`, or `contains junk` (with optional `subject`
-and `origin`) via `review.decide` / `review.decide_batch` (`determiner='human'`; all or none; D18 `supersede=True`).
+and `origin`) via `review.decide` / `review.decide_batch` (`determiner='human'`; all or none; `supersede=True`).
 Then, in a transaction of its own, freed chapters are made ready again (`workflow.ready_junk`), and the written
 decisions are tagged `reviewed`.
 """
@@ -23,7 +23,7 @@ type State = Literal["held", "offered", "review", "queued"]
 
 
 def is_question_hold(last_error: str | None) -> bool:
-    """Return True when `last_error` is a junk-question hold or a D18 offer conflict hold."""
+    """Return True when `last_error` is a junk-question hold or the hold of an offer a decision calls `content`."""
     if not last_error:
         return False
     return last_error.startswith(HELD_QUESTION) or (

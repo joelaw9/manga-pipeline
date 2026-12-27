@@ -1,12 +1,11 @@
-"""Straight horizontal edge rows of a strip (SPEC "Junk decisions", decision commands: `junk cut --spans` edges).
+"""Straight horizontal edge rows of a strip (SPEC "Junk decisions").
 
 A scanlator banner glued to story art is 1 span; the row where it meets the art is a straight edge across the strip's
 width, while an art edge curves or slants. Per column, a row's change is the largest channel change between the means
 of the 2 rows above it and the 2 rows from it on; the column peaks at the row when that change stands above its
 neighbours' and above every change 2 to NEAR rows away. A row's score is the fraction of columns peaking at it or a
-row next to it, so a straight edge scores high and a curve, a fade or noise does not. Measured on the 2026-12-09 hand
-reviews (plan junk-cut-span-edges): the 13 boundaries there that lie on a straight edge inside a span all score 0.33
-or more, 12 at the exact row.
+row next to it, so a straight edge scores high and a curve, a fade or noise does not. Of the hand-reviewed boundaries,
+the 13 that lie on a straight edge inside a span all score 0.33 or more, 12 at the exact row.
 """
 
 import numpy as np

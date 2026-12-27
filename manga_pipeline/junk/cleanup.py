@@ -1,13 +1,13 @@
 """Cleanup phase: trim gaps, drop blank ends, remove inter-taken flats/slivers, merge/divide (SPEC "Junk decisions").
 
-Runs once after the multi-round loop converges, in strict order (`phase4/plan.md` §3):
-1. Blank-row gutter trim (`cleanup/gap_trim`, Decision 4.4; bounded per page on non-divided `pages`).
-2. Blank end pages (`cleanup/blank_end`, T13).
-3. Inter-taken flats and slivers (`cleanup/inter_taken`, C2/C5; never overlaps the caller's `protected_ranges`).
+Runs once after the multi-round loop converges, in strict order:
+1. Blank-row gutter trim (`cleanup/gap_trim`; bounded per page on non-divided `pages`).
+2. Blank end pages (`cleanup/blank_end`).
+3. Inter-taken flats and slivers (`cleanup/inter_taken`; never overlaps the caller's `protected_ranges`).
 4. Canvas-to-page projection, `edit.normalize_ops(..., layout=cv.layout)`, and blank-surviving-page promotion.
-5. `pages`-only `merge` (`cleanup/halved` taking precedence over `cleanup/slice`, C3/C4).
-6. `pages`-only `divide` (`cleanup/stitched` or `cleanup/resliced`, O8).
-7. `kept_problem` refusal on the final post-promotion edit (O9).
+5. `pages`-only `merge` (`cleanup/halved` taking precedence over `cleanup/slice`).
+6. `pages`-only `divide` (`cleanup/stitched` or `cleanup/resliced`).
+7. `kept_problem` refusal on the final post-promotion edit.
 """
 
 from collections.abc import Iterable, Mapping, Sequence
@@ -428,7 +428,7 @@ def clean(
 
     trim_ranges = _step_gutter_trim(cv, blank, taken_ranges)
     ops: list[edit.EditOp] = [*outcome_ops, *_project_rows_to_ops(cv, trim_ranges, "gap_trim")]
-    # Normalize Step 1 ops so whole-page `remove_rows` outcomes are promoted to `remove_page` before Step 2 (T13).
+    # Normalize Step 1 ops so whole-page `remove_rows` outcomes are promoted to `remove_page` before Step 2.
     step1_ed = edit.normalize_ops(ops, page_heights, layout=cv.layout)
     ops = list(step1_ed["ops"])
 

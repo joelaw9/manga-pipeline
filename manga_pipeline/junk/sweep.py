@@ -1,7 +1,7 @@
 """`junk sweep` (SPEC "Junk decisions", decision commands): read-only sweep of a series' published files.
 
 Scans the confirmed published files of 1 series (or a `--file` subset) against today's junk decisions using the
-redesigned pipeline (`canvas` -> `segment` -> `propose_lookup` -> `runner.run_chapter(..., write_nothing=True)`) with
+junk pipeline (`canvas` -> `segment` -> `propose_lookup` -> `runner.run_chapter(..., write_nothing=True)`) with
 zero OCR, zero ML, zero DB writes, and zero questions opened.
 
 1 short read-only snapshot validates the series, its layout, its stored page aspect, and its confirmed files; the

@@ -1,6 +1,6 @@
 """A download of a series Kavita holds, through intake, process and export into its series folder.
 
-Indexed and confirmed (SPEC "Publishing", "Chapter stages", "Bad downloads"); PLAN Phase 3 "Done when" on the fakes.
+Indexed and confirmed (SPEC "Publishing", "Chapter stages", "Bad downloads"), on the fakes.
 """
 
 import json
@@ -450,7 +450,7 @@ def test_export_frees_dead_claims_of_other_parts_at_start(world, solo):
 
 @budget(load="db", seconds=3)
 def test_confirm_treats_a_missing_file_with_the_owner_file_gone_as_an_unmounted_share(world, solo):
-    """J1-G-1: paths.library can be the mount point itself; the owner file tells a mounted share apart."""
+    """paths.library can be the mount point itself; the owner file tells a mounted share apart."""
     _, manga = solo
     world.download(manga, "Chapter 2")
     through(world)

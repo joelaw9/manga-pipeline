@@ -2,7 +2,7 @@
 -- series_source_id is replaced: nothing wrote it before this step, and an id is now kept per origin.
 -- fetched: 1 row per source record a check stored; payload NULL = the source has no id for the series after its search.
 -- series_check: data_version is 0 until the first completed check; urgent = made due by a new chapter.
--- series_import: what the old metadata tool's state file says it wrote (its field names and status, and its cover's
+-- series_import: what an imported state file records as written to Kavita (the field names, the status and the cover's
 -- sha256), read when the pipeline first writes the series to Kavita.
 
 DROP TABLE series_source_id;

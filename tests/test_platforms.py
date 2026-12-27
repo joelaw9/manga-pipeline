@@ -1,7 +1,7 @@
 """Official platform lists (SPEC "Metadata", platform lists; "Publishing").
 
 Which page a series' links name, the Tapas and Webtoons clients on replies recorded from the sites, and the
-platform-seasons basis and titles against the bulk converter's records.
+platform-seasons basis and titles against the records of real series.
 """
 
 import dataclasses
@@ -496,7 +496,7 @@ def test_a_side_story_takes_no_mangadex_title():
     ],
 )
 def test_entry_title_strips_season_tag_even_without_matching_episode_label(stored, chapter, want):
-    """M7: entry_title passes stripped rest to clean_marker_title even when no own-number label matches."""
+    """entry_title passes stripped rest to clean_marker_title even when no own-number label matches."""
     assert platforms.entry_title(stored, chapter) == want
 
 

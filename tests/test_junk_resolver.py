@@ -1,4 +1,4 @@
-"""PR 7.3 tests: `resolver_store`, `resolve_run`, `--file` geometry fallback, and resolver guards."""
+"""`resolver_store`, `resolve_run`, `--file` geometry fallback, and resolver guards."""
 
 import copy
 import errno

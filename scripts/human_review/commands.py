@@ -1,4 +1,4 @@
-"""The review tool's command runner (plan status-controls, D3): the program's CLI as a child process.
+"""The review tool's command runner: the program's CLI as a child process.
 
 The Status tab's Rebuild (dashboard.Controls) runs commands through it. A command takes
 its own locks and checks in the entry point (AGENTS: locks only there); its exit and output go back to the caller.

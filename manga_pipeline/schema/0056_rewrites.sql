@@ -1,4 +1,4 @@
--- Phase 7e-1: retroactive volume and name rewrites (SPEC "Retroactive updates").
+-- Schema step 0056: retroactive volume and name rewrites (SPEC "Retroactive updates").
 -- series_naming: the hash of the naming inputs a series was last compared with (a workflow table: `state reset`
 -- empties it, so every series is compared again).
 CREATE TABLE series_naming (

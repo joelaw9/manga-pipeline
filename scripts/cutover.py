@@ -1,4 +1,4 @@
-"""Phase 8b cutover script: snapshot legacy junk tables and switch live state to the redesigned store.
+"""Cutover script: snapshot the legacy junk tables and switch live state to the decision store.
 
 Idempotent and crash-rerunnable; writes 0 rows to legacy `junk_*` or `chapter_edit`. Holds `lock.IDLE` exclusive on
 non-`--dry-run` invocations so manual CLI commands cannot overlap cutover.

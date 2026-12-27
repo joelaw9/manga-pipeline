@@ -1,4 +1,4 @@
-"""The review tool's Status tab (plan status-dashboard, E1): status's output kept by the split, charts, colours."""
+"""The review tool's Status tab: status's output, charts, colours."""
 
 from contextlib import closing
 from datetime import datetime, timedelta
@@ -13,7 +13,7 @@ from tests import base_cfg
 from tests.builders import TILES, add_chapter, add_series, one, present, running, site_cfg
 from tests.timing import budget
 
-# status's report of the seeded database below, as status.py printed it before plan E1's split (D2).
+# status's report of the seeded database below.
 EXPECTED = """\
 Chapters by stage and status:
   validate   ready        1
@@ -173,7 +173,7 @@ def _seed_history(conn):
                 predicted_at) VALUES ('S', 'signature', %s, 'm1', 0.9, 'junk', 'audit', 1, %s)""",
                 (f"k{i}", t),
             )
-            # Attach an extra wording key to row 0 (Option A multi-key) to prove stage_writes counts 1 per decision.
+            # Attach an extra wording key to row 0 to prove stage_writes counts 1 per decision.
             extra = (("wording", "multi-key wording sample", 120),) if i == 0 else ()
             did = _insert_decision(conn, f"{TILES[i]}|0.7", deciders[i], t, extra_keys=extra)
             if i == 0:

@@ -10,7 +10,7 @@ from manga_pipeline import names
 
 type Key = tuple[str | None, str | None, str | None]  # validation.ChapterKey: (season, side label, number)
 
-# A run of 2 or 3 parts beside a file N.5: the .5 is an extra chapter, not a part (the bulk converter's rule)
+# A run of 2 or 3 parts beside a file N.5: the .5 is an extra chapter, not a part
 EXTRA = 5
 EXTRA_BESIDE = (2, 3)
 MIN_PARTS = 2  # a run joins 2 parts or more

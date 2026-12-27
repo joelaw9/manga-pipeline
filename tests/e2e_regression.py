@@ -323,7 +323,7 @@ def drop_database(cfg: config.Config) -> None:
 
 
 def restore_legacy(conn: db.Connection, folder: Path) -> dict[str, int]:
-    """Temporary B1 legacy-pack restore over junk_* tables (removed in Phase 5)."""
+    """Copy a pack's legacy junk_* tables into the empty tables; return each table's row count."""
     tables = archiver.LEGACY_TABLES
     col_path = folder / archiver.COLUMNS_FILE
     if not col_path.is_file():

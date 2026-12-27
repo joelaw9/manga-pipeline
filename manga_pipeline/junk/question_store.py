@@ -1,12 +1,9 @@
-"""Redesigned question store (Phase 5.1; junk-redesign-spec "Determiners", "What is stored", "Review surfaces").
+"""Question store (SPEC "Junk decisions", Questions and Review).
 
-Owns the `question` workflow table, its `meta` JSON column (schema step `0113_junk_redesign.sql`, D5.1), question
-image folders under `paths.candidates`, `decided/` preservation (`keep_decided`), and cleanup (`CLOSED_KEEP` 1 h for
-closed rows, `ORPHAN_KEEP_S` 24 h for orphan folders while always sparing `RESERVED_DIRS`: `decided/` and
-`infill-audit/`).
-
-Only helpers with callers in `manga_pipeline/` in PR 5.1 live here; PRs 5.2 and 5.3 add `write_decided_images`,
-`read_info`, `kept_images`, `open_rows`, and review-run bookkeeping alongside their callers.
+Owns the `question` workflow table, its `meta` JSON column (schema step `0113_junk_redesign.sql`), question image
+folders under `paths.candidates` (their images and `info.json`), `decided/` preservation (`keep_decided`), and cleanup
+(`CLOSED_KEEP` 1 h for closed rows, `ORPHAN_KEEP_S` 24 h for orphan folders while always sparing `RESERVED_DIRS`:
+`decided/` and `infill-audit/`).
 """
 
 import hashlib
@@ -59,7 +56,7 @@ _QUESTION_COLS = (
 
 
 class QuestionMeta(NamedTuple):
-    """Non-primary lookup keys stored on `question.meta` so `junk decide` stays DB-only and atomic (D5.1)."""
+    """Non-primary lookup keys stored on `question.meta` so `junk decide` stays DB-only and atomic."""
 
     unit_kind: str
     found_by: str | None = None
@@ -99,7 +96,7 @@ class QuestionDraft(NamedTuple):
 
 
 class QuestionPosition(TypedDict):
-    """Where a question's unit sits in the chapter canvas (D58 `info.json` snapshot)."""
+    """Where a question's unit sits in the chapter canvas (`info.json` snapshot)."""
 
     chapter: int
     page: int
@@ -117,7 +114,7 @@ class QuestionRemovedRange(TypedDict):
 
 
 class QuestionInfo(TypedDict):
-    """Open-time visual and D58 training snapshot written to `<folder>/info.json` (never read by `junk decide`)."""
+    """Open-time visual and ML-training snapshot written to `<folder>/info.json` (never read by `junk decide`)."""
 
     series: str
     unit_kind: str
@@ -149,13 +146,16 @@ class DecidedInfo(TypedDict):
 
 
 class ActiveOfferState(NamedTuple):
-    """Latest active `offer.offered_at` for 1 D18-watched waited chapter+question pair."""
+    """Latest active `offer.offered_at` for 1 waited chapter+question pair whose question is `offered AND unsure`."""
 
     latest_offered_at: str
 
 
 class InfoHint(NamedTuple):
-    """Typed target hint parsed from `<paths.candidates>/decided/<name>/info.json` (supports legacy shape)."""
+    """Typed target hint parsed from `<paths.candidates>/decided/<name>/info.json`.
+
+    The file is a `QuestionInfo`, a `DecidedInfo`, or one whose `position` names a `where`.
+    """
 
     unit_kind: str | None
     kind: str | None
@@ -490,7 +490,7 @@ def _question_match(decisions: decision_store.Decisions, row: QuestionRow) -> de
 
 
 def active_d18_offers(conn: db.Connection, question_ids: Sequence[int]) -> dict[int, ActiveOfferState]:
-    """Return latest `offer.offered_at` across open junk chapters for each D18 `offered AND unsure` question."""
+    """Return latest `offer.offered_at` across open junk chapters for each `offered AND unsure` question."""
     if not question_ids:
         return {}
     rows = conn.execute(
@@ -527,7 +527,10 @@ def is_open(
     *,
     offer_state: ActiveOfferState | None = None,
 ) -> bool:
-    """Return whether `row` is still open against `decisions` (preserving D18 refused-offer questions)."""
+    """Return whether `row` is still open against `decisions`.
+
+    An `offered AND unsure` question stays open against a `content` decision older than its offer.
+    """
     if row.closed_at is not None:
         return False
     return _matches_open_rule(row, decisions, offer_state)
@@ -966,7 +969,7 @@ def kept_images(cfg: config.Config, name: str | None) -> str:
 
 
 def open_rows(conn: db.Connection) -> list[QuestionRow]:
-    """Return open, waited-on, undecided `question` rows (honoring D18), ordered by `reviews, created_at, id`."""
+    """Return open (`is_open`), waited-on `question` rows, ordered by `reviews, created_at, id`."""
     waited = waited_on(conn)
     if not waited:
         return []

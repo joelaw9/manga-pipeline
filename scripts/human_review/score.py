@@ -5,8 +5,8 @@
 `Scorer` is its 1 writer: each pass scores every active `signature`-keyed decision whose image (`image_of`) has no score
 from that image yet; a file of another model is dropped whole at start. A recovery scores its unit at once (`rescore`).
 
-Reads `decision`, `decision_key`, and `embedding` directly (zero legacy `store` / `candidates` imports) and builds v3
-features identically to `scripts/train_junk_ml.py` (`ml_features.FEATURE_VERSION == 3`).
+Reads `decision`, `decision_key`, and `embedding` directly and builds v3 features identically to
+`scripts/train_junk_ml.py` (`ml_features.FEATURE_VERSION == 3`).
 """
 
 import json
@@ -49,7 +49,7 @@ UNIT_ROW = db.sql.SQL(
     " AND dk.key_kind = 'signature' AND d.{} ORDER BY d.id, dk.key_value"
 ).format(decision_store.ACTIVE)
 
-# LEGACY: isolated mapping for pre-redesign `info.json` (`kind` / `position.where`).
+# A legacy `info.json`'s `kind` and `position.where` as unit_kind, zone and page_end.
 _LEGACY_KIND_MAP: dict[str, str] = {"block": "block", "probe": "block", "band": "page_end", "page": "leaf"}
 _LEGACY_WHERE_MAP: dict[str, tuple[str, str | None]] = {
     "first": ("first", None),
@@ -188,7 +188,7 @@ def _block_rows_height(
     unit_kind: str,
     pos: Mapping[object, object] | None,
 ) -> tuple[tuple[int, int] | None, int | None]:
-    """D6.2: store canvas `rows` and `height` ONLY on `block` units."""
+    """Return a `block`'s stored canvas `rows` and `height`; None and None for another unit."""
     if unit_kind != "block" or pos is None:
         return None, None
     rows: tuple[int, int] | None = None
@@ -202,7 +202,7 @@ def _block_rows_height(
     return rows, h if (h is not None and h > 0) else None
 
 
-# LEGACY: isolated parser for pre-redesign `info.json` (`kind` / `position.where`).
+# A legacy `info.json` holds `kind` and `position.where` in place of `unit_kind` and `zone`.
 def _parse_legacy_info(raw: Mapping[object, object], path: Path, rgb: NDArray[np.uint8]) -> Inputs:
     raw_kind = str(raw.get("kind") or "")
     unit_kind = _LEGACY_KIND_MAP.get(raw_kind, raw_kind)

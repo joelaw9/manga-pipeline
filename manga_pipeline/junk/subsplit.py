@@ -34,7 +34,7 @@ MAX_BANNER_SHARE = 0.65  # banner may take at most 65% of the scanned unit's hei
 EDGE_OCR_PX = 1400  # px at ocr.WIDTH: edge-band height read by primary OCR line detector
 STRADDLE_PAD_PX = 2  # px tolerance on a line straddling the seam row
 
-# Single-word keywords that frequently occur in story dialogue (Pass 1 keyword census: 30/64 strip/content hits).
+# Single-word keywords that frequently occur in story dialogue (a keyword census: 30/64 strip/content hits).
 DIALOGUE_KEYWORDS: frozenset[str] = frozenset(
     ocr.normalize(k) for k in ("clean*", "recruit*", "translat*", "typeset*", "upload*")
 )

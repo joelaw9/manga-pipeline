@@ -967,7 +967,7 @@ def test_a_pipeline_chapter_of_an_adopted_series_is_written_with_its_files_name(
 
 @budget(load="pure")
 def test_adoption_plan_rejects_fractional_volume_as_problem():
-    """M22: adoption.plan rejects fractional filename/ComicInfo volumes instead of failing later at comicinfo.build."""
+    """adoption.plan rejects fractional filename/ComicInfo volumes instead of failing later at comicinfo.build."""
     found = adoption.plan("library/S/Vol.1.5 Ch.3.cbz", ["001.png"], None)
     assert isinstance(found, adoption.Problem), f"expected Problem, got {found!r}"
     assert found.kind == "volume"

@@ -1,4 +1,4 @@
--- Phase 7e-2: retroactive volume cover rewrites (SPEC "Retroactive updates").
+-- Schema step 0057: retroactive volume cover rewrites (SPEC "Retroactive updates").
 -- cover_state: the volume cover a published file holds: NULL not known yet, 'none', 'volume:<V>', or
 -- 'unfit:<sha256>' (holds none: that cover image could not be inserted). pending_cover: the state a queued rewrite
 -- gives it (finish's last act applies it).

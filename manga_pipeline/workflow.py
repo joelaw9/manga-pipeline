@@ -1125,8 +1125,8 @@ def layout_changed(conn: db.Connection, series_id: int) -> None:
     """Rescan a series' open downloads and reworks under its changed layout (SPEC "State"; inside caller's tx).
 
     Those at convert go back to junk, ready, attempts 0; those waiting at junk become ready. Their scans are stale
-    (SCANNED compares the layout) and are kept, so the candidates a needs_human junk chapter waits on stay open. A
-    chapter past convert is published as converted. Cover rewrites and joins are untouched.
+    (scan_store.scanned_sql compares the layout) and are kept, so the candidates a needs_human junk chapter waits on
+    stay open. A chapter past convert is published as converted. Cover rewrites and joins are untouched.
     """
     db.require_transaction(conn, "layout_changed")
     conn.execute(

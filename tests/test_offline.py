@@ -20,7 +20,7 @@ def test_network_connection_is_refused():
 
 @budget(load="pure")
 def test_connect_ex_and_non_loopback_dns_are_refused():
-    """M28 + T16: connect_ex and non-loopback getaddrinfo/gethostbyname raise NetworkBlockedError."""
+    """connect_ex and non-loopback getaddrinfo/gethostbyname raise NetworkBlockedError."""
     with socket.socket() as sock, pytest.raises(NetworkBlockedError):
         sock.connect_ex(("192.0.2.1", 80))
     with pytest.raises(NetworkBlockedError):
@@ -31,7 +31,7 @@ def test_connect_ex_and_non_loopback_dns_are_refused():
 
 @budget(load="db")
 def test_network_blocked_error_escapes_workflow_work(tmp_path):
-    """M28: NetworkBlockedError inherits from BaseException so workflow.work never swallows it."""
+    """NetworkBlockedError inherits from BaseException so workflow.work never swallows it."""
     cfg = site_cfg(tmp_path)
     with closing(db.connect(cfg)) as conn:
         sid = add_series(conn, "Alpha")

@@ -1,4 +1,4 @@
-"""Targeted tests for PR 4.5b (Phase 4 cutover) behaviors."""
+"""The junk stage in the workflow: after-commit acts, the 2 passes and their waits, dossiers, reset, publish."""
 
 import errno
 import io

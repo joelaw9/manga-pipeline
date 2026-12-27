@@ -1,8 +1,7 @@
 """Numbered notice titles (SPEC "Chapter stages": discover and junk).
 
-A download whose title is a notice (validate.non_chapter_names) but that has a chapter number is judged at junk by the
-bulk converter's rule: kept as a chapter with a note when it has an end marker, at least the series' median page count,
-or no median is known.
+A download whose title is a notice (validate.non_chapter_names) but that has a chapter number is judged at junk:
+kept as a chapter with a note when it has an end marker, at least the series' median page count, or no median is known.
 """
 
 import json
@@ -31,7 +30,7 @@ NAMES = ["Notice", "Hiatus Notice", "Hiatus", "Author's Note"]
 @pytest.fixture
 def world(tmp_path):
     w = NoticeWorld(tmp_path, validate={"non_chapter_names": NAMES})
-    w.kavita_series("Solo Leveling")  # the bulk converter's Ch.1: 3 pages
+    w.kavita_series("Solo Leveling")  # the bulk file Ch.1: 3 pages
     w.manga_id = w.manga("Solo Leveling")
     return w
 

@@ -30,7 +30,7 @@ def rows_of(found):
 
 @budget()
 def test_a_black_banner_over_dark_art_gives_its_exact_row():
-    """Chapter 29977: a black banner (level 0) glued to dark speckled art (12 +- 8), an edge the hand scripts missed."""
+    """Chapter 29977: a black banner (level 0) glued to dark speckled art (12 +- 8)."""
     found = edges.edge_rows(image([flat(200, 0), noise(200, 12, 8)]), 0, 400)
     assert rows_of(found) == [200], "the first art row is listed, exactly"
     assert found[0][1] >= edges.MIN_SCORE, "with its score"

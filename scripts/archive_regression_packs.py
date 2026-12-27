@@ -391,7 +391,7 @@ def _copy_table(
         raise
 
 
-# Temporary legacy-pack table list (kept while production runs on legacy junk_* tables until Phase 8b).
+# The legacy junk_* tables a pack's `knowledge/` holds, each as `<table>.copy`.
 LEGACY_TABLES = ("junk_act", "junk_decision", "junk_act_row", "junk_seen", "junk_watermark")
 COLUMNS_FILE = "columns.txt"
 
@@ -436,7 +436,7 @@ def _resign_oracle_bands(
     decided_root: Path,
     band_images: Sequence[tuple[OracleDecision, str]],
 ) -> tuple[int, int]:
-    """Re-sign `kind='band'` oracle entries into `resigned_key` (keeping legacy `key` for `origin/main`)."""
+    """Re-sign `kind='band'` oracle entries into `resigned_key` (the legacy `key` stays beside it)."""
     if any(folder for _, folder in band_images) and not decided_root.is_dir():
         msg = f"decided source folder missing: {decided_root}"
         raise FileNotFoundError(msg)

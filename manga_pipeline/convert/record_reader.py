@@ -1,7 +1,6 @@
-"""The bulk converter's series record, `.optimizer.json` (SPEC "State", baseline): read and validated, never written.
+"""A series' `.optimizer.json` record (SPEC "State", baseline): read and validated, never written.
 
-A record that parses is a finished series. Copied from the bulk converter's optimizer/record.py (`load`, `parse`,
-`check`).
+A record that parses is a finished series.
 """
 
 import json
@@ -120,7 +119,7 @@ class RecordChapter(TypedDict):
 
 
 class Record(TypedDict):
-    """A bulk-converter series record (`.optimizer.json`): every top key of its type (TOP, checked).
+    """A series' `.optimizer.json` record: every top key of its type (TOP, checked).
 
     kavita, runs, errors and flags are not read beyond their type.
     """

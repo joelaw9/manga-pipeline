@@ -1,5 +1,5 @@
 -- Schema step 0099 (SPEC "Junk decisions"): embeddings keyed by the CLIP model's file hash, not the bundle id.
--- A head retrain on the same CLIP file keeps the bank. The 1 bundle shipped so far, clip_b32_v1, used this CLIP file.
+-- A head retrain on the same CLIP file keeps the bank. Bundle clip_b32_v1 holds the CLIP file of the hash below.
 
 ALTER TABLE junk_decision_embedding RENAME COLUMN model_id TO clip_sha256;
 ALTER INDEX junk_decision_embedding_model RENAME TO junk_decision_embedding_clip;

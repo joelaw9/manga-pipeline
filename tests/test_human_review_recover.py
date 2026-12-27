@@ -1,4 +1,4 @@
-"""The review tool's recovery over the redesigned tables (`decision`, `sighting`, `segment`)."""
+"""The review tool's recovery over the junk tables (`decision`, `sighting`, `segment`)."""
 
 import io
 import json

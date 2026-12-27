@@ -1,6 +1,5 @@
--- Schema step 0113 (junk redesign Phase 8a, additive and frozen on main):
--- The 16 junk-redesign tables (with question.meta inline) and published_file.junk_dossier.
--- Legacy junk_* tables and chapter_edit remain intact through cutover (dropped in Phase 9).
+-- Schema step 0113 (SPEC "Junk decisions"): the 16 tables of the junk stage, its decisions, questions and review, and
+-- published_file.junk_dossier. The junk_* tables and chapter_edit are left as they are.
 
 -- Workflow state: an open chapter's working scan (Segment's units, seams, keys, wordings, evidence, embeddings).
 -- Emptied by state reset (via chapter CASCADE), deleted at the junk stage's Done, drop, or series change.
@@ -140,7 +139,7 @@ CREATE INDEX decision_ml_retired ON decision (series_key) WHERE determiner = 'ml
 CREATE INDEX decision_images ON decision (images) WHERE images IS NOT NULL;
 CREATE INDEX decision_resolves ON decision (resolves) WHERE resolves IS NOT NULL;
 
--- Knowledge: keys belonging to a decision (D72 & Open point 20 Option A).
+-- Knowledge: keys belonging to a decision.
 -- Multiple distinct signature keys + 1 wording key may share 1 decision_id; 1 active decision per series and
 -- signature/template key is enforced by decision_key_active_unit.
 CREATE TABLE decision_key (
@@ -184,7 +183,7 @@ CREATE TABLE sighting (
 CREATE UNIQUE INDEX sighting_unit ON sighting (series_key, key_kind, md5(key_value), identity);
 CREATE INDEX sighting_chapter ON sighting (series_key, identity);
 
--- Knowledge: keys a series' chapters repeat (today's watermark memory).
+-- Knowledge: keys a series' chapters repeat (watermarks).
 CREATE TABLE repeating_key (
     series_key TEXT NOT NULL CHECK (series_key <> ''),
     key_kind TEXT NOT NULL CHECK (key_kind IN ('signature', 'wording', 'template')),

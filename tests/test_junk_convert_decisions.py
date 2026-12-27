@@ -1,4 +1,4 @@
-"""Tests for `scripts.convert_decisions` (Phase 2.3)."""
+"""Tests for `scripts.convert_decisions`."""
 
 import json
 from contextlib import closing

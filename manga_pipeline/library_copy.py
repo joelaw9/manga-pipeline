@@ -41,7 +41,7 @@ from manga_pipeline.metadata import parts
 
 log = logging.getLogger(__name__)
 
-SAME_CHAPTER = 0.15  # page count or strip length within this share: the same chapter (old duplicate_page_tolerance)
+SAME_CHAPTER = 0.15  # page count or strip length within this share: the same chapter
 NOT_WORSE = 0.95  # page width and bits per pixel at least this many times the published copy's: not worse
 WIDER = 1.05  # median page width this many times the published copy's: better
 BPP_BETTER = 1.2  # bits per pixel this many times the published copy's: better
@@ -551,10 +551,10 @@ def _duplicate(ctx: workflow.Context, chapter: db.Row, published: db.Row, reason
 def original(ctx: workflow.Context, published: db.Row) -> Measures[float | None]:
     """Return the published copy's original measurements.
 
-    As stored when the pipeline published it, else measured from the library file (the bulk converter's, an adopted
-    one, or published before they were stored), its cover page left out. Each page is read whole and not decoded: an
-    AVIF page gives no size from its first bytes. bpp: the original's bits per pixel; None when not stored, except for
-    an adopted file (origin library), whose pages are its download's (a bulk file's pages are re-encoded).
+    As stored when the pipeline published it, else measured from the library file (a bulk file, an adopted one, or one
+    published before they were stored), its cover page left out. Each page is read whole and not decoded: an AVIF page
+    gives no size from its first bytes. bpp: the original's bits per pixel; None when not stored, except for an adopted
+    file (origin library), whose pages are its download's (a bulk file's pages are re-encoded).
     """
     if published["pages_in"] is not None:  # publish stores the 3 measures together
         return measured(published["library_path"], published, published["bpp"])

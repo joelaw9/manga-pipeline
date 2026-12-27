@@ -1,4 +1,4 @@
-"""Tests for `manga_pipeline.edit` (Phase 4.1)."""
+"""Tests for `manga_pipeline.edit`."""
 
 import json
 

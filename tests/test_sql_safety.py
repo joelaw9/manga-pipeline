@@ -1,4 +1,4 @@
-"""Regression tests for SQL audit Batches 1-4 (data safety, schema 0085, efficiency, simplicity)."""
+"""The program's SQL: data safety, schema step 0085, efficiency, simplicity."""
 
 import json
 import shutil
@@ -199,7 +199,7 @@ def test_identify_reuses_concurrent_kavita_series_and_keeps_existing_folder(tmp_
 
 @budget(load="db")
 def test_library_sync_ignores_concurrent_kavita_series_conflict(tmp_path, monkeypatch):
-    """T3: concurrent INSERT between library.sync's SELECT and INSERT hits ON CONFLICT (kavita_series_id) DO NOTHING."""
+    """Concurrent INSERT between library.sync's SELECT and INSERT hits ON CONFLICT (kavita_series_id) DO NOTHING."""
     world = World(tmp_path)
     kseries_id = world.kavita_series("Alpha")
     listing = world.kavita.series_in_library(LIBRARY_ID)

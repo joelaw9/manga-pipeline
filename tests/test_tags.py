@@ -1,7 +1,7 @@
 """Tag rules (SPEC "Tag rules"): a series' genres and tags worked out from its stored records by the rule files.
 
 The golden cases are real records of 11 series (tests/fixtures_api/tags, only the fields the rules read), each with
-the lists the new rules give and, for review, what the old metadata tool wrote to Kavita.
+the lists the rules give (`expected`) and, for comparison, lists Kavita held (`old_tool_wrote`, no test reads it).
 """
 
 import json

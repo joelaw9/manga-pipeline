@@ -1,4 +1,4 @@
-"""Unit tests for `manga_pipeline.junk.canvas` (Phase 1: Segment)."""
+"""Unit tests for `manga_pipeline.junk.canvas`."""
 
 import numpy as np
 import pytest

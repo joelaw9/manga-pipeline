@@ -1,4 +1,4 @@
-"""scripts/library_snapshot.py (plan phase-10-16-recording): each published file's bytes and formats, read only."""
+"""scripts/library_snapshot.py: each published file's bytes and formats, read only."""
 
 import errno
 import io

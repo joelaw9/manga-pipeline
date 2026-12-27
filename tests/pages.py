@@ -1,6 +1,6 @@
 """Page, CBZ and ComicInfo builders: synthetic stand-ins for what the library holds (no real pages are copied).
 
-Copied from the bulk converter's tests/fixtures.py; PAGE_FIX holds tiny ICC profiles taken from real pages.
+PAGE_FIX holds tiny ICC profiles taken from real pages.
 """
 
 import io

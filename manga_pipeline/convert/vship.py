@@ -1,7 +1,6 @@
 """SSIMULACRA2 on the GPU (SPEC "Conversion"): ctypes binding of Vship 5.1.2's C API.
 
-Copied from the bulk converter's optimizer/vship.py. The library path is config `tools.vship` (the Linux libvship.so or
-the Windows DLL; the binding loads either unchanged).
+The library path is config `tools.vship` (the Linux libvship.so or the Windows DLL; the binding loads either unchanged).
 
 Scorer(path) loads the library and checks the GPU (Vship_GPUFullCheck); a failure raises VshipError naming Vship's own
 message. Use it in 1 process only (the parent): every process holding a handle opens its own CUDA context (~390 MiB).
@@ -29,7 +28,7 @@ from manga_pipeline import images
 log = logging.getLogger(__name__)
 
 GPU = 0
-SCORE_THREADS = 3  # scoring threads, 1 Vship handle each (the bulk converter measured 79-97 scores/s with 2-4)
+SCORE_THREADS = 3  # scoring threads, 1 Vship handle each (79-97 scores/s measured with 2-4)
 ALPHA_BACKGROUNDS = (26, 230)  # a page with alpha: min score over dark / light backdrops (libjxl's tool: 0.1 / 0.9)
 
 # Vship enum values (VshipColor.h)

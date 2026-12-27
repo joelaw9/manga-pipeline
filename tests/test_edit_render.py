@@ -1,8 +1,8 @@
-"""Exact-pixel render and plan tests for every edit operation, old and new (Phase 4 PR 4.5a).
+"""Exact-pixel render and plan tests for every edit operation.
 
 Uses lossless PNG sources with hand-made solid colour row bands so every surviving pixel, stack order, crop, merge,
 stitched/resliced divide, blank, and LaMa infill is verified exactly on both the rendered-AVIF input PNGs and the
-rendered-lossless output PNGs (A7, Decision 4.4).
+rendered-lossless output PNGs.
 """
 
 import numpy as np
@@ -71,7 +71,7 @@ def test_pages_remove_rows_top_bottom_mid_multi_and_adjacent_on_both_outcomes(tm
     p0 = _stripe_img([(6, (255, 0, 0)), (14, (10, 100, 10))])
     # Page 1: bottom removal [12, 20)
     p1 = _stripe_img([(12, (20, 20, 200)), (8, (255, 0, 0))])
-    # Page 2: mid-page removal [6, 14) -> Decision 4.4: stack remaining directly, 0 white rows added
+    # Page 2: mid-page removal [6, 14) -> stack remaining directly, 0 white rows added
     p2 = _stripe_img([(6, (30, 150, 30)), (8, (255, 0, 0)), (6, (150, 30, 150))])
     # Page 3: multiple removals [0, 4) and [10, 14) -> keeps [4, 10) and [14, 20)
     p3 = _stripe_img([(4, (255, 0, 0)), (6, (10, 200, 200)), (4, (255, 0, 0)), (6, (200, 200, 10))])

@@ -1,4 +1,4 @@
-"""The review tool's refresh over redesigned tables (`decision`, `decision_key`, `act_row`, `sighting`, `question`)."""
+"""The review tool's refresh over the junk tables (`decision`, `decision_key`, `act_row`, `sighting`, `question`)."""
 
 from contextlib import closing
 

@@ -193,7 +193,7 @@ def png(width, height=1400):
 def test_a_mangadex_series_names_its_new_chapter_and_side_story_and_covers_the_new_volume(world):
     """SPEC "Publishing": the volume from the recorded basis (MangaDex).
 
-    A side story goes in the next volume after the main story, numbered and titled as the bulk converter does; the first
+    A side story goes in the next volume after the main story, numbered from 1 and titled by its name; the first
     chapter of a covered volume takes MangaDex's cover of that volume.
     """
     bulk = (("Vol.1 Ch.1.cbz", "Grp_Chapter 1", "1", 1), ("Vol.1 Ch.2.cbz", "Grp_Chapter 2", "2", 1))
@@ -226,7 +226,7 @@ def test_a_mangadex_series_names_its_new_chapter_and_side_story_and_covers_the_n
     ) == [("side", "side"), ("main", "mangadex")]
 
 
-# ---------------------------------------------------------------- Manga and a series' own genres (plan 10.14)
+# ---------------------------------------------------------------- Manga and a series' own genres
 
 
 @budget(load="pure")
@@ -413,7 +413,7 @@ def test_comicinfo_stage_opens_zero_download_cbzs_and_resolves_once(world, monke
     assert title == "Hand Edited"
     assert unedited == {"title": "Original Title"}
 
-    # Pre-PR-2 NULL fallback: clearing download_comicinfo falls back to reading the download CBZ
+    # The NULL fallback: clearing download_comicinfo falls back to reading the download CBZ
     world.rows(
         "UPDATE chapter SET stage = 'comicinfo', status = 'ready', naming_kind = NULL, download_comicinfo = NULL "
         "WHERE id = 1 RETURNING 1"

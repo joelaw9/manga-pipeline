@@ -1,4 +1,4 @@
-"""Phase 10.12: R8 unnumbered download date placement and A5 volume/numbering gap reporting."""
+"""An unnumbered download's placement by its date, and the volume and numbering gaps reported."""
 
 import json
 from contextlib import closing
@@ -18,7 +18,7 @@ def world(tmp_path):
     return World(tmp_path)
 
 
-# ---------------------------------------------------------------- R8: unnumbered date placement
+# ---------------------------------------------------------------- unnumbered date placement
 
 
 @budget(load="pure")
@@ -171,7 +171,7 @@ def test_unnumbered_download_date_placement_filters_to_its_season(world, s1_pref
     assert names.read_identity(identity)[1] == "2", "placed chapter keeps season 2"
 
 
-# ---------------------------------------------------------------- A5: volume and numbering gaps
+# ---------------------------------------------------------------- volume and numbering gaps
 
 
 @budget(load="pure")

@@ -1,4 +1,4 @@
-"""The review tool's server over the redesigned tables (`decision`, `decision_key`, `act`, `act_row`, `sighting`).
+"""The review tool's server over the junk tables (`decision`, `decision_key`, `act`, `act_row`, `sighting`).
 
 Requests go through the handler in memory: tests open no socket.
 """
@@ -575,7 +575,7 @@ def test_apply_partial_commit_concurrent_inactive_and_marks_oserror(site, monkey
     d1 = next(i for i in by_id if i != d2)
     u1 = by_id[d1]["u"]
 
-    # Retire d2 right before Step 2c runs; d1's labels edit must still commit with HTTP 200.
+    # Retire d2 as its own labels act reads it; d1's labels edit must still commit with HTTP 200.
     with db.transaction(conn):
         act_row_id = decision_store.new_act(conn, "concurrent retire", AT)
     orig_get = decision_store.get

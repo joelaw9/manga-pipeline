@@ -170,7 +170,7 @@ def test_a_stitched_chapter_is_split_per_image_as_today():
     assert strip.plan_pages([f"{k}" for k in range(5)], stitched, ASPECTS)["cuts"] == list(range(0, 2521, 168))
 
 
-# Real sizes (step 0's cached library sizes): series 947's file 74783 (pages cut in 2 whose stack is not whole, with
+# Real sizes from the library: series 947's file 74783 (pages cut in 2 whose stack is not whole, with
 # a 1.042 candidate that makes it whole by chance), 644's 63615 (1 1/3 pages, heights 2263 and 2262).
 FILE_74783 = (
     [(1200, 1000)] * 2

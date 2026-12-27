@@ -1,4 +1,4 @@
-"""Recovery of a unit's images from a chapter file over the redesigned tables (`decision`, `sighting`, `segment`).
+"""Recovery of a unit's images from a chapter file over the junk tables (`decision`, `sighting`, `segment`).
 
 Written to `<paths.review>/recovered/<unit id>/` whole (built beside it, then swapped in): `unit.png`, `context.png`,
 `info.json` (`question_store.QuestionInfo`), and `meta.json`.

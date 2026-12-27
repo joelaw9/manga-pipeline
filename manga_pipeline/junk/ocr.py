@@ -1,9 +1,8 @@
 """OCR text of a strip unit and its keyword test (SPEC "Junk decisions", candidates).
 
-Copied from the bulk converter's optimizer/ocr.py and junk.text_hits; its process pool is a thread pool here, over 1
-chapter's units (every edge block and non-uniform hard-join piece is read). Primary OCR runs RapidOCR `PP-OCRv6`
-medium weights loaded from `<paths.ml_models>/ocr/` on onnxruntime (device `junk.ocr_device`), with Korean fallback
-and `lines` using bundled `PP-OCRv6_det_small.onnx` plus vendored `models/korean_PP-OCRv5_rec_mobile.onnx`:
+Primary OCR runs RapidOCR `PP-OCRv6` medium weights loaded from `<paths.ml_models>/ocr/` on onnxruntime (device
+`junk.ocr_device`), with Korean fallback and `lines` using bundled `PP-OCRv6_det_small.onnx` plus vendored
+`models/korean_PP-OCRv5_rec_mobile.onnx`:
 
 - cpu: onnxruntime (CI, any machine);
 - dml: onnxruntime-directml (Windows GPU); DirectML crashes when 2 threads run sessions at once: 1 engine only
@@ -39,14 +38,14 @@ from manga_pipeline import config
 
 log = logging.getLogger(__name__)
 
-WIDTH = 1000  # px: a unit is scaled to this width before OCR (old junk_ocr.width)
+WIDTH = 1000  # px: a unit is scaled to this width before OCR
 # stored on scan.ocr_version; slug convention: <primary-model>-<ko-rec-model>-v<n>
 OCR_VERSION = "ppocr-v6-med-ko-v5-v1"
 TILE_PX = 1800  # tile height at WIDTH ...
 TILE_OVERLAP = 150  # ... overlapping so a line cut by one tile is whole in the next
 MIN_OCR_PX = 15  # scaled height below which no legible text exists (skip without invoking RapidOCR)
 MIN_DET_PX = 128  # vertical pad floor bounding RapidOCR's min_side_len=30 preprocess and Det limit_side_len=736
-MAX_WEAK_PX = 800  # a weak keyword counts only on a unit at most this tall (strip px; old junk_ocr.max_weak_px)
+MAX_WEAK_PX = 800  # a weak keyword counts only on a unit at most this tall (strip px)
 PROVIDERS = {"cpu": "CPUExecutionProvider", "dml": "DmlExecutionProvider", "cuda": "CUDAExecutionProvider"}
 # explicit thread counts of every session: onnxruntime otherwise logs an affinity error per session in an LXC
 THREADS = 1
@@ -74,7 +73,7 @@ REC_MEDIUM_NAME = "PP-OCRv6_rec_medium.onnx"
 # the Korean recognizer `lines` and `text`'s Korean fallback read with (RapidOCR's korean_PP-OCRv5_rec_mobile,
 # vendored: the wheel lacks it)
 KOREAN_MODEL = MODELS_DIR / "korean_PP-OCRv5_rec_mobile.onnx"
-LINE_WIDTH = 1500  # px: `lines` scales to this width (Korean credit lines read best there, plan junk-cut-credit-rows)
+LINE_WIDTH = 1500  # px: `lines` scales to this width (Korean credit lines read best there)
 KOREAN_MIN_HANGUL = 2  # minimum Hangul syllables required to adopt Korean fallback output
 KOREAN_SKIP_KANA = 2  # minimum Kana count to treat primary OCR output as Japanese and skip Korean fallback
 HANGUL_RE = re.compile(r"[\uac00-\ud7a3]")

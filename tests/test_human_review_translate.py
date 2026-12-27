@@ -1,4 +1,4 @@
-"""The review tool's translations (plan human-review, Plan B, step 1b): the reply, the text sent, the kept file."""
+"""The review tool's translations: the reply, the text sent, the kept file."""
 
 import json
 

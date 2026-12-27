@@ -944,7 +944,7 @@ def test_series_cover_cache_skips_mangadex_redownload_and_compares_cached_anilis
     ], "wider Suwayomi thumbnail still beats the cached AniList cover"
 
 
-# ---------------------------------------------------------------- Phase 10.13 (A2 lost-cover, A3 cover width rules)
+# ---------------------------------------------------------------- a lost cover and the cover width rules
 
 
 @budget(5.0, load="db")
@@ -1102,7 +1102,7 @@ def test_fallback_uses_pre_upscale_stored_width_only_when_pipeline_uploaded_and_
     world.run(intake)
     world.run(export)  # keeps manual 1200px cover ("cover" in kept)
     sid_m = series_id(world, kid_m)
-    world.sources.mangadex.records[("covers", MD)] = []  # MangaDex cover gone -> falls back to Step 3
+    world.sources.mangadex.records[("covers", MD)] = []  # MangaDex cover gone -> falls back to Suwayomi's thumbnail
     world.suwayomi.thumbnails[manga_m] = png(900)  # wider than 600px stored, narrower than 1200px manual
     execute(world, "UPDATE series_check SET next_check_at = '2000-01-01T00:00:00+00:00'")
     world.run(intake)
@@ -1150,7 +1150,7 @@ def test_after_set_id_the_check_still_compares_with_the_pre_upscale_width_of_the
 
 @budget(load="db")
 def test_set_id_deletes_only_overridden_source_fetched_and_leaves_unchecked_data_version_zero(world):
-    """M6: human.set_id deletes fetched only for the overridden source and does not bump data_version on unchecked."""
+    """human.set_id deletes fetched only for the overridden source and does not bump data_version on unchecked."""
     kid = world.kavita_series("Solo Leveling")
     world.kavita.metadata_rows[kid] = {"webLinks": f"https://mangadex.org/title/{MD}"}
     world.sources.mangabaka.results["Solo Leveling"] = [{"id": 50, "title": "Solo Leveling"}]

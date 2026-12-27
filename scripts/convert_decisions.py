@@ -1,18 +1,18 @@
-"""Rerunnable read-only-source converter from legacy junk_* tables to the redesign knowledge tables (Phase 2.3).
+"""Rerunnable read-only-source converter from legacy junk_* tables to the decision store's tables.
 
 Precondition: target tables (`act_row`, `decision_key`, `decision`, `act`, `sighting`, `repeating_key`, `embedding`)
 must be empty before first conversion (rerun on an already-converted database is idempotent when the source matches).
 
-Implements Decisions 2.1-2.7 of `agent-workspace/junk-redesign/phase2/plan.md`:
-- Drops global rows (D36/D60), `frame`, `cut`, `probe` (D35/D37), `band` without usable `unit.png`, and unsignable
-  `block`/`piece`/`page` rows.
+How legacy rows convert:
+- Drops global rows (a decision belongs to 1 series), `frame`, `cut`, `probe`, `band` without usable `unit.png`, and
+  unsignable `block`/`piece`/`page` rows.
 - Re-signs `band` rows from `decided/<images>/unit.png` via `images.signature(im)`.
-- Maps `mixed_note IS NOT NULL` to `nature = 'contains junk'` (no wording key per D72); drops `'blanked'` tag (D35).
+- Maps `mixed_note IS NOT NULL` to `nature = 'contains junk'` (which holds no wording key); drops the `'blanked'` tag.
 - Extracts normalized wording keys + `INTEGER` width-normalized `unit_height` from `info.json` + `unit.png` header for
   non-`contains junk` signature decisions (skipping text containing NUL bytes).
-- Encodes `logo` as `found_by = 'spot'` and `badge` as `found_by = 'search'` with `infill: false` (Decision 2.7).
+- Encodes `logo` as `found_by = 'spot'` and `badge` as `found_by = 'search'` with `infill: false`.
 - Resolves final-key collisions across all active `signature`/`template` keys before inserting.
-- Runs in 3 strict phases: (1) read legacy rows outside any write transaction, (2) SMB I/O outside any DB transaction,
+- Runs in 3 strict steps: (1) read legacy rows outside any write transaction, (2) SMB I/O outside any DB transaction,
   (3) 1 atomic write transaction with targeted `ON CONFLICT` clauses, server-side SQL for `sighting` / `embedding`,
   and a 0-keyless-decision check.
 """
@@ -918,7 +918,7 @@ def convert(
     io_workers: int = DEFAULT_IO_WORKERS,
     on_commit: Callable[[db.Connection], None] | None = None,
 ) -> ConversionReport:
-    """Convert legacy `junk_*` knowledge into the redesign knowledge tables without writing legacy tables.
+    """Convert legacy `junk_*` knowledge into the decision store's tables without writing legacy tables.
 
     Target tables (`act_row`, `decision_key`, `decision`, `act`, `sighting`, `repeating_key`, `embedding`) should be
     empty before first conversion; rerunning against the same legacy source is idempotent. If `on_commit` is given, it

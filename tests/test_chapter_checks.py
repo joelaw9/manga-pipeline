@@ -1,6 +1,6 @@
-"""Non-junk checks extracted from stages/junk.py into chapter_checks.py (D22, P9).
+"""The non-junk checks run around the junk stage (chapter_checks.py; SPEC "Chapter stages").
 
-Drives every moved-check branch through `process.STAGES["junk"]` and `process.wait_pass`, verifies transaction hook
+Drives every check's branches through `process.STAGES["junk"]` and `process.wait_pass`, verifies transaction hook
 ordering on `after_junk`, confirms direct `workflow.work(..., junk.run)` fails fast on `Finished`, and checks that
 `stages/junk.py` imports none of the non-junk check modules.
 """

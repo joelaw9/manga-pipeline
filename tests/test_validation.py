@@ -216,7 +216,7 @@ def test_an_exif_orientation_of_0_reads_as_upright(tmp_path):
     assert validation.check(cbz(tmp_path / "o.cbz", {"001.jpg": page}), KEY, []).kind == "ok"
 
 
-# ---------------------------------------------------------------- R16 notes
+# ---------------------------------------------------------------- notes
 
 
 def blank_page(shade):
@@ -340,7 +340,7 @@ def test_validation_check_preserves_pages_and_comicinfo_on_volume_error(tmp_path
     assert verdict.comicinfo_fields == {"Number": "5", "Title": "Keep Me"}, "ComicInfo fields preserved on VolumeError"
 
 
-# ---------------------------------------------------------------- Phase 10.11 (R13 + _HammingIndex)
+# ---------------------------------------------------------------- HammingIndex and the published files' measurements
 
 
 @budget(load="pure")

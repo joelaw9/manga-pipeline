@@ -27,7 +27,7 @@ from tests.world import World
 if sys.platform == "win32":
     import _winapi
 
-# Every stored path of the step 0 inventory (agent-workspace/progress/step0e-path-inventory.md, items 1-8).
+# The stored paths whose form is checked.
 STORED: list[LiteralString] = [
     "SELECT download_path FROM chapter",
     "SELECT staged_path FROM chapter",
@@ -149,7 +149,7 @@ def test_no_stored_path_is_absolute_after_a_full_run(tmp_path, monkeypatch):
 
 @budget(load="pure")
 def test_join_below_rejects_windows_drive_escapes_via_pure_windows_path():
-    """R3: PureWindowsPath tests config.join_below drive-escape check unconditionally on every OS."""
+    """PureWindowsPath tests config.join_below drive-escape check unconditionally on every OS."""
     base = PureWindowsPath("F:/share/library")
     assert config.join_below(base, "Re:Zero/Ch.1.cbz") == PureWindowsPath("F:/share/library/Re:Zero/Ch.1.cbz")
     for seg in ("C: The Money/Ch.1.cbz", "F: The Money/Ch.1.cbz"):
@@ -176,7 +176,7 @@ def test_to_local_rejects_empty_dot_dotdot_and_backslash_segments_while_keeping_
 @budget(load="fs")
 @pytest.mark.skipif(os.name != "nt", reason="WindowsPath parses leading '<Drive>:' segments as drive prefixes")
 def test_to_local_rejects_windows_drive_segments_on_windows(tmp_path):
-    """R3: config.to_local rejects leading Windows drive segments on Windows host Paths."""
+    """config.to_local rejects leading Windows drive segments on Windows host Paths."""
     cfg = share_paths(base_cfg(), tmp_path / "share")
     drive = (tmp_path / "share").drive[0]
     other = "C" if drive.upper() != "C" else "D"
@@ -187,7 +187,7 @@ def test_to_local_rejects_windows_drive_segments_on_windows(tmp_path):
 
 @budget(load="fs")
 def test_confined_below_and_confined_stored_reject_escapes(tmp_path):
-    """Minor #8: config.confined_below and config.confined_stored confine paths inside the target root."""
+    """config.confined_below and config.confined_stored confine paths inside the target root."""
     cfg = share_paths(base_cfg(), tmp_path / "share")
     covers = config.abs_path(cfg["paths"]["covers"])
     (covers / "series").mkdir(parents=True)
@@ -204,7 +204,7 @@ def test_confined_below_and_confined_stored_reject_escapes(tmp_path):
 
 @budget(load="fs")
 def test_confined_below_and_confined_stored_reject_escaping_symlinks(tmp_path):
-    """Minor #8: symlink escaping paths.covers is rejected by resolve().is_relative_to()."""
+    """Symlink escaping paths.covers is rejected by resolve().is_relative_to()."""
     cfg = share_paths(base_cfg(), tmp_path / "share")
     covers = config.abs_path(cfg["paths"]["covers"])
     (covers / "series").mkdir(parents=True)

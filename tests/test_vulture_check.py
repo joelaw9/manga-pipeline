@@ -73,7 +73,7 @@ def test_a_report_line_gives_its_file_resolved_under_the_root_and_its_line(tmp_p
 
 @budget(load="pure")
 def test_module_qualified_and_generic_typeddict_subclasses_and_name_collision_isolation():
-    """Minor #20 + T19: resolves module.ClassName, subscripts, AnnAssign TypedDict, and isolates name collisions."""
+    """Resolves module.ClassName, subscripts, AnnAssign TypedDict, and isolates name collisions."""
     base = Path("pkg/base.py")
     other = Path("pkg/other.py")
     child = Path("pkg/child.py")
@@ -102,7 +102,7 @@ def test_module_qualified_and_generic_typeddict_subclasses_and_name_collision_is
 
 @budget(load="fs")
 def test_vulture_check_main_exit_codes(tmp_path, monkeypatch, capsys):
-    """T19: main() returns 0 when only TypedDict fields are reported, 1 on real dead code, and vulture rc on error."""
+    """main() returns 0 when only TypedDict fields are reported, 1 on real dead code, and vulture rc on error."""
     pkg = tmp_path / "manga_pipeline"
     pkg.mkdir()
     src = pkg / "m.py"

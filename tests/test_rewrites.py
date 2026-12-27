@@ -52,7 +52,7 @@ def world(tmp_path):
 def library(world):
     """Add a Kavita series with 2 bulk chapters and chapter 3 published by the pipeline with no volume, all confirmed.
 
-    Bulk Vol.1 Ch.1, Vol.1 Ch.2, their ComicInfo as the bulk converter wrote it; Ch.3.cbz. Returns the Kavita id.
+    Bulk Vol.1 Ch.1, Vol.1 Ch.2, their ComicInfo with Genre and Tags; Ch.3.cbz. Returns the Kavita id.
     """
     bulk = (("Vol.1 Ch.1.cbz", "Grp_Chapter 1", "1", "1"), ("Vol.1 Ch.2.cbz", "Grp_Chapter 2", "2", "1"))
     kid = world.kavita_series(SERIES, bulk=bulk, basis="filename")
@@ -1106,7 +1106,7 @@ def test_publish_reusing_a_gone_files_row_resets_every_published_file_column(wor
 
 @budget(load="db", seconds=15)
 def test_staged_gone_before_step_retained_does_not_treat_unchanged_target_as_renamed(world):
-    """M10: _staged_gone before STEP_RETAINED never treats unchanged target as renamed; samefile with previous too."""
+    """_staged_gone before STEP_RETAINED never treats unchanged target as renamed; samefile with previous too."""
     library(world)
     ((fid, lib_path),) = world.rows(
         "SELECT id, library_path FROM published_file WHERE library_path LIKE %s", "%Ch.1.cbz"
@@ -1155,7 +1155,7 @@ def test_staged_gone_before_step_retained_does_not_treat_unchanged_target_as_ren
 
 @budget(load="db", seconds=15)
 def test_export_rewrite_helpers_respect_series_only_scope(world):
-    """M11: finish_all, restore_all, refresh_covers, waiting, charge_waits, touch_waiting, request_scan keep SCOPE."""
+    """finish_all, restore_all, refresh_covers, waiting, charge_waits, touch_waiting, request_scan keep SCOPE."""
     library(world)
     world.cfg["series"]["only"] = ["OtherSeriesOnly"]
     ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
@@ -1197,7 +1197,7 @@ def test_export_rewrite_helpers_respect_series_only_scope(world):
 
 @budget(load="db", seconds=15)
 def test_rewrite_hash_changes_on_same_path_redownload_and_wanted_cover_limit(world):
-    """M9: rewrite naming_hash covers download metadata at the same path and volume_cover_wanted attempt limit."""
+    """Rewrite naming_hash covers download metadata at the same path and volume_cover_wanted attempt limit."""
     library(world)
     ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
     ((cid,),) = world.rows(

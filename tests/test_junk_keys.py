@@ -1,4 +1,4 @@
-"""Unit tests for `manga_pipeline.junk.keys` (Phase 1.3: wording keys and lookup)."""
+"""Unit tests for `manga_pipeline.junk.keys` (wording keys and lookup)."""
 
 import pytest
 from rapidfuzz.distance import Indel

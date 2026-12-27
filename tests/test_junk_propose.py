@@ -1,4 +1,4 @@
-"""Tests for `manga_pipeline.junk.propose` (Phase 3.4)."""
+"""Tests for `manga_pipeline.junk.propose`."""
 
 import json
 from collections.abc import Sequence
@@ -264,7 +264,7 @@ def test_recursive_masking_and_untrimmed_band_metrics(tmp_path):
     trimmed_bm = auto_rules.band_metrics(arr[1500:1590])
     assert bm is not None, "page_end block must record band_metrics"
     assert bm != trimmed_bm, "band_metrics must reflect untrimmed [1500, 1800) slice, not trimmed [1500, 1590)"
-    # Search placement sighting must emit 32-hex template_id so SightingIndex accepts it (Blocker #1).
+    # Search placement sighting must emit 32-hex template_id so SightingIndex accepts it.
     idx = scan_store.SightingIndex([("ch1", s.key_kind, s.key_value) for s in res.sightings])
     assert any(s.key_kind == "template" and len(s.key_value) == 32 for s in res.sightings)
     assert idx.count_template(res.lookup.extras.placements[0]["template_id"]) == 1
@@ -370,7 +370,7 @@ def test_a_mid_chapter_block_is_read_from_15_to_200_px_at_1000_px_width(tmp_path
 
 @budget(load="fs")
 def test_tall_content_wording_does_not_override_short_junk_banner(tmp_path):
-    # Regression for mp_trial id=85072 (h=3091 mixed keep wording) vs 68 px violetscans junk banner.
+    # A tall keep's mixed wording (h=3091) holds the text of a 68 px violetscans junk banner.
     p = _blank_page(tmp_path, "tall_keep.png", 1000, 1000)
     cv = _canvas_from(p, 1000, 1000)
     banner_text = "read at violetscans.org to support us"
@@ -471,7 +471,7 @@ def test_art_page_end_filter_and_margined_leaf_lift(tmp_path):
         _unit(0, "block", (0, 200), sig_top, zone="last", page_end="top", y0=0, y1=200),
         # bottom page_end has recurring >= 3 + art seam_ink > 0.25 -> kept with recurring only
         _unit(1, "block", (1600, 1800), sig_bot, zone="last", page_end="bottom", y0=1600, y1=1800),
-        # Option A 1-block margined leaf (page_end=None): sole block reason lifts onto leaf (not suppressed)
+        # 1-block margined leaf (page_end=None): sole block reason lifts onto leaf (not suppressed)
         _unit(2, "leaf", (200, 700), sig_m_leaf, zone="last", page=0, members=[3]),
         _unit(3, "block", (220, 680), sig_m_block, zone="last", page=0, parent=2),
         # Multi-block leaf with 1 proposed undecided child -> leaf IS suppressed
@@ -575,7 +575,7 @@ def test_decided_junk_spot_is_masked_before_ocr(tmp_path):
 
 @budget(load="fs")
 def test_clean_gutter_band_and_mismatched_width_caches(tmp_path):
-    # Native width 1200 != canvas width 1000 (Opus M1) + clean gutter [150, 180) below top banner (Neon #4 / Opus m2).
+    # Native width 1200 != canvas width 1000 + clean gutter [150, 180) below top banner.
     arr = np.full((1800, 1200, 3), 255, dtype=np.uint8)
     arr[0:150, ::2] = (10, 10, 10)  # top banner ink ending at y=150
     # [150, 180) stays pure white gutter (30 px)
@@ -668,7 +668,7 @@ def test_wording_convergence_remasks_parent_and_clears_stale_credit_start(tmp_pa
 @budget(load="fs")
 def test_shape_outlier_lone_junction_and_last_page_plain_colour_3_pages(tmp_path):
     gray_p = _blank_page(tmp_path, "g.png", 1000, 1500, colour=(180, 180, 180))
-    # Last page: mostly white with a small red colour accent -> end_text_page triggers on 3-page chapter (Neon #7).
+    # Last page: mostly white with a small red colour accent -> end_text_page triggers on 3-page chapter.
     last_arr = np.full((1500, 1000, 3), 255, dtype=np.uint8)
     last_arr[100:250, 100:400] = (240, 20, 20)
     last_path = tmp_path / "last.png"
@@ -954,7 +954,7 @@ def test_semantic_lookup_resets_stale_fields_and_does_not_copy_block_evidence_to
 
 @budget(load="fs")
 def test_wording_convergence_multi_step_mask_swap_converges(tmp_path, monkeypatch):
-    """Reproduce ch=112's 3-round leaf/child mask swap and confirm it exits on round 3 with no wasted pass."""
+    """A leaf/child mask swap that takes 3 rounds to settle exits on round 3 with no wasted pass."""
     arr = np.full((600, 1000, 3), 255, dtype=np.uint8)
     arr[100:250, :] = (0, 0, 255)  # child 1 (blue): matches own-series wording in round 1
     arr[350:500, :] = (255, 0, 0)  # child 2 (red, page_end bottom): starts as agreement junk

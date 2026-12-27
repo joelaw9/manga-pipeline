@@ -1,4 +1,4 @@
-"""Tests for `manga_pipeline.junk.decision_store` (Phase 3.1)."""
+"""Tests for `manga_pipeline.junk.decision_store`."""
 
 import json
 from contextlib import closing
@@ -117,7 +117,7 @@ def test_upsert_option_a_free_leaf_kept_block_and_supersede(tmp_path):
         )
         assert r1.decision_id is not None
 
-        # Option A leaf write: SIG_A (free leaf) + SIG_B (hits kept block) + wording.
+        # Multi-key leaf write: SIG_A (free leaf) + SIG_B (hits kept block) + wording.
         # Must NOT drop SIG_A!
         r2 = decision_store.upsert(
             conn,
@@ -245,7 +245,7 @@ def test_active_on_rejects_wording_set_no_train_and_template_validation(tmp_path
         with pytest.raises(ValueError, match="wording"):
             decision_store.active_on(conn, "s1", "wording", "join our discord server")
 
-        # Seed a converted 'import' decision directly (upsert refuses 'import' per D59).
+        # Seed a converted 'import' decision directly (upsert refuses 'import').
         did = _seed_import_row(conn, "junk", SIG_A, tags=("reviewed",), wording="imported wording sample text")
         act_id = decision_store.new_act(conn, "junk no-train", "2026-12-20T00:05:00Z")
         new_id = decision_store.set_no_train(conn, did, on=True, act_id=act_id)
@@ -680,7 +680,7 @@ def test_agreement_boundaries_and_short_content_dissenter(tmp_path):
         assert w_ok is not None
         assert w_ok.matched_by == "agreement"
 
-        # M1: 15-char content wording in s4 MUST break unanimity on 16-char query!
+        # A 15-char content wording in s4 MUST break unanimity on 16-char query!
         with db.transaction(conn):
             decision_store.upsert(
                 conn,

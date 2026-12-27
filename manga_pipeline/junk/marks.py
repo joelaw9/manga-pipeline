@@ -1,8 +1,8 @@
 """Logo marks (SPEC "Junk decisions": units, keys): a badge's measure, template, variants and a variant's decision.
 
 A gray-mark page's badge measured inside its mark box (images.classify), its template, the variant match, variants
-(cluster, representatives) and a variant's decision from its representatives' (resolve). Ported from the bulk
-converter's optimizer/marks.py with its constants; the blank itself is images.blank (convert applies it).
+(cluster, representatives) and a variant's decision from its representatives' (resolve). The blank itself is
+images.blank (convert applies it).
 
 A mark is one small strongly coloured badge. Its tight box is the pixels with channel spread > STRONG inside the mark
 box (rows/columns with < EDGE_FRAC of the peak count are trimmed as JPEG noise); the padded box (PAD_REL x its height
@@ -26,7 +26,7 @@ from PIL import Image
 
 from manga_pipeline import db, images
 
-# Calibrated by the bulk converter on the 91 Akuyaku Kizoku pilot marks; fixed (stored decisions use them).
+# Calibrated on 91 marks of the series Akuyaku Kizoku; frozen: stored decisions compare by them.
 STRONG = 40  # pixel channel spread that marks a pixel as part of the badge
 EDGE_FRAC = 0.15  # a row/column belongs to the badge when it has this share of the peak row/column's strong pixels
 PAD_REL = 0.75  # tight box height x this = px added around it (the badge's grey pill)
@@ -121,8 +121,9 @@ def cluster(templates: Sequence[Template]) -> list[list[int]]:
 def representatives(templates: Iterable[Template]) -> list[Template]:
     """Return a covering subset of one variant's templates, in order.
 
-    Every template matches at least one of them (same_variant(representative, template), the direction Library.decision
-    tests). What a review decision records: deciding these decides every member, in a few rows instead of one per page.
+    Every template matches at least one of them (same_variant(representative, template), the direction a decision's
+    lookup tests). What a review decision records: deciding these decides every member, in a few rows instead of one
+    per page.
     """
     reps: list[Template] = []
     for t in templates:
@@ -238,9 +239,8 @@ def measure_logo(index: int, rgb: Image.Image) -> Logo | None:
 def resolve(rows: Sequence[db.Row | None]) -> db.Row | None:
     """Return a logo variant's deciding row from its representatives' deciding rows.
 
-    Store lookups; None = undecided. A keep on any representative wins, else a junk on any, else None (undecided). The
-    bulk converter counted only series keeps; a global keep counts here too, so a candidate a decision covers never
-    leaves its variant undecided.
+    Store lookups; None = undecided. A keep on any representative wins, else a junk on any, else None (undecided).
+    So a decision that covers any representative settles its variant.
     """
     keeps = [r for r in rows if r is not None and r["verdict"] == "keep"]
     if keeps:

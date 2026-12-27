@@ -1,6 +1,6 @@
 """`junk redecide`, `junk no-train`, `junk undo` (SPEC "Junk decisions").
 
-Each change is an act on the redesigned `decision`, `decision_key`, `act`, and `act_row` tables.
+Each change is an act on the `decision`, `decision_key`, `act`, and `act_row` tables.
 An act writes decisions and retires others in 1 transaction; `junk undo` reverses an act exactly: what it wrote is
 retired, what it retired is active again. No lock; a person's command.
 """
@@ -75,7 +75,7 @@ def _keys_for_nature(
     row: decision_store.DecisionRow,
     nature: str,
 ) -> tuple[decision_store.KeySpec, ...]:
-    """Return keys carried over to the rewritten decision, stripping wording keys on `contains junk` (D72)."""
+    """Return keys carried over to the rewritten decision, stripping wording keys on `contains junk`."""
     all_keys = decision_store.keys_of(conn, row.id)
     if nature == "contains junk":
         return tuple(k for k in all_keys if k.key_kind != "wording")
@@ -107,7 +107,7 @@ def _written(
 def no_train(conn: db.Connection, ids: Sequence[int], at: str, *, clear: bool = False) -> int:
     """Set (or clear) the `no-train` tag on active decisions in 1 act, all or none; return the act id.
 
-    Uses `decision_store.set_no_train` directly so converted legacy rows (`determiner='import'`) stay valid (D59).
+    Uses `decision_store.set_no_train` directly so imported rows (`determiner='import'`) stay valid.
     Refused for a repeated, unknown, or inactive id, an `ml` or `found_by='search'` decision, or one already so tagged.
     """
     _distinct(ids)

@@ -1,4 +1,4 @@
-"""What a junk decision decides now, from the redesigned `sighting` table (SPEC "Junk decisions").
+"""What a junk decision decides now, from the `sighting` table (SPEC "Junk decisions").
 
 A sighting (`sighting`) records `(series_key, identity, key_kind, key_value)`. A decision decides a sighting when its
 series' lookup (`decision_store.Decisions`) returns that decision (or a stand-in agreement carrying its id in

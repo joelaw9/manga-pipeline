@@ -22,8 +22,8 @@ CONTEXT_DIM = 7
 HEAD_DIM = TABULAR_DIM + 1 + KNN_DIM + CONTEXT_DIM + 1  # tabular, CLIP linear probability, kNN, context, text score
 UNIT_KINDS = ("block", "leaf", "page_end")
 KIND_TO_ID: dict[str, int] = {k: i for i, k in enumerate(UNIT_KINDS)}
-MAX_BLOCK_PX = 1600  # D6.1: matches propose.SEMANTIC_BLOCK_MAX_PX without importing propose (import-linter C7)
-MAX_BLOCK_AUTO_JUNK_PX = 800  # D6.1 (Option 1a): 800-1600 px blocks remain scorable for Auto-KEEP only
+MAX_BLOCK_PX = 1600  # equals ml_scorer.SEMANTIC_BLOCK_MAX_PX (ml_scorer imports this module, so no import here)
+MAX_BLOCK_AUTO_JUNK_PX = 800  # 800-1600 px blocks are scorable for Auto-KEEP only
 
 _CJK_RE = re.compile(r"[\u3040-\u30ff\u4e00-\u9fff]")
 _HIST_BINS = 32
@@ -36,7 +36,7 @@ _KNN_SIM_COUNT = 0.85
 _KNN_TOP_K = 3
 _KNN_CHUNK = 512  # queries per similarity matrix
 _KNN_NONE = (-1.0, -1.0, -1.0, -1.0, 0.0, 0.0, 0.0)  # no other-series row of either nature
-_DOMAIN = re.compile(  # the context's domain flag, as measured (plan ml-context-phase2): a frozen model input
+_DOMAIN = re.compile(  # the context's domain flag: a frozen model input
     r"(?i)[a-z0-9-]{2,}\s?\.\s?(?:com|net|org|io|me|gg|xyz|co|to|cc|info|site|online|club|top|moe|fun|ru|tv|link|app)"
     r"\b|discord|patreon|ko-?fi|scan"
 )
@@ -51,7 +51,7 @@ def ml_unit_kind(kind: str, page_end: str | None) -> str:
 
 
 def scorable(unit_kind: str, norm_height: int | None) -> bool:
-    """Whether a unit of this v3 kind is scored by the ML gate (D6.1).
+    """Whether a unit of this v3 kind is scored by the ML gate.
 
     `leaf` and `page_end`: always. `block`: normalized height in `(0, MAX_BLOCK_PX]`. Anything else: never.
     """
@@ -63,7 +63,7 @@ def scorable(unit_kind: str, norm_height: int | None) -> bool:
 
 
 def auto_junk_eligible(unit_kind: str, norm_height: int | None) -> bool:
-    """Whether a unit of this v3 kind may be Auto-JUNKed by ML (D6.1 Option 1a).
+    """Whether a unit of this v3 kind may be Auto-JUNKed by ML.
 
     `leaf` and `page_end`: always. `block`: normalized height in `(0, MAX_BLOCK_AUTO_JUNK_PX]`. Anything else: never.
     """
@@ -224,7 +224,7 @@ def knn_features(emb: NDArray[np.float32], series_key: str, bank: decision_store
 
 
 class TabularInput(NamedTuple):
-    """Inputs to `tabular_vector` v3 (D6.2): unit kind, pixels, zone, `page_end`, OCR text, and pHash stats."""
+    """Inputs to `tabular_vector` v3: unit kind, pixels, zone, `page_end`, OCR text, and pHash stats."""
 
     unit_kind: str
     pix: Pixels

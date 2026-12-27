@@ -988,7 +988,7 @@ def test_free_dead_claims_without_part_frees_only_dead_owners(ctx):
 
 @budget(load="db")
 def test_retry_series_and_reset_clear_baseline_pass_at(ctx):
-    """M29: both retry_series and reset delete intake.baseline_pass_at from meta."""
+    """Both retry_series and reset delete intake.baseline_pass_at from meta."""
     sid = add_series(ctx.conn, "S")
     with db.transaction(ctx.conn):
         workflow.needs_human(ctx.conn, "series", sid, "bad baseline")

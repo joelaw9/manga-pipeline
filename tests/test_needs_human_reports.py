@@ -1,4 +1,4 @@
-"""A needs_human chapter and series reach a person 3 ways, once (SPEC "Needs human"; PLAN Phase 8 "Done when")."""
+"""A needs_human chapter and series reach a person 3 ways, once (SPEC "Needs human")."""
 
 import logging
 from contextlib import closing
@@ -65,7 +65,7 @@ def test_a_needs_human_chapter_and_series_each_give_1_log_line_1_status_entry_an
 
 @budget(load="db")
 def test_needs_human_rewrite_chapter_at_convert_includes_chapter_drop_fix(tmp_path):
-    """Minor #10: a needs_human chapter naming a published_file_id includes chapter drop even at convert."""
+    """A needs_human chapter naming a published_file_id includes chapter drop even at convert."""
     world = World(tmp_path)
     with closing(db.connect(world.cfg)) as conn:
         with db.transaction(conn):

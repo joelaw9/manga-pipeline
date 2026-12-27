@@ -19,7 +19,7 @@ REWRITES = "  rewrites_open: 50   # at most"  # the start of the example's expor
 
 @pytest.fixture
 def cfg_file(tmp_path):
-    """Return a config.yaml copied from config.yaml.example (it passes the config check)."""
+    """Return a copy of config.yaml.example as config.yaml (it passes the config check)."""
     path = tmp_path / "config.yaml"
     path.write_bytes(config.EXAMPLE.read_bytes())
     return path

@@ -1,6 +1,6 @@
--- Schema step 0002 (SPEC "Series identification", "State", "Publishing", "Suwayomi"): what Phase 3's passthrough
--- adds: the manga-to-series link, source ids, the series layout, the downloads not taken, and the series' Kavita
--- names, ComicInfo name, baseline and scan bookkeeping.
+-- Schema step 0002 (SPEC "Series identification", "State", "Publishing", "Suwayomi"): the manga-to-series link, source
+-- ids, the series layout, the downloads not taken, and the series' Kavita names, ComicInfo name, baseline and scan
+-- bookkeeping.
 
 CREATE TABLE suwayomi_manga (
     manga_id BIGINT PRIMARY KEY,

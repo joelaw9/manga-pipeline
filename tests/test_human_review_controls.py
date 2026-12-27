@@ -1,4 +1,4 @@
-"""The Status tab's controls (plan status-controls, E2): Pause, Stop runs, Resume and Rebuild.
+"""The Status tab's controls: Pause, Stop runs, Resume and Rebuild.
 
 Requests go through the handler in memory (test_human_review_server's exchange); a Rebuild's command is a fake.
 """
@@ -236,7 +236,7 @@ def test_a_timed_out_chunk_says_so(site):
     assert (status, reply["exit"], reply["rebuilt"]) == (200, None, [])
 
 
-# ---------------------------------------------------------------- Worklist, Audit, Reach & Resolutions (PR 7.4)
+# ---------------------------------------------------------------- Worklist, Audit, Reach & Resolutions
 
 
 def _get_json(app, path):
@@ -633,7 +633,7 @@ vm.runInContext(src, sandbox);
 
 @budget(load="fs", seconds=5)
 def test_index_html_wires_gallery_flip_contains_junk():
-    """Verifies `index.html` uses shared `flipTargets`/`flipButtonsHtml` and removes legacy binary `flipTo`."""
+    """Verifies `index.html` uses shared `flipTargets`/`flipButtonsHtml` and holds no binary `flipTo`."""
     script = _index_script()
     assert 'const NATURES = ["content", "junk", "contains junk"];' in script
     assert "function flipTargets(" in script

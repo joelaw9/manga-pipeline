@@ -33,21 +33,21 @@ from PIL import Image
 from manga_pipeline import images
 from manga_pipeline.junk import marks
 
-# Calibrated in plan junk-badge-blank phase 1 (agent-workspace/badge-calibration); fixed once decisions exist.
+# Calibrated, and frozen: stored badge decisions match by these values.
 MASK_TOL = 40  # luma difference from the fill that makes a pixel part of the mark
 MIN_PX = 30  # a mark has at least this many mask pixels
 PAD = 3  # px around a match's tight box its ring is measured around
 # px a box match's blank box adds around its tight box: chapter 7810's stamp fringe and compression ringing reach 7 px
-# from its mark (plan badge-mask-inpaint, step 2)
+# from its mark
 GROW = 8
-# A box match's mark-only paint (plan badge-mark-only-paint, agent-workspace/badge-survey/sheets/markonly-flat):
+# A box match's mark-only paint (_mark_paint):
 MARK_AGREE = 20  # a pixel agrees with the extended template when its luma is within this of it
 MARK_LINE = 60  # a pixel off the extended template by more than this is never painted (a line or art crossing a mark)
 MARK_DILATE = 3  # px the agreeing pixels grow
 DELTA_MAX = 28  # mean |luma difference| over the mask a match may have
 CORR_MIN = 0.5  # Pearson correlation of the template's and the match's luma over the whole tight box
-# Remembered cuts (full-ones anchor templates skipping _stands_out): calibrated in PR 5.2 Step 0 across 36 real-fixture
-# + 12 adversarial-banner TPs (48/48 pass; max TP delta=10.03, min TP corr=0.915) and simple-shape FPs (43/64 -> 6/64).
+# Remembered cuts (full-ones anchor templates skipping _stands_out): calibrated on 36 real-fixture + 12
+# adversarial-banner TPs (48/48 pass; max TP delta=10.03, min TP corr=0.915) and 64 simple-shape FPs (6 pass).
 CUT_DELTA_MAX = 18
 CUT_CORR_MIN = 0.80
 CUT_INK_TOL = 20  # luma delta from band median marking ink when locating a cut anchor box
@@ -63,7 +63,7 @@ NEAR = DOWN + 2  # px around a candidate searched again at full scale
 KEY_PARTS = 3  # template | width | fill; a shape badge's key adds | SHAPE
 RING_FILL = "ring"
 SHAPE = "shape"
-# A shape badge: a polygon a person traced (plan junk-shape-blank phase 1, agent-workspace/shape-calibration).
+# A shape badge: a polygon a person traced (calibrated values).
 MIN_POINTS = 3  # a polygon has at least this many points
 SHAPE_DELTA_MAX = 40  # a shape's DELTA_MAX: its outline holds some of the mark's own ground, unlike at a sighting
 AGREE_TOL = 20  # a shape's pixel is painted when its luma is within this of the template's

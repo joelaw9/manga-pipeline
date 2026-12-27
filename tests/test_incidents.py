@@ -475,7 +475,7 @@ def test_state_retire_owner_deletes_meta_keys_and_refuses_active_or_unknown_owne
 
 @budget(load="db")
 def test_queue_stuck_rewrites_alerts_on_failed_kavita_reread_wait(cfg):
-    """M25: queue_stuck_rewrites alerts on failed post-rename Kavita re-read waits (pending_path IS NULL)."""
+    """queue_stuck_rewrites alerts on failed post-rename Kavita re-read waits (pending_path IS NULL)."""
     with closing(db.connect(cfg)) as conn:
         sid = add_series(conn, "Alpha")
         with db.transaction(conn):
@@ -498,7 +498,7 @@ def test_queue_stuck_rewrites_alerts_on_failed_kavita_reread_wait(cfg):
 
 @budget(load="db")
 def test_watch_paused_skips_discord_send_when_webhook_invalid(cfg, caplog):
-    """Minor #1: watch_paused queues long pause but logs error and skips notify.send on invalid webhook."""
+    """watch_paused queues long pause but logs error and skips notify.send on invalid webhook."""
     cfg["notify"]["discord_webhook"] = "http://not-https.example/hook"
     with closing(db.connect(cfg)) as conn:
         with db.transaction(conn):
@@ -609,7 +609,7 @@ def test_a_retried_item_that_fails_again_is_reported_again(cfg, discord, tmp_pat
 
 @budget(load="db")
 def test_watch_reports_series_with_metadata_check_overdue_over_48h_once(cfg, discord):
-    """D4 (a): overdue in-scope ok series (> 48 h) queue 1 consolidated incident keyed on the oldest."""
+    """Overdue in-scope ok series (> 48 h) queue 1 consolidated incident keyed on the oldest."""
     library_id = cfg["kavita"]["library_id"]
     with closing(db.connect(cfg)) as conn:
         overdue = add_series(conn, "Overdue", origin="kavita", kavita_library_id=library_id)

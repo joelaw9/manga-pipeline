@@ -1,13 +1,13 @@
-"""The review tool's Status tab (plan status-dashboard, E1): the Now panel, worker and stage health, the charts.
+"""The review tool's Status tab: the Now panel, worker and stage health, the charts.
 
-Its controls (plan status-controls, E2: Controls) each stand for a CLI line: Pause, Stop runs and Resume call the pause
+Its controls (Controls) each stand for a CLI line: Pause, Stop runs and Resume call the pause
 module in-process, as `state pause [--stop-runs]` and `state resume` do, without waiting (the Now panel's waiting count
 shows the scheduled runs still running); Rebuild runs `rewrite rebuild ID...`
 through the shared runner (commands.py), at most REBUILD_MAX ids a request, and reads which files now have an open
 rebuild chapter from the database. 1 Rebuild at a time.
 
-The rest is read only, each request in 1 snapshot. The Now panel is status.py's sections as data (plan D2). Worker
-colours follow plan D3. A chart table is read in 1 pass grouped by its time's UTC hour (the ISO text's first 13
+The rest is read only, each request in 1 snapshot. The Now panel is status.py's sections as data. Worker
+colours: worker_colour. A chart table is read in 1 pass grouped by its time's UTC hour (the ISO text's first 13
 characters), then bucketed here in this machine's local zone: hour (24 h), day (7, 30, 90 days) or week (all). A chart
 that fails shows its error; the others draw (each runs in a savepoint).
 """
@@ -31,7 +31,7 @@ type Colour = Literal["grey", "green", "amber", "red"]
 
 
 class Worker(TypedDict):
-    """1 part owner's health row (plan D3)."""
+    """1 part owner's health row."""
 
     owner: str
     running: bool
@@ -67,7 +67,7 @@ class Claimed(TypedDict):
 
 
 class NowPanel(TypedDict):
-    """status.py's Now sections as data (plan D2)."""
+    """status.py's Now sections as data."""
 
     paused: str | None
     waiting: int  # scheduled runs still running (pause.waiting)
@@ -132,7 +132,7 @@ class ReachItem(TypedDict):
 
 
 class ReachSummary(TypedDict):
-    """Open `reach` list summary for the Status tab (H13)."""
+    """Open `reach` list summary for the Status tab."""
 
     count: int
     with_original: int
@@ -156,7 +156,7 @@ ML_ACT = "ml auto-junk"  # stages/junk.py's act command for ML auto-junk
 
 
 def worker_colour(owner: str, run: dict[str, str], *, paused: bool, running: bool, now: datetime) -> tuple[Colour, str]:
-    """Return a worker's colour and label (plan D3, first match wins) from its meta last_* values."""
+    """Return a worker's colour and label (first match wins) from its meta last_* values."""
     if paused:
         return "grey", "paused"
     start = datetime.fromisoformat(run["last_start"]) if "last_start" in run else None
@@ -229,7 +229,7 @@ def stages(conn: db.Connection) -> list[Stage]:
 
 
 def now_panel(conn: db.Connection, now: datetime) -> NowPanel:
-    """Return status.py's Now sections as data (plan D2)."""
+    """Return status.py's Now sections as data."""
     return {
         "paused": pause.paused(conn),
         "waiting": pause.waiting(conn),
@@ -461,7 +461,7 @@ def charts(cfg: config.Config, range_name: str) -> Charts:
 
 
 def reach_listing(cfg: config.Config) -> ReachSummary:
-    """Return open `reach` entries and rebuild/rework counts in 1 read-only snapshot (H13)."""
+    """Return open `reach` entries and rebuild/rework counts in 1 read-only snapshot."""
     with db.read_only_snapshot(cfg) as conn:
         entries = reach.list_open(conn)
         names = {int(r[0]): str(r[1]) for r in conn.execute("SELECT id, name FROM series").fetchall()}
@@ -488,10 +488,10 @@ def reach_listing(cfg: config.Config) -> ReachSummary:
     }
 
 
-# ---------------------------------------------------------------- the controls (plan status-controls, E2)
+# ---------------------------------------------------------------- the controls
 
-# A chunk of rebuilds: about 2 min at Celestia's 0.3 s a file over SMB (the plan's measurement; the LXC's is step 2's
-# check), inside a browser's reply timeout.
+# A chunk of rebuilds: about 2 min at Celestia's 0.3 s a file over SMB (not measured
+# on the LXC), inside a browser's reply timeout.
 REBUILD_MAX = 400
 # The files of ids that have an open rebuild chapter now (workflow.REBUILD).
 REBUILT = db.sql.SQL(

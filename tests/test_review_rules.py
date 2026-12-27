@@ -1,4 +1,4 @@
-"""Rules added by the Phase 6d code reviews (SPEC "State", "Parts").
+"""Refusals and share errors at the edges of state and the parts (SPEC "State", "Parts").
 
 A database holding old-form paths is refused, a series folder outside paths.library needs a human, a Windows machine
 skips names Windows cannot use, a dropped SMB share is not "a file already gone", and junk review records an
@@ -39,7 +39,7 @@ def test_a_database_holding_old_absolute_paths_is_refused(tmp_path, monkeypatch)
 
 @budget(load="db", seconds=3)
 def test_a_series_folder_outside_the_library_needs_a_human(tmp_path):
-    """R2: a Kavita series under a non-library share root (/kavita/staging) hits kavita_link.library_folder."""
+    """A Kavita series under a non-library share root (/kavita/staging) hits kavita_link.library_folder."""
     world = World(tmp_path)
     lib_id = world.cfg["kavita"]["library_id"]
     world.kavita.library_folders[lib_id] = "/kavita/staging"

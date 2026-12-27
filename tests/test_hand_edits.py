@@ -228,7 +228,7 @@ def test_series_edit_reads_no_download_inside_its_transaction(world, monkeypatch
     library(world)
     open_download(world, "Chapter 4")
     with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
-        conn.execute("UPDATE chapter SET download_comicinfo = NULL")  # exercise pre-PR-2 fallback path
+        conn.execute("UPDATE chapter SET download_comicinfo = NULL")  # the fallback: read from the download
     with closing(db.connect(world.cfg)) as conn:
         inside: list[bool] = []
         read = comicinfo_xml.read_download
@@ -392,7 +392,7 @@ def test_an_edit_of_an_adopted_file_is_refused_and_a_null_is_accepted(world):
 
 @budget(load="db", seconds=30)
 def test_removing_edit_with_null_validates_against_restored_unedited_values(world):
-    """M8: removing an edit with null validates clashes and volume order against restored unedited values."""
+    """Removing an edit with null validates clashes and volume order against restored unedited values."""
     library(world)
     # Give Ch 1 title "Intro" and Ch 2 title "Next" on disk + DB, both vol 1, Ch 3 vol 2.
     world.rows(

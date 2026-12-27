@@ -1,7 +1,7 @@
 """The post-check of a staged chapter (SPEC "Conversion").
 
-Copied from the bulk converter's integrity.check_post without its ComicInfo checks (export adds ComicInfo.xml) and with
-page bytes, not archive sizes, in the size rule (the download is deflated, the staged file stored).
+ComicInfo.xml is not checked (export adds it), and the size rule compares page bytes, not archive sizes (the download is
+deflated, the staged file stored).
 """
 
 import zipfile
@@ -182,7 +182,7 @@ def _size_fails(rec: Staged, kept: Sequence[SourceBytes], out_bytes: int) -> lis
     if rec["edits"] == "all" or not (rec["outcome"] == "lossless" or rec.get("gate") == "floor+size"):
         return []
     source_bytes = sum(q["bytes"] for q in kept)
-    if rec["cover"]:  # an inserted volume cover's bytes are left out, as in the bulk converter's check
+    if rec["cover"]:  # an inserted volume cover's bytes are left out
         out_bytes -= rec["cover"]["bytes"]
     if out_bytes > source_bytes:
         return [f"output-larger-than-input: {out_bytes} > {source_bytes} page bytes"]

@@ -129,7 +129,7 @@ def test_idle_mode_is_checked(cfg: config.Config):
 
 @budget(load="db")
 def test_lock_held_closes_connection_when_unlock_raises_db_error(cfg: config.Config):
-    """Minor #13: if pg_advisory_unlock raises db.Error, lock.held closes conn and does not mask body exit."""
+    """If pg_advisory_unlock raises db.Error, lock.held closes conn and does not mask body exit."""
     with closing(db.connect(cfg)) as conn, closing(db.connect(cfg)) as killer:
         pid = db.one_row(conn, "SELECT pg_backend_pid()")[0]
         with lock.held(conn, cfg, ["intake"]):

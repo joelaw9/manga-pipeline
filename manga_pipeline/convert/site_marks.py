@@ -8,9 +8,7 @@ find() searches 1 page, solve() turns a chapter's finds into lifts, lift() appli
 reads and the 2 pictures beside this module:
 - thunder.png: the stamp "READ THIS SERIES ON: EN-THUNDERSCANS.COM" in luma, the median of its finds in the library.
 - thunder-outline.png: its shape at twice that size, with OUTLINE_MARGIN px around it.
-Both were measured on published chapters (plan site-marks-lift; agent-workspace/site-marks:
-b1_shape.py, b2_pictures.py).
-Every number below was fixed by those measurements.
+Both, and every number below, were measured on published chapters.
 """
 
 import functools

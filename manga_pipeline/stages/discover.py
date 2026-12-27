@@ -77,7 +77,7 @@ def _existing_dated(
 
 
 def _wait_for_r8_context(ctx: workflow.Context, chapter: db.Row) -> workflow.Waiting | None:
-    """Wait if baseline or sibling discover chapters are not yet ready for R8 date placement."""
+    """Wait if baseline or sibling discover chapters are not yet ready for placement by date."""
     series = db.one_row(ctx.conn, "SELECT * FROM series WHERE id = %s", (chapter["series_id"],))
     if baseline.needed(series):
         why = baseline.take(ctx, series)
@@ -100,7 +100,7 @@ def sibling_at_discover(conn: db.Connection, series_id: int, chapter_id: int) ->
 def _place_unnumbered(
     ctx: workflow.Context, chapter: db.Row, item: names.Item, fields: dict[str, str], problem: str | None
 ) -> workflow.Waiting | workflow.NeedsHuman | tuple[str, str]:
-    """Place an unnumbered story download by its ComicInfo date (R8), returning (number, note) or a stop outcome."""
+    """Place an unnumbered story download by its ComicInfo date, returning (number, note) or a stop outcome."""
     date = names.ci_date(fields)
     if date is not None:
         wait = _wait_for_r8_context(ctx, chapter)

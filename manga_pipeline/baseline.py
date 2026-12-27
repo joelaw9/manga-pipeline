@@ -1,6 +1,6 @@
 """A series' baseline (SPEC "State", "Publishing", "Calibration").
 
-What a series Kavita already holds is taken from its bulk-converter record before anything is published into it, or,
+What a series Kavita already holds is taken from its `.optimizer.json` record before anything is published into it, or,
 with no record, adopted from its own files (adoption.py). Taken at validate (`intake`) and by the daily baseline pass;
 for a record series, only a `strip` chapter with removed junk rows has its page widths read from its library file.
 """
@@ -47,7 +47,7 @@ def needed(series: db.Row) -> bool:
 
 
 def has_record(cfg: config.Config, folder: str) -> bool:
-    """Return whether a series folder (stored form) holds a bulk-converter record (parsing or not)."""
+    """Return whether a series folder (stored form) holds an `.optimizer.json` record (parsing or not)."""
     return errors.exists(config.to_local(cfg, folder) / record_reader.RECORD_NAME)
 
 
@@ -231,7 +231,7 @@ def _load(cfg: config.Config, series: db.Row) -> record_reader.Record:
 
 
 def record_covers(record: record_reader.Record) -> dict[str, str]:
-    """Return {output filename: 'volume:<V>'} from a bulk record's series.covers.volumes (invalid entries skipped)."""
+    """Return {output filename: 'volume:<V>'} from a record's series.covers.volumes (invalid entries skipped)."""
     covers = record["series"].get("covers")
     volumes = covers.get("volumes") if isinstance(covers, dict) else None
     if not isinstance(volumes, dict):
@@ -245,11 +245,10 @@ def record_covers(record: record_reader.Record) -> dict[str, str]:
 
 
 def chapter_junk(folder: Path, chapter: record_reader.RecordChapter, layout: str) -> float | None:
-    """Return junk removed for a bulk record chapter, or None when unknown or its strip CBZ cannot be read.
+    """Return junk removed for a record's chapter, or None when unknown or its strip CBZ cannot be read.
 
-    Historical bulk-record calculation (Decision 4.7): pages and zero-removal strip chapters compute junk from the
-    record alone; strip chapters with non-join removed rows read strip.junk_width from the library CBZ headers
-    (content pages only). Share errors re-raise.
+    Page chapters and strip chapters with no removed rows take it from the record alone; strip chapters with non-join
+    removed rows read strip.junk_width from the library CBZ headers (content pages only). Share errors re-raise.
     """
     edits = chapter.get("edits")
     if not isinstance(edits, dict):

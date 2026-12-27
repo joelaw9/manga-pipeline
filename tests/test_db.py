@@ -349,7 +349,7 @@ def test_a_socket_folder_needs_no_password():
         db.connect(cfg)
 
 
-# Rows: every sqlite3.Row behaviour the code relies on (SPEC "State"; plan S3), compared with sqlite3.Row itself.
+# Rows: every sqlite3.Row behaviour the code relies on (SPEC "State"), compared with sqlite3.Row itself.
 
 
 @pytest.fixture
@@ -1150,7 +1150,7 @@ def test_step_0088_upgrade_strips_parse_fields_and_settle_succeeds(tmp_path, mon
 
 @budget(load="db")
 def test_chapter_published_file_index_exists(tmp_path):
-    """Minor #2: schema step 0090 creates chapter_published_file index on chapter(published_file_id, id DESC)."""
+    """Schema step 0090 creates chapter_published_file index on chapter(published_file_id, id DESC)."""
     with closing(db.connect(db_cfg(tmp_path))) as conn:
         rows = conn.execute(
             "SELECT indexdef FROM pg_indexes WHERE tablename = 'chapter' AND indexname = 'chapter_published_file'"
@@ -1287,7 +1287,7 @@ def test_transaction_logs_warning_with_caller_only_when_held_over_10s(tmp_path, 
     assert "12.5s" in warnings[0], f"warning must report the held duration: {warnings[0]}"
 
 
-# ---------------------------------------------------------------- junk redesign schema (step 0113)
+# ---------------------------------------------------------------- the junk tables (schema step 0113)
 
 REDESIGN_TABLES = {
     "scan",
@@ -1336,7 +1336,7 @@ def test_decision_active_cascades_to_decision_key_and_supports_multi_signature(t
             VALUES ('S', 'junk', 'human', '2026-12-20T00:00:00+00:00', %s) RETURNING id""",
             (act_id,),
         )
-        # Open point 20 Option A: 2 distinct signature keys + 1 wording key on 1 decision
+        # 2 distinct signature keys + 1 wording key on 1 decision
         db.executemany(
             conn,
             """INSERT INTO decision_key (decision_id, series_key, key_kind, key_value, unit_height)

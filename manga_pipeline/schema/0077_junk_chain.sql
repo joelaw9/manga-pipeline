@@ -1,5 +1,5 @@
--- Schema step 0077 (SPEC "Junk decisions", chains and cuts): a decision's chain (canonical JSON text, junk.chains) and
--- credit, and decision kind 'cut'. Existing rows carry no chain and no credit; candidates have no cut kind.
+-- Schema step 0077 (SPEC "Junk decisions", chains and cuts): a decision's chain (canonical JSON text) and credit, and
+-- decision kind 'cut'. Existing rows carry no chain and no credit; candidates have no cut kind.
 
 ALTER TABLE junk_decision ADD COLUMN chain TEXT;
 ALTER TABLE junk_decision ADD COLUMN credit BOOLEAN NOT NULL DEFAULT false;

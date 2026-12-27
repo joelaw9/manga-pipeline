@@ -1,7 +1,7 @@
 """The naming resolver's wiring.
 
 SPEC "Publishing", "State", "Metadata" Volume covers, "Library copies", "Bad downloads": which chapters count when
-naming, the volume-cover supply and the copy check's volume rule (D7.21).
+naming, the volume-cover supply and the copy check's volume rule.
 """
 
 import hashlib
@@ -236,7 +236,7 @@ def test_a_passing_replacement_whose_naming_fails_becomes_the_chapters_download(
     ],
 )
 def test_a_fractional_volume_is_only_read_against_a_file_name_volume(world, basis, want):
-    """D7.21: a fractional volume is only read against a file-name volume.
+    """A fractional volume is only read against a file-name volume.
 
     A published chapter whose volume a source assigned is the same chapter whatever the download's volume, so the
     download's fractional volume is never read and the copies are compared; against a file-name basis it is read, and a

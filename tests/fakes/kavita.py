@@ -9,11 +9,10 @@ It models what the pipeline must cope with (local library `kavita-scanning.md`):
 - lowestFolderPath is the common parent of the series' files (the library root for a series spanning 2 top folders);
   folderPath is the top folder under the library root, shared by every series below it;
 - with `stale_sizes` set, a scan keeps the old size of a file replaced under the same name; a file whose modified time
-  is the one it last indexed is not re-read and keeps its old size (2026-12-08: kavita-scanning.md);
+  is the one it last indexed is not re-read and keeps its old size (kavita-scanning.md);
 - a file replaced under the same name keeps its chapter, file id and reading progress only while its ComicInfo Volume
   is unchanged; a changed volume, like a new name, gets a new chapter with no progress; every file a scan re-reads
-  (new, or modified since) gets a later chapter lastModifiedUtc (measured 2026-11-15: local library
-  kavita-scanning.md);
+  (new, or modified since) gets a later chapter lastModifiedUtc (kavita-scanning.md);
 - reading progress is written for the API key's user: save_progress, mark_read;
 - refresh_covers is recorded in writes (cover images are not modelled);
 - with `refuse_key` set, every call is refused as the real client refuses a 401 from authenticate (`refused` set), and
