@@ -11,8 +11,10 @@ import pytest
 
 from manga_pipeline import cli, db, export, intake, lock, pause, preflight, process, rewrite, status, workflow
 from manga_pipeline.clients import kavita as kavita_client
+from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.junk import review
 from manga_pipeline.metadata import kavita_write
+from manga_pipeline.metadata import step as metadata_step
 from manga_pipeline.stages import comicinfo, confirm, junk, publish
 
 from tests import base_cfg, pg
@@ -707,3 +709,158 @@ def test_export_scheduled_paused_during_new_series_finishes_series_whole_and_ski
         assert chapter(check, b1)["stage"] == "publish"
         assert chapter(check, b1)["status"] == "ready"
     assert [w for w in world.kavita.writes if w[0] == "scan_library"] == [("scan_library", LIBRARY_ID)]
+
+
+@budget(load="db", seconds=3)
+@pytest.mark.parametrize("due", [False, True], ids=["not-due", "due-scan"])
+def test_export_scheduled_paused_skips_charging_and_touching_unchecked_waits(tmp_path, monkeypatch, due):
+    """Pausing before confirm/restore never touches or charges unchecked waits, even when a due scan fires."""
+    world = World(tmp_path)
+    old_stamp = "2000-01-01T00:00:00+00:00"
+    with closing(db.connect(world.cfg)) as setup:
+        ksid = _add_export_series(setup, "Known", kavita_series_id=10, folder="library/Known")
+        add_chapter(setup, ksid, "c1", "comicinfo", number=1)
+        wait_cid = add_chapter(setup, ksid, "w1", "confirm", number=2)
+        with db.transaction(setup):
+            workflow.set_meta(setup, export.REQUESTED_AT, old_stamp)
+            if due:
+                setup.execute("UPDATE series SET scan_due = 1 WHERE id = %s", (ksid,))
+            setup.execute(
+                """UPDATE chapter SET status = 'waiting', waiting_on = 'kavita_scan', updated_at = %s
+                WHERE id = %s""",
+                (old_stamp, wait_cid),
+            )
+            setup.execute(
+                """INSERT INTO published_file (
+                    series_id, library_path, origin, state, identity, indexed_since, wait_charges
+                ) VALUES (%s, 'library/Known/Ch.3.cbz', 'pipeline', 'confirmed', '["",null,null,3,""]', %s, 0)""",
+                (ksid, old_stamp),
+            )
+    called = []
+
+    def fake_comicinfo(ctx, _row):
+        pause.set_pause(ctx.conn)
+        return workflow.Done()
+
+    monkeypatch.setattr(comicinfo, "run", fake_comicinfo)
+    monkeypatch.setattr(rewrite, "finish_all", lambda _ctx: called.append("finish_all") or set())
+    monkeypatch.setattr(rewrite, "touch_waiting", lambda *_a: called.append("touch_waiting") or 0)
+    monkeypatch.setattr(rewrite, "charge_waits", lambda *_a: called.append("rewrite_charge_waits") or 0)
+    monkeypatch.setattr(workflow, "charge_waits", lambda *_a: called.append("workflow_charge_waits") or 0)
+    _run_export(world, monkeypatch, scheduled=True)
+    assert called == ["finish_all"], "finish_all still runs, while unchecked waits are never touched or charged"
+    want_scans = [("scan_library", LIBRARY_ID)] if due else []
+    assert [w for w in world.kavita.writes if w[0] == "scan_library"] == want_scans
+    with closing(db.connect(world.cfg)) as check:
+        assert chapter(check, wait_cid)["attempts"] == 0
+        assert one(check, "SELECT wait_charges FROM published_file") == 0
+
+
+@budget(load="db", seconds=3)
+def test_export_scheduled_paused_finishes_previously_started_new_series(tmp_path, monkeypatch):
+    """If an earlier run left a new series partially published (scan_due=1), paused export finishes it whole."""
+    world = World(tmp_path)
+    with closing(db.connect(world.cfg)) as setup:
+        sid_a = _add_export_series(setup, "New A", kavita_series_id=None, folder="library/New A")
+        sid_b = _add_export_series(setup, "New B", kavita_series_id=None, folder="library/New B")
+        ksid = _add_export_series(setup, "Known", kavita_series_id=10, folder="library/Known")
+        add_chapter(setup, ksid, "k1", "comicinfo", number=1)
+        a2 = add_chapter(setup, sid_a, "a2", "publish", number=2)
+        b1 = add_chapter(setup, sid_b, "b1", "publish", number=1)
+        with db.transaction(setup):
+            setup.execute("UPDATE series SET scan_due = 1 WHERE id = %s", (sid_a,))
+            setup.execute(
+                """INSERT INTO published_file (series_id, library_path, origin, state, identity)
+                VALUES (%s, 'library/New A/Ch.1.cbz', 'pipeline', 'confirmed', '["",null,null,1,""]')""",
+                (sid_a,),
+            )
+    published = []
+
+    def fake_comicinfo(ctx, _row):
+        pause.set_pause(ctx.conn)
+        return workflow.Done()
+
+    def fake_publish(_ctx, row):
+        published.append(row["id"])
+        return workflow.Done()
+
+    monkeypatch.setattr(comicinfo, "run", fake_comicinfo)
+    monkeypatch.setattr(publish, "run", fake_publish)
+    monkeypatch.setattr(rewrite, "restore_all", lambda *_a, **_kw: pytest.fail("restore_all must not run while paused"))
+    monkeypatch.setattr(kavita_write, "run", lambda *_a: pytest.fail("kavita_write must not run while paused"))
+    _run_export(world, monkeypatch, scheduled=True)
+    assert published == [a2], "previously started New A finishes landing before scan_due is cleared"
+    assert not (world.library / "New B").exists(), "unstarted New B is skipped while paused"
+    with closing(db.connect(world.cfg)) as check:
+        assert chapter(check, b1)["stage"] == "publish"
+        assert chapter(check, b1)["status"] == "ready"
+        assert one(check, "SELECT scan_due FROM series WHERE id = %s", (sid_a,)) == 0
+    assert [w for w in world.kavita.writes if w[0] == "scan_library"] == [("scan_library", LIBRARY_ID)]
+
+
+@budget(load="db", seconds=3)
+def test_export_unscheduled_ignores_pause_across_all_phases(tmp_path, monkeypatch):
+    """A manual export run ignores pause in publish, confirm, new_series, restore_all, and kavita_write."""
+    world = World(tmp_path)
+    with closing(db.connect(world.cfg)) as setup:
+        ksid = _add_export_series(setup, "Known", kavita_series_id=10, folder="library/Known")
+        nsid = _add_export_series(setup, "New One", kavita_series_id=None, folder="library/New One")
+        add_chapter(setup, ksid, "k1", "comicinfo", number=1)
+        add_chapter(setup, ksid, "k2", "publish", number=2)
+        add_chapter(setup, ksid, "k3", "confirm", number=3)
+        add_chapter(setup, nsid, "n1", "publish", number=1)
+    called = []
+
+    def fake_comicinfo(ctx, _row):
+        called.append("comicinfo")
+        pause.set_pause(ctx.conn)
+        return workflow.Done()
+
+    monkeypatch.setattr(comicinfo, "run", fake_comicinfo)
+    monkeypatch.setattr(export, "folder_moved", lambda *_a: False)
+    monkeypatch.setattr(publish, "run", lambda *_a: called.append("publish") or workflow.Done())
+    monkeypatch.setattr(confirm, "run", lambda *_a: called.append("confirm") or workflow.Done())
+    monkeypatch.setattr(rewrite, "restore_all", lambda *_a, **_kw: called.append("restore_all"))
+    monkeypatch.setattr(kavita_write, "run", lambda *_a: called.append("kavita_write"))
+    _run_export(world, monkeypatch, scheduled=False)
+    assert called == [
+        "comicinfo",
+        "publish",
+        "publish",
+        "confirm",
+        "confirm",
+        "confirm",
+        "publish",
+        "restore_all",
+        "kavita_write",
+    ]
+
+
+@budget(load="db", seconds=2)
+def test_intake_run_scheduled_stops_after_current_chapter_when_paused(tmp_path, monkeypatch):
+    """intake.run stops after finishing chapter 1 when scheduled and paused, recording last_result='ok'."""
+    world = World(tmp_path)
+    with closing(db.connect(world.cfg)) as setup:
+        sid = add_series(setup, "Alpha")
+        first = add_chapter(setup, sid, "c1", "discover", number=1)
+        second = add_chapter(setup, sid, "c2", "discover", number=2)
+    worked = []
+
+    def fake_discover(ctx, row):
+        worked.append(row["id"])
+        pause.set_pause(ctx.conn)
+        return workflow.Done()
+
+    monkeypatch.setattr(kavita_client, "from_config", lambda _cfg: world.kavita)
+    monkeypatch.setattr(suwayomi_client, "from_config", lambda _cfg: world.suwayomi)
+    monkeypatch.setattr(metadata_step, "sync_and_sweep", lambda _ctx: False)
+    monkeypatch.setattr(intake.discovery, "scan", lambda _ctx: [])
+    monkeypatch.setattr(intake.conversions, "clean_links", lambda *_a: None)
+    monkeypatch.setattr(intake.conversions, "queue", lambda *_a: None)
+    monkeypatch.setitem(intake.STAGES, "discover", fake_discover)
+    with closing(db.connect(world.cfg)) as conn:
+        intake.run(world.cfg, conn, scheduled=True)
+        assert worked == [first]
+        assert chapter(conn, first)["stage"] == "validate"
+        assert (chapter(conn, second)["stage"], chapter(conn, second)["status"]) == ("discover", "ready")
+        assert workflow.get_meta(conn, "intake.last_result") == "ok"

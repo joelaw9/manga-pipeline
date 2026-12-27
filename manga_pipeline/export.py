@@ -77,15 +77,17 @@ def _work(ctx: workflow.Context) -> None:
         drain_reach(ctx)
     joins.queue(ctx)  # SPEC "Split chapters": under the same cap
     workflow.drain(ctx, {"comicinfo": _comicinfo})
-    for series_id in workflow.series_with_ready(ctx, ("publish",)):
-        if workflow.paused(ctx):
-            break
-        # A new series Kavita does not hold yet is published by new_series (SPEC "Publishing": it lands whole)
-        if not _in_kavita(ctx, series_id) or folder_moved(ctx, series_id):
-            continue
-        workflow.drain(ctx, {"publish": _publish}, series_id)
+    if not workflow.paused(ctx):
+        for series_id in workflow.series_with_ready(ctx, ("publish",)):
+            if workflow.paused(ctx):
+                break
+            # A new series Kavita does not hold yet is published by new_series (SPEC "Publishing": it lands whole)
+            if not _in_kavita(ctx, series_id) or folder_moved(ctx, series_id):
+                continue
+            workflow.drain(ctx, {"publish": _publish}, series_id)
     # Every queued rewrite, this run's and what a crash or a reset left: 1 try a run
     finished = rewrite.finish_all(ctx)
+    checked_scans = False
     if not workflow.paused(ctx):
         # Kavita unreachable here ends the run: what is left all needs Kavita. An error reply charges its chapter and
         # ends the check for the run (SPEC "Chapter stages").
@@ -93,15 +95,22 @@ def _work(ctx: workflow.Context) -> None:
         # Confirm before the new series and the request: every chapter a run published before is then indexed or
         # waiting on kavita_scan, so the awaited test sees it.
         workflow.drain(ctx, {"confirm": confirm.run})
+        checked_scans = True
+    else:
+        log.info("%s: automation paused: skipping kavita_scan waits and confirm", ctx.owner)
     with workflow.share_errors():
         new_series(ctx)
+    checked_restores = False
     if not workflow.paused(ctx):
         rewrite.restore_all(ctx, skip=finished)
+        checked_restores = True
         # Kavita holds series writes while its scan runs: written by a run when no scan is awaited
         if scan_awaited(ctx) is None:
             with workflow.share_errors():
                 kavita_write.run(ctx)
-    request_scan(ctx)
+    else:
+        log.info("%s: automation paused: skipping restore_all and kavita_write", ctx.owner)
+    request_scan(ctx, check_scans=checked_scans, check_restores=checked_restores)
 
 
 def clean_dossiers(ctx: workflow.Context) -> None:
@@ -131,11 +140,9 @@ def new_series(ctx: workflow.Context) -> None:
     Ready: none of its chapters ready or claimed before publish, and its batch open (nothing published, or not yet
     followed by a scan request). Every one ready lands under the run's 1 library scan.
     """
-    if scan_awaited(ctx) is not None or workflow.paused(ctx):
+    if scan_awaited(ctx) is not None:
         return
     for series_id in workflow.series_with_ready(ctx, ("publish",)):
-        if workflow.paused(ctx):
-            break
         series = db.one_row(
             ctx.conn,
             """SELECT s.*, EXISTS (SELECT 1 FROM chapter c WHERE c.series_id = s.id
@@ -148,6 +155,8 @@ def new_series(ctx: workflow.Context) -> None:
             continue
         if series["published"] and not series["scan_due"]:
             continue  # its batch's scan is requested: the rest waits for its Kavita id
+        if not series["published"] and workflow.paused(ctx):
+            continue  # when paused, only finish a new series that already started landing
         if _folder_ready(ctx, series):
             # A new series that started landing must finish landing whole (SPEC "Publishing").
             workflow.drain(dataclasses.replace(ctx, scheduled=False), {"publish": publish.run}, series_id)
@@ -371,32 +380,37 @@ def scan_awaited(ctx: workflow.Context) -> str | None:
     return previous if _is_awaited(ctx, previous, _waiting(ctx)) else None
 
 
+def _chapter_waiting(ctx: workflow.Context) -> int:
+    """Chapters waiting on kavita_scan."""
+    return db.one_row(
+        ctx.conn,
+        sql.SQL("""SELECT COUNT(*) FROM chapter c JOIN series s ON s.id = c.series_id
+        WHERE c.status = 'waiting' AND c.waiting_on = 'kavita_scan' AND s.status = 'ok' AND {scope}""").format(
+            scope=workflow.SCOPE
+        ),
+        workflow.scope_params(ctx.cfg),
+    )[0]
+
+
 def _waiting(ctx: workflow.Context) -> int:
     """Chapters waiting on kavita_scan, and rewritten files waiting for Kavita to re-read them."""
-    return (
-        rewrite.waiting(ctx)
-        + db.one_row(
-            ctx.conn,
-            sql.SQL("""SELECT COUNT(*) FROM chapter c JOIN series s ON s.id = c.series_id
-        WHERE c.status = 'waiting' AND c.waiting_on = 'kavita_scan' AND s.status = 'ok' AND {scope}""").format(
-                scope=workflow.SCOPE
-            ),
-            workflow.scope_params(ctx.cfg),
-        )[0]
-    )
+    return rewrite.waiting(ctx) + _chapter_waiting(ctx)
 
 
-def request_scan(ctx: workflow.Context) -> None:
+def request_scan(ctx: workflow.Context, *, check_scans: bool = True, check_restores: bool = True) -> None:
     """Request at most 1 library scan per run, never while one is awaited.
 
     Awaited: requested less than kavita.rescan_after_minutes ago with chapters still waiting on kavita_scan. Requested
-    when a publish made a scan due or chapters still wait.
-    A repeat request charges 1 attempt to each chapter already waiting at the previous one. A failed request writes
+    when a publish made a scan due or checked waits remain (`check_scans` / `check_restores` are false when a paused
+    scheduled run skipped those checks, so unchecked waits never trigger a scan, touch files, or spend attempts).
+    A repeat request charges 1 attempt to each checked wait already open at the previous one. A failed request writes
     nothing and is decided again by the next run.
     """
     minutes = ctx.cfg["kavita"]["rescan_after_minutes"]
     previous = workflow.get_meta(ctx.conn, REQUESTED_AT)
-    waiting = _waiting(ctx)
+    rewrite_waiting = rewrite.waiting(ctx)
+    chapter_waiting = _chapter_waiting(ctx)
+    waiting = rewrite_waiting + chapter_waiting
     if _is_awaited(ctx, previous, waiting):
         log.info("%s: library scan requested at %s still awaited (%d chapter(s) wait)", ctx.part, previous, waiting)
         return
@@ -405,9 +419,10 @@ def request_scan(ctx: workflow.Context) -> None:
         sql.SQL("SELECT EXISTS (SELECT 1 FROM series s WHERE s.scan_due = 1 AND {scope})").format(scope=workflow.SCOPE),
         workflow.scope_params(ctx.cfg),
     )[0]
-    if not (due or waiting):
+    needed_waiting = (rewrite_waiting if check_restores else 0) + (chapter_waiting if check_scans else 0)
+    if not (due or needed_waiting):
         return
-    if previous is not None:
+    if previous is not None and check_restores:
         touched = rewrite.touch_waiting(ctx, previous)
         if touched:
             log.info("%s: %d rewritten file(s) not re-read touched", ctx.part, touched)
@@ -426,9 +441,11 @@ def request_scan(ctx: workflow.Context) -> None:
         workflow.set_meta(ctx.conn, REQUESTED_AT, requested)
         charged = 0
         if previous is not None:
-            reason = f"not indexed {minutes} minutes after the library scan request"
-            charged = workflow.charge_waits(ctx, "kavita_scan", reason, previous, requested)
-            charged += rewrite.charge_waits(ctx, previous, requested)
+            if check_scans:
+                reason = f"not indexed {minutes} minutes after the library scan request"
+                charged += workflow.charge_waits(ctx, "kavita_scan", reason, previous, requested)
+            if check_restores:
+                charged += rewrite.charge_waits(ctx, previous, requested)
     log.info("%s: library scan requested", ctx.part)
     if charged:
         log.warning("%s: %d chapter(s) still not indexed charged 1 attempt", ctx.part, charged)
