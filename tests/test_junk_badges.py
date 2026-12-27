@@ -516,3 +516,17 @@ def test_solid_shape_paints_full_grown_polygon_and_survives_scaling():
     px0, py0, _, _ = m_solid.box
     assert bool(mask[585 - py0, 485 - px0])
     assert outcome.paint_mask_covers_search(m_solid.mask, m_solid.box, solid_badge.mask, m_solid.tight)
+
+
+@budget(seconds=2.0, load="pure")
+def test_solid_pad_is_8px_while_nonsolid_keeps_6px():
+    """Solid shape grows its polygon mask by SOLID_PAD = 8 px; non-solid keeps SHAPE_PAD = 6 px."""
+    assert badges.SHAPE_PAD == 6
+    assert badges.SOLID_PAD == 8
+    page = with_mascot((400, 500))
+    b_solid = badges.make_shape(with_mascot((100, 100)), octagon(100, 100), 800, None, solid=True)
+    b_plain = badges.make_shape(with_mascot((100, 100)), octagon(100, 100), 800, None, solid=False)
+    (m_solid,) = badges.find(page, [b_solid], 800).matches
+    (m_plain,) = badges.find(page, [b_plain], 800).matches
+    assert m_solid.box == grown(m_solid.tight, badges.SOLID_PAD)
+    assert m_plain.box == grown(m_plain.tight, badges.SHAPE_PAD)

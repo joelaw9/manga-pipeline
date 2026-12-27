@@ -9,8 +9,8 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import archive, config, db, intake, process, workflow
-from manga_pipeline.junk import badges, blank, cut, decision_store, ocr, outcome, question_store
+from manga_pipeline import archive, config, db, images, intake, process, workflow
+from manga_pipeline.junk import badges, blank, cut, decision_store, groups, ocr, outcome, question_store
 
 from tests.builders import run_part
 from tests.pages import manga_page
@@ -89,7 +89,70 @@ def test_infill_accepts_safe_art_match_and_refuses_unsafe(site, monkeypatch):
         row = db.one_row(conn, "SELECT * FROM decision WHERE found_by = 'search'")
     assert act > 0
     geom = json.loads(row["geometry"])
-    assert geom == {"kind": "paint", "fill": None, "shape": False, "infill": True}
+    assert geom == {"kind": "paint", "fill": None, "shape": True, "infill": True, "solid": True}
+
+
+@budget(load="pure")
+def test_fill_and_infill_together_are_refused():
+    """Combining --fill with --infill is refused because --fill overrides art checks."""
+    with pytest.raises(workflow.Refused, match="--infill cannot be combined with --fill"):
+        blank.parse("7:1", BOX, None, "0,0,0", blank.BlankOptions(infill=True))
+
+
+@budget(load="pure")
+def test_unit_pair_and_infill_matches_sheets_layout_and_pagination():
+    """Infill previews stack vertically with 48 px pad and paginate within groups image caps."""
+    rgb = np.full((300, 500, 3), 240, dtype=np.uint8)
+    box = [100, 80, 260, 140]
+    bw, bh = box[2] - box[0], box[3] - box[1]
+    full_mask = images.mask_text(np.ones((bh, bw), dtype=bool))
+    flat_m: badges.Found = {
+        "id": "b",
+        "page": 0,
+        "tight": list(box),
+        "box": list(box),
+        "fill": [0, 0, 0],
+        "ring_frac": 1.0,
+        "mask": full_mask,
+        "flat": True,
+        "shape": True,
+    }
+    infill_m: badges.Found = {**flat_m, "flat": False}
+
+    def stub_inp(patch_rgb, _mask):
+        return patch_rgb.copy()
+
+    flat_pair = blank.unit_pair(rgb, flat_m)
+    flat_vertical = blank.unit_pair(rgb, flat_m, vertical=True)
+    infill_pair = blank.unit_pair(rgb, infill_m, inpainter=stub_inp)
+    assert flat_pair.size == (2 * (bw + 32) + 4, bh + 32)
+    assert flat_vertical.size == (bw + 96, 2 * (bh + 96) + 4)
+    assert infill_pair.size == (bw + 96, 2 * (bh + 96) + 4)
+
+    tiles = [(f"match {i}", infill_pair) for i in range(10)]
+    sheets = blank.infill_matches_sheets(tiles)
+    assert len(sheets) >= 2
+    for sh in sheets:
+        assert sh.height <= groups.SHEET_LONG_EDGE
+        assert sh.width * sh.height <= groups.SHEET_PIXELS
+
+    # Exact-fit (+4 bottom margin) and single over-tall tiles must stay within groups image caps.
+    edge_tiles = [(f"e{i}", Image.new("RGB", (492, 295), "white")) for i in range(5)]
+    edge_sheets = blank.infill_matches_sheets(edge_tiles)
+    assert len(edge_sheets) == 2
+    assert all(sh.height <= groups.SHEET_LONG_EDGE for sh in edge_sheets)
+    assert all(sh.width * sh.height <= groups.SHEET_PIXELS for sh in edge_sheets)
+
+    px_tiles = [(f"p{i}", Image.new("RGB", (960, 279), "white")) for i in range(4)]
+    px_sheets = blank.infill_matches_sheets(px_tiles)
+    assert len(px_sheets) == 2
+    assert all(sh.width * sh.height <= groups.SHEET_PIXELS for sh in px_sheets)
+
+    for size in [(696, 1576), (960, 1296)]:
+        tall_sheets = blank.infill_matches_sheets([("tall", Image.new("RGB", size, "white"))])
+        assert len(tall_sheets) == 1
+        assert tall_sheets[0].height <= groups.SHEET_LONG_EDGE
+        assert tall_sheets[0].width * tall_sheets[0].height <= groups.SHEET_PIXELS
 
 
 @budget(load="db", seconds=20)
@@ -121,14 +184,29 @@ def test_solid_box_and_shape_record_solid_and_preview_uses_inpaint(site, monkeyp
 
 @budget(load="db", seconds=20)
 def test_apply_if_clean_on_plain_ground_skips_preview_tiles(site, monkeypatch):
-    """Clean --apply-if-clean builds 0 preview tiles and never loads the inpainter."""
-    calls: list[int] = []
-    monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: calls.append(1))
-    args = blank.parse(f"{chapter_id(site)}:1", BOX, None, "0,0,0", blank.BlankOptions(infill=True))
+    """Clean --apply-if-clean with --fill builds 0 preview tiles and never loads the inpainter."""
+    calls: list[str] = []
+    monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: calls.append("inpaint"))
+    monkeypatch.setattr(blank, "_save_sheets", lambda *_a, **_kw: calls.append("save_sheets"))
+    monkeypatch.setattr(blank, "page_tiles", lambda *_a, **_kw: calls.append("page_tiles"))
+    args = blank.parse(f"{chapter_id(site)}:1", BOX, None, "0,0,0")
     with closing(db.connect(site.cfg)) as conn:
         act, _ = blank.apply_if_clean(site.cfg, conn, args)
     assert act is not None
     assert calls == []
+
+
+@budget(load="db", seconds=20)
+def test_apply_if_clean_with_infill_records_in_one_call_outside_resolve(site, monkeypatch):
+    """Outside junk resolve, blank --infill --apply-if-clean records directly in 1 call."""
+    monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: lambda patch_rgb, _mask: patch_rgb.copy())
+    args = blank.parse(f"{chapter_id(site)}:1", BOX, None, None, blank.BlankOptions(infill=True))
+    with closing(db.connect(site.cfg)) as conn:
+        act, out = blank.apply_if_clean(site.cfg, conn, args)
+        row = db.one_row(conn, "SELECT geometry FROM decision WHERE found_by = 'search'")
+    assert act is not None
+    assert any("paint decision" in line and "recorded" in line for line in out)
+    assert json.loads(row["geometry"]) == {"kind": "paint", "fill": None, "shape": True, "infill": True, "solid": True}
 
 
 @budget(load="db", seconds=20)
@@ -291,9 +369,11 @@ def test_parse_refuses_a_malformed_shape(box, shape, why):
 
 @budget(load="pure")
 def test_a_shapes_command_names_its_points_and_flags():
-    args = blank.parse("7:1", None, ["10,20", "30,20", "20,40"], "1,2,3", blank.BlankOptions(infill=True, resolves=5))
-    assert args.box == (10, 20, 31, 41)
-    assert blank.command_text(args) == "junk blank 7:1 --shape 10,20 30,20 20,40 --fill 1,2,3 --infill --resolves 5"
+    fill_args = blank.parse("7:1", None, ["10,20", "30,20", "20,40"], "1,2,3", blank.BlankOptions(resolves=5))
+    assert fill_args.box == (10, 20, 31, 41)
+    assert blank.command_text(fill_args) == "junk blank 7:1 --shape 10,20 30,20 20,40 --fill 1,2,3 --resolves 5"
+    inf_args = blank.parse("7:1", None, ["10,20", "30,20", "20,40"], None, blank.BlankOptions(infill=True, resolves=5))
+    assert blank.command_text(inf_args) == "junk blank 7:1 --shape 10,20 30,20 20,40 --infill --resolves 5"
 
 
 @budget(load="db", seconds=20)

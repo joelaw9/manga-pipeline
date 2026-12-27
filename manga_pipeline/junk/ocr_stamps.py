@@ -4,10 +4,13 @@ Matches 7 compact scanlator/aggregator stamp profiles (`asura`, `lua`, `violet`,
 `likemanga`) from 2D `PP-OCRv6` boxes projected to native page coordinates, building either filled-pill or sparse
 per-line dilated masks ready for LaMa ONNX inpainting.
 
-All-or-nothing refusal per unit: refuses the entire unit if any anchor splits across pages (including <20% slivers via
-`canvas.box_to_pages(..., min_share=0.0)`), any padded stamp crosses onto a neighboring page, any non-stamp OCR line
-hits a junk keyword (`ocr.text_hits(residual, 0, words)`) or pure-junk domain, any stamp overlaps a non-stamp OCR box
-within `STORY_OCR_MARGIN` px, exceeds its profile's size/area cap, or fails `outcome.infill_safety_for_size`.
+Pill profiles scale padding from anchor character width (`cw = (ax1 - ax0) / max(1, len(norm))`) with an 8 px
+minimum LaMa clearance floor; `asura` selects icon side from flush-left position or left/right Sobel gradient density
+on the native page. All-or-nothing refusal per unit: refuses the entire unit if any anchor splits across pages
+(including <20% slivers via `canvas.box_to_pages(..., min_share=0.0)`), any padded stamp crosses onto a neighboring
+page, any non-stamp OCR line hits a junk keyword (`ocr.text_hits(residual, 0, words)`) or pure-junk domain, any stamp
+overlaps a non-stamp OCR box within `STORY_OCR_MARGIN` px, exceeds its profile's size/area cap, or fails
+`outcome.infill_safety_for_size`.
 """
 
 import math
@@ -16,19 +19,31 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Literal, NamedTuple
 
+import cv2
 import numpy as np
+from numpy.typing import NDArray
+from PIL import Image
 
-from manga_pipeline import images
+from manga_pipeline import images, strip
 from manga_pipeline.junk import auto_rules, canvas, ocr, outcome, segment
 
 DEDUP_IOU_MIN = 0.5
-LINE_DILATE_PX = 6
+LINE_DILATE_PX = 8
+MIN_PAD_PX = 8
 STORY_OCR_MARGIN = 4
 COMPANION_H_GAP = 0.5
 COMPANION_V_GAP = 1.2
+_COMPANION_CW_FACTOR = 2.0
+_ASURA_FLUSH_CW = 1.5
+_ASURA_ZONE_INNER_CW = 1.6
+_ASURA_ZONE_OUTER_CW = 5.0
+_ASURA_BAND_PAD_CW = 0.8
+_ASURA_GRAD_THRESHOLD = 60.0
+_ASURA_SIDE_RATIO = 2.5
+_ASURA_MIN_ZONE_PX = 4
 MAX_STAMP_W_FRAC = 0.55
 MAX_STAMP_H_FRAC = 0.25
-MAX_STAMP_AREA_FRAC = 0.08
+MAX_STAMP_AREA_FRAC = 0.10
 _FAST_TOKENS = (
     "asura",
     "luacomic",
@@ -68,8 +83,10 @@ PROFILES: tuple[StampProfile, ...] = (
         ),
         companions=(),
         mode="pill",
-        pad_t=0.45,
-        pad_b=0.45,
+        pad_l=6.2,
+        pad_r=2.5,
+        pad_t=1.6,
+        pad_b=1.6,
         asura_icon_side=True,
     ),
     StampProfile(
@@ -77,30 +94,30 @@ PROFILES: tuple[StampProfile, ...] = (
         anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?lua(?:comic|scans)\.(?:net|com)[\W_]*$", re.IGNORECASE),
         companions=(re.compile(r"^read\s+at:?$", re.IGNORECASE),),
         mode="pill",
-        pad_l=1.6,
-        pad_r=0.6,
-        pad_t=0.45,
-        pad_b=0.45,
+        pad_l=6.2,
+        pad_r=5.0,
+        pad_t=2.0,
+        pad_b=2.0,
     ),
     StampProfile(
         name="violet",
-        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?violetscans\.org[\W_]*$", re.IGNORECASE),
+        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?violetscans\.(?:org|com)[\W_]*$", re.IGNORECASE),
         companions=(re.compile(r"^read\s+(?:this\s+series\s+)?(?:only\s+)?at:?$", re.IGNORECASE),),
         mode="pill",
-        pad_l=1.6,
-        pad_r=0.6,
-        pad_t=0.45,
-        pad_b=0.45,
+        pad_l=8.5,
+        pad_r=4.0,
+        pad_t=4.5,
+        pad_b=3.2,
     ),
     StampProfile(
         name="madara",
         anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?madarascans\.com[\W_]*$", re.IGNORECASE),
-        companions=(),
+        companions=(re.compile(r"^read\s+(?:only\s+)?at:?$", re.IGNORECASE),),
         mode="pill",
-        pad_l=1.8,
-        pad_r=0.6,
-        pad_t=0.55,
-        pad_b=0.55,
+        pad_l=9.8,
+        pad_r=2.8,
+        pad_t=4.2,
+        pad_b=3.0,
     ),
     StampProfile(
         name="drake",
@@ -133,12 +150,13 @@ PROFILES: tuple[StampProfile, ...] = (
 
 
 class StampContext(NamedTuple):
-    """Word lists and exclusion ranges for `find_stamps`."""
+    """Word lists, exclusion ranges, and optional native page cache for `find_stamps`."""
 
     words: ocr.WordLists
     domains: Sequence[str]
     taken_ranges: Sequence[tuple[int, int]] = ()
     existing_overlays: Mapping[int, Sequence[images.Box]] | None = None
+    native_cache: dict[str, Image.Image] | None = None
 
 
 class _PageBounds(NamedTuple):
@@ -177,6 +195,7 @@ class _NativeBox(NamedTuple):
 class _StampBuildCtx(NamedTuple):
     cv: canvas.Canvas
     page_items: Sequence[_NativeBox]
+    native_cache: dict[str, Image.Image] | None = None
 
 
 def might_contain_stamp(text: str) -> bool:
@@ -252,27 +271,87 @@ def _match_profile(norm: str) -> StampProfile | None:
     return None
 
 
+def _char_width(anchor: _NativeBox) -> float:
+    return max(1.0, (anchor.box[2] - anchor.box[0]) / max(1, len(anchor.norm)))
+
+
 def _is_companion(anchor: _NativeBox, cand: _NativeBox, profile: StampProfile) -> bool:
     if cand.pos != anchor.pos or not any(rx.match(cand.norm) for rx in profile.companions):
         return False
     ax0, ay0, ax1, ay1 = anchor.box
     cx0, cy0, cx1, cy1 = cand.box
-    bh = max(1, ay1 - ay0)
+    scale = max(float(max(1, ay1 - ay0)), _COMPANION_CW_FACTOR * _char_width(anchor))
     h_gap = max(cx0 - ax1, ax0 - cx1)
-    if h_gap > COMPANION_H_GAP * bh:
+    if h_gap > COMPANION_H_GAP * scale:
         return False
     v_gap = max(ay0 - cy1, cy0 - ay1)
-    return v_gap <= COMPANION_V_GAP * bh
+    return v_gap <= COMPANION_V_GAP * scale
 
 
-def _anchor_pad(box: images.Box, profile: StampProfile) -> tuple[float, float, float, float]:
-    x0, y0, _, y1 = box
-    bh = max(1, y1 - y0)
-    if profile.asura_icon_side:
-        pad_l, pad_r = (0.5 * bh, 2.0 * bh) if x0 < bh else (1.6 * bh, 0.5 * bh)
+def _grad_density(gray: NDArray[np.float32], x0: int, x1: int) -> float:
+    """Strong Sobel edge pixels normalized by band height only, favouring the unclipped side near a page edge."""
+    if x1 - x0 < _ASURA_MIN_ZONE_PX or gray.shape[0] < _ASURA_MIN_ZONE_PX:
+        return 0.0
+    patch = gray[:, x0:x1]
+    gx = cv2.Sobel(patch, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(patch, cv2.CV_32F, 0, 1, ksize=3)
+    return float((np.hypot(gx, gy) > _ASURA_GRAD_THRESHOLD).sum()) / float(patch.shape[0])
+
+
+def _detect_asura_side(
+    lp: canvas.CanvasPage,
+    box: images.Box,
+    cw: float,
+    native_cache: dict[str, Image.Image] | None,
+) -> Literal["left", "right", "both"]:
+    ax0, ay0, ax1, ay1 = box
+    if ax0 < _ASURA_FLUSH_CW * cw:
+        return "right"
+    if native_cache is not None and lp["path"] in native_cache:
+        im = native_cache[lp["path"]]
     else:
-        pad_l, pad_r = profile.pad_l * bh, profile.pad_r * bh
-    return pad_l, pad_r, profile.pad_t * bh, profile.pad_b * bh
+        im = strip.open_page(lp["path"])
+        if native_cache is not None:
+            native_cache[lp["path"]] = im
+    by0 = max(0, math.floor(ay0 - _ASURA_BAND_PAD_CW * cw))
+    by1 = min(im.height, math.ceil(ay1 + _ASURA_BAND_PAD_CW * cw))
+    if by1 - by0 < _ASURA_MIN_ZONE_PX:
+        return "both"
+    band_rgb = np.ascontiguousarray(np.asarray(im.crop((0, by0, im.width, by1)).convert("RGB")))
+    gray = np.asarray(cv2.cvtColor(band_rgb, cv2.COLOR_RGB2GRAY), dtype=np.float32)
+    w = im.width
+    ls = _grad_density(
+        gray, max(0, round(ax0 - _ASURA_ZONE_OUTER_CW * cw)), max(0, round(ax0 - _ASURA_ZONE_INNER_CW * cw))
+    )
+    rs = _grad_density(
+        gray, min(w, round(ax1 + _ASURA_ZONE_INNER_CW * cw)), min(w, round(ax1 + _ASURA_ZONE_OUTER_CW * cw))
+    )
+    if rs > 0.0 and rs >= _ASURA_SIDE_RATIO * ls:
+        return "right"
+    if ls > 0.0 and ls >= _ASURA_SIDE_RATIO * rs:
+        return "left"
+    return "both"
+
+
+def _anchor_pad(
+    anchor: _NativeBox,
+    profile: StampProfile,
+    lp: canvas.CanvasPage,
+    native_cache: dict[str, Image.Image] | None,
+) -> tuple[float, float, float, float]:
+    cw = _char_width(anchor)
+    if profile.asura_icon_side:
+        side = _detect_asura_side(lp, anchor.box, cw, native_cache)
+        if side == "right":
+            pl, pr = profile.pad_r, profile.pad_l
+        elif side == "both":
+            pl, pr = profile.pad_l, profile.pad_l
+        else:
+            pl, pr = profile.pad_l, profile.pad_r
+    else:
+        pl, pr = profile.pad_l, profile.pad_r
+    floor = float(MIN_PAD_PX)
+    return max(floor, pl * cw), max(floor, pr * cw), max(floor, profile.pad_t * cw), max(floor, profile.pad_b * cw)
 
 
 def _build_stamp_geometry(
@@ -280,11 +359,12 @@ def _build_stamp_geometry(
     companions: Sequence[_NativeBox],
     profile: StampProfile,
     bounds: _PageBounds,
+    ctx: _StampBuildCtx,
 ) -> tuple[images.Box, str] | str:
     page_w, page_h, has_prev_page, has_next_page = bounds
     rects: list[images.Box] = []
     if profile.mode == "pill":
-        pad_l, pad_r, pad_t, pad_b = _anchor_pad(anchor.box, profile)
+        pad_l, pad_r, pad_t, pad_b = _anchor_pad(anchor, profile, ctx.cv.pages[anchor.pos], ctx.native_cache)
         ax0, ay0, ax1, ay1 = anchor.box
         raw_y0 = ay0 - pad_t
         raw_y1 = ay1 + pad_b
@@ -381,7 +461,7 @@ def _build_one_stamp(
     lp = ctx.cv.pages[anchor.pos]
     stitched = ctx.cv.layout == "strip" or ctx.cv.split is not None
     bounds = _PageBounds(lp["w"], lp["h"], stitched and anchor.pos > 0, stitched and anchor.pos + 1 < len(ctx.cv.pages))
-    built = _build_stamp_geometry(anchor, companions, profile, bounds)
+    built = _build_stamp_geometry(anchor, companions, profile, bounds, ctx)
     if isinstance(built, str):
         return built
     box, mask_str = built
@@ -446,7 +526,7 @@ def find_stamps(
     if residual_err is not None:
         return StampResult((), residual_err)
 
-    build_ctx = _StampBuildCtx(cv, items)
+    build_ctx = _StampBuildCtx(cv, items, ctx.native_cache)
     matches: list[StampMatch] = []
     for anchor, prof, comps in clusters:
         built = _build_one_stamp(anchor, comps, prof, used_indices, build_ctx)

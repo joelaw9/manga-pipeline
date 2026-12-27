@@ -34,6 +34,19 @@ def _make_seg(tmp_path: Path, pages: list[tuple[str, tuple[int, int]]], *, layou
     return segment.segment_chapter(paths, names, sizes, layout=layout)
 
 
+def _make_seg_arr(tmp_path: Path, arr: np.ndarray, name: str = "001.png", *, layout: canvas.Layout = "strip"):
+    p = tmp_path / name
+    Image.fromarray(arr, "RGB").save(p, "PNG")
+    h, w = arr.shape[:2]
+    return segment.segment_chapter([str(p)], [name], [(w, h)], layout=layout)
+
+
+def _draw_stripes(arr: np.ndarray, x0: int, y0: int, x1: int, y1: int) -> None:
+    """Paint high-contrast vertical stripes into `[x0:x1, y0:y1]` to simulate icon strokes."""
+    for x in range(max(0, x0), min(arr.shape[1], x1), 4):
+        arr[max(0, y0) : min(arr.shape[0], y1), x : x + 2] = 20
+
+
 def _ctx(
     *,
     taken_ranges: tuple[tuple[int, int], ...] = (),
@@ -60,7 +73,13 @@ def _ctx(
             [((380, 120, 580, 152), "VIOLETSCANS.org"), ((370, 96, 590, 122), "READ THIS SERIES ONLY AT:")],
             True,
         ),
+        (
+            "violet",
+            [((380, 120, 580, 152), "VIOLETSCANS.COM"), ((370, 96, 590, 122), "READ THIS SERIES ONLY AT:")],
+            True,
+        ),
         ("madara", [((380, 120, 580, 152), "madarascans.com")], True),
+        ("madara", [((380, 120, 580, 152), "madarascans.com"), ((395, 96, 550, 114), "READ ONLY AT")], True),
         (
             "drake",
             [
@@ -79,7 +98,9 @@ def _ctx(
         "asura-gg",
         "lua-companion",
         "violet-2px-overlap",
+        "violet-com",
         "madara",
+        "madara-companion",
         "drake-lines",
         "harimanga-lines",
         "likemanga-lines",
@@ -103,23 +124,102 @@ def test_all_7_profiles_match_and_build_expected_mask(
 
 @budget(load="fs")
 @pytest.mark.parametrize(
-    ("anchor_box", "expect_right_larger"),
+    ("anchor_box", "stripe_side", "expect"),
     [
-        ((4, 100, 180, 134), True),
-        ((400, 100, 580, 134), False),
+        ((4, 100, 180, 134), "none", "right"),
+        ((80, 100, 260, 134), "right", "right"),
+        ((400, 100, 580, 134), "left", "left"),
+        ((400, 100, 580, 134), "both", "both"),
+        ((400, 100, 580, 134), "none", "both"),
     ],
-    ids=["flush-left-icon-right", "non-flush-icon-left"],
+    ids=[
+        "flush-left-icon-right",
+        "margined-icon-right",
+        "icon-left",
+        "ambiguous-busy-both-sides",
+        "zero-gradient-both-sides",
+    ],
 )
-def test_asura_icon_side_padding_uses_flush_left_rule(
-    tmp_path: Path, anchor_box: images.Box, *, expect_right_larger: bool
+def test_asura_icon_side_detection_and_symmetric_fallback(
+    tmp_path: Path, anchor_box: images.Box, stripe_side: str, expect: str
 ):
-    """Flush-left Asura pills pad further right (icon on right); others pad further left (icon on left)."""
-    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
-    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [(anchor_box, "ASURASCANS.COM")], _ctx())
+    """Asura picks icon side from flush-left position or Sobel stroke density, falling back to symmetric on ties."""
+    arr = np.full((600, 800, 3), 255, dtype=np.uint8)
+    # Draw a textured panel well below the anchor band so segment_chapter emits a unit on pages layout.
+    rng = np.random.default_rng(7)
+    arr[350:550, 50:750] = rng.integers(40, 200, size=(200, 700, 3), dtype=np.uint8)
+    ax0, ay0, ax1, ay1 = anchor_box
+    if stripe_side in ("left", "both"):
+        _draw_stripes(arr, ax0 - 55, ay0 - 5, ax0 - 25, ay1 + 5)
+    if stripe_side in ("right", "both"):
+        _draw_stripes(arr, ax1 + 25, ay0 - 5, ax1 + 55, ay1 + 5)
+    seg = _make_seg_arr(tmp_path, arr, layout="pages")
+    cache: dict[str, Image.Image] = {}
+    ctx = ocr_stamps.StampContext(words=_WORDS, domains=junk_domains.PURE_JUNK_DOMAINS, native_cache=cache)
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [(anchor_box, "ASURASCANS.COM")], ctx)
+    assert res.refused is None
     assert len(res.matches) == 1
     m = res.matches[0]
-    ax0, _, ax1, _ = anchor_box
-    assert ((m.box[2] - ax1) > (ax0 - m.box[0])) is expect_right_larger
+    pad_l = ax0 - m.box[0]
+    pad_r = m.box[2] - ax1
+    if expect == "right":
+        assert pad_r > pad_l
+        if ax0 < 20:
+            assert not cache, "flush-left skips opening image when ax0 < 1.5*cw"
+        else:
+            assert seg.cv.pages[0]["path"] in cache
+    elif expect == "left":
+        assert pad_l > pad_r
+        assert seg.cv.pages[0]["path"] in cache
+    else:
+        assert abs(pad_l - pad_r) <= 1
+        assert seg.cv.pages[0]["path"] in cache
+
+
+@budget(load="fs")
+def test_asura_unreadable_page_raises_without_silent_fallback(tmp_path: Path):
+    """Unreadable native page raises in Asura side detection instead of silently falling back."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 600))])
+    Path(seg.cv.pages[0]["path"]).unlink()
+    with pytest.raises(FileNotFoundError):
+        ocr_stamps.find_stamps(seg.cv, seg.units[0], [((400, 100, 580, 134), "ASURASCANS.COM")], _ctx())
+
+
+@budget(load="fs")
+def test_cw_invariance_and_thin_bh_madara_companion(tmp_path: Path):
+    """Pill padding stays invariant when OCR bh doubles for equal aw; thin-bh madara still joins READ ONLY AT."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    thin = ocr_stamps.find_stamps(seg.cv, seg.units[0], [((300, 200, 500, 220), "LUACOMIC.NET")], _ctx())
+    tall = ocr_stamps.find_stamps(seg.cv, seg.units[0], [((300, 200, 500, 240), "LUACOMIC.NET")], _ctx())
+    assert len(thin.matches) == 1
+    assert len(tall.matches) == 1
+    assert thin.matches[0].box[0] == tall.matches[0].box[0]
+    assert thin.matches[0].box[2] == tall.matches[0].box[2]
+    assert (200 - thin.matches[0].box[1]) == (200 - tall.matches[0].box[1])
+    assert (thin.matches[0].box[3] - 220) == (tall.matches[0].box[3] - 240)
+
+    # Thin madara anchor (aw=210, bh=15, cw=14 -> scale=max(15, 28)=28 -> 1.2*28=33.6 >= v_gap 24).
+    madara = ocr_stamps.find_stamps(
+        seg.cv,
+        seg.units[0],
+        [((320, 240, 530, 255), "MADARASCANS.COM"), ((340, 202, 490, 216), "READ ONLY AT")],
+        _ctx(),
+    )
+    assert madara.refused is None
+    assert len(madara.matches) == 1
+    assert madara.matches[0].box[1] <= 194
+
+
+@budget(load="fs")
+def test_line_dilate_8px_and_area_cap_10pct(tmp_path: Path):
+    """Line profiles dilate by LINE_DILATE_PX = 8 and MAX_STAMP_AREA_FRAC = 0.10."""
+    assert ocr_stamps.LINE_DILATE_PX == 8
+    assert ocr_stamps.MAX_STAMP_AREA_FRAC == 0.10
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [((300, 200, 500, 230), "likemanga.io")], _ctx())
+    assert res.refused is None
+    assert len(res.matches) == 1
+    assert res.matches[0].box == (292, 192, 508, 238)
 
 
 @budget(load="fs")
@@ -133,11 +233,11 @@ def test_companion_vertical_gap_above_anchor_symmetric(tmp_path: Path):
     assert len(joined.matches) == 1
     assert joined.matches[0].box[1] <= 150
 
-    # Gap = 200 - 155 = 45 = 1.5 * bh -> stays separate (not joined into stamp box).
+    # Gap = 200 - 155 = 45 > 1.2 * max(30, 33.3) -> stays separate (not joined into stamp box).
     apart = ocr_stamps.find_stamps(seg.cv, seg.units[0], [anchor, ((320, 135, 430, 155), "READ AT")], _ctx())
     assert apart.refused is None
     assert len(apart.matches) == 1
-    assert apart.matches[0].box[1] > 170
+    assert apart.matches[0].box[1] > 155
 
     # Same-baseline side-by-side split companion (v_gap = -bh) must still join into 1 stamp.
     beside = ocr_stamps.find_stamps(seg.cv, seg.units[0], [anchor, ((190, 200, 290, 230), "READ AT")], _ctx())

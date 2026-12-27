@@ -1,10 +1,15 @@
 """`junk blank` (SPEC "Junk decisions", decision commands): remembered paint templates on `decision`.
 
-- `junk blank CHAPTER:PAGE X0,Y0,X1,Y1 [--fill R,G,B] [--infill] [--resolves ID] [--record DIGEST]`
-- `junk blank CHAPTER X0,Y0,X1,Y1 [--fill R,G,B] [--infill] [--resolves ID] [--record DIGEST]` (strip rows, 1 page)
-- `junk blank CHAPTER[:PAGE] --shape X,Y X,Y X,Y... [--fill R,G,B] [--infill] [--resolves ID] [--record DIGEST]`
+- `junk blank CHAPTER:PAGE X0,Y0,X1,Y1 [--fill R,G,B] [--infill] [--solid] [--resolves ID]`
+  `[--record DIGEST | --apply-if-clean]`
+- `junk blank CHAPTER X0,Y0,X1,Y1 [--fill R,G,B] [--infill] [--solid] [--resolves ID]`
+  `[--record DIGEST | --apply-if-clean]` (strip rows, 1 page)
+- `junk blank CHAPTER[:PAGE] --shape X,Y X,Y X,Y... [--fill R,G,B] [--infill] [--solid] [--resolves ID]`
+  `[--record DIGEST | --apply-if-clean]`
 
-Writes `found_by='search'` decisions with `geometry={"kind": "paint", "fill": ..., "shape": ..., "infill": ...}` via
+`--infill` is always solid and cannot be combined with `--fill`; inside `junk resolve`, `--infill --apply-if-clean`
+requires a prior preview sheet before recording. Writes `found_by='search'` decisions with
+`geometry={"kind": "paint", "fill": ..., "shape": ..., "infill": ...}` (plus `"solid": true` when solid) via
 `decision_store.upsert` and snapshots under `<paths.candidates>/decided/` via `question_store.write_decided_images`.
 Overlap refusal is scoped strictly to active `tpl.kind == "paint"` templates of the series.
 """
@@ -23,7 +28,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from manga_pipeline import archive, config, db, errors, images, inpaint, strip, workflow
-from manga_pipeline.junk import badges, cut, decision_store, outcome, question_store, reach, resolver_store
+from manga_pipeline.junk import badges, cut, decision_store, groups, outcome, question_store, reach, resolver_store
 from manga_pipeline.replies import Json
 
 FORM_PARTS = 2  # CHAPTER:PAGE
@@ -33,8 +38,10 @@ SHEET_H = 1400  # a sheet's height at most (px)
 NAMED = (0, 200, 0)  # the named box's outline
 FOUND = (255, 0, 0)  # a match's outline
 SKIPPED = (255, 140, 0)  # a skipped match's outline
-TILE_W = 480  # a matches sheet's tile width at most (px)
-TILE_COLUMNS = 3  # a matches sheet's tiles per row
+TILE_W = 480  # a flat matches sheet's tile width at most (px)
+TILE_COLUMNS = 3  # a flat matches sheet's tiles per row
+INFILL_PREVIEW_PAD = 48  # px surrounding page context around infill previews
+INFILL_TILE_W = 960  # px: infill matches sheets keep 1:1 native scale up to this width
 LABEL_H = 18  # px above each tile for its label
 SOURCE = "junk blank"
 
@@ -122,6 +129,9 @@ def parse(
         raise workflow.Refused(str(e)) from None
     if opt.resolves is not None and opt.resolves <= 0:
         msg = f"--resolves must be a positive decision id, got {opt.resolves}"
+        raise workflow.Refused(msg)
+    if opt.infill and colour is not None:
+        msg = "junk blank --infill cannot be combined with --fill"
         raise workflow.Refused(msg)
     if opt.solid and colour is None and not opt.infill:
         msg = "junk blank --solid requires --infill or --fill"
@@ -409,6 +419,11 @@ def _run_paint_check(
     )
 
 
+def _is_solid(args: BlankArgs) -> bool:
+    """Return whether `args` paints a solid grown box/polygon mask (`--solid` or `--infill`)."""
+    return args.solid or args.infill
+
+
 def _make_badge(
     args: BlankArgs,
     rgb: np.ndarray,
@@ -416,9 +431,10 @@ def _make_badge(
     points: Points,
     width: int,
 ) -> badges.Badge:
+    solid = _is_solid(args)
     if points:
-        return badges.make_shape(rgb, points, width, args.fill, solid=args.solid)
-    if args.solid:
+        return badges.make_shape(rgb, points, width, args.fill, solid=solid)
+    if solid:
         x0, y0, x1, y1 = box
         corners = ((x0, y0), (x1 - 1, y0), (x1 - 1, y1 - 1), (x0, y1 - 1))
         return badges.make_shape(rgb, corners, width, args.fill, solid=True)
@@ -438,7 +454,7 @@ def _plan_form(args: BlankArgs, page: int, box: images.Box, points: Points, badg
         form.append([[x, y] for x, y in points])
     if args.infill:
         form.append("infill")
-    if args.solid:
+    if _is_solid(args):
         form.append("solid")
     if args.resolves is not None:
         form.append(["resolves", args.resolves])
@@ -528,17 +544,26 @@ def unit_pair(
     *,
     painted: bool = True,
     inpainter: images.Inpainter | None = None,
+    vertical: bool = False,
 ) -> Image.Image:
-    """Return the match's surroundings before (left) and after (right) it is blanked.
+    """Return the match's surroundings before and after it is blanked.
 
-    painted False (a skipped match): the right is the left, unchanged.
+    Flat blanking places before (left) and after (right) side by side with 16 px padding; infill (or `vertical=True`)
+    stacks before (top) over after (bottom) with `INFILL_PREVIEW_PAD` px padding. `painted` False (a skipped match):
+    after matches before.
     """
     x0, y0, x1, y1 = m["box"]
     h, w = rgb.shape[:2]
-    pad = 2 * badges.PAD + 10
+    use_vertical = vertical or not m["flat"]
+    pad = INFILL_PREVIEW_PAD if use_vertical else 2 * badges.PAD + 10
     crop = (max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad))
     before = Image.fromarray(rgb).crop(crop)
     after = Image.fromarray(_paint_preview(rgb, m, inpainter)).crop(crop) if painted else before
+    if use_vertical:
+        pair = Image.new("RGB", (before.width, 2 * before.height + 4), "white")
+        pair.paste(before, (0, 0))
+        pair.paste(after, (0, before.height + 4))
+        return pair
     pair = Image.new("RGB", (2 * before.width + 4, before.height), "white")
     pair.paste(before, (0, 0))
     pair.paste(after, (before.width + 4, 0))
@@ -564,14 +589,18 @@ def page_tiles(
 ) -> list[tuple[str, Image.Image]]:
     """Return a page's matches as labelled before/after tiles (unit_pair): blanked ones, then skipped ones."""
     tiles: list[tuple[str, Image.Image]] = [
-        (f"{label} {badges.paint_text(m['fill'], shape=m['shape'])}", unit_pair(rgb, m)) for m in hits
+        (f"{label} {badges.paint_text(m['fill'], shape=m['shape'])}", unit_pair(rgb, m, vertical=preview is not None))
+        for m in hits
     ]
     for m in skipped:
         pct = round(100 * m["ring_frac"])
         if preview is not None and _infill_preview_ok(rgb, m, preview.badge):
             infill_m: badges.Found = {**m, "flat": False}
             tiles.append(
-                (f"{label} infill preview, ring {pct}%", unit_pair(rgb, infill_m, inpainter=preview.inpainter))
+                (
+                    f"{label} infill preview, ring {pct}%",
+                    unit_pair(rgb, infill_m, inpainter=preview.inpainter, vertical=True),
+                )
             )
         else:
             tiles.append((f"{label} skipped on art, ring {pct}%", unit_pair(rgb, m, painted=False)))
@@ -636,7 +665,64 @@ def _lines(args: BlankArgs, plan: _Plan, pages: _Pages) -> list[str]:
     return lines
 
 
-def _save_sheets(cfg: config.Config, args: BlankArgs, plan: _Plan, pages: _Pages) -> tuple[Path, Path]:
+def infill_matches_sheets(tiles: Sequence[tuple[str, Image.Image]]) -> list[Image.Image]:
+    """Pack infill preview tiles 1 per row at 1:1 scale up to `INFILL_TILE_W`, split within `groups` image caps."""
+    if not tiles:
+        return [Image.new("RGB", (INFILL_TILE_W, LABEL_H + 4), "white")]
+    width_scaled = [
+        (
+            label,
+            im.resize((round(im.width * s), max(1, round(im.height * s))))
+            if (s := min(1.0, INFILL_TILE_W / im.width)) < 1
+            else im,
+        )
+        for label, im in tiles
+    ]
+    sheet_w = max(200, max(im.width for _, im in width_scaled) + 8)
+    max_h = max(LABEL_H + 1, min(groups.SHEET_LONG_EDGE, groups.SHEET_PIXELS // sheet_w) - 4)
+    tile_max_h = max(1, max_h - LABEL_H)
+    scaled = [
+        (
+            label,
+            im.resize((max(1, round(im.width * (tile_max_h / im.height))), tile_max_h))
+            if im.height > tile_max_h
+            else im,
+        )
+        for label, im in width_scaled
+    ]
+    pages: list[list[tuple[str, Image.Image]]] = []
+    cur: list[tuple[str, Image.Image]] = []
+    cur_h = 0
+    for item in scaled:
+        tile_h = LABEL_H + item[1].height
+        if cur and cur_h + tile_h > max_h:
+            pages.append(cur)
+            cur = []
+            cur_h = 0
+        cur.append(item)
+        cur_h += tile_h
+    if cur:
+        pages.append(cur)
+    out: list[Image.Image] = []
+    for page in pages:
+        total_h = sum(LABEL_H + im.height for _, im in page) + 4
+        sheet = Image.new("RGB", (sheet_w, total_h), "white")
+        draw = ImageDraw.Draw(sheet)
+        y = 0
+        for label, im in page:
+            draw.text((2, y + 2), label, fill=(0, 0, 0))
+            sheet.paste(im, (4, y + LABEL_H))
+            y += LABEL_H + im.height
+        out.append(sheet)
+    return out
+
+
+def _resolve_preview_marker(digest: str) -> Path | None:
+    active = resolver_store.active_resolve()
+    return None if active is None else active[1] / f"infill-preview-{digest}.ok"
+
+
+def _save_sheets(cfg: config.Config, args: BlankArgs, plan: _Plan, pages: _Pages) -> tuple[Path, list[Path]]:
     label = cut.target_label(args.chapter, is_file=args.is_file)
     n = pages.indexes.index(plan.page)
     preview = InfillPreview(inpaint.for_config(cfg), plan.badge) if args.infill else None
@@ -658,9 +744,18 @@ def _save_sheets(cfg: config.Config, args: BlankArgs, plan: _Plan, pages: _Pages
         dest = cut.sheet_folder(work)
         path = dest / f"blank-{tag}-{plan.page}.png"
         _sheet(plan.rgb, plan.box, plan.points, plan.found[n]).save(path)
-        tiles = dest / f"blank-{tag}-{plan.page}-matches.png"
-        matches_sheet(tiles_list).save(tiles)
-    return path, tiles
+        tile_paths: list[Path] = []
+        if args.infill:
+            for idx, sheet_im in enumerate(infill_matches_sheets(tiles_list), 1):
+                suffix = "" if idx == 1 else f"-{idx}"
+                tp = dest / f"blank-{tag}-{plan.page}-matches{suffix}.png"
+                sheet_im.save(tp)
+                tile_paths.append(tp)
+        else:
+            tp = dest / f"blank-{tag}-{plan.page}-matches.png"
+            matches_sheet(tiles_list).save(tp)
+            tile_paths.append(tp)
+    return path, tile_paths
 
 
 def propose(cfg: config.Config, args: BlankArgs) -> list[str]:
@@ -668,11 +763,13 @@ def propose(cfg: config.Config, args: BlankArgs) -> list[str]:
     plan, pages = _plan(cfg, args)
     if plan.summary is not None:
         cut.save_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state, plan.summary.matched_pub_ids)
-    path, tiles = _save_sheets(cfg, args, plan, pages)
+    path, tile_paths = _save_sheets(cfg, args, plan, pages)
+    if args.infill and (marker := _resolve_preview_marker(plan.digest)) is not None:
+        marker.write_text("ok\n", encoding="utf-8")
     return [
         *_lines(args, plan, pages),
         f"sheet: {path}",
-        f"matches: {tiles}",
+        *(f"matches: {tp}" for tp in tile_paths),
         f"digest: {plan.digest} (record it with --record DIGEST)",
     ]
 
@@ -690,13 +787,14 @@ def _check_state(conn: db.Connection, inp: _Inputs, args: BlankArgs, given: str)
 
 
 def _geometry_json(args: BlankArgs) -> str:
+    solid = _is_solid(args)
     obj: dict[str, Json] = {
         "kind": "paint",
         "fill": None if args.fill is None else list(args.fill),
-        "shape": bool(args.points) or args.solid,
+        "shape": bool(args.points) or solid,
         "infill": args.infill,
     }
-    if args.solid:
+    if solid:
         obj["solid"] = True
     return json.dumps(obj, separators=(",", ":"))
 
@@ -757,7 +855,7 @@ def _write_blank(
         written = question_store.write_decided_images(
             cfg,
             name,
-            unit_pair(plan.rgb, found_preview, inpainter=preview_inpainter),
+            unit_pair(plan.rgb, found_preview, inpainter=preview_inpainter, vertical=args.infill),
             _sheet(plan.rgb, plan.box, plan.points, plan.found[n]),
             info,
         )
@@ -819,18 +917,62 @@ def record(cfg: config.Config, conn: db.Connection, args: BlankArgs, given: str)
     return _write_blank(cfg, conn, args, _WriteCtx(plan, pages, matched))
 
 
+def _apply_infill_preview_gate(
+    cfg: config.Config,
+    conn: db.Connection,
+    args: BlankArgs,
+    resolve_dir: Path,
+) -> tuple[int | None, list[str]]:
+    plan, pages = _plan(cfg, args, run_check=False)
+    inp = plan.inputs
+    marker = resolve_dir / f"infill-preview-{plan.digest}.ok"
+    if marker.is_file():
+        matched = cut.load_proposal_cache(cfg, plan.digest, inp.key, inp.state)
+        if matched is None:
+            with db.read_only_snapshot(cfg) as ro:
+                open_rows, pub_rows = cut.load_series_chapters(ro, inp.chapter["series_id"])
+            matched = _run_paint_check(cfg, open_rows, pub_rows, plan.badge, infill=True).matched_pub_ids
+        act, out = _write_blank(cfg, conn, args, _WriteCtx(plan, pages, matched))
+        marker.unlink(missing_ok=True)
+        return act, out
+    with db.read_only_snapshot(cfg) as ro:
+        open_rows, pub_rows = cut.load_series_chapters(ro, inp.chapter["series_id"])
+    summary = _run_paint_check(cfg, open_rows, pub_rows, plan.badge, infill=True)
+    plan = plan._replace(summary=summary)
+    cut.save_proposal_cache(cfg, plan.digest, inp.key, inp.state, summary.matched_pub_ids)
+    path, tile_paths = _save_sheets(cfg, args, plan, pages)
+    marker.write_text("ok\n", encoding="utf-8")
+    return None, [
+        *_lines(args, plan, pages),
+        f"sheet: {path}",
+        *(f"matches: {tp}" for tp in tile_paths),
+        (
+            "infill preview written (nothing recorded): Read the matches sheet above; if spotless, re-run the"
+            " exact same command with --apply-if-clean, else adjust the box/shape or record no_safe_geometry"
+        ),
+        f"digest: {plan.digest}",
+    ]
+
+
 def apply_if_clean(cfg: config.Config, conn: db.Connection, args: BlankArgs) -> tuple[int | None, list[str]]:
-    """Check and record immediately when clean (0 stage-2 failures); else write sheets and print proposal."""
+    """Check and record immediately when clean; inside `junk resolve`, `--infill` requires a prior preview sheet."""
+    if args.infill and (active := resolver_store.active_resolve()) is not None:
+        return _apply_infill_preview_gate(cfg, conn, args, active[1])
     plan, pages = _plan(cfg, args, run_check=True)
     matched = plan.summary.matched_pub_ids if plan.summary is not None else []
     if plan.summary is None or plan.summary.stage2_failures:
         cut.save_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state, matched)
-        path, tiles = _save_sheets(cfg, args, plan, pages)
+        path, tile_paths = _save_sheets(cfg, args, plan, pages)
+        tail = (
+            "--apply-if-clean did not record: resolve failures before retrying"
+            if resolver_store.active_resolve() is not None
+            else "--apply-if-clean did not record: resolve failures or record manually with --record DIGEST"
+        )
         return None, [
             *_lines(args, plan, pages),
             f"sheet: {path}",
-            f"matches: {tiles}",
-            "--apply-if-clean did not record: resolve failures or record manually with --record DIGEST",
+            *(f"matches: {tp}" for tp in tile_paths),
+            tail,
             f"digest: {plan.digest}",
         ]
     return _write_blank(cfg, conn, args, _WriteCtx(plan, pages, matched))
