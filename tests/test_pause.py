@@ -256,9 +256,13 @@ def test_every_unit_runs_its_command_scheduled(command):
     unit = configparser.ConfigParser(interpolation=None)
     unit.read(UNITS / f"manga-pipeline-{command}.service", encoding="utf-8")
     words = unit["Service"]["ExecStart"].split()
-    assert words[1:] == ["-m", "manga_pipeline.cli", "--scheduled", *command.replace("-", " ").split()], (
+    # beside process, the resolver's OCR models do not fit the LXC's GPU (SPEC "Junk decisions", The resolver)
+    sets = ["--set", "junk.ocr_device=cpu"] if command == "junk-resolve" else []
+    assert words[1:] == ["-m", "manga_pipeline.cli", "--scheduled", *sets, *command.replace("-", " ").split()], (
         "SPEC 'Parts': the timers start each command with --scheduled"
     )
+    args = cli.parser().parse_args(words[3:])
+    assert args.scheduled, "the program takes the unit's command line"
 
 
 # --- state pause --stop-runs
