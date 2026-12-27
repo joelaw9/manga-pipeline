@@ -808,10 +808,12 @@ def edit_renders(edits: PlannedEdits) -> bool:
 
 
 def add_lifts(plan: ChapterPlan, lifts: Sequence[site_marks.Lift]) -> tuple[ChapterPlan, list[PlannedBlank]]:
-    """Return the plan with the site marks' lifts, rendered, and the blanks taken out for them.
+    """Return the plan with the site marks' lifts, rendered, and the blanks taken out for them; as it is with no lift.
 
     A blank with at least half its box in a lifted mark's box is taken out: it would paint over the art shown again.
     """
+    if not lifts:
+        return plan, []
     covered = [b for b in plan.edits["blank"] if any(_mostly_in(b, one) for one in lifts)]
     edits: PlannedEdits = {
         **plan.edits,

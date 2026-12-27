@@ -23,7 +23,6 @@ import cv2
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
-from scipy.optimize import minimize
 
 from manga_pipeline import images
 
@@ -56,10 +55,16 @@ START_GROUP, MIN_GROUP = 5, 7  # a group is started from 5 stamps, and lifted wh
 ON_GRID, ALIKE = 0.08, 0.05  # px: a place this near a whole pixel is on it; fractions this near are alike
 SETTLED = 0.03  # px
 TURNS, ROUNDS = 5, 6  # of light and places in turn, and of the light within 1 turn
+FINEST = 0.003  # px: the search for a place ends at this step (0.01 put 1 stamp on the wrong side of ON_GRID)
+AROUND = [np.array([x, y], dtype=np.float64) for x in (-1, 0, 1) for y in (-1, 0, 1) if x or y]
 REACH = 1.6  # px a place may move in 1 round
 EDGE = 25  # luma step that makes an edge of the stamp
 BRIGHT, BRIGHT_SEEN = 235, 3  # luma of art bright enough to read the rim from, and the stamps that must show it
 RIM = np.ones((5, 5), np.uint8)  # the rim: 2 px each side of the outline, where the stamp's edge fades
+WHITE_STAMPS, WHITE_MIN = (
+    0.3,
+    0.25,
+)  # white art on this share of the stamps, at this share of the rim: the light is known
 FAR_OUT = 30  # levels outside 0-255 that make a lifted pixel out of range
 GROUP_OUT_MAX, MARK_OUT_MAX = 0.10, 0.15  # the share out of range of a group's median stamp, and of 1 stamp
 UNTOUCHED = 0.985  # a pixel letting more than this through is not lifted
@@ -317,7 +322,7 @@ def solve(places: Sequence[Place]) -> Solution:
     rest = list(places)
     while rest:
         same, rest, ratio = _one_size(rest)
-        if len(same) < START_GROUP:
+        if len(same) < MIN_GROUP:
             left += [p.page for p in same]
             continue
         size = _boxes(same, ratio)
@@ -445,13 +450,14 @@ def _place(page: Gray, edges: Mask, light: Gray, start: Point) -> Point:
 
     steps = np.arange(-1.5, 1.51, 0.5)
     first = min((start + np.array([x, y]) for x in steps for y in steps), key=lambda at: (cost(at), *at.tolist()))
-    simplex = first + np.array([[0, 0], [0.2, 0], [0, 0.2]])
-    return minimize(
-        cost,
-        first,
-        method="Nelder-Mead",
-        options={"initial_simplex": simplex, "xatol": 0.01, "fatol": 0.02, "maxiter": 60},
-    ).x
+    at, best, step = first, cost(first), 0.25
+    while step > FINEST:  # the best of the 8 places a step away, else half the step
+        value, place = min(((cost(at + step * way), at + step * way) for way in AROUND), key=lambda found: found[0])
+        if value < best:
+            at, best = place, value
+        else:
+            step /= 2
+    return at
 
 
 def _whole(at: Point) -> Point:
@@ -504,6 +510,7 @@ def _groups(size: _Size) -> tuple[list[_Group], list[int]]:
         common: Point = off[first] + np.array([apart(first, j) for j in between], dtype=np.float64).mean(axis=0)
         groups.append(_grouped(size, between, _whole(at - common)))
     spare = [i for i in everyone if not any(i in g.members for g in groups)]
+    joined: list[_Group] = []
     for i in list(spare):  # the clean light of a group may show that a leftover stands on whole pixels after all
         for g in groups:
             edges = _edges(g.light, size.outline) & size.on_page[i]
@@ -512,12 +519,14 @@ def _groups(size: _Size) -> tuple[list[_Group], list[int]]:
                 g.members.append(i)
                 g.at[i] = _whole(place)
                 spare.remove(i)
+                joined.append(g)
                 break
     for g in [g for g in groups if len(g.members) < MIN_GROUP]:
         spare += g.members
         groups.remove(g)
     for g in groups:
-        g.light = _estimate(size, g.members, g.at)
+        if g in joined:
+            g.light = _estimate(size, g.members, g.at)
     return groups, spare
 
 
@@ -526,8 +535,10 @@ def _grouped(size: _Size, members: list[int], start: Point) -> _Group:
     return _Group(list(members), at, _estimate(size, members, at))
 
 
-def _through(size: _Size, group: _Group) -> tuple[Gray, Mask]:
-    """Return the share let through per pixel, and the rim, where the stamp's edge fades and adds no light.
+def _through(size: _Size, group: _Group) -> tuple[Gray, Mask, float]:
+    """Return the share let through per pixel, the rim, and the share of the rim where white art shows often enough.
+
+    The rim is where the stamp's edge fades and adds no light.
 
     On the rim it is what bright art shows there: the median over the members whose art is bright on both sides, at
     least 3 of them.
@@ -542,16 +553,23 @@ def _through(size: _Size, group: _Group) -> tuple[Gray, Mask]:
         bright_in = cv2.dilate(np.where(core, page, 0).astype(np.float32), _K7) > 225 * THROUGH
         seen.append(np.where(bright_out & bright_in & size.on_page[i], page, np.nan).astype(np.float32))
     shown = np.stack(seen)
-    known = rim & (np.isfinite(shown).sum(axis=0) >= BRIGHT_SEEN)
+    times = np.isfinite(shown).sum(axis=0)
+    known = rim & (times >= BRIGHT_SEEN)
+    white = float((times[rim] >= max(BRIGHT_SEEN, WHITE_STAMPS * len(seen))).mean())
     through = np.where(size.outline, THROUGH, 1).astype(np.float32)
     if known.any():
         through[known] = (np.nanmedian(shown[:, known], axis=0) / 255).clip(THROUGH * 0.7, 1)
-    return through, np.asarray(rim, dtype=bool)
+    return through, np.asarray(rim, dtype=bool), white
 
 
 def _group_lifts(size: _Size, group: _Group) -> list[Lift | None]:
-    """Return each member's lift, None for one left: every one when the group's median is out of range too much."""
-    through, rim = _through(size, group)
+    """Return each member's lift, None for one left.
+
+    Every one is left when the group's light is not known (_estimate starts from white art: without it the light comes
+    out too low and the art too bright, all inside 0-255), when fewer than MIN_GROUP show any letter, and when the
+    group's median is out of range too much.
+    """
+    through, rim, white = _through(size, group)
     light = np.where(rim | ~size.outline, 0, group.light).astype(np.float32)
     edges = _edges(group.light, size.outline)
     lifts: list[Lift] = []
@@ -566,7 +584,8 @@ def _group_lifts(size: _Size, group: _Group) -> list[Lift | None]:
             if (edges & size.on_page[i]).any()
             else 1.0
         )
-    if np.median(out) > GROUP_OUT_MAX:
+    lettered = sum(bool((edges & size.on_page[i]).any()) for i in group.members)
+    if white < WHITE_MIN or lettered < MIN_GROUP or np.median(out) > GROUP_OUT_MAX:
         return [None] * len(lifts)
     return [one if share <= MARK_OUT_MAX else None for one, share in zip(lifts, out, strict=True)]
 
@@ -604,5 +623,5 @@ def lift(rgb: Rgb, one: Lift) -> Rgb:
     art = _art(area, here, covered)
     even = np.asarray(cv2.bilateralFilter(art, 5, NOISE, 1.6), dtype=np.float32)
     out = rgb.copy()
-    out[top:bottom, left:right] = np.where(covered[..., None], even.clip(0, 255), area).astype(np.uint8)
+    out[top:bottom, left:right] = np.where(covered[..., None], np.round(even).clip(0, 255), area).astype(np.uint8)
     return out

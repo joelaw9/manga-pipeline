@@ -844,7 +844,7 @@ def replaced_by_cover(name: str, *, inserted: bool) -> bool:
 def blanks_applied(outcome: plan.Outcome) -> bool:
     """Return whether the outcome stores the plan's blanks: an AVIF one, or a rendered chapter's lossless one.
 
-    A plan with blanks renders (plan.edit_renders), so both its outcomes store them.
+    A plan with blanks or lifts renders (plan.edit_renders), so both its outcomes store them.
     """
     return outcome["outcome"] == "avif" or outcome["edits"] == "all"
 

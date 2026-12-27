@@ -420,9 +420,7 @@ def _lift_marks(
     if not places:
         return chapter_plan, notes.SiteMarks({}, {}, [])
     lifts, left = enc.pool.submit(site_marks.solve, places).result()
-    covered: list[plan.PlannedBlank] = []
-    if lifts:
-        chapter_plan, covered = plan.add_lifts(chapter_plan, lifts)
+    chapter_plan, covered = plan.add_lifts(chapter_plan, lifts)
     return chapter_plan, notes.SiteMarks(
         dict(Counter(one.page for one in lifts)), dict(Counter(left)), sorted({b["page"] for b in covered})
     )

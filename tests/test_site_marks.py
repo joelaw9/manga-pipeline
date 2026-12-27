@@ -13,16 +13,26 @@ from PIL import Image
 from manga_pipeline.convert import image, plan, site_marks
 
 from tests import site_marks_pages as sp
+from tests.builders import present
 from tests.convert_pages import Chapter, png
 from tests.fakes import convert as fake
 from tests.timing import budget
 
 GIVEN_BACK = 5.0  # levels off the art on average under a stamp (0.7 to 3.1 in the first run)
+PAPER, LINE, TONE = 2.0, 10.0, 15.0  # the same per kind of art (at most 0.4, 6.3 and 11.1 in the first run)
 
 
 def off(got, one):
     """Return how far the page is from the art under the stamp, in levels on average."""
     return float(np.abs(got.astype(int) - one.art)[one.covered].mean())
+
+
+def off_by_kind(got, one):
+    """Return whether the paper, the lines and the tones under the stamp are each within their limit (or absent)."""
+    tone = one.art[..., 0]
+    kinds = ((tone == 255, PAPER), (tone < 30, LINE), ((tone >= 30) & (tone < 255), TONE))
+    far = np.abs(got.astype(int) - one.art).mean(axis=2)
+    return tuple(not (one.covered & kind).any() or far[one.covered & kind].mean() < limit for kind, limit in kinds)
 
 
 def lifted(solution, pages):
@@ -98,6 +108,7 @@ def test_the_art_comes_back_and_nothing_else_changes():
         one = pages[int(name[:3]) - 1]
         assert off(one.page, one) > 10 * GIVEN_BACK
         assert off(got, one) < GIVEN_BACK
+        assert off_by_kind(got, one) == (True, True, True), "paper, lines and tones each come back"
         assert np.array_equal(got[~one.covered], one.page[~one.covered]), "only the outline and its 2 px rim change"
 
 
@@ -145,6 +156,16 @@ def test_a_stamp_with_nothing_of_it_on_the_page_is_left():
     solution = site_marks.solve(places)
     assert solution.left == ["003.png"]
     assert len(solution.lifts) == 7
+    assert site_marks.solve(places[:7]).lifts == [], "it does not count toward the 7"
+
+
+@budget(15.0)
+@pytest.mark.parametrize(("white", "tone"), [(0, 230), (0, 40), (3, 170)])
+def test_stamps_with_too_little_white_art_under_them_are_left(white, tone):
+    pages = [sp.stamp(sp.art(i) if i <= white else (sp.art(i) * (tone / 255)).astype(np.uint8)) for i in range(1, 9)]
+    solution = site_marks.solve([sp.place(i, one) for i, one in enumerate(pages)])
+    assert solution.lifts == [], "the light cannot be told from the art"
+    assert len(solution.left) == len(pages)
 
 
 # ---------------------------------------------------------------- the lifts in a plan
@@ -194,7 +215,7 @@ def test_both_outcomes_hold_the_lifted_page(tmp_path, score, outcome, suffix):
     ch = flat_chapter(tmp_path)
     p, covered = plan.add_lifts(ch.plan(), [flat_lift()])
     rec = ch.run(plan.routes(p))
-    assert (rec["outcome"], rec["reshape"]["kind"], rec["blanked"], covered) == (outcome, "lift", [], [])
+    assert (rec["outcome"], present(rec.get("reshape"))["kind"], rec["blanked"], covered) == (outcome, "lift", [], [])
     assert under(ch.out / f"001{suffix}") == pytest.approx([100] * 3, abs=2)
     assert under(ch.out / f"002{suffix}") == pytest.approx([150] * 3, abs=2), "a page with no lift is as it was"
 
@@ -209,7 +230,7 @@ def test_a_blank_elsewhere_is_painted_beside_the_lift(tmp_path):
         assert im.convert("RGB").getpixel((10, 70)) == (200, 30, 30)
     assert under(painted) == [100, 100, 100]
     rec = ch.run(plan.routes(p))
-    assert (rec["reshape"]["kind"], rec["blanked"]) == ("blank", ["001.png"])
+    assert (present(rec.get("reshape"))["kind"], rec["blanked"]) == ("blank", ["001.png"])
 
 
 @budget(load="pool")
@@ -226,6 +247,12 @@ def test_a_blank_on_another_page_than_the_lift_is_painted(tmp_path):
     p, covered = plan.add_lifts(flat_chapter(tmp_path).plan(blank(list(STAMP_BOX))), [flat_lift("002.png")])
     assert len(p.edits["blank"]) == 1
     assert covered == []
+
+
+@budget(load="pool")
+def test_a_plan_with_no_lift_is_as_it_was(tmp_path):
+    p = flat_chapter(tmp_path).plan()
+    assert plan.add_lifts(p, []) == (p, [])
 
 
 # ---------------------------------------------------------------- the lift at a page's edge
