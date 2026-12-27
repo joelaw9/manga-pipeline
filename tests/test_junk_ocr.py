@@ -234,7 +234,8 @@ def test_tall_units_are_read_in_overlapping_tiles():
 @pytest.mark.real_ocr
 @budget(load="db", seconds=20.0)
 def test_cpu_ocr_reads_a_rendered_notice():
-    im = Image.new("RGB", (1200, 220), "white")
+    # tall enough: the engine enlarges a side under 736 px (the read is 1000 wide): 4 times the pixels for a flat band
+    im = Image.new("RGB", (1200, 900), "white")
     ImageDraw.Draw(im).text((40, 60), "JOIN OUR DISCORD", fill="black", font=ImageFont.load_default(size=80))
     assert "discord" in ocr.normalize(ocr.text(im, "cpu", ocr.MODELS_DIR)), "RapidOCR on cpu reads plain printed text"
 
