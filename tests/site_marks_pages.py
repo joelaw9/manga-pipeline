@@ -1,6 +1,7 @@
 """Synthetic manga pages stamped with the shipped site mark (SPEC "Conversion", Site marks), for the tests.
 
-A page is art * (1 - a * (1 - THROUGH)) + a * light: the shipped outline is a, the shipped picture gives the light.
+A page is art * (1 - a * (1 - THROUGH)) + a * light: the shipped outline is a, the shipped picture gives the light. The
+real stamp is a black plate, which adds no light, with white letters, which add 255 * (1 - THROUGH).
 """
 
 from typing import NamedTuple
@@ -14,6 +15,7 @@ from manga_pipeline.convert import site_marks
 RATIO = 0.7  # the stamp's size over the shipped picture's: 162 px on the 500 px pages
 SIZE = (500, 420)
 AT = (150, 180)  # where the stamp's picture starts
+PLATE, LETTER = 63, 230  # luma of the shipped picture's plate, and from where on it is a letter
 
 
 class Stamped(NamedTuple):
@@ -55,7 +57,7 @@ def stamp(page_art, at=AT, *, through=site_marks.THROUGH, light_add=0.0):
         picture = np.asarray(p.convert("L"), dtype=np.float32)
         outline = np.asarray(o.convert("L"), dtype=np.float32) / 255
     move = np.array([[RATIO, 0, at[0]], [0, RATIO, at[1]]], dtype=np.float64)
-    light = (picture - 128 * site_marks.THROUGH).clip(0, 255 * (1 - site_marks.THROUGH))
+    light = ((picture - PLATE) / (LETTER - PLATE)).clip(0, 1) * 255 * (1 - site_marks.THROUGH)
     light = cv2.warpAffine(light, move, (w, h), borderMode=cv2.BORDER_REPLICATE)
     edge = site_marks.OUTLINE_MARGIN * RATIO
     move = np.array([[RATIO / 2, 0, at[0] - edge], [0, RATIO / 2, at[1] - edge]], dtype=np.float64)

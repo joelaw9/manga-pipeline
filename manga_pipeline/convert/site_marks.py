@@ -61,10 +61,12 @@ REACH = 1.6  # px a place may move in 1 round
 EDGE = 25  # luma step that makes an edge of the stamp
 BRIGHT, BRIGHT_SEEN = 235, 3  # luma of art bright enough to read the rim from, and the stamps that must show it
 RIM = np.ones((5, 5), np.uint8)  # the rim: 2 px each side of the outline, where the stamp's edge fades
-WHITE_STAMPS, WHITE_MIN = (
-    0.3,
-    0.25,
-)  # white art on this share of the stamps, at this share of the rim: the light is known
+PLATE, LETTER = 63, 230  # luma of the picture's black plate, which adds no light, and of its white letters
+DIM, LIT = 170, 10  # luma: a letter's light (255 * (1 - THROUGH) = 179) is at least DIM, the plate's at most LIT
+TOO_LIT = 190  # luma: the letters' median light is at most this (175-181 in 18 real groups), else the stamp is opaque
+WRONG_MAX = 0.02  # the share of the letters or of the plate with another light (at most .014 in 18 real groups)
+KNOWN_MIN = 40  # px of letters, and of plate, to tell by
+PLACE_OFF = 0.25  # px a found place may be off: only what is letter, or plate, at each corner of that counts
 FAR_OUT = 30  # levels outside 0-255 that make a lifted pixel out of range
 GROUP_OUT_MAX, MARK_OUT_MAX = 0.10, 0.15  # the share out of range of a group's median stamp, and of 1 stamp
 UNTOUCHED = 0.985  # a pixel letting more than this through is not lifted
@@ -298,6 +300,7 @@ class _Size:
     lumas: list[Gray]
     on_page: list[Mask]
     outline: Mask
+    ratio: float  # the stamp's size over the picture's
     at: Point = field(init=False)  # n x 2: where each stamp lies in its box, off the size's common place
 
     def __post_init__(self) -> None:
@@ -370,6 +373,7 @@ def _boxes(places: list[Place], ratio: float) -> _Size:
         [_luma(p.crop)[box] for p, box in zip(places, boxes, strict=True)],
         [p.on_page[box] for p, box in zip(places, boxes, strict=True)],
         np.asarray(outline, dtype=bool),
+        ratio,
     )
 
 
@@ -535,10 +539,33 @@ def _grouped(size: _Size, members: list[int], start: Point) -> _Group:
     return _Group(list(members), at, _estimate(size, members, at))
 
 
-def _through(size: _Size, group: _Group) -> tuple[Gray, Mask, float]:
-    """Return the share let through per pixel, the rim, and the share of the rim where white art shows often enough.
+def _light_is_right(size: _Size, group: _Group) -> bool:
+    """Tell whether the light is the shipped picture's: strong at the letters, none on the plate, within 1 px.
 
-    The rim is where the stamp's edge fades and adds no light.
+    Where no page has white art under a letter, or every page has the same edge under the stamp, that art is in the
+    light, and the lifted art is wrong, all inside 0-255.
+    """
+    on_page = np.any([cv2.erode(size.on_page[i].astype(np.uint8), _K3) > 0 for i in group.members], axis=0)
+    known = ((_stamp().picture.astype(np.float32) - PLATE) / (LETTER - PLATE)).clip(0, 1) * 255 * (1 - THROUGH)
+    x, y = np.median([size.places[i].affine[:, 2] - size.corners[i] - group.at[i] for i in group.members], axis=0)
+    h, w = size.outline.shape
+    fits = [
+        np.array([[size.ratio, 0, x + dx], [0, size.ratio, y + dy]], dtype=np.float64)
+        for dx in (-PLACE_OFF, PLACE_OFF)
+        for dy in (-PLACE_OFF, PLACE_OFF)
+    ]
+    placed = np.stack([cv2.warpAffine(known, fit, (w, h), flags=cv2.INTER_LINEAR) for fit in fits])
+    letters = (placed.min(axis=0) >= DIM) & size.outline & on_page
+    plate = (cv2.dilate(placed.max(axis=0), _K3) < LIT) & (cv2.erode(size.outline.astype(np.uint8), RIM) > 0) & on_page
+    if min(letters.sum(), plate.sum()) < KNOWN_MIN:
+        return False
+    dim = (cv2.dilate(group.light, _K3)[letters] < DIM).mean()
+    lit = (cv2.erode(group.light, _K3)[plate] > LIT).mean()
+    return bool(max(dim, lit) <= WRONG_MAX and np.median(group.light[letters]) <= TOO_LIT)
+
+
+def _through(size: _Size, group: _Group) -> tuple[Gray, Mask]:
+    """Return the share let through per pixel, and the rim, where the stamp's edge fades and adds no light.
 
     On the rim it is what bright art shows there: the median over the members whose art is bright on both sides, at
     least 3 of them.
@@ -553,23 +580,22 @@ def _through(size: _Size, group: _Group) -> tuple[Gray, Mask, float]:
         bright_in = cv2.dilate(np.where(core, page, 0).astype(np.float32), _K7) > 225 * THROUGH
         seen.append(np.where(bright_out & bright_in & size.on_page[i], page, np.nan).astype(np.float32))
     shown = np.stack(seen)
-    times = np.isfinite(shown).sum(axis=0)
-    known = rim & (times >= BRIGHT_SEEN)
-    white = float((times[rim] >= max(BRIGHT_SEEN, WHITE_STAMPS * len(seen))).mean())
+    known = rim & (np.isfinite(shown).sum(axis=0) >= BRIGHT_SEEN)
     through = np.where(size.outline, THROUGH, 1).astype(np.float32)
     if known.any():
         through[known] = (np.nanmedian(shown[:, known], axis=0) / 255).clip(THROUGH * 0.7, 1)
-    return through, np.asarray(rim, dtype=bool), white
+    return through, np.asarray(rim, dtype=bool)
 
 
 def _group_lifts(size: _Size, group: _Group) -> list[Lift | None]:
     """Return each member's lift, None for one left.
 
-    Every one is left when the group's light is not known (_estimate starts from white art: without it the light comes
-    out too low and the art too bright, all inside 0-255), when fewer than MIN_GROUP show any letter, and when the
+    Every one is left when the group's light is not the stamp's, when fewer than MIN_GROUP show any letter, and when the
     group's median is out of range too much.
     """
-    through, rim, white = _through(size, group)
+    if not _light_is_right(size, group):
+        return [None] * len(group.members)
+    through, rim = _through(size, group)
     light = np.where(rim | ~size.outline, 0, group.light).astype(np.float32)
     edges = _edges(group.light, size.outline)
     lifts: list[Lift] = []
@@ -585,7 +611,7 @@ def _group_lifts(size: _Size, group: _Group) -> list[Lift | None]:
             else 1.0
         )
     lettered = sum(bool((edges & size.on_page[i]).any()) for i in group.members)
-    if white < WHITE_MIN or lettered < MIN_GROUP or np.median(out) > GROUP_OUT_MAX:
+    if lettered < MIN_GROUP or np.median(out) > GROUP_OUT_MAX:
         return [None] * len(lifts)
     return [one if share <= MARK_OUT_MAX else None for one, share in zip(lifts, out, strict=True)]
 

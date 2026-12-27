@@ -63,7 +63,7 @@ def test_a_page_without_a_stamp_has_none(tmp_path):
 
 @budget(3.0, load="fs")
 def test_a_stamp_cut_by_the_pages_edge_is_found(tmp_path):
-    (found,) = site_marks.find(sp.stamp(sp.art(8), (-50, 180)).save(tmp_path / "001.png"))
+    (found,) = site_marks.find(sp.stamp(sp.art(7), (-50, 180)).save(tmp_path / "001.png"))
     assert not found.on_page.all(), "the crop leaves the page"
     assert found.x + found.affine[0, 2] == pytest.approx(-50, abs=1)
 
@@ -160,12 +160,88 @@ def test_a_stamp_with_nothing_of_it_on_the_page_is_left():
 
 
 @budget(15.0)
-@pytest.mark.parametrize(("white", "tone"), [(0, 230), (0, 40), (3, 170)])
-def test_stamps_with_too_little_white_art_under_them_are_left(white, tone):
-    pages = [sp.stamp(sp.art(i) if i <= white else (sp.art(i) * (tone / 255)).astype(np.uint8)) for i in range(1, 9)]
+@pytest.mark.parametrize("ratio", [0.45, 0.55, 1.0])
+@pytest.mark.parametrize(
+    ("tone", "dark"),
+    [
+        (205, (0, 1, 0, 1)),
+        (170, (0, 1, 0, 1)),
+        (40, (0, 1, 0, 1)),
+        (170, (0, 1, 0.5, 1)),
+        (40, (0, 0.3, 0, 1)),
+        (40, (0.7, 1, 0, 1)),
+        (0, (0.9, 1, 0, 1)),
+    ],
+    ids=["all light gray", "all gray", "all dark", "right half", "top", "bottom", "a border under the plate"],
+)
+def test_stamps_with_the_same_dark_art_under_all_of_them_are_left(monkeypatch, tone, dark, ratio):
+    monkeypatch.setattr(sp, "RATIO", ratio)
+    ys, xs = np.nonzero(sp.stamp(np.full((420, 500, 3), 255, np.uint8)).covered)
+    (y, h), (x, w) = (ys.min(), np.ptp(ys)), (xs.min(), np.ptp(xs))
+    top, bottom, left, right = dark
+    box = (slice(y + int(h * top), y + int(h * bottom) + 1), slice(x + int(w * left), x + int(w * right) + 1))
+    pages = []
+    for i in range(1, 9):
+        art = np.full((420, 500, 3), 255, np.uint8)
+        art[box] = sp.art(i)[box] * (tone / 255)
+        pages.append(sp.stamp(art))
     solution = site_marks.solve([sp.place(i, one) for i, one in enumerate(pages)])
     assert solution.lifts == [], "the light cannot be told from the art"
     assert len(solution.left) == len(pages)
+
+
+@budget(15.0)
+@pytest.mark.parametrize(
+    ("ratio", "at"),
+    [
+        (0.45, (150, 180)),
+        (0.55, (150, 180)),
+        (0.45, (150.45, 180)),
+        (0.7, (150.45, 180)),
+        (1.0, (150, 180.45)),
+        (1.0, (150.49, 180.49)),
+    ],
+)
+def test_stamps_of_any_size_and_place_are_lifted(monkeypatch, ratio, at):
+    monkeypatch.setattr(sp, "RATIO", ratio)
+    solution = site_marks.solve([sp.place(i, one, at) for i, one in enumerate(sp.stamped(8, at))])
+    assert len(solution.lifts) == 8
+
+
+@budget(15.0)
+@pytest.mark.parametrize(("ratio", "at"), [(0.55, (150, 180)), (0.7, (150.45, 180)), (0.7, (150.3, 180.4))])
+def test_stamps_the_search_places_a_part_of_a_pixel_off_are_lifted(monkeypatch, tmp_path, ratio, at):
+    monkeypatch.setattr(sp, "RATIO", ratio)
+    pages = [one.save(tmp_path / f"{i:03d}.png") for i, one in enumerate(sp.stamped(8, at), 1)]
+    places = [place for page in pages for place in site_marks.find(page)]
+    assert len(places) >= site_marks.MIN_GROUP
+    assert len(site_marks.solve(places).lifts) == len(places)
+
+
+@budget(15.0)
+def test_opaque_stamps_are_left():
+    white = np.full((420, 500, 3), 255, np.uint8)
+    letters = (sp.stamp(np.zeros_like(white)).page / (1 - site_marks.THROUGH)).clip(0, 255).astype(np.uint8)
+    pages = []
+    for i in range(1, 9):
+        one = sp.stamp(sp.art(i))
+        pages.append(one._replace(page=np.where(one.covered[..., None], letters, one.art).astype(np.uint8)))
+    solution = site_marks.solve([sp.place(i, one) for i, one in enumerate(pages)])
+    assert solution.lifts == [], "no art shows through: a lift would paint the stamp black"
+    assert len(solution.left) == len(pages)
+
+
+@budget(15.0)
+@pytest.mark.parametrize("cut", [50, 55, 75, 105])
+def test_stamps_the_pages_edge_cuts_are_lifted(cut):
+    pages, places = sp.stamped(8), []
+    for i, one in enumerate(pages):
+        page, on_page = one.page.copy(), np.ones(one.page.shape[:2], dtype=bool)
+        page[:, : sp.AT[0] + cut], on_page[:, : sp.AT[0] + cut] = 128, False
+        places.append(dataclasses.replace(sp.place(i, one), crop=page, on_page=on_page))
+    solution = site_marks.solve(places)
+    assert solution.left == []
+    assert len(solution.lifts) == len(pages)
 
 
 # ---------------------------------------------------------------- the lifts in a plan
