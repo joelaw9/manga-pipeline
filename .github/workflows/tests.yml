@@ -75,6 +75,31 @@ jobs:
             -c "CREATE ROLE mp_test LOGIN CREATEDB PASSWORD 'mp_test'"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - run: python -m pytest -q -n auto --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+      - name: TEMP OCR timing
+        if: always()
+        shell: bash
+        run: |
+          (lscpu 2>/dev/null | grep "Model name") || powershell -c "(Get-CimInstance Win32_Processor).Name"
+          cat > diag.py <<'PY'
+          import time
+          t=time.perf_counter()
+          def lap(n):
+              global t
+              u=time.perf_counter(); print("DIAG",n,round(u-t,2),flush=True); t=u
+          import numpy as np
+          from PIL import Image, ImageDraw, ImageFont
+          from manga_pipeline.junk import ocr
+          import onnxruntime, cv2; from rapidocr import RapidOCR
+          lap("imports")
+          m=ocr.MODELS_DIR
+          r=ocr.make_reader("cpu",det_model=m/ocr.DET_MEDIUM_NAME,rec_model=m/ocr.REC_MEDIUM_NAME); lap("load")
+          im=Image.new("RGB",(1200,220),"white")
+          ImageDraw.Draw(im).text((40,60),"JOIN OUR DISCORD",fill="black",font=ImageFont.load_default(size=80))
+          seen=[]
+          a=np.asarray(im); r(a); lap("read 1"); r(a); lap("read 2")
+          print("DIAG text",ocr.text(im,"cpu",m)); lap("ocr.text (loads again)")
+          PY
+          python -X utf8 diag.py
   tests:
     name: tests
     needs: [static, tests-windows]
@@ -144,6 +169,31 @@ jobs:
             || { cat "$RUNNER_TEMP/pg.log"; exit 1; }
           $bin/psql -h localhost -U postgres -v ON_ERROR_STOP=1 -c "CREATE ROLE mp_test LOGIN CREATEDB PASSWORD 'mp_test'"
       - run: python -m pytest -q -n auto -rfEs --shard ${{ matrix.shard }}/${{ strategy.job-total }}
+      - name: TEMP OCR timing
+        if: always()
+        shell: bash
+        run: |
+          (lscpu 2>/dev/null | grep "Model name") || powershell -c "(Get-CimInstance Win32_Processor).Name"
+          cat > diag.py <<'PY'
+          import time
+          t=time.perf_counter()
+          def lap(n):
+              global t
+              u=time.perf_counter(); print("DIAG",n,round(u-t,2),flush=True); t=u
+          import numpy as np
+          from PIL import Image, ImageDraw, ImageFont
+          from manga_pipeline.junk import ocr
+          import onnxruntime, cv2; from rapidocr import RapidOCR
+          lap("imports")
+          m=ocr.MODELS_DIR
+          r=ocr.make_reader("cpu",det_model=m/ocr.DET_MEDIUM_NAME,rec_model=m/ocr.REC_MEDIUM_NAME); lap("load")
+          im=Image.new("RGB",(1200,220),"white")
+          ImageDraw.Draw(im).text((40,60),"JOIN OUR DISCORD",fill="black",font=ImageFont.load_default(size=80))
+          seen=[]
+          a=np.asarray(im); r(a); lap("read 1"); r(a); lap("read 2")
+          print("DIAG text",ocr.text(im,"cpu",m)); lap("ocr.text (loads again)")
+          PY
+          python -X utf8 diag.py
   tests-linux:
     name: tests-linux
     needs: [tests-linux-shard]
