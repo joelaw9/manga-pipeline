@@ -94,12 +94,12 @@ class Chapter:
     def run(self, chapter_plan):
         """Execute `chapter_plan` on the extracted pages, without a cover; return image.process_chapter's record."""
         avif_first = chapter_plan.outcomes.avif is not None
-        blanked = image.blank_pages(chapter_plan, self.x, self.root / "blank") if avif_first else {}
-        src = image.sources(chapter_plan, self.x, blanked, self.root / "sources")
+        painted = image.paint_pages(chapter_plan, self.x, self.root / "painted") if avif_first else {}
+        src = image.sources(chapter_plan, self.x, painted, self.root / "sources")
         rendered = image.render(chapter_plan, src, self.rendered_dir) if chapter_plan.render else []
         with ThreadPoolExecutor(2) as pool:
             return image.process_chapter(
-                image.PageFiles.of(self.x, rendered, blanked),
+                image.PageFiles.of(self.x, rendered),
                 self.out,
                 work_dir=self.work,
                 encoder=image.Encoder(pool, scorer(), tool_paths()),

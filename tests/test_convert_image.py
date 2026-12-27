@@ -68,8 +68,18 @@ def plan_page(fmt=images.JPEG, *, jpeg_feed=False, size=(96, 128), cover=False) 
 
 def page_plan(pages) -> plan.ChapterPlan:
     """Return a plan of these plan pages with no edit."""
-    edits: plan.PlannedEdits = {"drop": [], "crop": [], "join": [], "split": None, "strip": None, "blank": []}
-    return plan.ChapterPlan(name="test chapter", pages=pages, edits=edits, classes={})
+    edits: plan.PlannedEdits = {
+        "drop": [],
+        "crop": [],
+        "join": [],
+        "split": None,
+        "strip": None,
+        "blank": [],
+        "lift": [],
+    }
+    return plan.ChapterPlan(
+        name="test chapter", pages=pages, edits=edits, classes={}, layout=plan.SeriesLayout("pages", None)
+    )
 
 
 # ---------------------------------------------------------------- route, chroma, feeds
@@ -98,7 +108,7 @@ def test_a_routed_plan_keeps_every_field_of_its_plan():
     p = page_plan([plan_page(images.JPEG), {**plan_page(images.JPEG), "name": "002.jpg"}])
     p.name, p.edits = "routed chapter", {**p.edits, "drop": [{"page": "002.jpg"}]}
     p.classes = {"001.jpg": images.COLOUR}
-    p.quality = {"colour": 80}
+    p.quality, p.layout = {"colour": 80}, plan.SeriesLayout("pages", [1.5])
     p.render = [{"name": "001", "parts": [("001.jpg", None)], "class": images.COLOUR, "src": ["001.jpg"], "yuv": "444"}]
     defaults = page_plan([])
     unset = [f.name for f in dataclasses.fields(plan.ChapterPlan) if getattr(p, f.name) == getattr(defaults, f.name)]
@@ -770,7 +780,7 @@ def test_2_overlapping_blanks_on_1_page_are_painted_in_order(tmp_path):
     ch = Chapter(tmp_path, [("001.jpg", jpeg(colour()))])
     second = {"op": "blank", "page": 0, "box": [20, 20, 50, 40], "fill": [0, 0, 255], "cause": _U}
     p = ch.plan(_ed(*BLANK["ops"], second))
-    blanked = image.blank_pages(p, ch.x, tmp_path / "blank")
+    blanked = image.paint_pages(p, ch.x, tmp_path / "blank")
     assert list(blanked) == ["001.jpg"], "1 PNG per blanked page"
     assert filled(blanked["001.jpg"], [10, 10, 40, 20]), "the first box where the second does not cover it"
     assert filled(blanked["001.jpg"], [20, 20, 50, 40], [0, 0, 255]), "the second box painted over the first"
@@ -783,7 +793,7 @@ def test_a_masked_blank_is_inpainted_as_paint_blank_paints_it(tmp_path):
     mask[5:15, 5:25] = True
     text = images.mask_text(mask)
     p = ch.plan(_ed({"op": "infill", "page": 0, "box": BOX, "mask": text, "cause": _U}))
-    blanked = image.blank_pages(p, ch.x, tmp_path / "blank")
+    blanked = image.paint_pages(p, ch.x, tmp_path / "blank")
     with Image.open(ch.x / "001.jpg") as src, Image.open(blanked["001.jpg"]) as got:
         want = images.paint_blank(np.asarray(src.convert("RGB")), BOX, [0, 0, 0], text, flat=False)
         assert np.array_equal(np.asarray(got.convert("RGB")), want), "convert inpaints the infill under its mask"
@@ -796,7 +806,7 @@ def test_a_flat_masked_blank_is_filled_under_its_mask(tmp_path):
     mask[5:15, 5:25] = True
     text = images.mask_text(mask)
     p = ch.plan(_ed({"op": "blank", "page": 0, "box": BOX, "fill": FILL, "mask": text, "cause": _U}))
-    blanked = image.blank_pages(p, ch.x, tmp_path / "blank")
+    blanked = image.paint_pages(p, ch.x, tmp_path / "blank")
     with Image.open(ch.x / "001.jpg") as src, Image.open(blanked["001.jpg"]) as got:
         want = images.paint_blank(np.asarray(src.convert("RGB")), BOX, FILL, text, flat=True)
         assert np.array_equal(np.asarray(got.convert("RGB")), want), "convert fills a shape blank under its mask"
@@ -869,7 +879,7 @@ def test_a_blanked_page_keeps_its_alpha(tmp_path):
     im.putalpha(128)
     ch = Chapter(tmp_path, [("001.png", png(im))])
     p = ch.plan(_ed({"op": "blank", "page": 0, "box": BOX, "fill": FILL, "cause": _U}))
-    blanked = image.blank_pages(p, ch.x, tmp_path / "blank")
+    blanked = image.paint_pages(p, ch.x, tmp_path / "blank")
     with Image.open(blanked["001.png"]) as out:
         assert out.mode == "RGBA", "alpha kept"
         assert out.getchannel("A").getextrema() == (128, 128), "alpha kept"
