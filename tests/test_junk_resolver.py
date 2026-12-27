@@ -540,6 +540,7 @@ def test_resolve_run_timeout_batch_slice_outside_decided_and_unreachable(site, m
         assert "q-outside" not in seen_calls[0].manifest
         assert seen_calls[0].manifest.count("series=Alpha") == 1
         assert seen_calls[0].manifest.count("series=Gamma") == 2
+        assert seen_calls[0].manifest.count("  place: not found (its file is not on this machine)") == 3
 
     with closing(db.connect(run_cfg)) as conn, db.transaction(conn):
         conn.execute("DELETE FROM resolver_attempt")

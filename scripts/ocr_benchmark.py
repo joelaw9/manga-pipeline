@@ -214,7 +214,7 @@ def stratify(
 def _read_all(reader: ocr.Reader, chunks: Sequence[NDArray[np.uint8]]) -> list[str]:
     out: list[str] = []
     for chunk in chunks:
-        out += reader(chunk)
+        out += [txt for _, txt in reader(chunk)]
     return out
 
 

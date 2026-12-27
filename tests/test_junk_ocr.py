@@ -308,7 +308,7 @@ def fresh_engines(monkeypatch, reader, ko_reader=None):
 
     def new_reader(device, _model_dir):
         made.append(device)
-        return reader
+        return lambda arr: [((0, 0, 1, 1), line) for line in reader(arr)]
 
     ko = ko_reader if ko_reader is not None else (lambda _arr: [])
     monkeypatch.setattr(ocr, "_engines", {})

@@ -132,6 +132,7 @@ RESOLVE_CHECKS = (
     preflight.CLAUDE_SETTINGS,
     preflight.SCRATCH_SPACE,
     preflight.OCR_DEVICE,
+    preflight.JUNK_WORD_LISTS,
 )
 # junk cut reads downloads and retention originals on the share, extracts them into the scratch folder, and scans a
 # named chapter that holds no current scan again (OCR); it writes decisions, so it checks the fleet's version.

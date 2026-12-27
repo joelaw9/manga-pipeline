@@ -20,6 +20,7 @@ asked for in the process, and kept for the process (loading one costs ~1 s).
 import functools
 import importlib.resources
 import logging
+import math
 import os
 import queue
 import re
@@ -60,7 +61,8 @@ PARAMS: dict[str, dict[str, str | int | bool]] = {
     "dml": {**_QUIET, "EngineConfig.onnxruntime.use_dml": True},
     "cuda": {**_QUIET, "EngineConfig.onnxruntime.use_cuda": True},
 }
-type Reader = Callable[[NDArray[np.uint8]], list[str]]  # 1 engine: a tile's text lines
+type TextBox = tuple[tuple[int, int, int, int], str]  # a text line: its box (x0, y0, x1, y1; ends exclusive), its text
+type Reader = Callable[[NDArray[np.uint8]], list[TextBox]]  # 1 engine: a tile's text lines
 
 
 type Line = tuple[int, int, str]  # a text line: its top and bottom row (bottom exclusive) and its text
@@ -196,12 +198,25 @@ def make_reader(device: str, *, det_model: Path, rec_model: Path) -> Reader:
         }
     )
 
-    def read(array: NDArray[np.uint8]) -> list[str]:
+    def read(array: NDArray[np.uint8]) -> list[TextBox]:
         result = engine(array)
         if not isinstance(result, RapidOCROutput):  # detection, classification and recognition all run
             msg = f"RapidOCR returned {type(result).__name__}, not its full result"
             raise TypeError(msg)
-        return list(result.txts or ())
+        if result.boxes is None or result.txts is None:
+            return []
+        return [
+            (
+                (
+                    int(min(x for x, _ in box)),
+                    int(min(y for _, y in box)),
+                    int(max(x for x, _ in box)) + 1,
+                    int(max(y for _, y in box)) + 1,
+                ),
+                txt,
+            )
+            for box, txt in zip(result.boxes.tolist(), result.txts, strict=True)
+        ]
 
     return read
 
@@ -368,20 +383,43 @@ def text(im: Image.Image, device: str, model_dir: Path) -> str:
     for thin strips under MIN_DET_PX tall at WIDTH; taller strips reuse WIDTH tiles) and adopted iff it returns at
     least KOREAN_MIN_HANGUL Hangul syllables.
     """
+    return text_with_reader(
+        im, device, lambda chunks: [txt for tile in _read_primary(chunks, device, model_dir) for _, txt in tile]
+    )
 
-    def read_primary(chunks: Sequence[NDArray[np.uint8]]) -> list[str]:
-        # Lexical normalization avoids an SMB GetFinalPathNameByHandleW round-trip per image.
-        key = (device, Path(os.path.normpath(model_dir.absolute())))
-        read = _take(_engines, key, lambda: _new_reader(device, model_dir))
-        try:
-            lines_: list[str] = []
-            for chunk in chunks:
-                lines_ += read(chunk)
-        finally:
-            _engines[key].idle.put(read)
-        return lines_
 
-    return text_with_reader(im, device, read_primary)
+def _read_primary(chunks: Sequence[NDArray[np.uint8]], device: str, model_dir: Path) -> list[list[TextBox]]:
+    """Read tiles with 1 pooled primary engine: each tile's lines, boxes in the tile's pixels."""
+    # Lexical normalization avoids an SMB GetFinalPathNameByHandleW round-trip per image.
+    key = (device, Path(os.path.normpath(model_dir.absolute())))
+    read = _take(_engines, key, lambda: _new_reader(device, model_dir))
+    try:
+        return [read(chunk) for chunk in chunks]
+    finally:
+        _engines[key].idle.put(read)
+
+
+def boxes(im: Image.Image, device: str, model_dir: Path) -> list[TextBox]:
+    """Return the text lines the primary recognizer reads in im, each with its box in im's own pixels.
+
+    im is scaled, padded and tiled as `text` does; a line in a tile overlap may come back twice.
+    """
+    _check_device(device)
+    scaled = scale(im)
+    if scaled.height < MIN_OCR_PX:
+        return []
+    padded, top_pad = _pad_for_det(scaled)
+    sx, sy = im.width / scaled.width, im.height / scaled.height
+    out: list[TextBox] = []
+    tiles_ = _read_primary([np.asarray(t) for t in tiles(padded)], device, model_dir)
+    for n, tile in enumerate(tiles_):
+        shift = n * (TILE_PX - TILE_OVERLAP) - top_pad
+        for (x0, y0, x1, y1), txt in tile:
+            left, right = max(0, math.floor(x0 * sx)), min(im.width, math.ceil(x1 * sx))
+            top, bottom = max(0, math.floor((y0 + shift) * sy)), min(im.height, math.ceil((y1 + shift) * sy))
+            if left < right and top < bottom:
+                out.append(((left, top, right, bottom), txt))
+    return out
 
 
 def lines(im: Image.Image, device: str) -> list[Line]:

@@ -17,6 +17,7 @@ import logging
 import os
 import shutil
 import sys
+import time
 import uuid
 from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
@@ -25,7 +26,7 @@ from typing import NamedTuple
 import yaml
 
 from manga_pipeline import config, db, workflow
-from manga_pipeline.junk import question_store, resolver_store, review_run
+from manga_pipeline.junk import locate, question_store, resolver_store, review_run
 
 log = logging.getLogger(__name__)
 
@@ -123,10 +124,24 @@ def _decided_image_dir(cfg: config.Config, name: str | None) -> Path | None:
     return dec_dir if dec_dir.is_relative_to(allowed_root) else None
 
 
-def _build_manifest(cfg: config.Config, items: Sequence[resolver_store.WorklistItem]) -> str:
+def _place_lines(found: locate.Found) -> list[str]:
+    if found.reason is not None:
+        return [f"  place: not found ({found.reason})"]
+    out: list[str] = []
+    for p in found.places:
+        rows = f" strip_rows={p.rows[0]}:{p.rows[1]}" if found.is_strip else ""
+        out.append(f"  place: page={p.page} box={','.join(map(str, p.box))}{rows} picture={p.picture}")
+    if found.total > len(found.places):
+        out.append(f"  places: the first {len(found.places)} of {found.total}")
+    return out
+
+
+def _build_manifest(
+    cfg: config.Config, items: Sequence[resolver_store.WorklistItem], places: Sequence[locate.Found]
+) -> str:
     lines = ["## Worklist items to resolve", ""]
     with workflow.share_errors():
-        for idx, it in enumerate(items, 1):
+        for idx, (it, found) in enumerate(zip(items, places, strict=True), 1):
             dec_s = str(it.decision_id) if it.decision_id is not None else "none"
             ch_s = str(it.sample_chapter_id) if it.sample_chapter_id is not None else "none"
             files_s = ",".join(map(str, it.file_ids[:10]))
@@ -140,6 +155,7 @@ def _build_manifest(cfg: config.Config, items: Sequence[resolver_store.WorklistI
             if (dec_dir := _decided_image_dir(cfg, it.decision_images)) is not None:
                 lines.append(f"  decided_unit: {dec_dir / 'unit.png'}")
                 lines.append(f"  decided_context: {dec_dir / 'context.png'}")
+            lines += _place_lines(found)
     return "\n".join(lines)
 
 
@@ -171,7 +187,7 @@ class _SessionCtx(NamedTuple):
     scope_items: Sequence[resolver_store.ScopeItem]
 
 
-def _run_session(cfg: config.Config, session: _SessionCtx) -> tuple[str, bool, bool]:
+def _run_session(cfg: config.Config, conn: db.Connection, session: _SessionCtx) -> tuple[str, bool, bool]:
     items, folder, resolve_id, resolve_dir, scope_items = session
     folder.mkdir(parents=True, exist_ok=True)
     resolve_dir.mkdir(parents=True, exist_ok=True)
@@ -186,7 +202,16 @@ def _run_session(cfg: config.Config, session: _SessionCtx) -> tuple[str, bool, b
     except review_run.ReviewError as e:
         return f"error: {e}", False, False
     try:
-        manifest = _build_manifest(cfg, items)
+        t0 = time.perf_counter()
+        places = locate.locate(cfg, conn, items, folder, resolve_dir)
+        log.info(
+            "junk resolve %s: located %d of %d item(s) in %.0f s",
+            resolve_id,
+            sum(bool(f.places) for f in places),
+            len(items),
+            time.perf_counter() - t0,
+        )
+        manifest = _build_manifest(cfg, items, places)
     except workflow.Unreachable as e:
         log.warning("junk resolve: unreachable (%s), session ended", e)
         return f"unreachable: {e.service}", False, True
@@ -221,7 +246,9 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
     ]
     result, unreachable, terminated, ok = "error: not run", False, False, False
     try:
-        result, _ran, unreachable = _run_session(cfg, _SessionCtx(items, folder, resolve_id, resolve_dir, scope_items))
+        result, _ran, unreachable = _run_session(
+            cfg, conn, _SessionCtx(items, folder, resolve_id, resolve_dir, scope_items)
+        )
     except SystemExit:
         terminated = True
         raise
