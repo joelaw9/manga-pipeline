@@ -772,6 +772,7 @@ def _junk_before_the_run(conn):
         (_review_superseded, None, True),
         (_content_over_nothing, AGREED, True),
         (_content_over_nothing, None, False),
+        (_content_over_nothing, AGREED._replace(resolution="kept"), False),
         (_new_ml, None, False),
         (_junk_before_the_run, None, False),
     ],

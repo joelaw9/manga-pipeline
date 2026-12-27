@@ -8,7 +8,7 @@ Single owner of the junk loop:
 """
 
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal, NamedTuple
@@ -1334,16 +1334,16 @@ def _maybe_run_ml(state: _LoopState) -> bool:
     return False
 
 
-def _lift_offers(state: _LoopState, lookup: propose_lookup.LookupResult) -> None:
+def lift_offers(offered: dict[int, offer.OfferRow], margined: Mapping[int, int], judged: Container[int]) -> None:
     """Move an offer on the sole block of an undecided margined leaf to the leaf, which is asked about in its place."""
-    for leaf_id, block_id in lookup.margined_leaves.items():
-        offered = state.offered_by_id.get(block_id)
-        if offered is None or leaf_id in lookup.judgements or block_id in lookup.judgements:
+    for leaf_id, block_id in margined.items():
+        moved = offered.get(block_id)
+        if moved is None or leaf_id in judged or block_id in judged:
             continue
-        del state.offered_by_id[block_id]
-        own = state.offered_by_id.get(leaf_id)
-        if own is None or offered.offered_at > own.offered_at:
-            state.offered_by_id[leaf_id] = offered
+        del offered[block_id]
+        own = offered.get(leaf_id)
+        if own is None or moved.offered_at > own.offered_at:
+            offered[leaf_id] = moved
 
 
 def _drop_leaves_of_junk_blocks(state: _LoopState, det: determine.DetermineResult) -> None:
@@ -1385,7 +1385,7 @@ def _run_round(state: _LoopState) -> bool:
     p_res = propose.run(state.seg.cv, state.active_units, state.decisions, p_opts)
     state.margined_leaves.update(p_res.lookup.margined_leaves)
     state.last_members_of = dict(p_res.lookup.members_of)
-    _lift_offers(state, p_res.lookup)
+    lift_offers(state.offered_by_id, p_res.lookup.margined_leaves, p_res.lookup.judgements)
     det = determine.apply_rules(
         state.seg.cv, state.active_units, p_res, opts.words, known_repeating=state.known_repeating
     )

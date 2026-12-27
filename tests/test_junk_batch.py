@@ -12,10 +12,10 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import cli, config, db, errors
+from manga_pipeline import cli, config, db, errors, images
 from manga_pipeline.junk import decision_store, groups, marks, question_store, review, review_run
 
-from tests.builders import add_chapter, add_series, adopted, config_file, one
+from tests.builders import add_chapter, add_series, adopted, config_file, one, present
 from tests.timing import budget
 
 AT = "2026-01-01T00:00:00+00:00"
@@ -249,6 +249,36 @@ def test_keep_rest_leaves_alone_a_page_whose_block_the_new_junk_covers(site):
     kept, _ = review.decide_junk_keeping_rest(conn, [first], "r1", AT)
     assert kept == [], "the page of the near block is not kept"
     assert {r["nature"] for r in decisions(conn)} == {"junk"}
+
+
+@budget(load="db")
+def test_keep_rest_keeps_a_page_whose_block_contains_junk(site):
+    cfg, conn = site
+    a = Series(cfg, conn, "A")
+    review.decide(conn, [a.question(FAR[2])], "contains junk", None, AT)
+    ad = a.question(FAR[0])
+    page = a.question(FAR[1], unit_kind="leaf", block=FAR[2])
+    listed(cfg, conn)
+    kept, _ = review.decide_junk_keeping_rest(conn, [ad], "r1", AT)
+    assert [r.id for r in kept] == [page]
+
+
+@budget(load="db")
+@pytest.mark.parametrize("review_id", ["r1", None], ids=["Claude", "a person"])
+@pytest.mark.parametrize("flip", [0, 1], ids=["the same block", "a near block"])
+def test_content_on_a_page_leaves_its_blocks_contains_junk_in_force(site, review_id, flip):
+    cfg, conn = site
+    a = Series(cfg, conn, "A")
+    review.decide(conn, [a.question(FAR[2])], "contains junk", None, AT)
+    page = a.question(FAR[0], unit_kind="leaf", block=FAR[2] ^ flip)
+    listed(cfg, conn)
+    review.decide(conn, [page], "content", review_id, AT)
+    now = decision_store.Decisions(conn, "A")
+    for tile in (FAR[2], FAR[2] ^ 1):
+        hit = present(now.decide_unit("block", sig=images.sig_from_str(key(tile))))
+        assert (hit.row.nature, hit.row.determiner) == ("contains junk", "human")
+    hit = present(now.decide_unit("leaf", sig=images.sig_from_str(key(FAR[0]))))
+    assert hit.row.nature == "content"
 
 
 def _batch(*pairs):

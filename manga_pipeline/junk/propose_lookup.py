@@ -8,7 +8,7 @@ Combines:
 - 1-block margined leaf mapping (`find_margined_leaves`; `page_end is None`).
 - Initial lookup + leaf-member propagation (overlays judged by own key only; own `content`/`junk` leaf propagates over
   undecided/agreement child blocks; agreement `junk` leaf propagates to undecided sibling blocks; `content` child block
-  upgrades `junk` leaf to `contains junk`).
+  upgrades `junk` leaf to `contains junk`; an undecided margined leaf takes its sole block's `content`).
 - `compute_repeating_and_credit_start`: strictly over `ground == 'own'` `junk` (`block`/`leaf` only, never overlays;
   excludes `agreement`/`ml`/`rule` from `repeating_key` only; excludes `page_end == 'top'` from `credit_start`).
 """

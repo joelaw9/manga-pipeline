@@ -203,11 +203,11 @@ def _covered_reason(
 ) -> str:
     if row.closed_at is not None:
         return f"closed at {row.closed_at}"
+    if (hit := question_store.question_match(decisions, row)) is not None:
+        return f"decided by decision {hit.row.id} ({hit.row.nature})"
     for k in _lookup_unit_keys(row):
         if (existing := decision_store.active_on(conn, row.series_key, k.key_kind, k.key_value)) is not None:
             return f"decided by decision {existing.id} ({existing.nature})"
-    if (hit := question_store.question_match(decisions, row)) is not None:
-        return f"decided by decision {hit.row.id} ({hit.row.nature})"
     return "no chapter waits on it"
 
 
@@ -282,6 +282,19 @@ def _lookup_unit_keys(row: question_store.QuestionRow) -> tuple[decision_store.K
         if ek.key_kind != "wording":
             add(ek.key_kind, ek.key_value)
     return tuple(out)
+
+
+def _sole_block_keys(
+    decisions: decision_store.Decisions, row: question_store.QuestionRow, nature: str
+) -> list[decision_store.KeySpec]:
+    """Return the signatures of a leaf question's sole block that a decision, near ones too, makes `nature`."""
+    return [
+        ek
+        for ek in row.meta.extra_keys
+        if ek.key_kind == "signature"
+        and (hit := decisions.decide_unit("block", sig=images.sig_from_str(ek.key_value))) is not None
+        and hit.row.nature == nature
+    ]
 
 
 def _keys_for(row: question_store.QuestionRow, nature: str) -> tuple[decision_store.KeySpec, ...]:
@@ -359,6 +372,11 @@ def _record_one(
     determiner = "claude" if review_id else "human"
     supersede = review_id is None
     keys = _keys_for(row, nature)
+    decisions = decision_store.Decisions.of_index(opts.pre_index, row.series_key)
+    if nature == "content":
+        # The page is to be kept; its block still has the mark a decision found on it.
+        marked = {k.key_value for k in _sole_block_keys(decisions, row, "contains junk")}
+        keys = tuple(k for k in keys if k.key_value not in marked)
     act_id = opts.act_id
     if act_id is None and (supersede or _would_supersede(conn, row.series_key, keys, determiner, supersede=supersede)):
         cmd = f"junk decide {row.id} {nature.replace(' ', '-')}"
@@ -378,7 +396,7 @@ def _record_one(
     )
     overrode_agreement = False
     if nature == "content":
-        hit = question_store.question_match(decision_store.Decisions.of_index(opts.pre_index, row.series_key), row)
+        hit = question_store.question_match(decisions, row)
         overrode_agreement = hit is not None and hit.matched_by == "agreement"
     try:
         res = decision_store.upsert(conn, write, act_id=act_id, supersede=supersede)
@@ -555,15 +573,6 @@ def decide_batch(
     return written
 
 
-def _extra_signature_decided(decisions: decision_store.Decisions, row: question_store.QuestionRow) -> bool:
-    """Whether a decision covers the sole block of a leaf question's page, on any chapter that asks it."""
-    return any(
-        decisions.decide_unit("block", sig=images.sig_from_str(ek.key_value)) is not None
-        for ek in row.meta.extra_keys
-        if ek.key_kind == "signature"
-    )
-
-
 def decide_junk_keeping_rest(
     conn: db.Connection,
     question_ids: Sequence[int],
@@ -605,7 +614,7 @@ def decide_junk_keeping_rest(
         kept = [
             r
             for r in question_store.open_by_ids(conn, rest_ids)
-            if r.id in waited and question_store.is_open(r, decisions) and not _extra_signature_decided(decisions, r)
+            if r.id in waited and question_store.is_open(r, decisions) and not _sole_block_keys(decisions, r, "junk")
         ]
         written.extend(_record(conn, kept, "content", review_id, _RecordOpts(at, kept_idx)))
     return kept, written

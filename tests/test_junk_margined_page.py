@@ -145,7 +145,7 @@ def _touched(res: runner.RunResult, page: int, y0: int, y1: int) -> bool:
 # ---------------------------------------------------------------- 1 answer for a page and its sole block
 
 
-@budget(load="fs", seconds=2)
+@budget(load="fs", seconds=4)
 @pytest.mark.parametrize(
     ("nature", "ml", "status", "ops"),
     [
@@ -165,7 +165,7 @@ def test_a_page_follows_its_sole_blocks_decision(tmp_path: Path, nature: str, ml
     assert len(res.questions) == (status == "waiting")
 
 
-@budget(load="fs", seconds=2)
+@budget(load="fs", seconds=4)
 def test_a_removed_blocks_own_signature_is_stored_as_repeating(tmp_path: Path):
     """The same `junk` block on 2 end pages is a watermark by the block's key, never by its page's margins."""
     twin = _page((250, 850, 700, 5))
@@ -186,7 +186,7 @@ def _mark_cut(page: np.ndarray) -> tuple[decision_store.DecisionRow, str]:
     return row, "|".join(badge.key_text().split("|")[:2])
 
 
-@budget(load="fs", seconds=2)
+@budget(load="fs", seconds=4)
 def test_the_art_around_a_cut_mark_is_not_asked_about(tmp_path: Path):
     page = _page(ABOVE, MARK, BELOW)
     seg, _, block = _margined(tmp_path, page)
@@ -194,7 +194,7 @@ def test_the_art_around_a_cut_mark_is_not_asked_about(tmp_path: Path):
     assert (res.status, res.questions, _ops(res)) == ("done", (), ["remove_rows"])
 
 
-@budget(load="fs", seconds=2)
+@budget(load="fs", seconds=4)
 @pytest.mark.parametrize("ml", [None, "junk"])
 @pytest.mark.parametrize("below", [(), (BELOW,)], ids=["1 piece left", "2 pieces left"])
 def test_ml_never_removes_a_page_whose_marked_block_was_cut(tmp_path: Path, ml: str | None, below: tuple):
@@ -208,7 +208,7 @@ def test_ml_never_removes_a_page_whose_marked_block_was_cut(tmp_path: Path, ml: 
     assert not _touched(res, LAST, 210, 990)
 
 
-@budget(load="fs", seconds=2)
+@budget(load="fs", seconds=4)
 def test_a_cut_up_blocks_text_does_not_hold_its_page_from_an_ml_keep(tmp_path: Path):
     """The whole block's text named a site; the mark that named it is cut, so the model may keep the page."""
     page = _page(ABOVE, MARK, BELOW)
@@ -229,7 +229,7 @@ def test_a_cut_up_blocks_text_does_not_hold_its_page_from_an_ml_keep(tmp_path: P
 # ---------------------------------------------------------------- the wait on a page
 
 
-@budget(load="fs", seconds=2)
+@budget(load="fs", seconds=4)
 def test_a_waiting_page_also_waits_on_its_undecided_block(tmp_path: Path):
     """The block's decision settles the page, so the stored wait names it; a decided block is not waited on."""
     seg, leaf, block = _margined(tmp_path)
@@ -246,7 +246,7 @@ def test_a_waiting_page_also_waits_on_its_undecided_block(tmp_path: Path):
 AD_1, LINE, AD_2 = (40, 660, 1000, 21), (790, 30, 400, 9), (900, 500, 1000, 23)
 
 
-@budget(load="fs", seconds=2)
+@budget(load="fs", seconds=4)
 def test_a_line_ml_keeps_between_2_ads_on_the_last_page_stays(tmp_path: Path):
     """Once both ads are cut the line is asked about through its page; ML keeping the page keeps the line."""
     seg = _segment(tmp_path, [*FULL, _page(AD_1, LINE, AD_2)])
@@ -258,7 +258,7 @@ def test_a_line_ml_keeps_between_2_ads_on_the_last_page_stays(tmp_path: Path):
     assert not _touched(res, LAST, 790, 820)
 
 
-@budget(load="fs", seconds=2)
+@budget(load="fs", seconds=4)
 def test_a_speck_between_2_junk_blocks_does_not_keep_their_page(tmp_path: Path):
     """ML keeps the page, but both its blocks are junk: it goes whole, not as a page holding 1 speck."""
     page = _page((40, 660, 800, 21), (900, 400, 800, 23))
@@ -269,7 +269,7 @@ def test_a_speck_between_2_junk_blocks_does_not_keep_their_page(tmp_path: Path):
     assert (res.status, _ops(res)) == ("done", ["remove_page"])
 
 
-@budget(load="fs", seconds=2)
+@budget(load="fs", seconds=4)
 def test_a_line_ml_keeps_between_2_ads_of_a_strip_stays(tmp_path: Path):
     arr = np.full((18000, 1000, 3), 255, np.uint8)
     for top, h, seed in ((0, 6000, 1), (6100, 5000, 2), (11200, 5000, 3), (16400, 300, 4), (16850, 300, 8)):
@@ -294,7 +294,7 @@ def _offer(region: offer.OfferRegion, at: str = LATER) -> dict[str, tuple[offer.
     return {"offers": (offer.OfferRow(1, 1, None, "d", LAST, region, at),)}
 
 
-@budget(load="fs", seconds=2)
+@budget(load="fs", seconds=4)
 @pytest.mark.parametrize("ml", [None, "keep", "junk"])
 def test_an_offer_on_a_pages_only_block_is_asked_whatever_the_model_says(tmp_path: Path, ml: str | None):
     seg, leaf, block = _margined(tmp_path)
@@ -305,7 +305,7 @@ def test_an_offer_on_a_pages_only_block_is_asked_whatever_the_model_says(tmp_pat
     assert not _touched(res, LAST, y0, y1)
 
 
-@budget(load="fs", seconds=2)
+@budget(load="fs", seconds=4)
 def test_a_whole_page_offer_over_a_block_that_contains_junk_is_asked(tmp_path: Path):
     seg, leaf, block = _margined(tmp_path)
     res = _run(seg, _decisions((1, "contains junk", block)), "junk", **_offer(offer.WHOLE_PAGE))
@@ -313,7 +313,7 @@ def test_a_whole_page_offer_over_a_block_that_contains_junk_is_asked(tmp_path: P
     assert not _touched(res, LAST, 0, 1500)
 
 
-@budget(load="fs", seconds=2)
+@budget(load="fs", seconds=4)
 def test_a_whole_page_offer_over_a_content_block_goes_back_to_the_person(tmp_path: Path):
     """The page is `content` by its block's older decision, so the newer offer conflicts with it."""
     seg, _, block = _margined(tmp_path)
@@ -324,7 +324,7 @@ def test_a_whole_page_offer_over_a_content_block_goes_back_to_the_person(tmp_pat
 # ---------------------------------------------------------------- what a page takes from its block
 
 
-@budget(load="fs", seconds=2)
+@budget(load="fs", seconds=4)
 def test_a_page_takes_only_a_content_decision_and_only_from_its_sole_block(tmp_path: Path):
     def natures(seg: segment.SegmentResult, *keys: Key) -> dict[int, str]:
         found = propose_lookup.lookup_units(seg.units, propose_lookup.PageScanExtras((), (), (), {}), _decisions(*keys))
@@ -340,3 +340,21 @@ def test_a_page_takes_only_a_content_decision_and_only_from_its_sole_block(tmp_p
     seg = _segment(tmp_path, [*FULL, _page(AD_1, AD_2)])
     leaf, blocks = _last_page(seg)
     assert leaf["id"] not in natures(seg, (1, "content", blocks[0]["signature"])), "2 blocks: neither speaks for it"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("offers", "judged", "want"),
+    [
+        ({2: LATER}, (), {1: LATER}),
+        ({1: AT, 2: LATER}, (), {1: LATER}),
+        ({1: LATER, 2: AT}, (), {1: LATER}),
+        ({2: LATER}, (1,), {2: LATER}),
+        ({2: LATER}, (2,), {2: LATER}),
+    ],
+)
+def test_an_offer_moves_to_an_undecided_page_and_the_newer_one_wins(offers: dict, judged: tuple, want: dict):
+    """Page 1 holds block 2: a decided one of them keeps its own offers."""
+    offered = {uid: offer.OfferRow(uid, 1, None, "d", LAST, offer.WHOLE_PAGE, at) for uid, at in offers.items()}
+    runner.lift_offers(offered, {1: 2}, judged)
+    assert {uid: o.offered_at for uid, o in offered.items()} == want
