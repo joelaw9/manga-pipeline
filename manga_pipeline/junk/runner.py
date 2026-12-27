@@ -36,10 +36,13 @@ from manga_pipeline.junk import (
     question_store,
     scan_store,
     segment,
+    subsplit,
 )
 from manga_pipeline.replies import Json
 
 MAX_ROUNDS = 10  # D21: settled in Phase 6 test batch (max observed 3 across 428 chapters).
+MAX_SUBSPLITS = 12  # caps proposal-time edge sub-splits per chapter so cascading splits stay bounded
+_MIN_SPLIT_CHILDREN = 2  # a sub-split must yield at least 2 signable child blocks
 INFILL_AUDIT_PAD = 160  # px surrounding page context around infill box (>= images.INPAINT_CONTEXT)
 _OVERLAY_ID_GAP = 1_000_000  # keeps resegment_range unit IDs strictly disjoint from overlay IDs.
 
@@ -84,6 +87,8 @@ class RunOptions(NamedTuple):
     ml_retired_fn: Callable[[images.Signature], bool] | None = None
     has_open_question_fn: Callable[[str], bool] | None = None
     rework: bool = False
+    ocr_lines_fn: subsplit.OcrLinesFn | None = None
+    staff_credits_fn: subsplit.StaffCreditsFn | None = None
 
 
 class MlDecisionDraft(NamedTuple):
@@ -219,6 +224,9 @@ class _LoopState:
     ml_predictions: dict[tuple[str, str], determine.MlPredictionDraft] = field(default_factory=dict)
     first_pass_keeps: list[determine.MlScoreCandidate] = field(default_factory=list)
     ml_score_cache: dict[tuple[int, tuple[tuple[int, int], ...]], ml_scorer.Score] = field(default_factory=dict)
+    extra_splits: list[int] = field(default_factory=list)
+    subsplit_attempted: set[tuple[int, int]] = field(default_factory=set)
+    subsplits_done: int = 0
 
 
 def overlay_start_id(seg: segment.SegmentResult) -> int:
@@ -326,7 +334,11 @@ def _retire_and_resegment(state: _LoopState, new_taken: Sequence[tuple[int, int]
     next_id = _next_unit_id(out_units, state.retired_ids)
     for lo, hi in _merge_taken(affected_regions):
         remainders = segment.resegment_range(
-            state.seg, (lo, hi), next_id=next_id, taken=merged_all, cache=state.render_cache
+            segment.with_extra_splits(state.seg, state.extra_splits),
+            (lo, hi),
+            next_id=next_id,
+            taken=merged_all,
+            cache=state.render_cache,
         )
         for rem in remainders:
             next_id = max(next_id, rem["id"] + 1)
@@ -1477,6 +1489,152 @@ def _run_to_result(state: _LoopState, rounds_run: int) -> RunResult:
     )
 
 
+class _SubsplitTarget(NamedTuple):
+    uid: int
+    unit_kind: segment.UnitKind
+    scan_rows: tuple[int, int]
+    ev: propose.UnitEvidence | None
+    retire_id: int | None
+
+
+@dataclass
+class _SubsplitWork:
+    out_units: list[segment.Unit]
+    by_id: dict[int, segment.Unit]
+    merged_all: list[tuple[int, int]]
+    live_margined: dict[int, int]
+    next_id: int
+    changed: bool = False
+
+
+def _subsplit_leaf_target(
+    state: _LoopState,
+    u: segment.Unit,
+    work: _SubsplitWork,
+) -> _SubsplitTarget | None:
+    uid = u["id"]
+    if uid in work.live_margined:
+        sole_id = work.live_margined[uid]
+        sole = work.by_id.get(sole_id)
+        if sole is None or sole_id in state.offered_by_id or sole_id in state.all_judgements:
+            return None
+        ev = state.evidence_cache.get(sole_id) or state.evidence_cache.get(uid)
+        return _SubsplitTarget(uid, "leaf", sole["rows"], ev, sole_id)
+    if u["members"] or any(_ranges_overlap(u["rows"], tr) for tr in work.merged_all):
+        return None
+    return _SubsplitTarget(uid, "leaf", u["rows"], state.evidence_cache.get(uid), None)
+
+
+def _subsplit_target(state: _LoopState, uid: int, work: _SubsplitWork) -> _SubsplitTarget | None:
+    u = work.by_id.get(uid)
+    if u is None or u["zone"] == "body" or uid in state.all_judgements or uid in state.offered_by_id:
+        return None
+    if propose.REASON_OFFERED in state.final_proposals[uid].reasons:
+        return None
+    if u["kind"] == "leaf":
+        return _subsplit_leaf_target(state, u, work)
+    return _SubsplitTarget(uid, "block", u["rows"], state.evidence_cache.get(uid), uid)
+
+
+def _commit_subsplit(
+    state: _LoopState,
+    work: _SubsplitWork,
+    target: _SubsplitTarget,
+    split_row: int,
+    children: Sequence[segment.Unit],
+) -> None:
+    if split_row not in state.extra_splits:
+        state.extra_splits.append(split_row)
+    retire_id = target.retire_id
+    if retire_id is not None:
+        state.retired_ids.add(retire_id)
+        work.out_units = [unit for unit in work.out_units if unit["id"] != retire_id]
+        work.by_id.pop(retire_id, None)
+        for unit in work.out_units:
+            if retire_id in unit["members"]:
+                unit["members"] = [m for m in unit["members"] if m != retire_id]
+        if target.unit_kind == "leaf":
+            state.margined_leaves.pop(target.uid, None)
+        for leaf_id in [lid for lid, sole_id in state.margined_leaves.items() if sole_id == retire_id]:
+            state.margined_leaves.pop(leaf_id, None)
+    for child in children:
+        work.next_id = max(work.next_id, child["id"] + 1)
+        work.out_units.append(child)
+        work.by_id[child["id"]] = child
+        state.all_units_by_id[child["id"]] = child
+        if child["parent"] is not None and child["parent"] in work.by_id:
+            work.by_id[child["parent"]]["members"].append(child["id"])
+    state.final_proposals.pop(target.uid, None)
+    state.subsplits_done += 1
+    work.changed = True
+
+
+def _try_subsplit_unit(
+    state: _LoopState,
+    work: _SubsplitWork,
+    sub_ctx: subsplit.SubsplitContext,
+    uid: int,
+) -> None:
+    target = _subsplit_target(state, uid, work)
+    if target is None or target.scan_rows in state.subsplit_attempted:
+        return
+    state.subsplit_attempted.add(target.scan_rows)
+    cand = subsplit.find_subsplit(sub_ctx, target.scan_rows, target.ev)
+    if cand is None:
+        return
+    trial_seg = segment.with_extra_splits(state.seg, (*state.extra_splits, cand.split_row))
+    children = segment.resegment_range(
+        trial_seg,
+        target.scan_rows,
+        next_id=work.next_id,
+        taken=work.merged_all,
+        cache=state.render_cache,
+    )
+    existing_rows = {
+        unit["rows"] for unit in work.out_units if unit["kind"] == "block" and unit["id"] != target.retire_id
+    }
+    if len(children) < _MIN_SPLIT_CHILDREN or any(c["zone"] == "body" for c in children):
+        return
+    if target.retire_id is None and any(c["rows"] in existing_rows for c in children):
+        return
+    new_children = [c for c in children if c["rows"] not in existing_rows]
+    _commit_subsplit(state, work, target, cand.split_row, new_children)
+
+
+def _maybe_subsplit(state: _LoopState) -> bool:
+    """Split qualifying undecided end-zone proposals at clean edge seams before ML scoring or question opening."""
+    ocr_lines_fn = state.opts.ocr_lines_fn
+    if ocr_lines_fn is None or state.subsplits_done >= MAX_SUBSPLITS or not state.final_proposals:
+        return False
+    out_units: list[segment.Unit] = [{**unit, "members": list(unit["members"])} for unit in state.active_units]
+    work = _SubsplitWork(
+        out_units=out_units,
+        by_id={unit["id"]: unit for unit in out_units},
+        merged_all=_merge_taken(state.all_taken),
+        live_margined=propose_lookup.find_margined_leaves(state.active_units),
+        next_id=_next_unit_id(out_units, state.retired_ids),
+    )
+    sub_ctx = subsplit.SubsplitContext(
+        cv=state.seg.cv,
+        canvas_seams=state.seg.canvas_seams,
+        decisions=state.decisions,
+        words=state.opts.words,
+        domains=state.opts.domains,
+        ocr_lines_fn=ocr_lines_fn,
+        staff_credits_fn=state.opts.staff_credits_fn,
+        render_cache=state.render_cache,
+    )
+    for uid in sorted(state.final_proposals):
+        if state.subsplits_done >= MAX_SUBSPLITS:
+            break
+        _try_subsplit_unit(state, work, sub_ctx, uid)
+    if not work.changed:
+        return False
+    state.active_units = work.out_units
+    state.extras = _reparent_overlays(state.extras, state.active_units, work.merged_all)
+    return True
+
+
 def run_chapter(
     seg: segment.SegmentResult,
     decisions: decision_store.Decisions,
@@ -1514,6 +1672,7 @@ def run_chapter(
         all_units_by_id={u["id"]: u for u in active_units},
         all_spots_by_id={s["id"]: s for s in extras.spots},
         offered_by_id=offered_by_id,
+        extra_splits=list(seg.extra_splits),
     )
     rounds_run = 0
     for round_no in range(1, opts.max_rounds + 1):
@@ -1522,8 +1681,11 @@ def run_chapter(
             again = _run_round(state)
         except (propose.NonConvergenceError, propose.NeedsHumanError) as exc:
             return RunResult(status="needs_human", rounds=rounds_run, reason=str(exc))
-        if not again and not _maybe_run_ml(state):
-            break
+        if not again:
+            if round_no <= opts.max_rounds - 2 and _maybe_subsplit(state):
+                continue
+            if not _maybe_run_ml(state):
+                break
     else:
         return RunResult(
             status="needs_human", rounds=rounds_run, reason=f"junk loop exceeded MAX_ROUNDS ({opts.max_rounds})"

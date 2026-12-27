@@ -60,11 +60,8 @@ PARAMS: dict[str, dict[str, str | int | bool]] = {
     "dml": {**_QUIET, "EngineConfig.onnxruntime.use_dml": True},
     "cuda": {**_QUIET, "EngineConfig.onnxruntime.use_cuda": True},
 }
-type Reader = Callable[[NDArray[np.uint8]], list[str]]  # 1 engine: a tile's text lines
-
-
 type Line = tuple[int, int, str]  # a text line: its top and bottom row (bottom exclusive) and its text
-type LineReader = Callable[[NDArray[np.uint8]], list[Line]]  # 1 Korean engine: a tile's lines with their rows
+type LineReader = Callable[[NDArray[np.uint8]], list[Line]]  # 1 OCR engine: a tile's lines with their rows
 # Repo models dir holding vendored korean_PP-OCRv5_rec_mobile.onnx (and CI-cached medium weights for tests).
 MODELS_DIR = Path(__file__).resolve().parents[2] / "models"
 OCR_SUBDIR = "ocr"  # production medium ONNX weights live under <paths.ml_models>/ocr/
@@ -90,7 +87,7 @@ class _Engines[R]:
     cap: int = 1
 
 
-_engines: dict[tuple[str, Path], _Engines[Reader]] = {}
+_engines: dict[tuple[str, Path], _Engines[LineReader]] = {}
 _line_engines: dict[str, _Engines[LineReader]] = {}  # Korean engines (`lines` and `text` fallback; cap scales in texts)
 _making = threading.Lock()  # guards both pools and makes 1 engine at a time
 
@@ -171,8 +168,22 @@ def provider_problem(device: str, model_dir: Path) -> str | None:
     return None
 
 
-def make_reader(device: str, *, det_model: Path, rec_model: Path) -> Reader:
-    """Return a primary OCR reader loading explicit `PP-OCRv6` medium `det_model` and `rec_model` paths offline."""
+def _extract_lines(result: object) -> list[Line]:
+    from rapidocr.utils.output import RapidOCROutput  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR
+
+    if not isinstance(result, RapidOCROutput):  # detection, classification and recognition all run
+        msg = f"RapidOCR returned {type(result).__name__}, not its full result"
+        raise TypeError(msg)
+    if result.boxes is None or result.txts is None:
+        return []
+    return [
+        (int(min(y for _, y in box)), int(max(y for _, y in box)) + 1, txt)
+        for box, txt in zip(result.boxes.tolist(), result.txts, strict=True)
+    ]
+
+
+def make_reader(device: str, *, det_model: Path, rec_model: Path) -> LineReader:
+    """Return a primary OCR line reader loading explicit `PP-OCRv6` medium `det_model` and `rec_model` paths offline."""
     _check_device(device)
     for path in (det_model, rec_model):
         if not path.is_file():
@@ -180,7 +191,6 @@ def make_reader(device: str, *, det_model: Path, rec_model: Path) -> Reader:
             raise FileNotFoundError(msg)
     import onnxruntime  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR; every command imports junk.ocr
     from rapidocr import ModelType, OCRVersion, RapidOCR  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR
-    from rapidocr.utils.output import RapidOCROutput  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR
 
     if device == "cuda":
         onnxruntime.preload_dlls()
@@ -196,18 +206,14 @@ def make_reader(device: str, *, det_model: Path, rec_model: Path) -> Reader:
         }
     )
 
-    def read(array: NDArray[np.uint8]) -> list[str]:
-        result = engine(array)
-        if not isinstance(result, RapidOCROutput):  # detection, classification and recognition all run
-            msg = f"RapidOCR returned {type(result).__name__}, not its full result"
-            raise TypeError(msg)
-        return list(result.txts or ())
+    def read(array: NDArray[np.uint8]) -> list[Line]:
+        return _extract_lines(engine(array))
 
     return read
 
 
-def _new_reader(device: str, model_dir: Path) -> Reader:
-    """Return a reader of 1 tile using `model_dir`'s `PP-OCRv6` medium weights."""
+def _new_reader(device: str, model_dir: Path) -> LineReader:
+    """Return a line reader of 1 tile using `model_dir`'s `PP-OCRv6` medium weights."""
     return make_reader(device, det_model=model_dir / DET_MEDIUM_NAME, rec_model=model_dir / REC_MEDIUM_NAME)
 
 
@@ -218,7 +224,6 @@ def _new_line_reader(device: str) -> LineReader:
         raise FileNotFoundError(msg)
     import onnxruntime  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR; every command imports junk.ocr
     from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR
-    from rapidocr.utils.output import RapidOCROutput  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR
 
     if device == "cuda":
         onnxruntime.preload_dlls()
@@ -233,16 +238,7 @@ def _new_line_reader(device: str) -> LineReader:
     )
 
     def read(array: NDArray[np.uint8]) -> list[Line]:
-        result = engine(array)
-        if not isinstance(result, RapidOCROutput):
-            msg = f"RapidOCR returned {type(result).__name__}, not its full result"
-            raise TypeError(msg)
-        if result.boxes is None or result.txts is None:
-            return []
-        return [
-            (int(min(y for _, y in box)), int(max(y for _, y in box)) + 1, txt)
-            for box, txt in zip(result.boxes.tolist(), result.txts, strict=True)
-        ]
+        return _extract_lines(engine(array))
 
     return read
 
@@ -376,12 +372,46 @@ def text(im: Image.Image, device: str, model_dir: Path) -> str:
         try:
             lines_: list[str] = []
             for chunk in chunks:
-                lines_ += read(chunk)
+                lines_ += [txt for _, _, txt in read(chunk)]
         finally:
             _engines[key].idle.put(read)
         return lines_
 
     return text_with_reader(im, device, read_primary)
+
+
+def primary_lines(im: Image.Image, device: str, model_dir: Path) -> list[Line]:
+    """Return text lines read in `im` with the primary pool (reusing `_engines`), falling back to Korean `lines`.
+
+    Scales to `WIDTH`, skips slivers `< MIN_OCR_PX`, pads via `_pad_for_det`, tiles, and projects box rows to `im`'s
+    pixels (NUL-stripped). Releases the primary engine before invoking Korean fallback (DirectML safety).
+    """
+    _check_device(device)
+    scaled = scale(im)
+    if scaled.height < MIN_OCR_PX:
+        return []
+    ratio = im.height / scaled.height
+    padded, top_pad = _pad_for_det(scaled)
+    key = (device, Path(os.path.normpath(model_dir.absolute())))
+    read = _take(_engines, key, lambda: _new_reader(device, model_dir))
+    out: list[Line] = []
+    try:
+        y = 0
+        for t in tiles(padded):
+            for top, bottom, txt in read(np.asarray(t)):
+                a = min(im.height, max(0, round((y + top - top_pad) * ratio)))
+                b = min(im.height, max(a, round((y + bottom - top_pad) * ratio)))
+                if b > a:
+                    out.append((a, b, txt.replace("\0", "")))
+            y += TILE_PX - TILE_OVERLAP
+    finally:
+        _engines[key].idle.put(read)
+    joined = "\n".join(txt for _, _, txt in out)
+    if _needs_korean_fallback(joined):
+        ko_lines = lines(im, device)
+        if len(HANGUL_RE.findall("\n".join(txt for _, _, txt in ko_lines))) >= KOREAN_MIN_HANGUL:
+            return ko_lines
+    return out
 
 
 def lines(im: Image.Image, device: str) -> list[Line]:

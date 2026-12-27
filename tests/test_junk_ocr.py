@@ -308,7 +308,7 @@ def fresh_engines(monkeypatch, reader, ko_reader=None):
 
     def new_reader(device, _model_dir):
         made.append(device)
-        return reader
+        return lambda arr: [(0, 1, t) for t in reader(arr)]
 
     ko = ko_reader if ko_reader is not None else (lambda _arr: [])
     monkeypatch.setattr(ocr, "_engines", {})
@@ -602,6 +602,78 @@ def test_text_releases_primary_engine_before_korean_fallback(monkeypatch, tmp_pa
     monkeypatch.setattr(ocr, "_engines", engines)
     assert ocr.text(Image.new("RGB", (20, 20)), "cpu", tmp_path) == "원작작화"
     assert idle_during_ko == [1], "primary engine returned before Korean fallback acquires its engine"
+
+
+@budget(load="pure")
+def test_primary_lines_skips_slivers(monkeypatch, tmp_path):
+    called = []
+    fresh_engines(monkeypatch, lambda _arr: called.append(1) or ["ignored"])
+    assert ocr.primary_lines(Image.new("RGB", (1000, ocr.MIN_OCR_PX - 1)), "cpu", tmp_path) == []
+    assert called == [], "slivers below MIN_OCR_PX must skip OCR"
+
+
+@budget(load="pure")
+def test_primary_lines_projects_padded_and_tiled_rows_and_strips_nul(monkeypatch, tmp_path):
+    # Thin image (1000x50): padded to 128 -> top_pad = (128 - 50) // 2 = 39.
+    thin_im = Image.new("RGB", (1000, 50))
+    engines = {}
+    monkeypatch.setattr(ocr, "_engines", engines)
+    monkeypatch.setattr(ocr, "_new_reader", lambda _d, _m: lambda _arr: [(49, 69, "TOP\x00")])
+    monkeypatch.setattr(ocr, "_line_engines", {})
+    monkeypatch.setattr(ocr, "_new_line_reader", lambda _d: lambda _arr: [])
+    got_thin = ocr.primary_lines(thin_im, "cpu", tmp_path)
+    assert got_thin == [(10, 30, "TOP")], "padded box rows must subtract top_pad and strip NUL"
+
+    # Tall image scaled 2x (50x100 -> 100x200, ratio = 0.5) with small patched TILE_PX/TILE_OVERLAP.
+    orig_scale = ocr.scale
+    monkeypatch.setattr(ocr, "scale", lambda im, _width=100: orig_scale(im, 100))
+    monkeypatch.setattr(ocr, "TILE_PX", 140)
+    monkeypatch.setattr(ocr, "TILE_OVERLAP", 20)
+    tall_im = Image.new("RGB", (50, 100))
+    seen_tiles = 0
+
+    def tile_reader(_arr):
+        nonlocal seen_tiles
+        seen_tiles += 1
+        return [(10, 30, "T1")] if seen_tiles == 1 else [(20, 40, "T2")]
+
+    monkeypatch.setattr(ocr, "_engines", {})
+    monkeypatch.setattr(ocr, "_new_reader", lambda _d, _m: tile_reader)
+    got_tall = ocr.primary_lines(tall_im, "cpu", tmp_path)
+    stride = 140 - 20
+    assert got_tall == [(5, 15, "T1"), (round((stride + 20) * 0.5), round((stride + 40) * 0.5), "T2")]
+
+
+@budget(load="pure")
+def test_primary_lines_reuses_pool_and_releases_before_korean_fallback(monkeypatch, tmp_path):
+    key = ("cpu", Path(os.path.normpath(tmp_path.absolute())))
+    idle_during_ko: list[int] = []
+    made = []
+
+    def new_reader(device, _model_dir):
+        made.append(device)
+        return lambda _arr: [(0, 10, "")]
+
+    engines = {}
+    monkeypatch.setattr(ocr, "_engines", engines)
+    monkeypatch.setattr(ocr, "_new_reader", new_reader)
+    monkeypatch.setattr(ocr, "_line_engines", {})
+
+    im = Image.new("RGB", (1000, 200))
+    # `ocr.lines` scales 1000x200 up to LINE_WIDTH=1500 (1500x300), so (15, 30) projects back to (10, 20).
+    ko_read_rows = []
+
+    def ko_read_scaled(_arr):
+        ko_read_rows.append(1)
+        idle_during_ko.append(engines[key].idle.qsize())
+        return [(15, 30, "원작작화")]
+
+    monkeypatch.setattr(ocr, "_new_line_reader", lambda _d: ko_read_scaled)
+    assert ocr.primary_lines(im, "cpu", tmp_path) == [(10, 20, "원작작화")]
+    assert ko_read_rows == [1]
+    assert idle_during_ko == [1], "primary engine must be released before Korean fallback runs"
+    assert ocr.text(im, "cpu", tmp_path) == "원작작화"
+    assert made == ["cpu"], "ocr.text and ocr.primary_lines share the same _engines pool"
 
 
 @pytest.mark.real_ocr

@@ -602,6 +602,12 @@ def segment_chapter(
     return segment_canvas(cv)
 
 
+def with_extra_splits(result: SegmentResult, extra_splits: Sequence[int]) -> SegmentResult:
+    """Return a copy of `result` with `extra_splits` unioned into `result.extra_splits`."""
+    merged = tuple(sorted({*result.extra_splits, *extra_splits}))
+    return SegmentResult(result.version, result.cv, result.canvas_seams, result.units, merged)
+
+
 def resegment_range(
     result: SegmentResult,
     rows: tuple[int, int],
