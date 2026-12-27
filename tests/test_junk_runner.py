@@ -1413,3 +1413,58 @@ def test_runner_subsplit_lone_junction_block_dedups_and_blocks_false_margined_le
     assert any(c["rows"] == (362, 1000) and c["parent"] is None for c in split_children)
     units_after = [u for u in seg2.units if u["rows"] != (0, 1000)] + split_children
     assert leaf0["id"] not in propose_lookup.find_margined_leaves(units_after)
+
+
+_AD = "read at examplescans dot com"
+
+
+def _body_strip(tmp_path: Path, blocks: Sequence[tuple[int, int]]) -> segment.SegmentResult:
+    """Return a 200 px wide strip (5 px at ocr.WIDTH per row) with art `blocks` (row, height) in a blank middle."""
+    arr = _pattern_art(4800, 200)
+    arr[1900:2500] = 255
+    for i, (y, h) in enumerate(blocks):
+        arr[y : y + h] = _pattern_art(h, 200, seed_bias=i + 1)
+    p, n, s = _save_page(tmp_path, "001.png", arr)
+    seg = segment.segment_chapter([p], [n], [s], layout="strip")
+    body = [u["rows"] for u in seg.units if u["zone"] == "body"]
+    assert body == [(y, y + h) for y, h in blocks], f"fixture: mid-chapter blocks are {body}"
+    return seg
+
+
+def _ad_decisions() -> decision_store.Decisions:
+    return decision_store.Decisions.of_index(
+        decision_store.index_of([_dec_row(1, "junk")], [(1, "wording", _AD, 100)]), "s"
+    )
+
+
+def _removed(res: runner.RunResult, rows: tuple[int, int]) -> bool:
+    assert res.edit is not None
+    return any(
+        op["op"] == "remove_rows" and op["rows"][0] < rows[1] and op["rows"][1] > rows[0] for op in res.edit["ops"]
+    )
+
+
+@budget(load="fs")
+@pytest.mark.parametrize("old_scan", [False, True], ids=["new", "scan-without-the-text"])
+def test_a_mid_chapter_ad_line_goes_by_its_stored_wording(tmp_path: Path, *, old_scan: bool):
+    seg = _body_strip(tmp_path, [(2000, 20), (2200, 30)])
+    dec = _ad_decisions()
+    opts = _opts()._replace(ocr_fn=lambda ims: [_AD if im.height == 20 else "a quiet day" for im in ims])
+    scan = runner.scan_chapter(seg, dec, opts) if old_scan else None
+    if scan is not None:
+        body = {u["id"] for u in seg.units if u["zone"] == "body"}
+        scan = scan._replace(evidence={k: v for k, v in scan.evidence.items() if k not in body})
+    res = runner.run_chapter(seg, dec, opts, scan=scan)
+    assert res.status == "done", res.reason
+    assert _removed(res, (2000, 2020)), "the ad line matches a stored junk wording"
+    assert not _removed(res, (2200, 2230)), "dialogue in the middle of a chapter stays"
+
+
+@budget(load="fs")
+def test_an_undecided_piece_between_2_removed_mid_chapter_lines_stays(tmp_path: Path):
+    seg = _body_strip(tmp_path, [(2000, 20), (2030, 5), (2045, 20)])
+    opts = _opts()._replace(ocr_fn=lambda ims: [_AD if im.height == 20 else "a quiet day" for im in ims])
+    res = runner.run_chapter(seg, _ad_decisions(), opts)
+    assert _removed(res, (2000, 2020))
+    assert _removed(res, (2045, 2065))
+    assert not _removed(res, (2030, 2035)), "nobody judged the piece between the 2 lines"

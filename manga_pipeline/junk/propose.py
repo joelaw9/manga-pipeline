@@ -8,7 +8,8 @@ Follows `agent-workspace/junk-redesign/phase3/plan.md` PR 3.4 and `junk-redesign
   `lone_junction` slivers from `"short"`), and `last_page_plain_colour` (reusing `page_units.end_text_page`).
 - Option A margined-leaf lift + skip parent ONLY when a recursive descendant is **proposed & undecided**.
 - Lazy OCR/QR/CLIP evidence runs on every end-zone unit, every `page_end` block (including `zone == 'body'`), every
-  unit proposed by any cheap reason, and every undecided spot (OCR/QR on spot box, no CLIP) — skipping **only** under
+  short mid-chapter `block` (`body_block`, at most `BODY_TEXT_HEIGHT_MAX`: a site's ad line standing alone), every unit
+  proposed by any cheap reason, and every undecided spot (OCR/QR on spot box, no CLIP) — skipping **only** under
   Decision 3.4(a) (unit, and for a leaf every direct member block, already decided `content` by own-series non-`ml`).
 - Recursive masking removes decided `junk` descendants and projected overlapping `junk` placements/spots before
   OCR/QR/CLIP; separate native and canvas-width page caches prevent mismatched-width corruption.
@@ -143,6 +144,7 @@ def end_text_page(
 RECURRING_MIN = 3
 BESIDE_HEIGHT_MAX = 200  # px at ocr.WIDTH (1000)
 BESIDE_GAP_MAX = 80  # px at ocr.WIDTH (1000)
+BODY_TEXT_HEIGHT_MAX = 200  # px at ocr.WIDTH (1000)
 SEMANTIC_BLOCK_MAX_PX = ml_scorer.SEMANTIC_BLOCK_MAX_PX
 MAX_CONVERGE_ROUNDS = 6
 
@@ -243,6 +245,14 @@ def norm_height(rows_h: int, width: int) -> int:
     if width <= 0:
         return max(1, rows_h)
     return max(1, round(rows_h * ocr.WIDTH / width))
+
+
+def body_block(u: segment.Unit, width: int, *, max_height: int | None = None) -> bool:
+    """Return True for a mid-chapter `block` tall enough to hold text and at most `max_height` px at `ocr.WIDTH`."""
+    if u["zone"] != "body" or u["kind"] != "block":
+        return False
+    height = norm_height(u["rows"][1] - u["rows"][0], width)
+    return height >= ocr.MIN_OCR_PX and (max_height is None or height <= max_height)
 
 
 def _norm_gap(gap_px: int, width: int) -> int:
@@ -1151,7 +1161,12 @@ def _gather_pending_evidence(
     pending_spots: list[_PendingSpot] = []
     for u in units:
         uid = u["id"]
-        if not (u["zone"] != "body" or u["page_end"] is not None or uid in reasons):
+        if not (
+            u["zone"] != "body"
+            or u["page_end"] is not None
+            or uid in reasons
+            or body_block(u, ctx.cv.width, max_height=BODY_TEXT_HEIGHT_MAX)
+        ):
             continue
         if _skip_evidence(u, ctx.lookup.judgements, ctx.by_id, ctx.lookup.members_of):
             if uid not in evidence:
