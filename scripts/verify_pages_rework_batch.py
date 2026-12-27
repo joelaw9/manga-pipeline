@@ -143,7 +143,7 @@ def load_batch_rows(
 ) -> tuple[list[db.Row], list[db.Row]]:
     """Load `(batch_rows, new_dossier_rows)` for confirmed, in-scope, `pages`-layout files matching `spec`."""
     since_utc = queue_pages_rework.parse_since(since)
-    params: dict[str, object] = {**workflow.scope_params(cfg), "since": since_utc}
+    params: dict[str, object] = dict(workflow.scope_params(cfg))
     target_clause = queue_pages_rework.target_where_sql(spec, params)
     if target_clause is None:
         return [], []
@@ -372,10 +372,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     with db.read_only_snapshot(cfg) as conn:
         batch_rows, new_dossier_rows = load_batch_rows(conn, cfg, spec, since_utc)
         dec_index = decision_store.index(conn)
-    if not new_dossier_rows:
-        sys.stderr.write(f"WARNING: 0 new dossiers found since {since_utc}\n")
     rendered, check_a_errs = check_a_removed_sheets(cfg, new_dossier_rows, out_dir / "removed_sheets")
     remaining, check_b_errs = check_b_remaining_cards(cfg, batch_rows, dec_index)
+    all_errs = [*check_a_errs, *check_b_errs]
+    if not new_dossier_rows:
+        all_errs.append(f"0 new dossiers found since {since_utc}")
     summary: dict[str, object] = {
         "since": since_utc,
         "batch_files": len(batch_rows),
@@ -386,7 +387,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         "check_b_remaining": remaining,
     }
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
-    all_errs = [*check_a_errs, *check_b_errs]
     sys.stdout.write(
         f"verified: {len(batch_rows)} file(s), {len(new_dossier_rows)} new dossier(s), "
         f"{len(rendered)} removed sheet(s), {len(all_errs)} error(s), {len(remaining)} remaining glued card(s)\n"

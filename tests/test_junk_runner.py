@@ -1868,7 +1868,10 @@ def test_runner_pages_subsplit_cj_keeps_when_remainder_not_clean(tmp_path: Path)
     res_rem_done = runner.run_chapter(seg, dec_rem_cj, base_opts)
     assert res_rem_done.status == "done"
     assert res_rem_done.dossier is not None
-    assert any(ju.nature == "contains junk" and ju.resolution == "kept" for ju in res_rem_done.dossier.judged_units)
+    assert any(
+        ju.decision_id == 211 and ju.nature == "contains junk" and ju.resolution == "kept"
+        for ju in res_rem_done.dossier.judged_units
+    )
 
 
 @budget(load="fs", seconds=2.0)

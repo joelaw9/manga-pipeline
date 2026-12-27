@@ -272,7 +272,7 @@ def test_verify_load_batch_rows_includes_cleared_cj_outside_width_bucket(tmp_pat
 
 @budget(load="db")
 def test_verify_main_exits_nonzero_on_digest_mismatch_and_check_b_handles_edges(tmp_path: Path, monkeypatch):
-    """Verify main() exits 1 on Check A digest mismatch; Check B handles cover-only, missing, clean, and glued CBZs."""
+    """Verify main() exits 1 on Check A digest mismatch; Check B handles cover-only, missing, and glued CBZs."""
     site_cfg = make_site_cfg(tmp_path)
     with closing(db.connect(site_cfg)) as conn:
         sid = add_series(conn, "VerifySeries", kavita_library_id=site_cfg["kavita"]["library_id"])
@@ -352,3 +352,21 @@ def test_verify_main_exits_nonzero_on_digest_mismatch_and_check_b_handles_edges(
     summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
     assert len(summary["check_a_errors"]) == 1
     assert len(summary["check_b_errors"]) == 1
+
+    # Future --since yields 0 new dossiers -> exits 1 rather than silently passing.
+    empty_out = tmp_path / "empty_out"
+    assert (
+        verify_pages_rework_batch.main(
+            [
+                "--config",
+                str(cfg_path),
+                "--since",
+                "2099-01-01T00:00:00Z",
+                "--series",
+                str(sid),
+                "--out",
+                str(empty_out),
+            ]
+        )
+        == 1
+    )

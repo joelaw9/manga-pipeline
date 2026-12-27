@@ -620,19 +620,37 @@ def test_pages_weak_prefilter_excludes_safe_tlds_and_remainder_guards_scans_and_
     }
     ctx = _ctx(
         seg,
-        lambda _im: [(40, 70, "READ ON ASURACOMIC.NET"), (90, 120, "Join us!"), (400, 440, "Story")],
+        lambda _im: [(40, 70, "READ ON ASURACOMIC.NET"), (90, 120, "Support us!"), (400, 440, "Story")],
         words=words_full,
     )
     # Safe TLD / email must not pass weak-only prefilter; *scans must pass.
     assert subsplit.passes_prefilter(ctx, 1000, _ev("follow me at twitter.com/author", 1000))[0] is False
     assert subsplit.passes_prefilter(ctx, 1000, _ev("mail me@gmail.com", 1000))[0] is False
     assert subsplit.passes_prefilter(ctx, 1000, _ev("NightScans", 1000))[0] is True
-    # Textured panel with corner stamp + dialogue 'Join us!' must NOT bypass stamp-only plainness gate.
+    # Textured panel with corner stamp + paired dialogue 'Support us!' must NOT bypass plainness gate.
     assert (
         subsplit.find_subsplit(
             ctx,
             (0, 1000),
-            _ev("READ ON ASURACOMIC.NET\nJoin us!\nStory", 1000),
+            _ev("READ ON ASURACOMIC.NET\nSupport us!\nStory", 1000),
+        )
+        is None
+    )
+    # Plain >250 px panel with corner stamp + paired dialogue 'Support us!' must NOT bypass 250 px height gate.
+    arr_tall_plain = _textured(1000, 1000)
+    arr_tall_plain[:280] = 255
+    arr_tall_plain[280:300] = 255
+    arr_tall_plain[276:280] = 30
+    seg_tall_plain = _make_strip(tmp_path, arr_tall_plain, "tall_plain.png", layout="pages")
+    assert (
+        subsplit.find_subsplit(
+            _ctx(
+                seg_tall_plain,
+                lambda _im: [(40, 70, "READ ON ASURACOMIC.NET"), (90, 120, "Support us!"), (450, 490, "Story")],
+                words=words_full,
+            ),
+            (0, 1000),
+            _ev("READ ON ASURACOMIC.NET\nSupport us!\nStory", 1000),
         )
         is None
     )
