@@ -677,6 +677,28 @@ def test_primary_lines_reuses_pool_and_releases_before_korean_fallback(monkeypat
     assert made == ["cpu"], "ocr.text and ocr.primary_lines share the same _engines pool"
 
 
+@pytest.mark.parametrize(
+    ("text", "height", "expected"),
+    [
+        ("All positions are paid!", 1200, "all positions are paid"),
+        ("Check out our other amazing series", 1200, "check out our other amazing"),
+        ("Please read at our site", 1200, "please read at"),
+        ("Please read this series here", 1200, "please read this series"),
+        ("Your best library for manga", 1200, "your best library"),
+        ("Best place to find new chapters", 1200, "best place to find"),
+        ("Always follow us for news", 1200, "always follow us"),
+        ("For the latest chapters visit", 1200, "for the latest chapters"),
+        ("Visit our website today", 1200, "visit our website"),
+        ("Support our work if you enjoy", 1200, "support our work"),
+        ("We are hiring editors", 1200, "we are hiring"),
+    ],
+)
+@budget(load="pure")
+def test_glued_card_keywords_hit_as_strong_terms(text, height, expected):
+    """All 11 glued-card recruitment/promo phrases hit as strong keywords above MAX_WEAK_PX."""
+    assert ocr.text_hits(text, height, words()) == [expected], "glued-card phrase must hit above MAX_WEAK_PX"
+
+
 @pytest.mark.real_ocr
 @budget(load="fs", seconds=30.0)
 def test_cpu_ocr_reads_korean_credit_card():
