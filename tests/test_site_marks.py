@@ -63,7 +63,7 @@ def test_a_page_without_a_stamp_has_none(tmp_path):
 
 @budget(3.0, load="fs")
 def test_a_stamp_cut_by_the_pages_edge_is_found(tmp_path):
-    (found,) = site_marks.find(sp.stamp(sp.art(8), (-50, 180)).save(tmp_path / "001.png"))
+    (found,) = site_marks.find(sp.stamp(sp.art(7), (-50, 180)).save(tmp_path / "001.png"))
     assert not found.on_page.all(), "the crop leaves the page"
     assert found.x + found.affine[0, 2] == pytest.approx(-50, abs=1)
 
@@ -160,12 +160,32 @@ def test_a_stamp_with_nothing_of_it_on_the_page_is_left():
 
 
 @budget(15.0)
-@pytest.mark.parametrize(("white", "tone"), [(0, 230), (0, 40), (3, 170)])
-def test_stamps_with_too_little_white_art_under_them_are_left(white, tone):
-    pages = [sp.stamp(sp.art(i) if i <= white else (sp.art(i) * (tone / 255)).astype(np.uint8)) for i in range(1, 9)]
+@pytest.mark.parametrize("tone", [230, 170, 40])
+@pytest.mark.parametrize("white", ["nowhere", "left half", "top 5 px"])
+def test_stamps_whose_letters_have_no_white_art_under_them_are_left(white, tone):
+    pages = []
+    for i in range(1, 9):
+        art = (sp.art(i) * (tone / 255)).astype(np.uint8)
+        if white == "left half":
+            art[:, : sp.AT[0] + 81] = 255
+        elif white == "top 5 px":
+            art[: sp.AT[1] + 5] = 255
+        pages.append(sp.stamp(art))
     solution = site_marks.solve([sp.place(i, one) for i, one in enumerate(pages)])
     assert solution.lifts == [], "the light cannot be told from the art"
     assert len(solution.left) == len(pages)
+
+
+@budget(15.0)
+def test_stamps_the_pages_edge_cuts_are_lifted():
+    pages, places = sp.stamped(8), []
+    for i, one in enumerate(pages):
+        page, on_page = one.page.copy(), np.ones(one.page.shape[:2], dtype=bool)
+        page[:, : sp.AT[0] + 50], on_page[:, : sp.AT[0] + 50] = 128, False  # the lightning and a letter are on no page
+        places.append(dataclasses.replace(sp.place(i, one), crop=page, on_page=on_page))
+    solution = site_marks.solve(places)
+    assert solution.left == []
+    assert len(solution.lifts) == len(pages)
 
 
 # ---------------------------------------------------------------- the lifts in a plan

@@ -61,10 +61,8 @@ REACH = 1.6  # px a place may move in 1 round
 EDGE = 25  # luma step that makes an edge of the stamp
 BRIGHT, BRIGHT_SEEN = 235, 3  # luma of art bright enough to read the rim from, and the stamps that must show it
 RIM = np.ones((5, 5), np.uint8)  # the rim: 2 px each side of the outline, where the stamp's edge fades
-WHITE_STAMPS, WHITE_MIN = (
-    0.3,
-    0.25,
-)  # white art on this share of the stamps, at this share of the rim: the light is known
+PARTS, LETTERS = 6, 92  # the light of the letters is read in 6 parts side by side, at this percentile of each
+LIGHT_MIN = 174  # luma of a letter's light, 255 * (1 - THROUGH) = 179 (175-183 in the 18 groups measured): less is art
 FAR_OUT = 30  # levels outside 0-255 that make a lifted pixel out of range
 GROUP_OUT_MAX, MARK_OUT_MAX = 0.10, 0.15  # the share out of range of a group's median stamp, and of 1 stamp
 UNTOUCHED = 0.985  # a pixel letting more than this through is not lifted
@@ -535,10 +533,23 @@ def _grouped(size: _Size, members: list[int], start: Point) -> _Group:
     return _Group(list(members), at, _estimate(size, members, at))
 
 
-def _through(size: _Size, group: _Group) -> tuple[Gray, Mask, float]:
-    """Return the share let through per pixel, the rim, and the share of the rim where white art shows often enough.
+def _light_is_known(size: _Size, group: _Group, rim: Mask) -> bool:
+    """Tell whether the letters' light is as strong as white letters are, in every part of the stamp on a page.
 
-    The rim is where the stamp's edge fades and adds no light.
+    _estimate starts from white art. Where no page has it under the stamp, the light comes out too low and the lifted
+    art too bright, all inside 0-255.
+    """
+    letters = size.outline & ~rim & np.any([size.on_page[i] for i in group.members], axis=0)
+    parts = np.array_split(np.nonzero(size.outline.any(axis=0))[0], PARTS)
+    return all(
+        np.percentile(group.light[:, part][letters[:, part]], LETTERS) >= LIGHT_MIN
+        for part in parts
+        if letters[:, part].any()
+    )
+
+
+def _through(size: _Size, group: _Group) -> tuple[Gray, Mask]:
+    """Return the share let through per pixel, and the rim, where the stamp's edge fades and adds no light.
 
     On the rim it is what bright art shows there: the median over the members whose art is bright on both sides, at
     least 3 of them.
@@ -553,23 +564,22 @@ def _through(size: _Size, group: _Group) -> tuple[Gray, Mask, float]:
         bright_in = cv2.dilate(np.where(core, page, 0).astype(np.float32), _K7) > 225 * THROUGH
         seen.append(np.where(bright_out & bright_in & size.on_page[i], page, np.nan).astype(np.float32))
     shown = np.stack(seen)
-    times = np.isfinite(shown).sum(axis=0)
-    known = rim & (times >= BRIGHT_SEEN)
-    white = float((times[rim] >= max(BRIGHT_SEEN, WHITE_STAMPS * len(seen))).mean())
+    known = rim & (np.isfinite(shown).sum(axis=0) >= BRIGHT_SEEN)
     through = np.where(size.outline, THROUGH, 1).astype(np.float32)
     if known.any():
         through[known] = (np.nanmedian(shown[:, known], axis=0) / 255).clip(THROUGH * 0.7, 1)
-    return through, np.asarray(rim, dtype=bool), white
+    return through, np.asarray(rim, dtype=bool)
 
 
 def _group_lifts(size: _Size, group: _Group) -> list[Lift | None]:
     """Return each member's lift, None for one left.
 
-    Every one is left when the group's light is not known (_estimate starts from white art: without it the light comes
-    out too low and the art too bright, all inside 0-255), when fewer than MIN_GROUP show any letter, and when the
+    Every one is left when the group's light is not known, when fewer than MIN_GROUP show any letter, and when the
     group's median is out of range too much.
     """
-    through, rim, white = _through(size, group)
+    through, rim = _through(size, group)
+    if not _light_is_known(size, group, rim):
+        return [None] * len(group.members)
     light = np.where(rim | ~size.outline, 0, group.light).astype(np.float32)
     edges = _edges(group.light, size.outline)
     lifts: list[Lift] = []
@@ -585,7 +595,7 @@ def _group_lifts(size: _Size, group: _Group) -> list[Lift | None]:
             else 1.0
         )
     lettered = sum(bool((edges & size.on_page[i]).any()) for i in group.members)
-    if white < WHITE_MIN or lettered < MIN_GROUP or np.median(out) > GROUP_OUT_MAX:
+    if lettered < MIN_GROUP or np.median(out) > GROUP_OUT_MAX:
         return [None] * len(lifts)
     return [one if share <= MARK_OUT_MAX else None for one, share in zip(lifts, out, strict=True)]
 
