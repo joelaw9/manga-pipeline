@@ -39,6 +39,9 @@ from manga_pipeline.junk import (
 log = logging.getLogger(__name__)
 
 RULE_BAND_OCR_JUNK = "rule:band-ocr-junk"
+_TEXT_REASONS = frozenset(
+    {propose.REASON_KEYWORD, propose.REASON_PAGE_END_TEXT, propose.REASON_DOMAIN, propose.REASON_QR}
+)
 
 
 class DetermineResult(NamedTuple):
@@ -82,6 +85,7 @@ class MlScoreCandidate(NamedTuple):
     semantic_own_series: bool
     sole_block_sig: str | None
     unsafe_junk: bool
+    junk_text: bool
 
 
 class UnsafeJunkContext(NamedTuple):
@@ -325,6 +329,13 @@ def ml_eligible(
     return v3_kind if ml_features.scorable(v3_kind, norm_h) else None
 
 
+def names_junk(prop: propose.Proposal, texts: Iterable[str], words: ocr.WordLists) -> bool:
+    """Return True if a text reason proposed the unit or any of `texts` holds a junk word at any unit height."""
+    if not _TEXT_REASONS.isdisjoint(prop.reasons):
+        return True
+    return any(ocr.text_hits(t, 1, words) for t in texts)  # height 1: weak words count on tall units too
+
+
 def is_unsafe_junk(
     u: segment.Unit,
     prop: propose.Proposal,
@@ -471,7 +482,7 @@ def apply_ml_keep(
     *,
     chapter_id: int | None = None,
 ) -> tuple[tuple[MlPredictionDraft, ...], frozenset[int]]:
-    """Evaluate ML keep hits (suppresses non-recurring, non-own-semantic, non-audited units)."""
+    """Evaluate ML keep hits (suppresses units not recurring, own-semantic, naming junk in text, or audited)."""
     preds: list[MlPredictionDraft] = []
     suppressed: set[int] = set()
     for cand in candidates:
@@ -484,6 +495,10 @@ def apply_ml_keep(
             or cand.semantic_own_series
         ):
             preds.append(MlPredictionDraft("signature", sig_str, cand.score.prob, "content", "held"))
+            continue
+        if cand.junk_text:
+            preds.append(MlPredictionDraft("signature", sig_str, cand.score.prob, "content", "held"))
+            _ml_log("text-keep", chapter_id, cand)
             continue
         if ml_scorer.audited(series_key, cand.v3_kind, sig_str, "keep"):
             preds.append(MlPredictionDraft("signature", sig_str, cand.score.prob, "content", "audit"))
