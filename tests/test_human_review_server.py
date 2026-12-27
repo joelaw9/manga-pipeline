@@ -3,18 +3,21 @@
 Requests go through the handler in memory: tests open no socket.
 """
 
+import concurrent.futures
 import io
 import ipaddress
 import json
+import threading
 from contextlib import closing
 from http.client import parse_headers
 from typing import cast
 
+import numpy as np
 import pytest
 from PIL import Image
 
 from manga_pipeline import config, db, fleet
-from manga_pipeline.junk import decision_store, ocr, question_store, redecide
+from manga_pipeline.junk import badges, decision_store, ocr, question_store, redecide
 from scripts.human_review import batch_apply, marks, recover, reviewed, score, server, translate
 
 from tests.builders import add_series, adopted
@@ -801,3 +804,270 @@ def test_read_texts_parallel_and_preserves_known_while_pruning_removed(tmp_path)
     third, count3 = server.read_texts(tmp_path, ["f0", "f_new"], {})
     assert third == {"f0": "updated-0", "f_new": "text-new"}
     assert count3 == 2
+
+
+@budget(load="db", seconds=10)
+def test_cached_image_serve_uses_zero_db_snapshots(site, monkeypatch):
+    """Serving cached unit/context PNGs after `/api/dataset` opens 0 Postgres snapshots."""
+    _, _, app, _ = site
+    _, data = api(app, "/api/dataset")
+    uid = data["items"][0]["u"]
+
+    snapshots = 0
+    real_snapshot = db.read_only_snapshot
+
+    def counting_snapshot(cfg):
+        nonlocal snapshots
+        snapshots += 1
+        return real_snapshot(cfg)
+
+    monkeypatch.setattr(db, "read_only_snapshot", counting_snapshot)
+    assert request(app, "GET", f"/api/image/{uid}/unit") == (200, b"png")
+    assert request(app, "GET", f"/api/image/{uid}/unit?v=1") == (200, b"png")
+    assert request(app, "GET", f"/api/image/{uid}/context")[0] == 404
+    assert snapshots == 0, "cached image lookups must not open a DB snapshot"
+
+
+@budget(load="db", seconds=10)
+def test_apply_and_undo_invalidate_image_cache_and_fall_back_to_db(site, monkeypatch):
+    """`apply_batch` and `undo` invalidate cached images, falling back to DB once before re-caching."""
+    _, conn, app, _ = site
+    _, data = api(app, "/api/dataset")
+    uid, did = data["items"][0]["u"], data["items"][0]["id"]
+
+    snapshots = 0
+    real_snapshot = db.read_only_snapshot
+
+    def counting_snapshot(cfg):
+        nonlocal snapshots
+        snapshots += 1
+        return real_snapshot(cfg)
+
+    monkeypatch.setattr(db, "read_only_snapshot", counting_snapshot)
+
+    # Apply a no-train act (supersedes `did`), invalidating the image cache.
+    status, got = apply(app, {"acts": [{"id": did, "no_train": True}]})
+    assert status == 200
+    act_id = got["acts"]["created"][0]["act"]
+    snapshots = 0
+
+    # Cache miss falls back to DB (1 snapshot); superseded decision is inactive so image is 404.
+    assert request(app, "GET", f"/api/image/{uid}/unit")[0] == 404
+    assert snapshots == 1, "first image request after apply must fall back to DB"
+    # Second request hits the cached miss result (0 DB snapshots).
+    assert request(app, "GET", f"/api/image/{uid}/unit")[0] == 404
+    assert snapshots == 1, "subsequent lookup reuses cached DB result"
+
+    # Undo restores `did` as active and invalidates the cache again.
+    status, _ = post_to(app, "/api/undo", {"act": act_id})
+    assert status == 200
+    snapshots = 0
+    assert request(app, "GET", f"/api/image/{uid}/unit") == (200, b"png")
+    assert snapshots == 1, "first image request after undo must fall back to DB"
+    assert request(app, "GET", f"/api/image/{uid}/unit") == (200, b"png")
+    assert snapshots == 1, "re-cached restored image serves without DB"
+
+    # A dataset reload refreshes the cache for the live row.
+    with db.transaction(conn):
+        conn.execute("UPDATE decision SET images = NULL WHERE id = %s", (did,))
+    api(app, "/api/dataset")
+    snapshots = 0
+    assert request(app, "GET", f"/api/image/{uid}/unit")[0] == 404
+    assert snapshots == 0, "dataset reload refreshes cached image metadata"
+
+
+@budget(load="db", seconds=10)
+def test_recover_invalidates_image_cache_and_bumps_dataset_image_version(site, monkeypatch):
+    """`recover()` invalidates the unit's cached path, serves fresh PNG bytes, and bumps `iv` in `/api/dataset`."""
+    cfg, conn, app, _ = site
+    rec_did = decide(conn, "T", TWIN, "junk", images=None)
+    _, data = api(app, "/api/dataset")
+    item = next(it for it in data["items"] if it["id"] == rec_did)
+    uid = item["u"]
+    epoch1 = data["img_epoch"]
+    assert isinstance(epoch1, str)
+    assert len(epoch1) == 8
+    assert "iv" not in item
+    assert request(app, "GET", f"/api/image/{uid}/unit")[0] == 404
+
+    rec_dir = server.check_folder(cfg) / recover.FOLDER / uid
+    payloads = iter([b"rec-v1", b"rec-v2"])
+
+    def fake_recover(_active, _samples, *, use_suwayomi, force):
+        del use_suwayomi, force
+        rec_dir.mkdir(parents=True, exist_ok=True)
+        (rec_dir / "unit.png").write_bytes(next(payloads))
+        return recover.Outcome(ok=True, note="recovered")
+
+    monkeypatch.setattr(app.recoverer, "recover", fake_recover)
+    monkeypatch.setattr(app.scorer, "rescore", lambda _unit: None)
+
+    reply1, st1 = app.recover(uid, use_suwayomi=False, force=False)
+    assert (st1, reply1["ok"]) == (200, True)
+    assert request(app, "GET", f"/api/image/{uid}/unit") == (200, b"rec-v1")
+    _, data1 = api(app, "/api/dataset")
+    item1 = next(it for it in data1["items"] if it["id"] == rec_did)
+    assert data1["img_epoch"] == epoch1
+    assert item1["iv"] == 1
+
+    reply2, st2 = app.recover(uid, use_suwayomi=False, force=True)
+    assert (st2, reply2["ok"]) == (200, True)
+    assert request(app, "GET", f"/api/image/{uid}/unit?v={epoch1}-2") == (200, b"rec-v2")
+    _, data2 = api(app, "/api/dataset")
+    item2 = next(it for it in data2["items"] if it["id"] == rec_did)
+    assert item2["iv"] == 2
+
+    # A restarted App gets a fresh img_epoch so browser caches from an earlier process cannot collide.
+    restarted = server.App(cfg, app.refresher, app.scorer, server.check_folder(cfg), None)
+    _, data_restarted = api(restarted, "/api/dataset")
+    assert data_restarted["img_epoch"] != epoch1
+
+
+@budget(load="db", seconds=10)
+def test_dataset_does_not_overwrite_cache_after_concurrent_apply(site, monkeypatch):
+    """A stale `dataset()` snapshot finishing after a concurrent `apply_batch()` must not overwrite `_images`."""
+    _, _, app, _ = site
+    _, initial = api(app, "/api/dataset")
+    uid, did = initial["items"][0]["u"], initial["items"][0]["id"]
+
+    entered_build = threading.Event()
+    release_build = threading.Event()
+    real_scores = app.scorer.scores
+
+    def pausing_scores():
+        entered_build.set()
+        assert release_build.wait(5), "timed out waiting to release concurrent dataset()"
+        return real_scores()
+
+    monkeypatch.setattr(app.scorer, "scores", pausing_scores)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(app.dataset)
+        try:
+            assert entered_build.wait(5), "dataset() did not reach post-snapshot build phase"
+            # Supersede `did` while stale dataset() is mid-flight; apply_batch() bumps _db_gen and clears cache.
+            status, _ = apply(app, {"acts": [{"id": did, "no_train": True}]})
+            assert status == 200
+        finally:
+            release_build.set()
+        future.result(timeout=5)
+
+    # Because stale dataset() lost the _db_gen check, image lookup falls back to DB and sees `did` is inactive (404).
+    snapshots = 0
+    real_snapshot = db.read_only_snapshot
+
+    def counting_snapshot(cfg):
+        nonlocal snapshots
+        snapshots += 1
+        return real_snapshot(cfg)
+
+    monkeypatch.setattr(db, "read_only_snapshot", counting_snapshot)
+    assert request(app, "GET", f"/api/image/{uid}/unit")[0] == 404
+    assert snapshots == 1, "stale dataset() must not repopulate cache over a concurrent apply_batch()"
+
+
+@budget(load="db", seconds=10)
+def test_apply_batch_invalidates_image_cache_even_on_partial_failure(site, monkeypatch):
+    """If `batch_apply.apply()` raises after committing an earlier step, `apply_batch()` still invalidates the cache."""
+    _, _, app, _ = site
+    _, data = api(app, "/api/dataset")
+    uid, did = data["items"][0]["u"], data["items"][0]["id"]
+
+    def boom_marks(_change):
+        msg = "marks step exploded"
+        raise RuntimeError(msg)
+
+    monkeypatch.setattr(app.marks, "apply", boom_marks)
+    status, _ = apply(
+        app,
+        {
+            "acts": [{"id": did, "no_train": True}],
+            "marks": [{"unit": uid, "decision_id": did, "mark": "later", "note": ""}],
+        },
+    )
+    assert status == 500
+
+    # `did` was superseded before marks.apply raised; image lookup must fall back to DB and return 404.
+    assert request(app, "GET", f"/api/image/{uid}/unit")[0] == 404
+
+
+@budget(load="db", seconds=10)
+def test_png_responses_send_private_cache_control_while_json_html_and_404_send_no_store(site):
+    """PNG 200 responses send `private, max-age=3600`; JSON, HTML, and 404 image responses keep `no-store`."""
+    _, _, app, _ = site
+    status, headers, payload = exchange(app, "GET", "/api/dataset")
+    assert status == 200
+    assert headers["Cache-Control"] == "no-store"
+    uid = json.loads(payload)["items"][0]["u"]
+
+    img_st, img_headers, img_body = exchange(app, "GET", f"/api/image/{uid}/unit")
+    assert (img_st, img_body) == (200, b"png")
+    assert img_headers["Cache-Control"] == server.IMAGE_CACHE_CONTROL
+    assert img_headers["Cache-Control"] == "private, max-age=3600"
+
+    miss_st, miss_headers, _ = exchange(app, "GET", f"/api/image/{uid}/context")
+    assert miss_st == 404
+    assert miss_headers["Cache-Control"] == "no-store"
+
+    html_st, html_headers, _ = exchange(app, "GET", "/")
+    assert html_st == 200
+    assert html_headers["Cache-Control"] == "no-store"
+
+    item_st, item_headers, _ = exchange(app, "GET", f"/api/item/{uid}")
+    assert item_st == 200
+    assert item_headers["Cache-Control"] == "no-store"
+
+
+@budget(load="db", seconds=10)
+def test_apply_bulk_mixed_flip_to_contains_junk_and_guards(site):
+    """Bulk `POST /api/apply` flips mixed content + junk to `contains junk` in 1 act and refuses already-same/search."""
+    _, conn, app, _ = site
+    d_content = decide(conn, "T", KEY, "content")
+    d_cj = decide(conn, "U", KEY, "contains junk")
+    arr = np.full((60, 60, 3), 255, dtype=np.uint8)
+    arr[10:50, 10:50] = 85
+    search_kv = badges.search_key(badges.make(arr, (0, 0, 60, 60), 800, None))
+    with db.transaction(conn):
+        search_res = decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="U",
+                nature="junk",
+                determiner="human",
+                decided_at=AT,
+                keys=(decision_store.KeySpec("template", search_kv),),
+                found_by="search",
+                geometry='{"kind":"paint","fill":[255,255,255],"shape":false,"infill":false}',
+            ),
+        )
+        assert search_res.decision_id is not None
+        d_search = search_res.decision_id
+    d_junk = api(app, "/api/dataset")[1]["items"][0]["id"]
+    assert d_junk not in {d_content, d_cj, d_search}
+
+    status, got = apply(
+        app,
+        {
+            "acts": [
+                {"id": d_content, "flip": "contains junk"},
+                {"id": d_junk, "flip": "contains junk"},
+                {"id": d_cj, "flip": "contains junk"},
+                {"id": d_search, "flip": "contains junk"},
+            ]
+        },
+    )
+    assert status == 200, got
+    by_id = {r["id"]: r for r in got["acts"]["results"]}
+    assert by_id[d_content] == {"id": d_content, "ok": True}
+    assert by_id[d_junk] == {"id": d_junk, "ok": True}
+    assert by_id[d_cj]["ok"] is False
+    assert "contains junk already" in by_id[d_cj]["error"]
+    assert by_id[d_search]["ok"] is False
+    assert "search template decision" in by_id[d_search]["error"]
+
+    assert len(got["acts"]["created"]) == 1
+    wrote = decision_store.act_rows(conn, got["acts"]["created"][0]["act"], "wrote")
+    assert len(wrote) == 2
+    rows = [decision_store.get(conn, new_id) for new_id in wrote]
+    assert [r.nature for r in rows if r is not None] == ["contains junk", "contains junk"]
+    assert [decision_store.REVIEWED in r.tags for r in rows if r is not None] == [True, True]

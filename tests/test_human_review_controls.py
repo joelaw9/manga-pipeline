@@ -5,9 +5,12 @@ Requests go through the handler in memory (test_human_review_server's exchange);
 
 import json
 import re
+import shutil
+import subprocess
 import sys
 import threading
 from contextlib import closing
+from html.parser import HTMLParser
 
 import numpy as np
 import pytest
@@ -448,3 +451,927 @@ def test_index_html_has_pr74_controls_and_tabs():
     assert 'id="kindSel"' in html
     assert '<option value="signature">signature</option>' in html
     assert '<option value="page_end">page_end</option>' in html
+
+
+class _ScriptExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self._in_script = False
+        self.parts: list[str] = []
+
+    def handle_starttag(self, tag: str, _attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "script":
+            self._in_script = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script":
+            self._in_script = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script:
+            self.parts.append(data)
+
+
+def _index_script() -> str:
+    parser = _ScriptExtractor()
+    parser.feed(server.INDEX.read_text(encoding="utf-8"))
+    assert parser.parts, "scripts/human_review/index.html must contain an inline <script>"
+    return "\n".join(parser.parts)
+
+
+def _run_index_js(driver_js: str) -> dict[str, object]:
+    """Execute the real inline script from `index.html` in a Node vm context and return JSON from `driver_js`."""
+    script_src = _index_script()
+    # Strip the auto-boot tail (`readHash();\nreloadDataset();`) so the test drives state cleanly.
+    boot = "readHash();\nreloadDataset();"
+    assert boot in script_src, "expected boot tail in index.html script"
+    body_src = script_src.replace(boot, "")
+    harness = (
+        r"""
+const vm = require("vm");
+const fs = require("fs");
+const src = fs.readFileSync(0, "utf8");
+const elements = new Map();
+function makeEl(id) {
+  return {
+    id,
+    value: "",
+    innerHTML: "",
+    textContent: "",
+    disabled: false,
+    title: "",
+    dataset: {},
+    classList: { toggle() {}, add() {}, remove() {}, contains() { return false; } },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+  };
+}
+const storage = new Map();
+const confirms = [];
+const sandbox = {
+  console,
+  JSON,
+  Set,
+  Map,
+  Array,
+  Object,
+  Number,
+  String,
+  Boolean,
+  Math,
+  Date,
+  URLSearchParams,
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  setInterval: () => 0,
+  clearInterval: () => {},
+  confirm: (msg) => { confirms.push(msg); return true; },
+  alert: () => {},
+  fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+  localStorage: {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  },
+  location: { hash: "" },
+  history: { pushState() {}, replaceState() {} },
+  window: { addEventListener() {}, scrollTo() {} },
+  document: {
+    body: { classList: { toggle() {}, add() {}, remove() {} } },
+    activeElement: null,
+    getElementById: (id) => {
+      if (!elements.has(id)) elements.set(id, makeEl(id));
+      return elements.get(id);
+    },
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    addEventListener() {},
+  },
+  Image: function () {},
+  __confirms: confirms,
+  __elements: elements,
+};
+vm.createContext(sandbox);
+vm.runInContext(src, sandbox);
+"""
+        + driver_js
+    )
+    node = shutil.which("node")
+    assert node is not None, "Node.js binary not found on PATH"
+    proc = subprocess.run(
+        [node, "-e", harness],
+        input=body_src,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"node failed (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
+    return json.loads(proc.stdout)
+
+
+@budget(load="fs", seconds=5)
+def test_index_html_wires_gallery_flip_contains_junk():
+    """Verifies `index.html` uses shared `flipTargets`/`flipButtonsHtml` and removes legacy binary `flipTo`."""
+    script = _index_script()
+    assert 'const NATURES = ["content", "junk", "contains junk"];' in script
+    assert "function flipTargets(" in script
+    assert "function flipButtonsHtml(" in script
+    assert "flipButtonsHtml(item, rep, ids)" in script
+    assert "function selFlip(to)" in script
+    assert "function flipTo(" not in script
+
+
+@budget(load="subprocess", seconds=5)
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_gallery_cards_stage_flip_contains_junk_and_respect_guards():
+    """Executes `index.html` Gallery card rendering and `actOn` staging for all 3 verdicts, search, and clusters."""
+    driver = r"""
+const out = vm.runInContext(`(() => {
+  function dec(id, verdict, opts = {}) {
+    return {
+      id,
+      unit: "u" + id,
+      cluster_id: opts.cluster_id ?? id,
+      verdict,
+      kind: opts.kind ?? "signature",
+      decider: "claude",
+      series_key: "S" + id,
+      decided_at: "2026-12-01",
+      source: null,
+      has_chain: false,
+      credit: false,
+      bundle: false,
+      no_train: false,
+      tags: [],
+      written_by: null,
+      direct_chapters: 1,
+      agreed_chapters: 0,
+      total_chapters: 1,
+      total_series: 1,
+      cluster_chapters: 1,
+      cluster_series: 1,
+      top_series: [],
+      img_source: "own",
+      ocr_text: "",
+      pending: false,
+      ml: { status: "no_image", prob: null },
+      subject: null,
+      origin: null,
+      subject_disagrees: false,
+      found_by: opts.found_by ?? null,
+      resolutions: {},
+    };
+  }
+  const d1 = dec(1, "content");
+  const d2 = dec(2, "junk");
+  const d3 = dec(3, "contains junk");
+  const d4 = dec(4, "junk", { found_by: "search", kind: "template" });
+  const d5 = dec(5, "junk", { cluster_id: 50 });
+  const d6 = dec(6, "junk", { cluster_id: 50 });
+  DATA = {
+    database_id: "db1",
+    decisions: { "1": d1, "2": d2, "3": d3, "4": d4, "5": d5, "6": d6 },
+    clusters: [
+      { cluster_id: 50, rep_id: 5, member_ids: [5, 6], verdict: "junk", kinds: ["signature"], deciders: ["claude"],
+        series_key: "S5", total_chapters: 2, total_series: 2, direct_chapters: 2, agreed_chapters: 0,
+        top_series: [], img_source: "own", ocr_text: "", ml: { status: "no_image", prob: null }, resolutions: {} },
+    ],
+    marks: {},
+    refresh: { done: true, at: "now" },
+    ml_meta: { off: true, done: true },
+    subjects: [],
+    origins: [],
+    tags: ["hard"],
+  };
+  loadStaged("db1");
+  UI.view = "gallery";
+  UI.mode = "individual";
+  UI.status = "all";
+  FILTERED = [d1, d2, d3, d4];
+  PAGE = 0;
+
+  function cardActions(html) {
+    const cards = html.split('<div class="g-card ').slice(1);
+    return cards.map(c => c.split('<div class="g-actions"')[1].split('</div>')[0]);
+  }
+
+  renderGallery();
+  const initialActions = cardActions(document.getElementById("app").innerHTML);
+
+  // Stage an OK mark on #2, then flip #2 -> contains junk: must clear mark and set STAGED.acts["2"].flip.
+  stageMark([2], "ok", "", false);
+  const hadMarkBeforeFlip = !!STAGED.marks["u2"];
+  actOn([2], "flip", "contains junk");
+  const afterContainsJunk = {
+    act: STAGED.acts["2"] ? { ...STAGED.acts["2"] } : null,
+    mark: STAGED.marks["u2"] || null,
+    html: document.getElementById("app").innerHTML,
+  };
+  const actionsAfterCj = cardActions(afterContainsJunk.html)[1];
+
+  // Switching flip target #2 -> content moves staged-active and updates STAGED.acts["2"].flip.
+  actOn([2], "flip", "content");
+  const afterSwitchToContent = {
+    act: STAGED.acts["2"] ? { ...STAGED.acts["2"] } : null,
+    actions: cardActions(document.getElementById("app").innerHTML)[1],
+  };
+
+  // No-op flip to own verdict (#3 is already contains junk) is pruned cleanly.
+  actOn([3], "flip", "contains junk");
+  const noopAct = STAGED.acts["3"] || null;
+
+  // Cluster mode: rendered card button passes [5,6], confirms once, stages both members, and highlights button.
+  UI.mode = "clusters";
+  FILTERED = DATA.clusters;
+  renderGallery();
+  const clusterActionsBefore = cardActions(document.getElementById("app").innerHTML)[0];
+  const confirmsBefore = __confirms.length;
+  actOn([5, 6], "flip", "contains junk");
+  const clusterActionsAfter = cardActions(document.getElementById("app").innerHTML)[0];
+  const clusterResult = {
+    confirmed: __confirms.length - confirmsBefore,
+    act5: STAGED.acts["5"] ? { ...STAGED.acts["5"] } : null,
+    act6: STAGED.acts["6"] ? { ...STAGED.acts["6"] } : null,
+    actionsBefore: clusterActionsBefore,
+    actionsAfter: clusterActionsAfter,
+  };
+
+  // Focus view parity: actButtonsHtml uses the same flipTargets helper for all 3 verdicts.
+  UI.mode = "individual";
+  const focusBtns = {
+    content: actButtonsHtml(d1, d1, [1]),
+    junk: actButtonsHtml(d2, d2, [2]),
+    cj: actButtonsHtml(d3, d3, [3]),
+  };
+
+  return {
+    initialActions,
+    hadMarkBeforeFlip,
+    afterContainsJunkAct: afterContainsJunk.act,
+    afterContainsJunkMark: afterContainsJunk.mark,
+    actionsAfterCj,
+    hasStagedBadge: afterContainsJunk.html.includes("staged: flip → contains junk"),
+    afterSwitchToContent,
+    noopAct,
+    clusterResult,
+    focusBtns,
+  };
+})()`, sandbox);
+process.stdout.write(JSON.stringify(out));
+"""
+    got = _run_index_js(driver)
+    initial = got["initialActions"]
+    assert isinstance(initial, list)
+    assert len(initial) == 4
+    c_act, j_act, cj_act, search_act = initial
+
+    # Content card: Flip -> junk and Flip -> contains junk (never Flip -> content).
+    assert "Flip → junk" in c_act
+    assert "Flip → contains junk" in c_act
+    assert "Flip → content" not in c_act
+
+    # Junk card: Flip -> content and Flip -> contains junk (never Flip -> junk).
+    assert "Flip → content" in j_act
+    assert "Flip → contains junk" in j_act
+    assert "Flip → junk" not in j_act
+
+    # Contains junk card: Flip -> content and Flip -> junk (never Flip -> contains junk).
+    assert "Flip → content" in cj_act
+    assert "Flip → junk" in cj_act
+    assert "Flip → contains junk" not in cj_act
+
+    # Search card: no flip buttons at all.
+    assert "Flip →" not in search_act
+
+    # Staging flip -> contains junk clears conflicting mark, sets STAGED.acts, highlights only that button.
+    assert got["hadMarkBeforeFlip"] is True
+    assert got["afterContainsJunkAct"] == {"flip": "contains junk"}
+    assert got["afterContainsJunkMark"] is None
+    assert got["hasStagedBadge"] is True
+    assert "btn flip staged-active\" onclick=\"actOn([2], 'flip', 'contains junk')\"" in str(got["actionsAfterCj"])
+    assert "btn flip\" onclick=\"actOn([2], 'flip', 'content')\"" in str(got["actionsAfterCj"])
+
+    # Switching flip target updates STAGED.acts and moves staged-active.
+    switched = got["afterSwitchToContent"]
+    assert isinstance(switched, dict)
+    assert switched["act"] == {"flip": "content"}
+    assert "btn flip staged-active\" onclick=\"actOn([2], 'flip', 'content')\"" in str(switched["actions"])
+    assert "btn flip\" onclick=\"actOn([2], 'flip', 'contains junk')\"" in str(switched["actions"])
+
+    # Pruning no-op flip and cluster confirmation + rendered cluster card actions.
+    assert got["noopAct"] is None
+    cluster = got["clusterResult"]
+    assert isinstance(cluster, dict)
+    assert cluster["confirmed"] == 1
+    assert cluster["act5"] == {"flip": "contains junk"}
+    assert cluster["act6"] == {"flip": "contains junk"}
+    assert "btn flip\" onclick=\"actOn([5,6], 'flip', 'contains junk')\"" in str(cluster["actionsBefore"])
+    assert "btn flip staged-active\" onclick=\"actOn([5,6], 'flip', 'contains junk')\"" in str(cluster["actionsAfter"])
+
+    # Focus view parity via shared flipTargets helper.
+    focus = got["focusBtns"]
+    assert isinstance(focus, dict)
+    assert "Flip → junk" in focus["content"]
+    assert "Flip → contains junk" in focus["content"]
+    assert "Flip → content" not in focus["content"]
+    assert "Flip → content" in focus["junk"]
+    assert "Flip → contains junk" in focus["junk"]
+    assert "Flip → junk" not in focus["junk"]
+    assert "Flip → content" in focus["cj"]
+    assert "Flip → junk" in focus["cj"]
+    assert "Flip → contains junk" not in focus["cj"]
+
+
+@budget(load="subprocess", seconds=5)
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_gallery_bulk_selection_bar_and_sel_flip_contains_junk():
+    """Executes `selBarHtml` and `selFlip` across single, mixed, all-3, and search selections."""
+    driver = r"""
+const out = vm.runInContext(`(() => {
+  function dec(id, verdict, found_by = null) {
+    return {
+      id, unit: "u" + id, cluster_id: id, verdict, kind: "signature", decider: "claude",
+      series_key: "S" + id, decided_at: "2026-12-01", source: null, has_chain: false,
+      credit: false, bundle: false, no_train: false, tags: [], written_by: null,
+      direct_chapters: 1, agreed_chapters: 0, total_chapters: 1, total_series: 1,
+      cluster_chapters: 1, cluster_series: 1, top_series: [], img_source: "own",
+      ocr_text: "", pending: false, ml: { status: "no_image", prob: null },
+      subject: null, origin: null, subject_disagrees: false, found_by, resolutions: {},
+    };
+  }
+  const d1 = dec(1, "content");
+  const d2 = dec(2, "junk");
+  const d3 = dec(3, "contains junk");
+  const d4 = dec(4, "junk", "search");
+  DATA = {
+    database_id: "db2",
+    decisions: { "1": d1, "2": d2, "3": d3, "4": d4 },
+    clusters: [],
+    marks: {},
+    refresh: { done: true, at: "now" },
+    ml_meta: { off: true, done: true },
+    subjects: [],
+    origins: [],
+    tags: [],
+  };
+  loadStaged("db2");
+  UI.view = "gallery";
+  UI.mode = "individual";
+  UI.status = "all";
+  FILTERED = [d1, d2, d3, d4];
+
+  function barFor(ids) {
+    SELECTED = new Set(ids);
+    return selBarHtml();
+  }
+
+  const bars = {
+    contentOnly: barFor([1]),
+    junkOnly: barFor([2]),
+    cjOnly: barFor([3]),
+    mixedContentJunk: barFor([1, 2]),
+    mixedContentCj: barFor([1, 3]),
+    mixedJunkCj: barFor([2, 3]),
+    mixedAllThree: barFor([1, 2, 3]),
+    withSearch: barFor([2, 4]),
+  };
+
+  // Guard refuses invalid target, already-contains-junk, and search selections without prompting confirm.
+  const c0 = __confirms.length;
+  SELECTED = new Set([1]);
+  selFlip("bogus");
+  SELECTED = new Set([1, 3]);
+  selFlip("contains junk");
+  SELECTED = new Set([1, 4]);
+  selFlip("contains junk");
+  const guardConfirmed = __confirms.length - c0;
+  const guardStaged = { ...STAGED.acts };
+
+  // Bulk flip mixed [content, junk] -> contains junk clears marks, stages both, and clears selection.
+  stageMark([1], "ok", "", false);
+  SELECTED = new Set([1, 2]);
+  selFlip("contains junk");
+  const afterBulkActs = { ...STAGED.acts };
+  const afterBulkMarks = { ...STAGED.marks };
+  const afterBulkSelected = [...SELECTED];
+
+  // Cluster mode bulk selection stages every cluster member decision id.
+  const d5 = dec(5, "junk");
+  const d6 = dec(6, "junk");
+  d5.cluster_id = 50;
+  d6.cluster_id = 50;
+  DATA.decisions["5"] = d5;
+  DATA.decisions["6"] = d6;
+  DATA.clusters = [
+    { cluster_id: 50, rep_id: 5, member_ids: [5, 6], verdict: "junk", kinds: ["signature"], deciders: ["claude"],
+      series_key: "S5", total_chapters: 2, total_series: 2, direct_chapters: 2, agreed_chapters: 0,
+      top_series: [], img_source: "own", ocr_text: "", ml: { status: "no_image", prob: null }, resolutions: {} },
+  ];
+  UI.mode = "clusters";
+  FILTERED = DATA.clusters;
+  SELECTED = new Set([50]);
+  const clusterBar = selBarHtml();
+  selFlip("contains junk");
+
+  return {
+    bars,
+    guardConfirmed,
+    guardStaged,
+    afterBulkActs,
+    afterBulkMarks,
+    afterBulkSelected,
+    clusterBar,
+    clusterActs: { "5": STAGED.acts["5"] || null, "6": STAGED.acts["6"] || null },
+    clusterSelectedAfter: [...SELECTED],
+  };
+})()`, sandbox);
+process.stdout.write(JSON.stringify(out));
+"""
+    got = _run_index_js(driver)
+    bars = got["bars"]
+    assert isinstance(bars, dict)
+
+    assert "selFlip('junk')" in bars["contentOnly"]
+    assert "selFlip('contains junk')" in bars["contentOnly"]
+    assert "selFlip('content')" not in bars["contentOnly"]
+
+    assert "selFlip('content')" in bars["junkOnly"]
+    assert "selFlip('contains junk')" in bars["junkOnly"]
+    assert "selFlip('junk')" not in bars["junkOnly"]
+
+    assert "selFlip('content')" in bars["cjOnly"]
+    assert "selFlip('junk')" in bars["cjOnly"]
+    assert "selFlip('contains junk')" not in bars["cjOnly"]
+
+    assert "selFlip('contains junk')" in bars["mixedContentJunk"]
+    assert "selFlip('content')" not in bars["mixedContentJunk"]
+    assert "selFlip('junk')" not in bars["mixedContentJunk"]
+
+    assert "selFlip('junk')" in bars["mixedContentCj"]
+    assert "selFlip('contains junk')" not in bars["mixedContentCj"]
+
+    assert "selFlip('content')" in bars["mixedJunkCj"]
+    assert "selFlip('contains junk')" not in bars["mixedJunkCj"]
+
+    assert "disabled" in bars["mixedAllThree"]
+    assert "Flip (mixed verdicts)" in bars["mixedAllThree"]
+
+    assert "disabled" in bars["withSearch"]
+    assert "Flip (holds a search decision)" in bars["withSearch"]
+
+    assert got["guardConfirmed"] == 0
+    assert got["guardStaged"] == {}
+    assert got["afterBulkActs"] == {"1": {"flip": "contains junk"}, "2": {"flip": "contains junk"}}
+    assert got["afterBulkMarks"] == {}
+    assert got["afterBulkSelected"] == []
+    assert "selFlip('contains junk')" in str(got["clusterBar"])
+    assert got["clusterActs"] == {"5": {"flip": "contains junk"}, "6": {"flip": "contains junk"}}
+    assert got["clusterSelectedAfter"] == []
+
+
+def _run_gallery_preload_js(driver_js: str):
+    """Execute the real inline script from `index.html` with fake timers and `Image` in Node vm."""
+    script_src = _index_script()
+    boot = "readHash();\nreloadDataset();"
+    assert boot in script_src, "expected boot tail in index.html script"
+    body_src = script_src.replace(boot, "")
+    harness = r"""
+const vm = require("vm");
+const fs = require("fs");
+const src = fs.readFileSync(0, "utf8");
+const elements = new Map();
+function makeEl(id) {
+  return {
+    id,
+    value: "",
+    innerHTML: "",
+    textContent: "",
+    disabled: false,
+    title: "",
+    dataset: {},
+    classList: { toggle() {}, add() {}, remove() {}, contains() { return false; } },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+  };
+}
+let nextTimerId = 1;
+const timers = new Map();
+const clearedTimers = [];
+const images = [];
+let activeImages = 0;
+let maxActiveImages = 0;
+class FakeImage {
+  constructor() {
+    this._src = "";
+    this._settled = false;
+    this.aborted = false;
+    this.onload = null;
+    this.onerror = null;
+  }
+  get src() { return this._src; }
+  set src(v) {
+    const next = String(v);
+    if (next.startsWith("data:")) {
+      if (!this._settled) {
+        this._settled = true;
+        this.aborted = true;
+        activeImages -= 1;
+      }
+      this._src = next;
+      return;
+    }
+    this._src = next;
+    activeImages += 1;
+    if (activeImages > maxActiveImages) maxActiveImages = activeImages;
+    images.push(this);
+  }
+  finish(ok = true) {
+    if (this._settled) return;
+    this._settled = true;
+    activeImages -= 1;
+    const cb = ok ? this.onload : this.onerror;
+    if (typeof cb === "function") cb();
+  }
+}
+const storage = new Map();
+const sandbox = {
+  console,
+  JSON,
+  Set,
+  Map,
+  Array,
+  Object,
+  Number,
+  String,
+  Boolean,
+  Math,
+  Date,
+  URLSearchParams,
+  setTimeout: (fn, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, ms });
+    return id;
+  },
+  clearTimeout: (id) => {
+    if (timers.delete(id)) clearedTimers.push(id);
+  },
+  setInterval: () => 0,
+  clearInterval: () => {},
+  confirm: () => true,
+  alert: () => {},
+  fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+  localStorage: {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  },
+  location: { hash: "" },
+  history: { pushState() {}, replaceState() {} },
+  window: { addEventListener() {}, scrollTo() {} },
+  document: {
+    body: { classList: { toggle() {}, add() {}, remove() {} } },
+    activeElement: null,
+    getElementById: (id) => {
+      if (!elements.has(id)) elements.set(id, makeEl(id));
+      return elements.get(id);
+    },
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    addEventListener() {},
+  },
+  Image: FakeImage,
+  __timers: timers,
+  __clearedTimers: clearedTimers,
+  __images: images,
+  __elements: elements,
+  __stats: () => ({ activeImages, maxActiveImages }),
+  __flushTimers: () => {
+    const pending = [...timers.entries()];
+    timers.clear();
+    for (const [, entry] of pending) entry.fn();
+  },
+  __resetStats: () => {
+    images.length = 0;
+    activeImages = 0;
+    maxActiveImages = 0;
+  },
+};
+vm.createContext(sandbox);
+vm.runInContext(src, sandbox);
+"""
+    node = shutil.which("node")
+    assert node is not None, "Node.js binary not found on PATH"
+    proc = subprocess.run(
+        [node, "-e", harness],
+        input=body_src + "\n(() => {\n" + driver_js + "\n})();\n",
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"node failed (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
+    return json.loads(proc.stdout)
+
+
+@budget(load="subprocess", seconds=10)
+def test_gallery_preload_defers_caps_concurrency_and_skips_imageless():
+    """Gallery preloads only PAGE+1 unit thumbnails after a delay, capped at concurrency limit, skipping imageless."""
+    driver = r"""
+const items = [];
+for (let i = 1; i <= 60; i++) {
+  const img = (i === 27 || i === 30) ? "none" : "own";
+  const it = {
+    u: "u" + i, id: i, s: "S" + i, k: "signature", v: "junk", d: "claude",
+    sb: null, or: null, sd: false, fb: null, at: "2026-12-01", src: null,
+    tg: [], wb: null, img, t: "", p: false,
+    ml: { status: "pending", ml_verdict: null, prob: null, lin_prob: null },
+    res: {}, tc: 100 - i, ts: 1, dc: 1, ac: 0, cl: i, cc: 100 - i, cs: 1,
+  };
+  if (i === 1) it.iv = 3;
+  if (i === 26) it.iv = 2;
+  items.push(it);
+}
+DATA = adapt({
+  database_id: "db1", img_epoch: "ep1", items, marks: {},
+  refresh: { done: true, at: "", error: "" }, ml_meta: { off: true, done: true },
+  recovered_eligible_count: 0, subjects: [], origins: [], tags: [],
+});
+STATE = statesOf(DATA);
+UI.view = "gallery";
+UI.mode = "individual";
+applyFilters(false);
+
+const beforeTimerCount = __images.length;
+const pendingTimerMs = [...__timers.values()].map(t => t.ms);
+const galleryHtml = __elements.get("app").innerHTML;
+
+__flushTimers();
+const afterTimerStarted = __images.map(im => im.src);
+const afterTimerActive = __stats().activeImages;
+
+let step = 0;
+while (step < __images.length && step < 100) {
+  const im = __images[step];
+  // Alternate onload and onerror so both paths advance the queue.
+  im.finish(step % 2 === 0);
+  step += 1;
+}
+
+console.log(JSON.stringify({
+  beforeTimerCount,
+  pendingTimerMs,
+  galleryHasEpochVer: galleryHtml.includes('/api/image/u1/unit?v=ep1-3'),
+  galleryHasEpoch: galleryHtml.includes('/api/image/u2/unit?v=ep1'),
+  afterTimerStarted,
+  afterTimerActive,
+  allStarted: __images.map(im => im.src),
+  stats: __stats(),
+  preloadAfterDrain: GALLERY_PRELOAD,
+  concurrency: GALLERY_PRELOAD_CONCURRENCY,
+}));
+"""
+    got = _run_gallery_preload_js(driver)
+    assert got["beforeTimerCount"] == 0, "preload must be deferred so current page thumbnails start first"
+    assert len(got["pendingTimerMs"]) == 1
+    assert got["pendingTimerMs"][0] > 0
+    assert got["galleryHasEpochVer"] is True, "gallery thumbnails must include epoch and recovery version"
+    assert got["galleryHasEpoch"] is True, "gallery thumbnails must include server img_epoch"
+    assert got["afterTimerActive"] == got["concurrency"]
+    assert got["afterTimerStarted"] == ["/api/image/u25/unit?v=ep1", "/api/image/u26/unit?v=ep1-2"]
+
+    expected_urls = [
+        f"/api/image/u{i}/unit?v=ep1-2" if i == 26 else f"/api/image/u{i}/unit?v=ep1"
+        for i in range(25, 49)
+        if i not in (27, 30)
+    ]
+    assert got["allStarted"] == expected_urls, "must preload only PAGE+1 unit thumbnails with images"
+    assert got["stats"]["maxActiveImages"] == got["concurrency"]
+    assert got["stats"]["activeImages"] == 0
+    assert got["preloadAfterDrain"] is None, "completed preload controller must drop references"
+
+
+@budget(load="subprocess", seconds=10)
+def test_gallery_preload_cancels_on_page_filter_and_view_switch():
+    """Page change, filter change, view change, and last-page boundary cancel or skip gallery preloading."""
+    driver = r"""
+const items = [];
+for (let i = 1; i <= 60; i++) {
+  items.push({
+    u: "u" + i, id: i, s: "S" + i, k: "signature", v: i <= 30 ? "junk" : "content", d: "claude",
+    sb: null, or: null, sd: false, fb: null, at: "2026-12-01", src: null,
+    tg: [], wb: null, img: "own", t: "", p: false,
+    ml: { status: "pending", ml_verdict: null, prob: null, lin_prob: null },
+    res: {}, tc: 100 - i, ts: 1, dc: 1, ac: 0, cl: i, cc: 100 - i, cs: 1,
+  });
+}
+DATA = adapt({
+  database_id: "db1", items, marks: {},
+  refresh: { done: true, at: "", error: "" }, ml_meta: { off: true, done: true },
+  recovered_eligible_count: 0, subjects: [], origins: [], tags: [],
+});
+STATE = statesOf(DATA);
+UI.view = "gallery";
+UI.mode = "individual";
+applyFilters(false);
+
+// Case 1: switch page before timer fires -> page 0's timer is cleared, only page 2 loads.
+const firstTimerCount = __timers.size;
+goPage(1);
+const clearedAfterPageSwitch = __clearedTimers.length;
+__flushTimers();
+const page2Started = __images.map(im => im.src);
+
+// Case 2: filter change while page 2 preload is in flight -> detach, abort, ignore stale.
+const staleImg = __images[0];
+const staleOnloadBefore = typeof staleImg.onload;
+UI.verdict = "junk";
+applyFilters(false);
+const staleOnloadAfterFilter = staleImg.onload;
+const staleAbortedAfterFilter = staleImg.aborted;
+const countAfterFilterBeforeStale = __images.length;
+staleImg.finish(true);
+const countAfterStaleFinish = __images.length;
+
+// Flush filter's preload (junk has 30 items -> page 1 has u25..u30), then switch to Focus view mid-flight.
+__resetStats();
+__flushTimers();
+const midFlightBeforeFocus = __images.map(im => im.src);
+const midImg = __images[0];
+UI.view = "focus";
+render();
+const preloadInFocus = GALLERY_PRELOAD;
+const midOnloadAfterFocus = midImg.onload;
+const midAbortedAfterFocus = midImg.aborted;
+const timersInFocus = __timers.size;
+const countInFocusBeforeStale = __images.length;
+midImg.finish(true);
+const countInFocusAfterStale = __images.length;
+
+// Case 3: last page in gallery schedules 0 timers.
+UI.view = "gallery";
+UI.verdict = "all";
+applyFilters(false);
+__timers.clear();
+goPage(2);
+const timersOnLastPage = __timers.size;
+
+console.log(JSON.stringify({
+  firstTimerCount,
+  clearedAfterPageSwitch,
+  page2Started,
+  staleOnloadBefore,
+  staleOnloadAfterFilter,
+  staleAbortedAfterFilter,
+  countAfterFilterBeforeStale,
+  countAfterStaleFinish,
+  midFlightBeforeFocus,
+  preloadInFocus,
+  midOnloadAfterFocus,
+  midAbortedAfterFocus,
+  timersInFocus,
+  countInFocusBeforeStale,
+  countInFocusAfterStale,
+  timersOnLastPage,
+}));
+"""
+    got = _run_gallery_preload_js(driver)
+    assert got["firstTimerCount"] == 1
+    assert got["clearedAfterPageSwitch"] >= 1
+    assert got["page2Started"] == ["/api/image/u49/unit", "/api/image/u50/unit"]
+    assert got["staleOnloadBefore"] == "function"
+    assert got["staleOnloadAfterFilter"] is None, "cancelled in-flight images must detach onload"
+    assert got["staleAbortedAfterFilter"] is True, "cancelled in-flight images must abort the network fetch"
+    assert got["countAfterStaleFinish"] == got["countAfterFilterBeforeStale"]
+    assert got["midFlightBeforeFocus"] == ["/api/image/u25/unit", "/api/image/u26/unit"]
+    assert got["preloadInFocus"] is None
+    assert got["midOnloadAfterFocus"] is None
+    assert got["midAbortedAfterFocus"] is True
+    assert got["timersInFocus"] == 0, "focus view must not schedule gallery preload"
+    assert got["countInFocusAfterStale"] == got["countInFocusBeforeStale"]
+    assert got["timersOnLastPage"] == 0, "last gallery page has no next page to preload"
+
+
+@budget(load="subprocess", seconds=5)
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_sort_by_time_individual_clusters_missing_and_hash():
+    class _SortOptionParser(HTMLParser):
+        def __init__(self) -> None:
+            super().__init__()
+            self._in_sort = False
+            self.values: list[str] = []
+
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            attr_map = dict(attrs)
+            if tag == "select" and attr_map.get("id") == "sortSel":
+                self._in_sort = True
+            elif self._in_sort and tag == "option" and attr_map.get("value") is not None:
+                self.values.append(str(attr_map["value"]))
+
+        def handle_endtag(self, tag: str) -> None:
+            if tag == "select":
+                self._in_sort = False
+
+    html = server.INDEX.read_text(encoding="utf-8")
+    assert '<option value="decided_desc">Sort: Time (Newest) ↓</option>' in html
+    assert '<option value="decided_asc">Sort: Time (Oldest) ↑</option>' in html
+    opt_parser = _SortOptionParser()
+    opt_parser.feed(html)
+    sort_values = opt_parser.values
+    assert "decided_desc" in sort_values
+    assert "decided_asc" in sort_values
+
+    # Confirm the real inline script handles individual/cluster ordering, timezone offsets, ties, nulls, and hash.
+    driver = (
+        f"const validSortValues = new Set({json.dumps(sort_values)});\n"
+        r"""
+const origGetEl = sandbox.document.getElementById;
+sandbox.document.getElementById = (id) => {
+  const el = origGetEl(id);
+  if (id === "sortSel" && !el.__validated) {
+    el.__validated = true;
+    let cur = "";
+    Object.defineProperty(el, "value", {
+      get: () => cur,
+      set: (v) => { cur = validSortValues.has(v) ? v : ""; },
+    });
+  }
+  return el;
+};
+const out = vm.runInContext(`(() => {
+  const base = {
+    s: "Alpha", k: "signature", v: "junk", d: "human", tg: [], wb: null, t: "", p: false,
+    ml: { status: "pending", ml_verdict: null, prob: null, lin_prob: null },
+    res: {}, tc: 1, ts: 1, dc: 1, ac: 0, cc: 1, cs: 1,
+  };
+  DATA = adapt({
+    database_id: "db1",
+    items: [
+      // Cluster 10: rep is id=10 (own image, older), member id=11 (twin, newest overall).
+      { ...base, id: 10, u: "u10", cl: 10, img: "own", tc: 50, cc: 50, at: "2026-12-01T10:00:00+00:00" },
+      { ...base, id: 11, u: "u11", cl: 10, img: "twin", tc: 1, cc: 50, at: "2026-12-03T12:00:00+00:00" },
+      // Same UTC instant via offset (+02:00 on lower id): string/offset-naive compare would invert the tie-break.
+      { ...base, id: 20, u: "u20", cl: 20, img: "own", at: "2026-12-02T12:00:00+02:00" },
+      { ...base, id: 21, u: "u21", cl: 21, img: "own", at: "2026-12-02T10:00:00+00:00" },
+      // Missing/invalid timestamps must sink to the bottom in BOTH directions.
+      { ...base, id: 30, u: "u30", cl: 30, img: "own", at: "" },
+      { ...base, id: 31, u: "u31", cl: 31, img: "own", at: "not-a-date" },
+    ],
+    marks: {},
+    refresh: { done: true, at: "", error: "" },
+    ml_meta: { off: true, done: true },
+    recovered_eligible_count: 0,
+    subjects: [], origins: [], tags: [],
+  });
+  STATE = statesOf(DATA);
+
+  UI.view = "gallery";
+  UI.mode = "individual";
+  UI.sort = "decided_desc";
+  applyFilters(false);
+  const indDesc = FILTERED.map(x => x.id);
+
+  UI.sort = "decided_asc";
+  applyFilters(false);
+  const indAsc = FILTERED.map(x => x.id);
+
+  UI.mode = "clusters";
+  UI.sort = "decided_desc";
+  applyFilters(false);
+  const clDesc = FILTERED.map(x => x.cluster_id);
+
+  UI.sort = "decided_asc";
+  applyFilters(false);
+  const clAsc = FILTERED.map(x => x.cluster_id);
+
+  location.hash = "#sort=decided_desc";
+  readHash();
+  const hashDescUi = UI.sort;
+  const hashDescOut = hashOf();
+
+  location.hash = "#sort=decided_asc";
+  readHash();
+  const hashAscUi = UI.sort;
+  const hashAscOut = hashOf();
+
+  location.hash = "#sort=bogus";
+  readHash();
+  const hashBogusUi = UI.sort;
+
+  return { indDesc, indAsc, clDesc, clAsc, hashDescUi, hashDescOut, hashAscUi, hashAscOut, hashBogusUi };
+})()`, sandbox);
+console.log(JSON.stringify(out));
+"""
+    )
+    got = _run_index_js(driver)
+    assert got["indDesc"] == [11, 21, 20, 10, 31, 30]
+    assert got["indAsc"] == [10, 20, 21, 11, 30, 31]
+    assert got["clDesc"] == [10, 21, 20, 31, 30]
+    assert got["clAsc"] == [20, 21, 10, 30, 31]
+    assert got["hashDescUi"] == "decided_desc"
+    assert "sort=decided_desc" in str(got["hashDescOut"])
+    assert got["hashAscUi"] == "decided_asc"
+    assert "sort=decided_asc" in str(got["hashAscOut"])
+    assert got["hashBogusUi"] == "total_chapters"

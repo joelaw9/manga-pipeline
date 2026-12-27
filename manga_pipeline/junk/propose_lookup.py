@@ -449,11 +449,18 @@ def _child_blocks_by_leaf(units: Sequence[segment.Unit]) -> dict[int, list[segme
 
 def find_margined_leaves(units: Sequence[segment.Unit]) -> dict[int, int]:
     """Return `{leaf_id: sole_block_id}` for 1-block margined leaves with `page_end is None` (Option A)."""
+    leaf_rows = {u["id"]: u["rows"] for u in units if u["kind"] == "leaf"}
+    active_blocks = [u for u in units if u["kind"] == "block"]
     children = _child_blocks_by_leaf(units)
     out: dict[int, int] = {}
     for leaf_id, blocks in children.items():
-        if len(blocks) == 1 and blocks[0]["page_end"] is None:
-            out[leaf_id] = blocks[0]["id"]
+        if len(blocks) != 1 or blocks[0]["page_end"] is not None:
+            continue
+        sole_id = blocks[0]["id"]
+        l0, l1 = leaf_rows[leaf_id]
+        if any(u["id"] != sole_id and u["rows"][1] > l0 and l1 > u["rows"][0] for u in active_blocks):
+            continue
+        out[leaf_id] = sole_id
     return out
 
 

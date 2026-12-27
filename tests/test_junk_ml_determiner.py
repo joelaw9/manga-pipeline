@@ -1,6 +1,7 @@
 """Targeted tests for PR 6.2 ML determiner, deferred commits, safety guards, and e2e_regression fixes."""
 
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -19,6 +20,7 @@ from manga_pipeline.junk import (
     ml_scorer,
     ocr,
     propose,
+    propose_lookup,
     question_store,
     runner,
     segment,
@@ -85,7 +87,77 @@ def _cand(
         semantic_own_series=False,
         sole_block_sig=sole_block_sig,
         unsafe_junk=False,
+        junk_text=False,
     )
+
+
+KEEP_SCORE = ml_scorer.Score(0.01, "keep")
+
+
+def _decision_row(decision_id: int) -> decision_store.DecisionRow:
+    return decision_store.DecisionRow(
+        id=decision_id,
+        series_key="S",
+        nature="junk",
+        determiner="human",
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by=None,
+        resolves=None,
+        images=None,
+        decided_at=AT,
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=None,
+    )
+
+
+def _near_only(signature: str, *, cut: str | None = None) -> decision_store.Decisions:
+    """Return series "S" with 1 junk decision near `signature` (8 bits off a tile): it proposes, decides nothing.
+
+    cut: the signature of a unit the series has decided junk.
+    """
+    tiles, aspect = images.sig_from_str(signature)
+    near = images.sig_to_str((tuple(t ^ 0xFF for t in tiles), aspect))
+    keys = [(501, "signature", near, None)]
+    rows = [_decision_row(501)]
+    if cut is not None:
+        rows.append(_decision_row(502))
+        keys.append((502, "signature", cut, None))
+    return decision_store.Decisions.of_index(decision_store.Index(rows, keys), "S")
+
+
+@budget(load="pure")
+def test_names_junk_reads_text_reasons_and_weak_words_at_any_height():
+    words: ocr.WordLists = {"keywords": [".com", "discord"], "weak": [".com"], "paired": [], "suppress": ["kodansha"]}
+    near = propose.Proposal(1, (propose.REASON_NEAR,))
+    for reason in ("keyword", "page_end_text", "domain", "qr"):
+        assert determine.names_junk(propose.Proposal(1, (reason,)), (), words), f"{reason} is a text reason"
+    assert ocr.text_hits("read at site.com", 1200, words) == [], "a weak word proposes nothing on a tall unit"
+    assert determine.names_junk(near, ("story", "read at site.com"), words), "a weak word still names junk there"
+    assert not determine.names_junk(near, ("a quiet day",), words)
+    assert not determine.names_junk(near, (), words)
+    assert not determine.names_junk(near, ("site.com kodansha",), words), "a suppress word cancels the hit"
+
+
+@budget(load="pure")
+def test_apply_ml_keep_holds_a_unit_naming_junk_even_when_audited(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+):
+    caplog.set_level("INFO", logger="manga_pipeline.junk.determine")
+    plain = _cand(_unit(1, "block", (0, 200), SIG_A), score=KEEP_SCORE)
+    named = _cand(_unit(2, "block", (300, 500), SIG_B), score=KEEP_SCORE)._replace(junk_text=True)
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    preds, suppressed = determine.apply_ml_keep("S", [plain, named])
+    assert [(p.key_value, p.outcome) for p in preds] == [(SIG_A, "acted"), (SIG_B, "held")]
+    assert suppressed == {1}, "the unit naming junk stays proposed"
+    assert ["junk ml:text-keep" in r.message for r in caplog.records] == [False, True], "each held unit is logged"
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: True)
+    preds, _ = determine.apply_ml_keep("S", [named])
+    assert preds[0].outcome == "held", "the audit samples only what Auto-KEEP would have dropped"
 
 
 @budget(load="pure")
@@ -192,17 +264,109 @@ def test_runner_d61_normalizes_strip_block_height_before_auto_junk_cap(
         content_digest="dig",
         decided_at=AT,
         words=words,
-        ocr_fn=lambda ims: ["join our discord" for _ in ims],
         ml_score_fn=lambda _inp: score,
         ml_auto_junk=auto_junk,
         write_nothing=True,
     )
-    dec = decision_store.Decisions.of_index(decision_store.Index([], []), "S")
-    res = runner.run_chapter(seg, dec, opts)
+    res = runner.run_chapter(seg, _near_only(blk["signature"]), opts)
     assert res.status == want_status
     assert len(res.ml_decisions) == 0
     by_key = {p.key_value: p.outcome for p in res.ml_predictions}
     assert by_key[blk["signature"]] == want_outcome
+
+
+def _run_keep(
+    seg: segment.SegmentResult,
+    dec: decision_store.Decisions,
+    texts: dict[int, str],
+    scan: runner.ScanChapterResult | None = None,
+) -> runner.RunResult:
+    """Run `seg` with every unit scored a keep, `.com` a weak keyword, and each unit's OCR text by its height."""
+    opts = runner.RunOptions(
+        series_key="S",
+        chapter_id=1,
+        content_digest="dig",
+        decided_at=AT,
+        words={"keywords": [".com"], "weak": [".com"], "paired": [], "suppress": []},
+        ocr_fn=lambda ims: [texts.get(im.height, "") for im in ims],
+        ml_score_fn=lambda _inp: KEEP_SCORE,
+        write_nothing=True,
+    )
+    return runner.run_chapter(seg, dec, opts, scan=scan)
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(("text", "want"), [("read at site.com", "waiting"), ("a quiet day", "done")])
+def test_a_tall_strip_unit_naming_a_site_is_asked_not_auto_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str, want: str
+):
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    arr = np.random.default_rng(17).integers(30, 220, size=(1200, 1000, 3), dtype=np.uint8)
+    path = tmp_path / "001.png"
+    Image.fromarray(arr, "RGB").save(path, "PNG")
+    seg = segment.segment_chapter([str(path)], ["001.png"], [(1000, 1200)], layout="strip")
+    blk = next(u for u in seg.units if u["kind"] == "block")
+    assert blk["rows"][1] - blk["rows"][0] > ocr.MAX_WEAK_PX
+    res = _run_keep(seg, _near_only(blk["signature"]), {1200: text})
+    assert res.status == want
+    assert [q.key_value for q in res.questions] == ([blk["signature"]] if want == "waiting" else [])
+
+
+def _body_page(tmp_path: Path) -> tuple[segment.SegmentResult, segment.Unit, segment.Unit]:
+    """Return a mid-chapter page of art and its 1 block, 900 px of that art: `(segments, page unit, block)`."""
+    arr = np.full((1500, 1000, 3), 255, dtype=np.uint8)
+    arr[100:1400, 100:900] = np.random.default_rng(5).integers(30, 220, size=(1300, 800, 3), dtype=np.uint8)
+    path = tmp_path / "001.png"
+    Image.fromarray(arr, "RGB").save(path, "PNG")
+    seg = segment.segment_chapter([str(path)], ["001.png"], [(1000, 1500)], layout="pages")
+    found = next(u for u in seg.units if u["kind"] == "leaf")
+    block = _unit(9001, "block", (300, 1200), SIG_D, extra=(found["id"], None, None, "body"))
+    leaf: segment.Unit = {**found, "zone": "body", "members": [block["id"]]}
+    return replace(seg, units=(leaf, block)), leaf, block
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(("text", "want"), [("read at site.com", "waiting"), ("a quiet day", "done")])
+def test_a_page_never_read_is_asked_when_its_only_block_names_a_site(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, text: str, want: str
+):
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    seg, leaf, block = _body_page(tmp_path)
+    res = _run_keep(seg, _near_only(block["signature"]), {900: text})
+    assert res.status == want
+    assert [q.key_value for q in res.questions] == ([leaf["signature"]] if want == "waiting" else [])
+
+
+@budget(load="fs")
+def test_a_page_whose_only_block_was_cut_is_not_held_for_that_blocks_text(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    seg, leaf, block = _body_page(tmp_path)
+    ad = propose.UnitEvidence(
+        ocr_text="read at site.com",
+        wording=None,
+        unit_height=900,
+        text_hits=(),
+        domain_hit=False,
+        qr_urls=(),
+        qr_junk=False,
+        clip_b64=None,
+        semantic_hit=False,
+        semantic_reasons=(),
+        band_metrics=None,
+    )
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={block["id"]: ad},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    res = _run_keep(seg, _near_only(leaf["signature"], cut=block["signature"]), {}, scan)
+    assert [(p.key_value, p.outcome) for p in res.ml_predictions] == [(leaf["signature"], "acted")]
+    assert res.status == "done"
 
 
 @budget(load="fs")

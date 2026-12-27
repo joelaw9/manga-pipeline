@@ -1,6 +1,7 @@
 """Unit tests for Phase 4.2 `runner.py` (2-pass scan + multi-round loop)."""
 
 import json
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,7 @@ from manga_pipeline.junk import (
     marks,
     ml_scorer,
     ocr,
+    offer,
     propose,
     propose_lookup,
     runner,
@@ -830,3 +832,584 @@ def test_waiting_question_inherits_semantic_fields_from_margined_leaf_block_when
     assert q.cited == (88,)
     assert q.semantic_own_series is True
     assert q.semantic_reasons == ("CLIP similarity to decision 88 (s)",)
+
+
+@budget(load="fs", seconds=2)
+def test_runner_round2_keeps_retired_junk_child_masked_on_pages_leaf(tmp_path: Path):
+    """Round 2 keeps a retired junk child block masked on its pages leaf so removed banner text is not re-read."""
+    arr = np.full((780, 400, 3), 255, dtype=np.uint8)
+    # Top junk block [10, 110) textured bright red (signable banner) separated by a >= 20 px white void.
+    banner = _make_art(100, 360, seed=55)
+    banner[:, :, 0] = 220
+    banner[:, :, 1] = np.minimum(banner[:, :, 1], 40)
+    banner[:, :, 2] = np.minimum(banner[:, :, 2], 40)
+    arr[10:110, 20:380] = banner
+    # Bottom story art [180, 760) -> after removing top banner + blank gap, [600, 670] covers 600 (1.5 aspect).
+    arr[180:760, 20:380] = _make_art(580, 360, seed=77)
+    p1, n1, s1 = _save_page(tmp_path, "001.png", arr)
+    seg = segment.segment_chapter([p1], [n1], [s1], layout="pages", aspects=(1.5,))
+    leaf = next(u for u in seg.units if u["kind"] == "leaf")
+    blocks = sorted((u for u in seg.units if u["kind"] == "block"), key=lambda u: u["rows"][0])
+    assert len(blocks) == 2
+    top_blk = blocks[0]
+    junk_row = decision_store.DecisionRow(
+        id=501,
+        series_key="s",
+        nature="junk",
+        determiner="human",
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by=None,
+        resolves=None,
+        images=None,
+        decided_at="2026-01-01T00:00:00Z",
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=None,
+    )
+    dec = decision_store.Decisions.of_index(
+        decision_store.Index([junk_row], [(501, "signature", top_blk["signature"], None)]),
+        "s",
+    )
+    words: ocr.WordLists = {"keywords": ["read at"], "weak": [], "paired": [], "suppress": []}
+    seen_top_red: list[float] = []
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        out: list[str] = []
+        for im in ims:
+            rgb = np.asarray(im.convert("RGB"))
+            if rgb.shape[0] == leaf["rows"][1] - leaf["rows"][0]:
+                top = rgb[10:110, 20:380]
+                red_frac = float(((top[:, :, 0] > 180) & (top[:, :, 1] < 60)).mean())
+                seen_top_red.append(red_frac)
+                out.append("read at example.com" if red_frac > 0.1 else "clean story")
+            else:
+                red_frac = float(((rgb[:, :, 0] > 180) & (rgb[:, :, 1] < 60)).mean())
+                out.append("read at example.com" if red_frac > 0.1 else "clean story")
+        return out
+
+    opts = _opts()._replace(words=words, ocr_fn=_ocr, write_nothing=False)
+    res = runner.run_chapter(seg, dec, opts)
+    assert seen_top_red, "leaf OCR should have run"
+    assert all(r < 0.01 for r in seen_top_red), f"Round 2 leaf OCR saw unmasked removed banner pixels: {seen_top_red}"
+    assert res.status == "done", f"expected done (no spurious leaf proposal), got {res.status} ({res.reason})"
+
+
+@budget(load="fs")
+def test_runner_round2_does_not_self_mask_already_removed_junk_leaf(tmp_path: Path):
+    """A junk leaf removed in Round 1 is not self-masked in Round 2 (keeps own-wording judgement and avoids re-OCR)."""
+    p1, n1, s1 = _save_page(tmp_path, "001.png", _make_art(300, 300, seed=91))
+    p2, n2, s2 = _save_page(tmp_path, "002.png", _make_art(300, 300, seed=92))
+    seg = segment.segment_chapter([p1, p2], [n1, n2], [s1, s2], layout="pages", aspects=(1.0,))
+    leaf = next(u for u in seg.units if u["kind"] == "leaf" and u["page_index"] == 0)
+    leaf_kept = next(u for u in seg.units if u["kind"] == "leaf" and u["page_index"] == 1)
+    wording = "subscribe to our discord server for daily updates"
+    own_wording_row = decision_store.DecisionRow(
+        id=601,
+        series_key="s",
+        nature="junk",
+        determiner="human",
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by=None,
+        resolves=None,
+        images=None,
+        decided_at="2026-01-01T00:00:00Z",
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=None,
+    )
+    agree_sig_row = decision_store.DecisionRow(
+        id=602,
+        series_key="other-series",
+        nature="junk",
+        determiner="human",
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by=None,
+        resolves=None,
+        images=None,
+        decided_at="2026-01-01T00:00:00Z",
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=None,
+    )
+    keep_row = decision_store.DecisionRow(
+        id=603,
+        series_key="s",
+        nature="content",
+        determiner="human",
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by=None,
+        resolves=None,
+        images=None,
+        decided_at="2026-01-01T00:00:00Z",
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=None,
+    )
+    dec = decision_store.Decisions.of_index(
+        decision_store.Index(
+            [own_wording_row, agree_sig_row, keep_row],
+            [
+                (601, "wording", wording, 1000),
+                (602, "signature", leaf["signature"], None),
+                (603, "signature", leaf_kept["signature"], None),
+            ],
+        ),
+        "s",
+    )
+    leaf_ocr_calls = 0
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        nonlocal leaf_ocr_calls
+        out: list[str] = []
+        for im in ims:
+            if im.height == 300:
+                leaf_ocr_calls += 1
+            arr_im = np.asarray(im.convert("RGB"))
+            is_blank = bool((arr_im.max() - arr_im.min()) < 5)
+            out.append("" if is_blank else wording)
+        return out
+
+    opts = _opts()._replace(ocr_fn=_ocr, write_nothing=False)
+    res = runner.run_chapter(seg, dec, opts)
+    assert res.status == "done"
+    assert res.rounds == 2
+    assert res.dossier is not None
+    leaf_ju = next(ju for ju in res.dossier.judged_units if ju.key_kind == "wording" and ju.key_value == wording)
+    assert leaf_ju.decision_id == 601, f"expected own-wording decision 601, got {leaf_ju}"
+    assert leaf_ocr_calls == 1, f"removed junk leaf must reuse Round 1 cached evidence (got {leaf_ocr_calls} OCR calls)"
+
+
+def _pattern_art(h: int, w: int, seed_bias: int = 0) -> np.ndarray:
+    rows = np.arange(h, dtype=np.int32)[:, None]
+    cols = np.arange(w, dtype=np.int32)[None, :]
+    base = ((rows * 17 + cols * 7 + seed_bias * 23) % 140 + 50).astype(np.uint8)
+    return np.stack([base, ((base.astype(np.int32) + 25) % 200).astype(np.uint8), base], axis=-1)
+
+
+def _dec_row(did: int, nature: str, *, series_key: str = "s", determiner: str = "human") -> decision_store.DecisionRow:
+    return decision_store.DecisionRow(
+        id=did,
+        series_key=series_key,
+        nature=nature,
+        determiner=determiner,
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by=None,
+        resolves=None,
+        images=None,
+        decided_at="2026-01-01T00:00:00Z",
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=None,
+    )
+
+
+def _subsplit_strip_seg(tmp_path: Path, name: str = "001.png") -> segment.SegmentResult:
+    # 1000 px wide (at ocr.WIDTH) x 800 px tall with white gutter at [180, 204) -> split_row 192.
+    # Use a width=500 image scaled 2x so synthetic PNG stays small & fast.
+    arr = _pattern_art(400, 500, seed_bias=3)
+    arr[90:102] = 255
+    p, n, s = _save_page(tmp_path, name, arr)
+    return segment.segment_chapter([p], [n], [s], layout="strip")
+
+
+@budget(load="fs")
+def test_runner_subsplit_disabled_when_ocr_lines_fn_none(tmp_path: Path):
+    seg = _subsplit_strip_seg(tmp_path)
+    dec = decision_store.Decisions.of_index(decision_store.Index([], []), "s")
+    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
+    opts = _opts()._replace(words=words, ocr_fn=lambda ims: ["discord" for _ in ims], ocr_lines_fn=None)
+    res = runner.run_chapter(seg, dec, opts)
+    assert res.status == "waiting"
+    assert res.rounds == 1
+    assert len(res.questions) == 1
+    assert res.questions[0].rows == (0, 400)
+
+
+@budget(load="fs")
+def test_runner_subsplit_strip_auto_decides_domain_and_handles_claude_junk_or_content(tmp_path: Path):
+    seg = _subsplit_strip_seg(tmp_path)
+    dec = decision_store.Decisions.of_index(decision_store.Index([], []), "s")
+    words: ocr.WordLists = {"keywords": ["discord", "asuracomic.net"], "weak": [], "paired": [], "suppress": []}
+
+    # Round 1 sees glued block ("asuracomic.net\nstory"); after split, banner sees "asuracomic.net" -> rule:domain-junk.
+    def _domain_ocr(ims: Sequence[Image.Image]) -> list[str]:
+        return [
+            "asuracomic.net" if im.height < 120 else ("story" if im.height < 350 else "asuracomic.net story")
+            for im in ims
+        ]
+
+    opts = _opts(write_nothing=False)._replace(
+        words=words,
+        ocr_fn=_domain_ocr,
+        ocr_lines_fn=lambda _im: [(20, 40, "asuracomic.net"), (200, 220, "story")],
+    )
+    res_auto = runner.run_chapter(seg, dec, opts)
+    assert res_auto.status == "done", res_auto.reason
+    assert res_auto.edit is not None
+    assert any(op["op"] == "remove_rows" and op["rows"] == [0, 90] for op in res_auto.edit["ops"])
+
+    # Run 1 (keyword only, no stored decision): waits on the isolated banner (0, 90), NOT the whole (0, 400) block.
+    words_kw: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
+
+    def _kw_ocr(ims: Sequence[Image.Image]) -> list[str]:
+        return ["discord" if im.height < 120 else ("story" if im.height < 350 else "discord story") for im in ims]
+
+    opts_kw = _opts(write_nothing=False)._replace(
+        words=words_kw,
+        ocr_fn=_kw_ocr,
+        ocr_lines_fn=lambda _im: [(20, 40, "discord"), (200, 220, "story")],
+    )
+    run1 = runner.run_chapter(seg, dec, opts_kw)
+    assert run1.status == "waiting"
+    assert len(run1.questions) == 1
+    assert run1.questions[0].rows == (0, 90)
+    banner_sig = run1.questions[0].key_value
+
+    # Run 2 with Claude `junk` decision -> done removing only (0, 90).
+    dec_junk = decision_store.Decisions.of_index(
+        decision_store.Index([_dec_row(1, "junk")], [(1, "signature", banner_sig, None)]), "s"
+    )
+    run2_junk = runner.run_chapter(seg, dec_junk, opts_kw)
+    assert run2_junk.status == "done", run2_junk.reason
+    assert run2_junk.edit is not None
+    assert any(op["op"] == "remove_rows" and op["rows"] == [0, 90] for op in run2_junk.edit["ops"])
+
+    # Run 2 with Claude `content` decision (FP case) -> done with 0 removals.
+    dec_keep = decision_store.Decisions.of_index(
+        decision_store.Index([_dec_row(2, "content")], [(2, "signature", banner_sig, None)]), "s"
+    )
+    run2_keep = runner.run_chapter(seg, dec_keep, opts_kw)
+    assert run2_keep.status == "done", run2_keep.reason
+    assert run2_keep.edit is not None
+    assert run2_keep.edit["ops"] == []
+
+
+@budget(load="fs", seconds=2.0)
+def test_runner_subsplit_respects_max_rounds_and_max_subsplits_cap(tmp_path: Path):
+    seg = _subsplit_strip_seg(tmp_path)
+    dec = decision_store.Decisions.of_index(decision_store.Index([], []), "s")
+    words: ocr.WordLists = {"keywords": ["asuracomic.net"], "weak": [], "paired": [], "suppress": []}
+
+    def _domain_ocr(ims: Sequence[Image.Image]) -> list[str]:
+        return [
+            "asuracomic.net" if im.height < 120 else ("story" if im.height < 350 else "asuracomic.net story")
+            for im in ims
+        ]
+
+    opts = _opts(write_nothing=False, max_rounds=2)._replace(
+        words=words,
+        ocr_fn=_domain_ocr,
+        ocr_lines_fn=lambda _im: [(20, 40, "asuracomic.net"), (200, 220, "story")],
+    )
+    # max_rounds=2: round_no=1 > max_rounds - 2 (0) -> skips split cleanly, waits on whole block.
+    res_r2 = runner.run_chapter(seg, dec, opts)
+    assert res_r2.status == "waiting"
+    assert res_r2.questions[0].rows == (0, 400)
+
+    # max_rounds=3: splits on round 1, auto-decides on round 2, converges on round 3 -> done.
+    res_r3 = runner.run_chapter(seg, dec, opts._replace(max_rounds=3))
+    assert res_r3.status == "done", res_r3.reason
+
+    # MAX_SUBSPLITS cap: build 13 disjoint end-zone blocks with gutters; only MAX_SUBSPLITS (12) split.
+    n_blocks = runner.MAX_SUBSPLITS + 1
+    parts: list[np.ndarray] = []
+    for i in range(n_blocks):
+        blk = _pattern_art(200, 500, seed_bias=i)
+        blk[50:62] = 255  # gutter inside each block
+        parts.append(blk)
+        parts.append(np.full((30, 500, 3), 255, dtype=np.uint8))  # void >= 25 px at width 500
+    big_arr = np.concatenate(parts, axis=0)
+    bp, bn, bs = _save_page(tmp_path, "many.png", big_arr)
+    seg_many = segment.segment_chapter([bp], [bn], [bs], layout="strip")
+    split_calls = 0
+
+    def _many_lines(_im: Image.Image) -> list[ocr.Line]:
+        nonlocal split_calls
+        split_calls += 1
+        return [(10, 25, "asuracomic.net"), (120, 140, "story")]
+
+    def _many_ocr(ims: Sequence[Image.Image]) -> list[str]:
+        return [
+            "asuracomic.net" if im.height < 60 else ("story" if im.height < 160 else "asuracomic.net story")
+            for im in ims
+        ]
+
+    res_many = runner.run_chapter(
+        seg_many,
+        dec,
+        _opts(write_nothing=False)._replace(words=words, ocr_fn=_many_ocr, ocr_lines_fn=_many_lines),
+    )
+    assert res_many.status == "waiting"
+    assert split_calls == runner.MAX_SUBSPLITS
+
+
+@budget(load="fs")
+def test_runner_subsplit_skips_body_straddle_and_decided_cj(tmp_path: Path):
+    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
+    calls = 0
+
+    def ocr_lines_spy(_im: Image.Image) -> list[ocr.Line]:
+        nonlocal calls
+        calls += 1
+        return [(10, 20, "discord")]
+
+    # Already-decided `contains junk` block -> never sub-split.
+    seg = _subsplit_strip_seg(tmp_path)
+    orig_sig = seg.units[0]["signature"]
+    dec_cj = decision_store.Decisions.of_index(
+        decision_store.Index([_dec_row(10, "contains junk")], [(10, "signature", orig_sig, None)]), "s"
+    )
+    res_cj = runner.run_chapter(
+        seg,
+        dec_cj,
+        _opts(write_nothing=False)._replace(
+            words=words, ocr_fn=lambda ims: ["discord" for _ in ims], ocr_lines_fn=ocr_lines_spy
+        ),
+    )
+    assert res_cj.status == "done"
+    assert calls == 0
+
+    # Body-only block [850, 1150) separated by voids (width=100 -> first_end=800, last_start=1200) is zone='body'.
+    # Propose it via Hamming-7 near match (undecided!) so _subsplit_target's zone == 'body' guard is truly exercised.
+    body_arr = _make_art(2200, 100, seed=21)
+    body_arr[820:850] = 255
+    body_arr[950:954] = 255  # gutter inside body block [850, 1150)
+    body_arr[1150:1180] = 255
+    pb, nb, sb = _save_page(tmp_path, "body.png", body_arr)
+    seg_body = segment.segment_chapter([pb], [nb], [sb], layout="strip")
+    body_u = next(u for u in seg_body.units if u["zone"] == "body")
+    tiles, aspect = images.sig_from_str(body_u["signature"])
+    near_tiles = (tiles[0] ^ 0x7F, *tiles[1:])
+    near_sig = images.sig_to_str((near_tiles, aspect))
+    dec_near = decision_store.Decisions.of_index(
+        decision_store.Index(
+            [_dec_row(11, "junk")],
+            [(11, "signature", near_sig, None)],
+        ),
+        "s",
+    )
+    bh = body_u["rows"][1] - body_u["rows"][0]
+    res_body = runner.run_chapter(
+        seg_body,
+        dec_near,
+        _opts(write_nothing=False)._replace(
+            words=words,
+            ocr_fn=lambda ims: ["discord" if im.height == bh else "" for im in ims],
+            ocr_lines_fn=ocr_lines_spy,
+        ),
+    )
+    assert res_body.status == "waiting"
+    assert any(q.rows == body_u["rows"] for q in res_body.questions)
+    assert calls == 0
+
+
+@budget(load="fs", seconds=1.0)
+def test_runner_subsplit_pages_childless_and_fp_run3(tmp_path: Path):
+    # 2 normal pages (aspect 1.0, 500x500): page 0 has textured art (signable both sides) and white gutter [90, 102).
+    a0 = _make_art(500, 500, seed=31)
+    a0[90:102] = 255
+    a1 = _make_art(500, 500, seed=32)
+    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
+    p1, n1, s1 = _save_page(tmp_path, "002.png", a1)
+    seg = segment.segment_chapter([p0, p1], [n0, n1], [s0, s1], layout="pages", aspects=(1.0,))
+    dec = decision_store.Decisions.of_index(decision_store.Index([], []), "s")
+    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
+    before_members = tuple((u["id"], tuple(u["members"])) for u in seg.units)
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        out: list[str] = []
+        for im in ims:
+            if im.height < 120:
+                out.append("discord")
+            elif im.height == 500:
+                arr_im = np.asarray(im.convert("RGB"))
+                # Only page 0 has the banner; page 1 (a1) is clean story art.
+                is_page0 = int(arr_im[250, 250, 0]) == int(a0[250, 250, 0])
+                top_masked = arr_im[:80].std() < 5
+                out.append("discord story" if (is_page0 and not top_masked) else "story")
+            else:
+                out.append("story")
+        return out
+
+    opts = _opts(write_nothing=False)._replace(
+        words=words,
+        ocr_fn=_ocr,
+        ocr_lines_fn=lambda _im: [(20, 40, "discord"), (200, 220, "story")],
+    )
+    run1 = runner.run_chapter(seg, dec, opts)
+    assert run1.status == "waiting"
+    # Parent leaf is suppressed while isolated banner child (0, 90) waits.
+    assert any(q.rows == (0, 90) and q.unit_kind == "block" for q in run1.questions)
+    assert tuple((u["id"], tuple(u["members"])) for u in seg.units) == before_members
+    banner_q = next(q for q in run1.questions if q.rows == (0, 90))
+
+    # Pages FP: deciding isolated child `content` causes parent leaf to unsuppress in Run 2 before Run 3 done.
+    dec_fp = decision_store.Decisions.of_index(
+        decision_store.Index([_dec_row(5, "content")], [(5, "signature", banner_q.key_value, None)]), "s"
+    )
+    run2 = runner.run_chapter(seg, dec_fp, opts)
+    assert run2.status == "waiting"
+    assert any(q.unit_kind == "leaf" and q.page == 0 for q in run2.questions)
+
+    # Deciding banner `junk` removes only (0, 90); PR #371 masks banner on leaf 0 -> done.
+    dec_j = decision_store.Decisions.of_index(
+        decision_store.Index([_dec_row(6, "junk")], [(6, "signature", banner_q.key_value, None)]), "s"
+    )
+    run2_j = runner.run_chapter(seg, dec_j, opts)
+    assert run2_j.status == "done", run2_j.reason
+    assert run2_j.edit is not None
+    assert any(op["op"] == "remove_rows" and op["page"] == 0 and op["rows"] == [0, 90] for op in run2_j.edit["ops"])
+
+
+@budget(load="fs")
+def test_runner_subsplit_margined_leaf_skips_judged_sole_block_and_offered(tmp_path: Path):
+    # Page 0 has blank top/bottom margins (60 px each) around a single block (60, 440) with gutter at [150, 162).
+    a0 = np.full((500, 500, 3), 255, dtype=np.uint8)
+    a0[60:440] = _make_art(380, 500, seed=37)
+    a0[150:162] = 255
+    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
+    seg = segment.segment_chapter([p0], [n0], [s0], layout="pages", aspects=(1.0,))
+    leaf = next(u for u in seg.units if u["kind"] == "leaf")
+    sole = next(u for u in seg.units if u["kind"] == "block" and u["parent"] == leaf["id"])
+    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
+    calls = 0
+
+    def ocr_lines_spy(_im: Image.Image) -> list[ocr.Line]:
+        nonlocal calls
+        calls += 1
+        return [(20, 40, "discord"), (180, 200, "story")]
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        return ["discord" if im.height < 120 else ("story" if im.height < 350 else "discord story") for im in ims]
+
+    dec_empty = decision_store.Decisions.of_index(decision_store.Index([], []), "s")
+    base_opts = _opts(write_nothing=False)._replace(words=words, ocr_fn=_ocr, ocr_lines_fn=ocr_lines_spy)
+
+    # Already-judged sole block (`contains junk`) -> margined leaf must NOT sub-split or retire sole block.
+    dec_judged = decision_store.Decisions.of_index(
+        decision_store.Index([_dec_row(99, "contains junk")], [(99, "signature", sole["signature"], None)]), "s"
+    )
+    res_judged = runner.run_chapter(seg, dec_judged, base_opts)
+    assert res_judged.status == "waiting"
+    assert calls == 0
+
+    # Lifted offer on sole block -> never sub-split.
+    sole_offer = offer.OfferRow(1, 1, None, "abc", 0, offer.OfferRegion("rows", 60, 440), "2026-01-01T00:00:00Z")
+    res_off_sole = runner.run_chapter(seg, dec_empty, base_opts._replace(offers=(sole_offer,)))
+    assert res_off_sole.status == "waiting"
+    assert calls == 0
+
+    # Direct offer on leaf -> never sub-split.
+    leaf_offer = offer.OfferRow(2, 1, None, "abc", 0, offer.OfferRegion("page"), "2026-01-01T00:00:00Z")
+    res_off_leaf = runner.run_chapter(seg, dec_empty, base_opts._replace(offers=(leaf_offer,)))
+    assert res_off_leaf.status == "waiting"
+    assert calls == 0
+
+    # Unjudged margined leaf splits sole block's rows (60, 440) -> opens waiting question on (60, 150).
+    res_open = runner.run_chapter(seg, dec_empty, base_opts)
+    assert res_open.status == "waiting"
+    assert calls == 1
+    assert any(q.rows == (60, 150) and q.unit_kind == "block" for q in res_open.questions)
+
+
+@budget(load="fs")
+def test_runner_subsplit_unsignable_child_keeps_original_and_no_oscillation(tmp_path: Path, monkeypatch):
+    # Simulate an unsignable child where trial resegment_range yields only 1 block (< 2).
+    seg = _subsplit_strip_seg(tmp_path, "unsig.png")
+    orig_rows = seg.units[0]["rows"]
+    monkeypatch.setattr(segment, "resegment_range", lambda *_a, **_kw: [seg.units[0]])
+    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
+    calls = 0
+
+    def ocr_lines_spy(_im: Image.Image) -> list[ocr.Line]:
+        nonlocal calls
+        calls += 1
+        return [(20, 40, "discord"), (200, 220, "story")]
+
+    res = runner.run_chapter(
+        seg,
+        decision_store.Decisions.of_index(decision_store.Index([], []), "s"),
+        _opts(write_nothing=False)._replace(
+            words=words, ocr_fn=lambda ims: ["discord story" for _ in ims], ocr_lines_fn=ocr_lines_spy
+        ),
+    )
+    assert res.status == "waiting"
+    assert calls == 1
+    assert len(res.questions) == 1
+    assert res.questions[0].rows == orig_rows
+
+
+@budget(load="fs", seconds=1.0)
+def test_runner_subsplit_lone_junction_block_dedups_and_blocks_false_margined_leaf(tmp_path: Path):
+    # Finding #1: lone_junction multi-page block (0, 1000) overlaps leaf 0 (0, 500) and leaf 1 (500, 1000).
+    # Realistic OCR returning "discord story" on block 2 (h=1000) must NOT leave a glued (0, 1000) question.
+    a0 = _make_art(500, 500, seed=41)
+    a0[90:102] = 255
+    a1 = _make_art(500, 500, seed=42)
+    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
+    p1, n1, s1 = _save_page(tmp_path, "002.png", a1)
+    seg = segment.segment_chapter([p0, p1], [n0, n1], [s0, s1], layout="pages", aspects=(1.0,))
+    assert any(u["kind"] == "block" and u["rows"] == (0, 1000) for u in seg.units)
+    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
+    dec = decision_store.Decisions.of_index(decision_store.Index([], []), "s")
+
+    def _ocr_realistic(ims: Sequence[Image.Image]) -> list[str]:
+        out: list[str] = []
+        for im in ims:
+            if im.height < 120:
+                out.append("discord")
+            elif im.height in (500, 1000):
+                arr_im = np.asarray(im.convert("RGB"))
+                has_top = int(arr_im[45, 250, 0]) == int(a0[45, 250, 0])
+                out.append("discord story" if has_top else "story")
+            else:
+                out.append("story")
+        return out
+
+    res = runner.run_chapter(
+        seg,
+        dec,
+        _opts(write_nothing=False)._replace(
+            words=words,
+            ocr_fn=_ocr_realistic,
+            ocr_lines_fn=lambda _im: [(20, 40, "discord"), (200, 220, "story")],
+        ),
+    )
+    assert res.status == "waiting"
+    assert [(q.unit_kind, q.rows) for q in res.questions] == [("block", (0, 90))]
+
+    # Finding #2: splitting a lone_junction block with a 350 px top banner on page 0 (0.70 of leaf 0, 0.35 of block 2)
+    # attaches c1=(0, 350) to leaf 0 while c2=(362, 1000) overlaps leaf 0 with parent=None.
+    # find_margined_leaves must NOT classify leaf 0 as a margined leaf.
+    b0 = _make_art(500, 500, seed=43)
+    b0[350:362] = 255
+    b1 = _make_art(500, 500, seed=44)
+    q0, m0, t0 = _save_page(tmp_path, "b01.png", b0)
+    q1, m1, t1 = _save_page(tmp_path, "b02.png", b1)
+    seg2 = segment.segment_chapter([q0, q1], [m0, m1], [t0, t1], layout="pages", aspects=(1.0,))
+    leaf0 = next(u for u in seg2.units if u["kind"] == "leaf" and u["page_index"] == 0)
+    split_children = segment.resegment_range(segment.with_extra_splits(seg2, [356]), (0, 1000), next_id=10)
+    assert any(c["rows"] == (0, 350) and c["parent"] == leaf0["id"] for c in split_children)
+    assert any(c["rows"] == (362, 1000) and c["parent"] is None for c in split_children)
+    units_after = [u for u in seg2.units if u["rows"] != (0, 1000)] + split_children
+    assert leaf0["id"] not in propose_lookup.find_margined_leaves(units_after)

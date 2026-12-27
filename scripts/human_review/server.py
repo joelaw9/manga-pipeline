@@ -40,6 +40,7 @@ import hmac
 import ipaddress
 import json
 import logging
+import secrets
 import sys
 import threading
 import time
@@ -84,6 +85,7 @@ TOKEN_MIN = 32  # characters a token needs when the server is bound beyond loopb
 TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")  # secrets.token_urlsafe's
 COOKIE = "review_token"
 COOKIE_AGE = 400 * 24 * 3600  # seconds: the longest a browser keeps a cookie
+IMAGE_CACHE_CONTROL = "private, max-age=3600"
 INDEX = Path(__file__).with_name("index.html")
 TEXT_SHOWN = 120  # OCR text characters the list carries for search
 TEXT_READ_WORKERS = 16  # concurrent info.json reads over SMB during refresh
@@ -489,11 +491,41 @@ class App:
         self.precache = Precache()
         self._root = config.abs_path(cfg["paths"]["candidates"])
         self._recovered = review / recover.FOLDER
+        self._cache_lock = threading.Lock()
+        self._cache_gen = 0
+        self._db_gen = 0
+        self._dataset_seq = 0
+        self._dataset_applied_seq = 0
+        self._image_epoch = secrets.token_hex(4)
         self._units: dict[str, refresh.Unit] = {}
         self._decision_ids: dict[str, int] = {}
+        self._images: dict[str, str | None] = {}
+        self._found: dict[str, tuple[str | None, str | None, score.Found]] = {}
+        self._image_versions: dict[str, int] = {}
+
+    def _lookup_unit(self, uid: str) -> tuple[refresh.Unit | None, int | None]:
+        with self._cache_lock:
+            return self._units.get(uid), self._decision_ids.get(uid)
+
+    def _invalidate_image_cache(self, uid: str | None = None) -> None:
+        """Drop cached image lookups: 1 unit (and bump its cache-bust version) or all units."""
+        with self._cache_lock:
+            self._cache_gen += 1
+            if uid is None:
+                self._db_gen += 1
+                self._images.clear()
+                self._found.clear()
+            else:
+                self._images.pop(uid, None)
+                self._found.pop(uid, None)
+                self._image_versions[uid] = self._image_versions.get(uid, 0) + 1
 
     def dataset(self) -> dict[str, Json]:
         """Return the live list: every active decision with its stats, marks, and refresh state."""
+        with self._cache_lock:
+            db_gen = self._db_gen
+            self._dataset_seq += 1
+            seq = self._dataset_seq
         with db.read_only_snapshot(self.cfg) as conn:
             database_id = db.database_id(conn)
             rows = conn.execute(LIST).fetchall()
@@ -501,19 +533,24 @@ class App:
         result = self.refresher.result
         recovered = {p.name for p in self._recovered.iterdir()} if self._recovered.is_dir() else set[str]()
         scores, scoring = self.scorer.scores(), self.scorer.state()
+        with self._cache_lock:
+            image_versions = dict(self._image_versions)
         eligible = 0
         items: list[Json] = []
         units: dict[str, refresh.Unit] = {}
         decision_ids: dict[str, int] = {}
+        images: dict[str, str | None] = {}
         for r in rows:
             did = int(r["id"])
             unit = refresh.unit_key(str(r["series_key"]), r["key_kind"], r["digest"], did)
             uid = refresh.unit_id(unit)
+            row_images = None if r["images"] is None else str(r["images"])
             units[uid] = unit
             decision_ids[uid] = did
+            images[uid] = row_images
             s = result.stats.get(did)
             twin = result.twins.get(did)
-            image = "own" if r["images"] else "twin" if twin else "recovered" if uid in recovered else "none"
+            image = "own" if row_images else "twin" if twin else "recovered" if uid in recovered else "none"
             nature = str(r["nature"])
             subject = None if r["subject"] is None else str(r["subject"])
             item: dict[str, Json] = {
@@ -532,11 +569,13 @@ class App:
                 "tg": list(r["tags"]),
                 "wb": None if r["written_by"] is None else int(r["written_by"]),
                 "img": image,
-                "t": result.texts.get(str(r["images"] or twin or ""), "")[:TEXT_SHOWN],
+                "t": result.texts.get(str(row_images or twin or ""), "")[:TEXT_SHOWN],
                 "p": not result.done or did > result.baseline,
                 "ml": ml_of(scores.get(uid), str(r["key_kind"] or "search"), nature, image, scoring.meta),
                 "res": cast("Json", dict(result.resolutions.get(did, {}))),
             }
+            if ver := image_versions.get(uid):
+                item["iv"] = ver
             eligible += image == "recovered" and str(r["determiner"]) != decision_store.ML
             if s is not None:
                 item |= {
@@ -550,10 +589,17 @@ class App:
                     "cs": s.cluster_series,
                 }
             items.append(item)
-        self._units = units
-        self._decision_ids = decision_ids
+        with self._cache_lock:
+            if self._db_gen == db_gen and seq > self._dataset_applied_seq:
+                self._dataset_applied_seq = seq
+                self._cache_gen += 1
+                self._units = units
+                self._decision_ids = decision_ids
+                self._images = images
+                self._found = {}
         return {
             "database_id": database_id,
+            "img_epoch": self._image_epoch,
             "items": items,
             "marks": cast("Json", self.marks.all()),
             "refresh": {
@@ -573,8 +619,7 @@ class App:
 
     def item(self, uid: str) -> dict[str, Json] | None:
         """Return 1 unit's details: its decision rows, stats, and kept images' info."""
-        unit = self._units.get(uid)
-        did = self._decision_ids.get(uid)
+        unit, did = self._lookup_unit(uid)
         if unit is None or did is None:
             return None
         with db.read_only_snapshot(self.cfg) as conn:
@@ -604,17 +649,34 @@ class App:
         }
 
     def _image_of(self, uid: str) -> score.Found | None:
-        unit = self._units.get(uid)
-        did = self._decision_ids.get(uid)
-        if unit is None or did is None:
-            return None
-        with db.read_only_snapshot(self.cfg) as conn:
-            row = conn.execute(
-                db.sql.SQL("SELECT images FROM decision WHERE id = %s AND {}").format(decision_store.ACTIVE),
-                (did,),
-            ).fetchone()
+        with self._cache_lock:
+            unit = self._units.get(uid)
+            did = self._decision_ids.get(uid)
+            if unit is None or did is None:
+                return None
+            gen = self._cache_gen
+            has_images = uid in self._images
+            row_images = self._images.get(uid)
+            cached_found = self._found.get(uid)
+        if not has_images:
+            with db.read_only_snapshot(self.cfg) as conn:
+                row = conn.execute(
+                    db.sql.SQL("SELECT images FROM decision WHERE id = %s AND {}").format(decision_store.ACTIVE),
+                    (did,),
+                ).fetchone()
+            row_images = None if row is None or row["images"] is None else str(row["images"])
+            with self._cache_lock:
+                if self._cache_gen == gen:
+                    self._images[uid] = row_images
         twin = self.refresher.result.twins.get(did)
-        return score.image_of(self._root, self._recovered, None if row is None else row["images"], twin, uid)
+        if cached_found is not None and cached_found[0] == row_images and cached_found[1] == twin:
+            return cached_found[2]
+        found = score.image_of(self._root, self._recovered, row_images, twin, uid)
+        if found is not None:
+            with self._cache_lock:
+                if self._cache_gen == gen:
+                    self._found[uid] = (row_images, twin, found)
+        return found
 
     def image(self, uid: str, which: str) -> Path | None:
         """Return a unit's `unit.png` or `context.png` path, or None."""
@@ -623,7 +685,7 @@ class App:
         return path if path is not None and path.is_file() else None
 
     def _active(self, uid: str) -> recover.Unit | None:
-        unit = self._units.get(uid)
+        unit, _ = self._lookup_unit(uid)
         if unit is None:
             return None
         with db.read_only_snapshot(self.cfg) as conn:
@@ -641,8 +703,7 @@ class App:
 
     def recover(self, uid: str, *, use_suwayomi: bool, force: bool) -> tuple[dict[str, Json], int]:
         """Recover a unit's images from a chapter file and return `(reply, http_status)`."""
-        unit = self._units.get(uid)
-        did = self._decision_ids.get(uid)
+        unit, did = self._lookup_unit(uid)
         active = None if unit is None else self._active(uid)
         if unit is None or did is None or active is None:
             return {"ok": False, "error": "unknown unit or no active decision: reload"}, 404
@@ -651,6 +712,7 @@ class App:
         outcome = self.recoverer.recover(active, samples, use_suwayomi=use_suwayomi, force=force)
         if not outcome.ok:
             return {"ok": False, "error": outcome.note}, 422
+        self._invalidate_image_cache(uid)
         out: dict[str, Json] = {"ok": True, "note": outcome.note}
         try:
             entry = self.scorer.rescore(unit)
@@ -674,7 +736,8 @@ class App:
 
         Its text: the OCR text of the image it shows (info.json), else read from that image (translate.source_text).
         """
-        if uid not in self._units:
+        unit, _ = self._lookup_unit(uid)
+        if unit is None:
             return None
         found = self._image_of(uid)
         stored = "" if found is None else _read_text(found.folder.parent, found.folder.name)
@@ -685,8 +748,7 @@ class App:
 
     def kavita(self, uid: str) -> dict[str, Json] | None:
         """Return a unit's Kavita links: its series and a sample chapter's file."""
-        unit = self._units.get(uid)
-        did = self._decision_ids.get(uid)
+        unit, did = self._lookup_unit(uid)
         if unit is None or did is None:
             return None
         s = self.refresher.result.stats.get(did)
@@ -718,7 +780,10 @@ class App:
         """Validate and apply staged queue, act, and mark entries in 1 request (`POST /api/apply`)."""
         req = batch_apply.parse_request(body)
         with closing(self._writer()) as conn:
-            out = batch_apply.apply(self.cfg, conn, self.marks, req)
+            try:
+                out = batch_apply.apply(self.cfg, conn, self.marks, req)
+            finally:
+                self._invalidate_image_cache()
         q_out = cast("dict[str, Json]", out["queue"])
         a_out = cast("dict[str, Json]", out["acts"])
         m_out = cast("dict[str, Json]", out["marks"])
@@ -743,6 +808,7 @@ class App:
             raise TypeError(msg)
         with closing(self._writer()) as conn:
             new = redecide.undo(conn, act_id, db.now(conn))
+        self._invalidate_image_cache()
         log.info("review tool: junk act %d undid act %d", new, act_id)
         return {"act": new, "did": f"undid act {act_id}"}
 
@@ -894,6 +960,8 @@ class App:
             raise ValueError(msg)
         with closing(self._writer()) as conn:
             outcome = reach.answer_infill_audit(self.cfg, conn, dossier_id, unit_no, answer)
+        if outcome.new_decision_id is not None:
+            self._invalidate_image_cache()
         log.info(
             "review tool: infill audit dossier %d unit %d answered %s (act %s, reached %d)",
             dossier_id,
@@ -952,12 +1020,12 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _file(self, path: Path, content_type: str) -> None:
+    def _file(self, path: Path, content_type: str, *, cache_control: str = "no-store") -> None:
         data = path.read_bytes()
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache_control)
         self.end_headers()
         self.wfile.write(data)
 
@@ -966,7 +1034,7 @@ class Handler(BaseHTTPRequestHandler):
         if path is None:
             self._json({"error": "no image"}, 404)
         else:
-            self._file(path, "image/png")
+            self._file(path, "image/png", cache_control=IMAGE_CACHE_CONTROL)
 
     def _same_host(self) -> bool:
         """Whether the Host header names this server (refuses DNS-rebound requests)."""

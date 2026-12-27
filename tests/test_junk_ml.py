@@ -2,6 +2,7 @@
 
 import hashlib
 import io
+import itertools
 import json
 import zipfile
 from contextlib import closing
@@ -564,22 +565,16 @@ def _short_panels_cbz(panels: list[str]) -> bytes:
 @budget(load="pool", seconds=30)
 @pytest.mark.parametrize("mode", ["auto-keep", "shadow-junk", "auto-junk", "audit-keep", "audit-junk"])
 def test_ml_gate_end_to_end_in_junk_stage(tmp_path, monkeypatch, caplog, mode):
-    calls = 0
+    keeps = mode in ("auto-keep", "audit-keep")  # proposed by similarity: a junk word is held from Auto-KEEP
+    texts = itertools.chain(["" if keeps else KEYWORD_TEXT], itertools.repeat(""))  # the first unit read
     monkeypatch.setattr(ml_scorer, "audited", lambda *_: mode.startswith("audit"))
-
-    def ocr_last(ims: Any, _device: str, _workers: int, _model_dir: Path) -> list[str]:
-        nonlocal calls
-        out: list[str] = []
-        for _ in ims:
-            calls += 1
-            out.append(KEYWORD_TEXT if calls == 1 else "")
-        return out
-
-    monkeypatch.setattr(ocr, "texts", ocr_last)
+    monkeypatch.setattr(ocr, "texts", lambda ims, _device, _workers, _model_dir: [next(texts) for _ in ims])
     site = Site(tmp_path, monkeypatch)
     _make_bundle(Path(site.cfg["paths"]["ml_models"]))
-    monkeypatch.setattr(ml_scorer, "MIN_BANK", 0)  # the site's bank is empty; its size is not under test here
-    prob = 0.01 if mode in ("auto-keep", "audit-keep") else 0.995
+    monkeypatch.setattr(ml_scorer, "MIN_BANK", 0)  # the bank's size is not under test here
+    if keeps:
+        _seed_bank_row(site, series_key="OtherSeries", nature="junk", vec=_unit_vec(0.6, 0.8))
+    prob = 0.01 if keeps else 0.995
     site.cfg["junk"]["ml_model"] = "clip_test"
     site.cfg["junk"]["ml_auto_junk"] = mode in ("auto-junk", "audit-junk")
     monkeypatch.setattr(
@@ -609,7 +604,7 @@ def test_ml_gate_end_to_end_in_junk_stage(tmp_path, monkeypatch, caplog, mode):
     elif mode == "auto-keep":
         assert site.chapters() == [("comicinfo", "ready", None)], "Auto-KEEP clears junk and convert without Claude"
         assert site.rows("SELECT id FROM question WHERE closed_at IS NULL") == []
-        assert site.rows("SELECT id FROM decision") == []
+        assert site.rows("SELECT id FROM decision WHERE determiner = 'ml'") == []
         assert any("junk ml:auto-keep" in r.message for r in caplog.records)
     elif mode == "shadow-junk":
         assert site.chapters() == [("junk", "waiting", "junk_decision")], "shadow mode leaves questions for Claude"

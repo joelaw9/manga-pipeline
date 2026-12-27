@@ -63,6 +63,8 @@ from manga_pipeline.junk import (
     runner,
     scan_store,
     segment,
+    staff_credits,
+    subsplit,
 )
 from manga_pipeline.metadata import merge
 from manga_pipeline.replies import Json
@@ -578,6 +580,35 @@ def _make_ocr_fn(cfg: config.Config) -> Callable[[Sequence[Image.Image]], Sequen
     return ocr_fn
 
 
+def _make_ocr_lines_fn(cfg: config.Config) -> subsplit.OcrLinesFn:
+    junk_cfg = cfg["junk"]
+    device = str(junk_cfg["ocr_device"])
+    model_dir = ocr.models_dir(cfg)
+
+    def ocr_lines_fn(im: Image.Image) -> list[ocr.Line]:
+        return ocr.primary_lines(im, device, model_dir)
+
+    return ocr_lines_fn
+
+
+def _make_staff_credits_fn(cfg: config.Config) -> subsplit.StaffCreditsFn:
+    device = str(cfg["junk"]["ocr_device"])
+
+    def staff_credits_fn(
+        cv: canvas.Canvas,
+        rows: tuple[int, int],
+        cache: dict[str, Image.Image],
+    ) -> list[staff_credits.CreditRun]:
+        return staff_credits.runs_over(
+            lambda a, b: canvas.render_rows(cv, a, b, cache),
+            (cv.width, cv.height),
+            [rows],
+            device,
+        )
+
+    return staff_credits_fn
+
+
 def _run_options(
     ctx: workflow.Context,
     chapter: db.Row,
@@ -624,6 +655,8 @@ def _run_options(
             ml_retired_fn = ml_retired_impl
             has_open_question_fn = has_open_question_impl
 
+    ocr_lines_fn = _make_ocr_lines_fn(ctx.cfg) if with_semantic else None
+    staff_credits_fn = _make_staff_credits_fn(ctx.cfg) if with_semantic else None
     return runner.RunOptions(
         series_key=key,
         chapter_id=chapter["id"],
@@ -648,6 +681,8 @@ def _run_options(
         ml_retired_fn=ml_retired_fn,
         has_open_question_fn=has_open_question_fn,
         rework=workflow.is_rework(chapter),
+        ocr_lines_fn=ocr_lines_fn,
+        staff_credits_fn=staff_credits_fn,
     )
 
 

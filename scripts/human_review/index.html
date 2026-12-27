@@ -436,13 +436,13 @@
   .g-thumb img { max-width: 100%; max-height: 100%; object-fit: contain; }
   .g-body { padding: 8px 10px; display: flex; flex-direction: column; gap: 5px; font-size: 12px; }
   .g-title { font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  .g-actions { display: flex; gap: 4px; padding: 6px 10px 8px; border-top: 1px solid var(--border); }
-  .g-actions button { flex: 1; padding: 4px 6px; font-size: 11px; justify-content: center; }
+  .g-actions { display: flex; flex-wrap: wrap; gap: 4px; padding: 6px 10px 8px; border-top: 1px solid var(--border); }
+  .g-actions button { flex: 1 1 auto; padding: 4px 6px; font-size: 11px; justify-content: center; white-space: nowrap; }
   .g-card { position: relative; }
   .g-card.selected { outline: 2px solid var(--accent); outline-offset: -2px; }
   .g-sel-wrap { position: absolute; top: 0; left: 0; padding: 8px; z-index: 1; cursor: pointer; }
   .g-sel-wrap input { width: 18px; height: 18px; cursor: pointer; }
-  .sel-bar { position: sticky; top: 0; z-index: 5; display: flex; gap: 8px; align-items: center; margin: 0 0 12px; padding: 8px 12px; background: var(--panel); border: 1px solid var(--accent); border-radius: 8px; }
+  .sel-bar { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 12px; padding: 8px 12px; background: var(--panel); border: 1px solid var(--accent); border-radius: 8px; }
   .sel-bar:empty { display: none; }
 
   .pager {
@@ -616,6 +616,8 @@
     <option value="ml_prob_desc">Sort: ML P(junk) ↓</option>
     <option value="ml_prob_asc">Sort: ML P(junk) ↑</option>
     <option value="ml_uncertain">Sort: ML Most Uncertain</option>
+    <option value="decided_desc">Sort: Time (Newest) ↓</option>
+    <option value="decided_asc">Sort: Time (Oldest) ↑</option>
   </select>
   <select id="mlSel" title="Filter by ML verdict / uncertainty">
     <option value="all">ML: All</option>
@@ -709,7 +711,6 @@ let STATE = {};
 let ITEM_CACHE = {};
 let KAVITA_CACHE = {};
 let TRANS = {};  // unit -> its translation (translations.json's entry)
-let IMG_BUST = {};  // unit -> a query string that makes the browser fetch a recovered image again
 let AUTO_KO = localStorage.getItem("review_auto_ko") === "1";
 let FILTERED = [];
 let IDX = 0;
@@ -898,6 +899,7 @@ function itemKey(item) {
 }
 
 function applyFilters(keepCurrentId = false) {
+  cancelGalleryPreload();
   const want = WANT;
   WANT = null;
   const prevKey = want ? want.item : keepCurrentId && FILTERED[IDX] ? itemKey(FILTERED[IDX]) : null;
@@ -968,6 +970,14 @@ function applyFilters(keepCurrentId = false) {
       const db = itemMl(b).prob !== null && itemMl(b).prob !== undefined ? Math.abs(itemMl(b).prob - 0.5) : 9;
       return (da - db) || (b.total_chapters - a.total_chapters);
     }
+    if (UI.sort === "decided_desc" || UI.sort === "decided_asc") {
+      const ta = a.decided_ms, tb = b.decided_ms;
+      const dir = UI.sort === "decided_desc" ? 1 : -1;
+      if (ta === null && tb === null) return dir * (itemKey(b) - itemKey(a));
+      if (ta === null) return 1;
+      if (tb === null) return -1;
+      return (dir * (tb - ta)) || (dir * (itemKey(b) - itemKey(a)));
+    }
     return (b[UI.sort] - a[UI.sort]) || (b.total_chapters - a.total_chapters) || (b.total_series - a.total_series);
   });
 
@@ -1015,7 +1025,7 @@ function updateHeaderStats() {
   `;
   document.getElementById("notice").textContent = r.done || r.error ? ""
     : "The first full refresh is running. Until it ends there are no chapter or series counts: "
-      + "the list is in decision-id order, not sorted by the chapter or series sorts (the ML sorts work on the scores made so far). This page reloads itself each minute until it ends.";
+      + "the list is in decision-id order, not sorted by the chapter or series sorts (the time sorts work immediately, and the ML sorts work on the scores made so far). This page reloads itself each minute until it ends.";
 }
 
 function resSummaryText(res) {
@@ -1033,16 +1043,87 @@ function imgBadgeHtml(rep) {
   return `<span class="badge img-${esc(rep.img_source)}">${esc(map[rep.img_source] || rep.img_source)}</span>`;
 }
 
+function unitImgUrl(rep, which = "unit") {
+  const epoch = DATA?.img_epoch || "";
+  const ver = rep.img_ver ? (epoch ? `${epoch}-${rep.img_ver}` : String(rep.img_ver)) : epoch;
+  return `/api/image/${rep.unit}/${which}${ver ? `?v=${ver}` : ""}`;
+}
+
 function prefetchNext() {
   for (const offset of [1, 2]) {
     const nxt = FILTERED[IDX + offset];
     if (!nxt) continue;
     const rep = repDecision(nxt);
     if (rep.img_source !== "none") {
-      const i1 = new Image(); i1.src = `/api/image/${rep.unit}/unit`;
-      const i2 = new Image(); i2.src = `/api/image/${rep.unit}/context`;
+      const i1 = new Image(); i1.src = unitImgUrl(rep, "unit");
+      const i2 = new Image(); i2.src = unitImgUrl(rep, "context");
     }
   }
+}
+
+const GALLERY_PRELOAD_DELAY_MS = 250;
+const GALLERY_PRELOAD_CONCURRENCY = 2;
+const PRELOAD_ABORT_SRC = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+let GALLERY_PRELOAD = null;
+let GALLERY_PRELOAD_TOKEN = 0;
+
+function cancelGalleryPreload() {
+  GALLERY_PRELOAD_TOKEN += 1;
+  const cur = GALLERY_PRELOAD;
+  if (!cur) return;
+  if (cur.timer !== null) clearTimeout(cur.timer);
+  for (const img of cur.inFlight) {
+    img.onload = null;
+    img.onerror = null;
+    img.src = PRELOAD_ABORT_SRC;
+  }
+  cur.inFlight.clear();
+  GALLERY_PRELOAD = null;
+}
+
+function preloadNextGalleryPage() {
+  cancelGalleryPreload();
+  if (UI.view !== "gallery" || !FILTERED.length) return;
+  const start = (PAGE + 1) * PAGE_SIZE;
+  if (start >= FILTERED.length) return;
+  const urls = [];
+  const seen = new Set();
+  for (const item of FILTERED.slice(start, start + PAGE_SIZE)) {
+    const rep = repDecision(item);
+    if (!rep || rep.img_source === "none") continue;
+    const url = unitImgUrl(rep, "unit");
+    if (seen.has(url)) continue;
+    seen.add(url);
+    urls.push(url);
+  }
+  if (!urls.length) return;
+  const token = ++GALLERY_PRELOAD_TOKEN;
+  const state = { timer: null, inFlight: new Set() };
+  GALLERY_PRELOAD = state;
+  let nextIdx = 0;
+  const pump = () => {
+    if (token !== GALLERY_PRELOAD_TOKEN) return;
+    while (state.inFlight.size < GALLERY_PRELOAD_CONCURRENCY && nextIdx < urls.length) {
+      const url = urls[nextIdx++];
+      const img = new Image();
+      state.inFlight.add(img);
+      const done = () => {
+        img.onload = null;
+        img.onerror = null;
+        state.inFlight.delete(img);
+        if (token !== GALLERY_PRELOAD_TOKEN) return;
+        if (nextIdx < urls.length) pump();
+        else if (state.inFlight.size === 0 && GALLERY_PRELOAD === state) GALLERY_PRELOAD = null;
+      };
+      img.onload = done;
+      img.onerror = done;
+      img.src = url;
+    }
+  };
+  state.timer = setTimeout(() => {
+    state.timer = null;
+    pump();
+  }, GALLERY_PRELOAD_DELAY_MS);
 }
 
 // Staged actions buffer (persisted in localStorage per database_id; applied via POST /api/apply).
@@ -1648,14 +1729,14 @@ function renderFocus() {
         <div class="img-pane">
           <div class="img-pane-head"><span>UNIT (decision #${rep.id})</span><span>Click to zoom</span></div>
           <div class="img-stage">
-            <img src="/api/image/${rep.unit}/unit${IMG_BUST[rep.unit] || ""}" alt="unit" onclick="openLightbox(this.src)"
+            <img src="${unitImgUrl(rep, "unit")}" alt="unit" onclick="openLightbox(this.src)"
                  onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'img-placeholder',textContent:'Could not load/extract unit image.'}))" />
           </div>
         </div>
         <div class="img-pane">
           <div class="img-pane-head"><span>CONTEXT</span><span>${rep.img_source === "recovered" ? `<button class="btn" id="recBtn" style="padding:1px 6px;font-size:11px;" onclick="triggerRecover('${rep.unit}', false)">Recover again</button>` : ""}</span></div>
           <div class="img-stage">
-            <img src="/api/image/${rep.unit}/context${IMG_BUST[rep.unit] || ""}" alt="context" onclick="openLightbox(this.src)"
+            <img src="${unitImgUrl(rep, "context")}" alt="context" onclick="openLightbox(this.src)"
                  onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'img-placeholder',textContent:'Could not load/extract context image.'}))" />
           </div>
         </div>
@@ -1777,6 +1858,7 @@ function actGalleryPage(action) {
 function renderGallery() {
   const app = document.getElementById("app");
   if (!FILTERED.length) {
+    cancelGalleryPreload();
     app.innerHTML = `<div class="focus-card" style="padding:40px; text-align:center; color:var(--muted);">No items match the current filters.</div>`;
     return;
   }
@@ -1814,7 +1896,7 @@ function renderGallery() {
           <label class="g-sel-wrap" title="Select (shift-click: a range)" onclick="event.stopPropagation()"><input type="checkbox" class="g-sel" aria-label="Select #${rep.id}" ${sel ? "checked" : ""} onclick="toggleSel(${globalIdx}, event)" /></label>
           <div class="g-thumb">
             ${rep.img_source !== "none"
-              ? `<img loading="lazy" src="/api/image/${rep.unit}/unit" alt="unit" />`
+              ? `<img loading="lazy" src="${unitImgUrl(rep, "unit")}" alt="unit" />`
               : `<span style="color:var(--muted);font-size:12px;">No image</span>`}
           </div>
           <div class="g-body">
@@ -1836,13 +1918,14 @@ function renderGallery() {
           <div class="g-actions" onclick="event.stopPropagation()">
             <button class="btn ok${STAGED.marks[rep.unit]?.mark === "ok" ? " staged-active" : ""}" onclick="stageMark(${JSON.stringify(ids)}, 'ok', '', false)">OK</button>
             <button class="btn flag${STAGED.marks[rep.unit]?.mark === "later" ? " staged-active" : ""}" onclick="stageMark(${JSON.stringify(ids)}, 'flag', '', false)">Later</button>
-            ${rep.found_by === "search" ? "" : `<button class="btn flip${STAGED.acts[String(rep.id)]?.flip === flipTo(item) ? " staged-active" : ""}" onclick="actOn(${JSON.stringify(ids)}, 'flip', '${flipTo(item)}')">Flip → ${flipTo(item)}</button>`}
+            ${rep.found_by === "search" ? "" : flipButtonsHtml(item, rep, ids)}
           </div>
         </div>`;
       }).join("")}
     </div>
     <div style="margin-top:14px;">${pageBar}</div>
   `;
+  preloadNextGalleryPage();
 }
 
 function updatePageTone() {
@@ -1856,8 +1939,19 @@ function updatePageTone() {
   document.body.classList.toggle("tone-junk", tone === "junk" || tone === "contains junk");
 }
 
-function flipTo(item) {
-  return item.verdict === "junk" ? "content" : "junk";
+const NATURES = ["content", "junk", "contains junk"];
+
+function flipTargets(verdicts) {
+  const present = new Set(verdicts);
+  return NATURES.filter(n => !present.has(n));
+}
+
+function flipButtonsHtml(item, rep, ids, sep = "") {
+  const list = JSON.stringify(ids);
+  const stFlip = STAGED.acts[String(rep.id)]?.flip;
+  return flipTargets([item.verdict]).map(n =>
+    `<button class="btn flip${stFlip === n ? " staged-active" : ""}" onclick="actOn(${list}, 'flip', '${n}')">Flip → ${n}</button>`
+  ).join(sep);
 }
 
 // Flip all: the items of this gallery page with verdict `from` except search decisions (changed only by Undo).
@@ -1886,12 +1980,12 @@ function selIds() {
 function selBarHtml() {
   const items = selItems();
   if (!items.length) return "";
-  const verdicts = new Set(items.map(it => it.verdict));
+  const targets = flipTargets(items.map(it => it.verdict));
   const flip = items.some(it => repDecision(it).found_by === "search")
     ? `<button class="btn flip" disabled title="A search template decision changes only by Undo of the act that wrote it">Flip (holds a search decision)</button>`
-    : verdicts.size === 1
-    ? `<button class="btn flip" onclick="selFlip()">Flip → ${flipTo(items[0])}</button>`
-    : `<button class="btn flip" disabled title="The selection holds junk and keep items: 1 act takes 1 verdict">Flip (mixed verdicts)</button>`;
+    : targets.length
+    ? targets.map(to => `<button class="btn flip" onclick="selFlip('${to}')">Flip → ${to}</button>`).join(" ")
+    : `<button class="btn flip" disabled title="The selection holds all 3 verdicts: 1 act takes 1 verdict">Flip (mixed verdicts)</button>`;
   return `<span><b>${items.length}</b> selected (${selIds().length} decisions)</span> ${flip}
     <button class="btn ok" onclick="selOk()">✓ OK</button>
     <button class="btn" onclick="selClear()">Clear selection</button>`;
@@ -1929,10 +2023,11 @@ function selClear() {
   paintSel();
 }
 
-function selFlip() {
+function selFlip(to) {
   const items = selItems();
+  if (!items.length || !NATURES.includes(to)) return;
+  if (items.some(it => repDecision(it).found_by === "search" || it.verdict === to)) return;
   const ids = selIds();
-  const to = flipTo(items[0]);
   if (!confirm(`Stage flip for ${items.length} selected item(s) (${ids.length} decisions) to ${to}?`)) return;
   stageAct(ids, { flip: to });
   selClear();
@@ -2317,6 +2412,7 @@ function readHash() {
 }
 
 function render() {
+  cancelGalleryPreload();
   updateHeaderStats();
   drawBatchBar();
   updatePageTone();
@@ -2366,8 +2462,7 @@ function actButtonsHtml(item, rep, ids) {
   }
   const list = JSON.stringify(ids);
   const stAct = STAGED.acts[String(rep.id)] || {};
-  const natures = ["content", "junk", "contains junk"].filter(n => n !== item.verdict);
-  const flipBtns = natures.map(n => `<button class="btn flip${stAct.flip === n ? " staged-active" : ""}" onclick="actOn(${list}, 'flip', '${n}')">Flip → ${n}</button>`).join(" ");
+  const flipBtns = flipButtonsHtml(item, rep, ids, " ");
   const effNt = effectiveNoTrain(rep);
   const [nt, ntLabel] = effNt ? ["clear-no-train", "Clear no-train"] : ["no-train", "No-train"];
   const effLbl = effectiveLabels(rep);
@@ -2437,7 +2532,6 @@ async function triggerRecover(unit, suwayomi) {
     const j = await res.json();
     if (!j.ok) { alert("Recovery failed: " + (j.error || res.status)); return; }
     if (j.ml_error) alert("Recovered, but scoring it failed: " + j.ml_error);
-    IMG_BUST[unit] = "?v=" + Date.now();
     delete TRANS[unit];
     await reloadDataset();
   } finally {
@@ -2540,6 +2634,11 @@ function renderKoBox(unit) {
   `;
 }
 
+function decidedMs(at) {
+  const t = Date.parse(at || "");
+  return Number.isFinite(t) ? t : null;
+}
+
 // The list payload (/api/dataset, short keys) as this page reads it: decisions by id, clusters, marks by id.
 function adapt(raw) {
   const decisions = {};
@@ -2547,12 +2646,12 @@ function adapt(raw) {
   for (const it of raw.items) {
     const d = {
       id: it.id, unit: it.u, cluster_id: it.cl ?? it.id, verdict: it.v, kind: it.k, decider: it.d,
-      series_key: it.s, decided_at: it.at, source: it.src,
+      series_key: it.s, decided_at: it.at, decided_ms: decidedMs(it.at), source: it.src,
       has_chain: false, credit: false, bundle: false, no_train: it.tg.includes("no-train"), tags: it.tg, written_by: it.wb,
       direct_chapters: it.dc || 0, agreed_chapters: it.ac || 0,
       total_chapters: it.tc || 0, total_series: it.ts || 0, cluster_chapters: it.cc || it.tc || 0,
       cluster_series: it.cs || it.ts || 0, top_series: (it.top || []).map(s => ({ series: s, chapters: "" })),
-      img_source: it.img, ocr_text: it.t, pending: it.p && it.tc === undefined,
+      img_source: it.img, img_ver: it.iv || 0, ocr_text: it.t, pending: it.p && it.tc === undefined,
       ml: it.ml, subject: it.sb || null, origin: it.or || null, subject_disagrees: !!it.sd, found_by: it.fb || null,
       resolutions: it.res || {},
     };
@@ -2562,19 +2661,21 @@ function adapt(raw) {
   const rank = { own: 0, twin: 1, recovered: 2, none: 3 };
   const clusters = Object.entries(groups).map(([cid, ms]) => {
     const rep = ms.reduce((a, b) => ((rank[a.img_source] - rank[b.img_source]) || (b.total_chapters - a.total_chapters) || (a.id - b.id)) > 0 ? b : a);
+    let maxMs = null;
+    for (const m of ms) if (m.decided_ms !== null && (maxMs === null || m.decided_ms > maxMs)) maxMs = m.decided_ms;
     const mergedRes = {};
     for (const m of ms) for (const [rk, rv] of Object.entries(m.resolutions || {})) mergedRes[rk] = (mergedRes[rk] || 0) + rv;
     return {
       cluster_id: Number(cid), rep_id: rep.id, member_ids: ms.map(m => m.id).sort((a, b) => a - b),
       verdict: rep.verdict, kinds: [...new Set(ms.map(m => m.kind))].sort(), deciders: [...new Set(ms.map(m => m.decider))].sort(),
-      series_key: rep.series_key,
+      series_key: rep.series_key, decided_ms: maxMs,
       total_chapters: rep.cluster_chapters, total_series: rep.cluster_series,
       direct_chapters: ms.reduce((n, m) => n + m.direct_chapters, 0), agreed_chapters: ms.reduce((n, m) => n + m.agreed_chapters, 0),
       top_series: rep.top_series,
       img_source: rep.img_source, ocr_text: rep.ocr_text, ml: rep.ml, resolutions: mergedRes,
     };
   });
-  const data = { database_id: raw.database_id || "", decisions, clusters, marks: raw.marks, refresh: raw.refresh, ml_meta: raw.ml_meta,
+  const data = { database_id: raw.database_id || "", img_epoch: raw.img_epoch || "", decisions, clusters, marks: raw.marks, refresh: raw.refresh, ml_meta: raw.ml_meta,
     recovered_eligible_count: raw.recovered_eligible_count,
     subjects: raw.subjects || [], origins: raw.origins || [], tags: raw.tags || [],
     scope_note: "Every active junk decision, read live; counts from the last refresh (all of sighting)." };

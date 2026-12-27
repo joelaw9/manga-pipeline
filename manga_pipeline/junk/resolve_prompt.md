@@ -47,8 +47,12 @@ This is a non-interactive headless run: never ask whether to continue, and proce
      if the rows on both sides are clear.
    - It shows a mark on the art: try `blank` on it once. If refused, record `no_safe_geometry`. Never `cut` it, and
      never widen a box to get past a check.
-   - It shows no mark, or the item says `place: not found`: inspect its pages, seams and decided images, and attempt
-     safe geometry.
+   - It shows no mark, or the item says `place: not found`: inspect `decided_unit`/`decided_context`, then call
+     `cut --file --seams` using the manifest's `target:` line: on `pages` layout pass `page=N` (same chapter) or
+     `head`/`tail` matching `zone=first`/`zone=last`; on `strip` layout pass `rows=START:END` (for same-chapter
+     `QuestionInfo`; `page_rows=` are native page rows, not strip canvas rows) or `head`/`tail` matching
+     `zone=first`/`zone=last`. Attempt safe geometry.
+   Never cut ranges washed grey or marked `already removed`.
    Always use `--apply-if-clean`, and `--resolves DECISION_ID` when present.
 2. For EVERY item, call `{prefix} resolve-record ITEM_ID resolved|no_safe_geometry|failed`.
 3. Stop. Do not read any other file and do not run any other command.

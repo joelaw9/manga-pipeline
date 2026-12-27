@@ -20,7 +20,6 @@ asked for in the process, and kept for the process (loading one costs ~1 s).
 import functools
 import importlib.resources
 import logging
-import math
 import os
 import queue
 import re
@@ -173,6 +172,28 @@ def provider_problem(device: str, model_dir: Path) -> str | None:
     return None
 
 
+def _extract_boxes(result: object) -> list[TextBox]:
+    from rapidocr.utils.output import RapidOCROutput  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR
+
+    if not isinstance(result, RapidOCROutput):  # detection, classification and recognition all run
+        msg = f"RapidOCR returned {type(result).__name__}, not its full result"
+        raise TypeError(msg)
+    if result.boxes is None or result.txts is None:
+        return []
+    return [
+        (
+            (
+                int(min(x for x, _ in box)),
+                int(min(y for _, y in box)),
+                int(max(x for x, _ in box)) + 1,
+                int(max(y for _, y in box)) + 1,
+            ),
+            txt,
+        )
+        for box, txt in zip(result.boxes.tolist(), result.txts, strict=True)
+    ]
+
+
 def make_reader(device: str, *, det_model: Path, rec_model: Path) -> Reader:
     """Return a primary OCR reader loading explicit `PP-OCRv6` medium `det_model` and `rec_model` paths offline."""
     _check_device(device)
@@ -182,7 +203,6 @@ def make_reader(device: str, *, det_model: Path, rec_model: Path) -> Reader:
             raise FileNotFoundError(msg)
     import onnxruntime  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR; every command imports junk.ocr
     from rapidocr import ModelType, OCRVersion, RapidOCR  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR
-    from rapidocr.utils.output import RapidOCROutput  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR
 
     if device == "cuda":
         onnxruntime.preload_dlls()
@@ -199,30 +219,13 @@ def make_reader(device: str, *, det_model: Path, rec_model: Path) -> Reader:
     )
 
     def read(array: NDArray[np.uint8]) -> list[TextBox]:
-        result = engine(array)
-        if not isinstance(result, RapidOCROutput):  # detection, classification and recognition all run
-            msg = f"RapidOCR returned {type(result).__name__}, not its full result"
-            raise TypeError(msg)
-        if result.boxes is None or result.txts is None:
-            return []
-        return [
-            (
-                (
-                    int(min(x for x, _ in box)),
-                    int(min(y for _, y in box)),
-                    int(max(x for x, _ in box)) + 1,
-                    int(max(y for _, y in box)) + 1,
-                ),
-                txt,
-            )
-            for box, txt in zip(result.boxes.tolist(), result.txts, strict=True)
-        ]
+        return _extract_boxes(engine(array))
 
     return read
 
 
 def _new_reader(device: str, model_dir: Path) -> Reader:
-    """Return a reader of 1 tile using `model_dir`'s `PP-OCRv6` medium weights."""
+    """Return a line reader of 1 tile using `model_dir`'s `PP-OCRv6` medium weights."""
     return make_reader(device, det_model=model_dir / DET_MEDIUM_NAME, rec_model=model_dir / REC_MEDIUM_NAME)
 
 
@@ -233,7 +236,6 @@ def _new_line_reader(device: str) -> LineReader:
         raise FileNotFoundError(msg)
     import onnxruntime  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR; every command imports junk.ocr
     from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR
-    from rapidocr.utils.output import RapidOCROutput  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR
 
     if device == "cuda":
         onnxruntime.preload_dlls()
@@ -248,16 +250,7 @@ def _new_line_reader(device: str) -> LineReader:
     )
 
     def read(array: NDArray[np.uint8]) -> list[Line]:
-        result = engine(array)
-        if not isinstance(result, RapidOCROutput):
-            msg = f"RapidOCR returned {type(result).__name__}, not its full result"
-            raise TypeError(msg)
-        if result.boxes is None or result.txts is None:
-            return []
-        return [
-            (int(min(y for _, y in box)), int(max(y for _, y in box)) + 1, txt)
-            for box, txt in zip(result.boxes.tolist(), result.txts, strict=True)
-        ]
+        return [(top, bottom, txt) for (_, top, _, bottom), txt in _extract_boxes(engine(array))]
 
     return read
 
@@ -415,10 +408,27 @@ def boxes(im: Image.Image, device: str, model_dir: Path) -> list[TextBox]:
     for n, tile in enumerate(tiles_):
         shift = n * (TILE_PX - TILE_OVERLAP) - top_pad
         for (x0, y0, x1, y1), txt in tile:
-            left, right = max(0, math.floor(x0 * sx)), min(im.width, math.ceil(x1 * sx))
-            top, bottom = max(0, math.floor((y0 + shift) * sy)), min(im.height, math.ceil((y1 + shift) * sy))
-            if left < right and top < bottom:
-                out.append(((left, top, right, bottom), txt))
+            top = min(im.height, max(0, round((y0 + shift) * sy)))
+            bottom = min(im.height, max(top, round((y1 + shift) * sy)))
+            left = min(im.width - 1, max(0, round(x0 * sx)))
+            right = min(im.width, max(left + 1, round(x1 * sx)))
+            if bottom > top:
+                out.append(((left, top, right, bottom), txt.replace("\0", "")))
+    return out
+
+
+def primary_lines(im: Image.Image, device: str, model_dir: Path) -> list[Line]:
+    """Return text lines read in `im` with the primary pool (reusing `_engines`), falling back to Korean `lines`.
+
+    Scales to `WIDTH`, skips slivers `< MIN_OCR_PX`, pads via `_pad_for_det`, tiles, and projects box rows to `im`'s
+    pixels (NUL-stripped). Releases the primary engine before invoking Korean fallback (DirectML safety).
+    """
+    out: list[Line] = [(top, bottom, txt) for (_, top, _, bottom), txt in boxes(im, device, model_dir)]
+    joined = "\n".join(txt for _, _, txt in out)
+    if _needs_korean_fallback(joined):
+        ko_lines = lines(im, device)
+        if len(HANGUL_RE.findall("\n".join(txt for _, _, txt in ko_lines))) >= KOREAN_MIN_HANGUL:
+            return ko_lines
     return out
 
 
