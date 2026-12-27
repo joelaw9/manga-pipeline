@@ -62,7 +62,7 @@ class InfillCandidate(NamedTuple):
     """1 `infilled` overlay awaiting post-cleanup survival filtering and audit PNG rendering."""
 
     unit_id: int
-    decision_id: int
+    decision_id: int | None
     page: int
     box: tuple[int, int, int, int]
     mask: str

@@ -294,3 +294,41 @@ def test_delete_unnamed_retains_all_four_predicates_and_returns_audit_paths(tmp_
         remaining = {int(r[0]) for r in conn.execute("SELECT id FROM dossier").fetchall()}
         assert remaining == {keep_current, keep_previous, keep_pending, keep_open}
         assert remaining.isdisjoint({drop_done, drop_stale_prev, drop_orphan})
+
+
+@budget(load="db")
+def test_nullable_rule_infill_audit_roundtrip_and_mismatch_rejected(tmp_path: Path):
+    """Rule infills (decision_id=None) round-trip through infill_audit and reject decision_id mismatches."""
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid, cid = _seed(conn, status="ready", digest="rule-audit")
+        rule_u = (
+            JudgedUnitDraft(
+                0, "signature", "k", "junk", "rule", decision_id=None, rule="ocr_stamp:asura", resolution="infilled"
+            ),
+        )
+        with db.transaction(conn):
+            did = dossier_store.save_dossier(
+                conn, _draft(cid, judged=rule_u, audits=(InfillAuditDraft(0, None, "infill-audit/rule-0"),))
+            )
+            with pytest.raises(ValueError, match="must match an infilled judged_unit"):
+                dossier_store.save_dossier(
+                    conn,
+                    _draft(
+                        cid,
+                        judged=(
+                            JudgedUnitDraft(
+                                0, "signature", "k", "junk", "claude", decision_id=9, resolution="infilled"
+                            ),
+                        ),
+                        audits=(InfillAuditDraft(0, None, "infill-audit/bad-0"),),
+                    ),
+                )
+        _add_published(conn, sid, "lib/rule.cbz", junk_dossier=did)
+        loaded = dossier_store.load_infill_audits(conn, did)
+        assert loaded == [dossier_store.InfillAuditRow(did, 0, None, "infill-audit/rule-0", None)]
+        opened = dossier_store.open_infill_audits(conn)
+        assert opened[0][1] == loaded[0]
+        with db.transaction(conn):
+            answered = dossier_store.answer_infill_audit(conn, did, 0, "bad", "2026-12-27T00:00:00+00:00")
+        assert answered == dossier_store.InfillAuditRow(did, 0, None, "infill-audit/rule-0", "bad")

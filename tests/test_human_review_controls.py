@@ -398,6 +398,66 @@ def test_audit_endpoints_and_reach_list(site):
 
 
 @budget(load="db", seconds=10)
+def test_audit_api_lists_rule_infill_with_null_decision_and_answers_bad(site):
+    """Rule infill audits serialize decision_id=null with judged_unit.rule and accept bad with no reach row."""
+    cfg, conn, app, _ = site
+    sid = add_series(conn, "Alpha")
+    with db.transaction(conn):
+        pf_id = one(
+            conn,
+            """INSERT INTO published_file (series_id, library_path, identity, origin, state, original)
+            VALUES (%s, 'library/Alpha/c-rule.cbz', '["",null,null,"9",""]', 'pipeline', 'confirmed', NULL)
+            RETURNING id""",
+            (sid,),
+        )
+        rel = "infill-audit/rule-ui-0"
+        folder = config.abs_path(cfg["paths"]["candidates"]) / rel
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "before.png").write_bytes(b"b")
+        (folder / "after.png").write_bytes(b"a")
+        d_id = dossier_store.save_dossier(
+            conn,
+            dossier_store.DossierDraft(
+                series_key="Alpha",
+                chapter_id=None,
+                content_digest="rule-d",
+                decided_at="2026-12-27T00:00:00+00:00",
+                rounds=1,
+                units=1,
+                proposals=0,
+                natures={"junk": 1},
+                resolutions={"infilled": 1},
+                segment_version=1,
+                ocr_version="v1",
+                document={"edit": {"version": 1, "ops": []}},
+                judged_units=(
+                    dossier_store.JudgedUnitDraft(
+                        0,
+                        "signature",
+                        "k",
+                        "junk",
+                        "rule",
+                        decision_id=None,
+                        rule="ocr_stamp:asura",
+                        resolution="infilled",
+                    ),
+                ),
+                infill_audits=(dossier_store.InfillAuditDraft(0, None, rel),),
+            ),
+        )
+        conn.execute("UPDATE published_file SET junk_dossier = %s WHERE id = %s", (d_id, pf_id))
+
+    st, data = _get_json(app, "/api/audit")
+    assert st == 200
+    assert [(it["dossier_id"], it["unit_no"], it["decision_id"], it["rule"]) for it in data["items"]] == [
+        (d_id, 0, None, "ocr_stamp:asura")
+    ]
+    st, ans = _post_json(app, "/api/audit/answer", {"dossier_id": d_id, "unit_no": 0, "answer": "bad"})
+    assert st == 200, ans
+    assert (ans["act_id"], ans["new_decision_id"], ans["reached_files"]) == (None, None, 0)
+
+
+@budget(load="db", seconds=10)
 def test_dataset_and_refresh_carry_per_decision_resolutions(site):
     cfg, conn, app, _ = site
     dec_id, _d_id, _pf_id, _png = _seed_ui_file(cfg, conn)

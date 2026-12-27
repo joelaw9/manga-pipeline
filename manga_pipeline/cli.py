@@ -674,8 +674,9 @@ def junk_audit(cfg: config.Config, args: argparse.Namespace) -> None:
             return
         for pf_id, row in items:
             folder = cand_root / row.images
+            source = "rule" if row.decision_id is None else f"decision {row.decision_id}"
             print(
-                f"{row.dossier_id}\t{row.unit_no}\tfile {pf_id}\tdecision {row.decision_id}"
+                f"{row.dossier_id}\t{row.unit_no}\tfile {pf_id}\t{source}"
                 f"\t{folder / 'before.png'}\t{folder / 'after.png'}"
             )
         return

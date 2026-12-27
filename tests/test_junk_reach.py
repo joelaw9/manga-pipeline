@@ -616,3 +616,67 @@ def test_drain_reach_dual_caps_fallbacks_library_skip_and_atomicity(tmp_path, mo
         )
         export.drain_reach(ctx)
         assert called == []
+
+
+@budget(load="db")
+@pytest.mark.parametrize("answer", ["ok", "bad"])
+def test_answer_infill_audit_rule_infill_records_and_removes_pngs(tmp_path, capsys, answer):
+    """Answering ok or bad on a rule infill (decision_id=None) records the answer, removes PNGs, and reaches 0 files."""
+    cfg = adopted(tmp_path)
+    cand_root = config.abs_path(cfg["paths"]["candidates"])
+    with closing(db.connect(cfg)) as conn:
+        sid = _series(conn, "Alpha")
+        with db.transaction(conn):
+            pf_id = _pub_file(conn, cfg, sid, _ident("1"), original="Alpha/ch1.cbz")
+            rel = "infill-audit/rule-0"
+            folder = cand_root / rel
+            folder.mkdir(parents=True, exist_ok=True)
+            (folder / "before.png").write_bytes(b"b")
+            (folder / "after.png").write_bytes(b"a")
+            did = dossier_store.save_dossier(
+                conn,
+                dossier_store.DossierDraft(
+                    series_key="Alpha",
+                    chapter_id=None,
+                    content_digest="d",
+                    decided_at=db.now(conn),
+                    rounds=1,
+                    units=1,
+                    proposals=0,
+                    natures={"junk": 1},
+                    resolutions={"infilled": 1},
+                    segment_version=1,
+                    ocr_version="v1",
+                    document={"edit": {"version": 1, "ops": []}},
+                    judged_units=(
+                        dossier_store.JudgedUnitDraft(
+                            0,
+                            "signature",
+                            "k",
+                            "junk",
+                            "rule",
+                            decision_id=None,
+                            rule="ocr_stamp:asura",
+                            resolution="infilled",
+                        ),
+                    ),
+                    infill_audits=(dossier_store.InfillAuditDraft(0, None, rel),),
+                ),
+            )
+            conn.execute("UPDATE published_file SET junk_dossier = %s WHERE id = %s", (did, pf_id))
+
+        cfg_path = str(config_file(tmp_path, cfg))
+        assert cli.main(["--config", cfg_path, "junk", "audit"]) == 0
+        out_list = capsys.readouterr().out
+        assert f"file {pf_id}\trule\t" in out_list
+
+        res = reach.answer_infill_audit(cfg, conn, did, 0, answer)
+        assert (res.audit.decision_id, res.audit.answer, res.act_id, res.new_decision_id, res.reached_files) == (
+            None,
+            answer,
+            None,
+            None,
+            0,
+        )
+        assert not folder.exists()
+        assert db.one_row(conn, "SELECT count(*) FROM reach")[0] == 0

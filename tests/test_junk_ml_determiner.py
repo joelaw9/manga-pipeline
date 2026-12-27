@@ -669,3 +669,33 @@ def test_after_junk_drop_discards_ml_drafts_and_cleans_claim_dir(tmp_path, monke
         assert done_called == []
         assert db.one_row(conn, "SELECT count(*) FROM decision")[0] == 0
         assert db.one_row(conn, "SELECT count(*) FROM ml_prediction")[0] == 0
+
+
+@budget(load="pure")
+def test_patch_dossier_ml_ids_passes_through_rule_infill_audit_none():
+    """Rule infill audits (decision_id=None) survive ML placeholder ID remapping without TypeError."""
+    draft = dossier_store.DossierDraft(
+        series_key="Alpha",
+        chapter_id=1,
+        content_digest="abc",
+        decided_at="2026-12-27T00:00:00+00:00",
+        rounds=1,
+        units=2,
+        proposals=0,
+        natures={"junk": 2},
+        resolutions={"removed": 1, "infilled": 1},
+        segment_version=1,
+        ocr_version="v1",
+        document={"edit": {"version": 1, "ops": []}},
+        judged_units=(
+            dossier_store.JudgedUnitDraft(0, "signature", "s1", "junk", "ml", decision_id=-1, resolution="removed"),
+            dossier_store.JudgedUnitDraft(
+                1, "signature", "s2", "junk", "rule", decision_id=None, rule="ocr_stamp:asura", resolution="infilled"
+            ),
+        ),
+        infill_audits=(dossier_store.InfillAuditDraft(1, None, "infill-audit/rule-1"),),
+    )
+    patched = junk_stage.patch_dossier_ml_ids(draft, {-1: 42})
+    assert patched.judged_units[0].decision_id == 42
+    assert patched.judged_units[1].decision_id is None
+    assert patched.infill_audits == (dossier_store.InfillAuditDraft(1, None, "infill-audit/rule-1"),)

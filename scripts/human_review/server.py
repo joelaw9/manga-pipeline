@@ -904,6 +904,7 @@ class App:
             open_rows = dossier_store.open_infill_audits(conn)
             pf_ids = sorted({pf_id for pf_id, _ in open_rows})
             meta: dict[int, tuple[int, str, str, str]] = {}
+            rules: dict[tuple[int, int], str | None] = {}
             if pf_ids:
                 for r in conn.execute(
                     """SELECT pf.id, pf.series_id, coalesce(s.rules_key, ''), s.name, pf.library_path
@@ -912,6 +913,13 @@ class App:
                     (pf_ids,),
                 ).fetchall():
                     meta[int(r[0])] = (int(r[1]), str(r[2]), str(r[3]), str(r[4]))
+            dossier_ids = sorted({row.dossier_id for _, row in open_rows})
+            if dossier_ids:
+                for r in conn.execute(
+                    "SELECT dossier_id, unit_no, rule FROM judged_unit WHERE dossier_id = ANY(%s)",
+                    (dossier_ids,),
+                ).fetchall():
+                    rules[(int(r[0]), int(r[1]))] = None if r[2] is None else str(r[2])
         items: list[Json] = []
         for pf_id, row in open_rows:
             series_id, series_key, series_name, library_path = meta.get(pf_id, (0, "", "", ""))
@@ -925,6 +933,7 @@ class App:
                     "dossier_id": row.dossier_id,
                     "unit_no": row.unit_no,
                     "decision_id": row.decision_id,
+                    "rule": rules.get((row.dossier_id, row.unit_no)),
                 }
             )
         return {"items": items}

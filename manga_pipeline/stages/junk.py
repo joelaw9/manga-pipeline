@@ -929,7 +929,9 @@ def patch_dossier_ml_ids(dossier: dossier_store.DossierDraft, id_map: Mapping[in
         for u in dossier.judged_units
     )
     audits = tuple(
-        a._replace(decision_id=_map_ml_id(a.decision_id, id_map)) if a.decision_id < 0 else a
+        a._replace(decision_id=_map_ml_id(a.decision_id, id_map))
+        if (a.decision_id is not None and a.decision_id < 0)
+        else a
         for a in dossier.infill_audits
     )
     doc = dict(dossier.document)
