@@ -3,7 +3,7 @@
 Runs once after the multi-round loop converges, in strict order (`phase4/plan.md` §3):
 1. Blank-row gutter trim (`cleanup/gap_trim`, Decision 4.4; bounded per page on non-divided `pages`).
 2. Blank end pages (`cleanup/blank_end`, T13).
-3. Inter-taken flats and slivers (`cleanup/inter_taken`, C2/C5; never overlaps `content`/`blanked`/`infilled`/`kept`).
+3. Inter-taken flats and slivers (`cleanup/inter_taken`, C2/C5; never overlaps the caller's `protected_ranges`).
 4. Canvas-to-page projection, `edit.normalize_ops(..., layout=cv.layout)`, and blank-surviving-page promotion.
 5. `pages`-only `merge` (`cleanup/halved` taking precedence over `cleanup/slice`, C3/C4).
 6. `pages`-only `divide` (`cleanup/stitched` or `cleanup/resliced`, O8).

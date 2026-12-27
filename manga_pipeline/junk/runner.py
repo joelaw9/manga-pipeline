@@ -958,11 +958,18 @@ def _protected_ranges(state: _LoopState) -> list[tuple[int, int]]:
     rows_by_id: dict[int, tuple[int, int]] = {uid: u["rows"] for uid, u in state.all_units_by_id.items()}
     rows_by_id.update({p["id"]: p["rows"] for p in state.extras.placements})
     rows_by_id.update({sid: s["rows"] for sid, s in state.all_spots_by_id.items()})
-    return [
+    kept = [
         rows_by_id[uid]
         for uid, res in state.all_resolutions.items()
         if uid in rows_by_id and (res.nature == "content" or res.resolution in ("blanked", "infilled", "kept"))
     ]
+    # A mid-chapter block nobody decided may be a caption between 2 ad lines.
+    undecided = [
+        u["rows"]
+        for u in state.active_units
+        if u["id"] not in state.all_resolutions and propose.body_block(u, state.seg.cv.width)
+    ]
+    return kept + undecided
 
 
 def _accumulate_unique(

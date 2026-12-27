@@ -352,6 +352,23 @@ def test_wording_relookup_size_mismatch_and_sightings_exclusion(tmp_path):
 
 
 @budget(load="fs")
+@pytest.mark.parametrize(("rows_h", "read"), [(28, False), (30, True), (400, True), (402, False)])
+def test_a_mid_chapter_block_is_read_from_15_to_200_px_at_1000_px_width(tmp_path, rows_h, read):
+    cv = _canvas_from(_blank_page(tmp_path, "body.png", 2000, 1000), 2000, 1000)  # 2 rows are 1 px at ocr.WIDTH
+    unit = _unit(0, "block", (100, 100 + rows_h), _sig(0xAAAA_BBBB_CCCC_DDDD), zone="body")
+    dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s1")
+    seen: list[int] = []
+
+    def ocr_fn(ims: Sequence[Image.Image]) -> list[str]:
+        seen.extend(im.height for im in ims)
+        return ["a quiet day" for _ in ims]
+
+    res = propose.run(cv, [unit], dec, propose.ProposeOptions(words=WORDS, ocr_fn=ocr_fn))
+    assert bool(seen) is read, f"{rows_h // 2} px at 1000 px width: read={bool(seen)}"
+    assert res.proposals == {}, "plain dialogue is read, never proposed"
+
+
+@budget(load="fs")
 def test_tall_content_wording_does_not_override_short_junk_banner(tmp_path):
     # Regression for mp_trial id=85072 (h=3091 mixed keep wording) vs 68 px violetscans junk banner.
     p = _blank_page(tmp_path, "tall_keep.png", 1000, 1000)
