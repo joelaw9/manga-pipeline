@@ -1461,10 +1461,15 @@ def test_a_mid_chapter_ad_line_goes_by_its_stored_wording(tmp_path: Path, *, old
 
 
 @budget(load="fs")
-def test_an_undecided_piece_between_2_removed_mid_chapter_lines_stays(tmp_path: Path):
+def test_an_undecided_piece_between_2_removed_mid_chapter_lines_stays(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
     seg = _body_strip(tmp_path, [(2000, 20), (2030, 5), (2045, 20)])
-    opts = _opts()._replace(ocr_fn=lambda ims: [_AD if im.height == 20 else "a quiet day" for im in ims])
+    opts = _opts()._replace(
+        ocr_fn=lambda ims: [_AD if im.height == 20 else "a quiet day" for im in ims],
+        ml_score_fn=lambda _inp: ml_scorer.Score(0.01, "keep"),  # drops the piece's proposal without a resolution
+    )
     res = runner.run_chapter(seg, _ad_decisions(), opts)
+    assert res.status == "done", res.reason
     assert _removed(res, (2000, 2020))
     assert _removed(res, (2045, 2065))
     assert not _removed(res, (2030, 2035)), "nobody judged the piece between the 2 lines"
