@@ -173,7 +173,7 @@ def has_non_safe_url(text: str) -> bool:
 
 
 def _has_weak_non_dialogue_hit(text: str, words: ocr.WordLists) -> bool:
-    weak_set = {ocr.normalize(w) for w in words["weak"]}
+    weak_set = {ocr.normalize(w) for w in words["weak"] if not ocr.normalize(w).startswith(".")}
     if not weak_set:
         return False
     hits = ocr.text_hits(text, ocr.MAX_WEAK_PX, words)
@@ -439,8 +439,13 @@ def _pages_banner_reason(
     if not b_non_stamps:
         return _stamp_only_banner_reason(ctx, cand, banner_text)
     non_stamp_text = "\n".join(txt for _, _, txt in b_non_stamps)
-    if strong_non_dialogue_keywords(non_stamp_text, ctx.words) or (
-        strong_non_dialogue_keywords(banner_text, ctx.words) and _has_paired_in_text(non_stamp_text, ctx.words)
+    if strong_non_dialogue_keywords(non_stamp_text, ctx.words):
+        return "strong_keyword"
+    if (
+        cand.banner_nh <= PAGES_PURE_BANNER_MAX_PX
+        and strong_non_dialogue_keywords(banner_text, ctx.words)
+        and _has_paired_in_text(non_stamp_text, ctx.words)
+        and _plain_frac(ctx, cand.banner_rows) >= auto_rules.BAND_JUNK_PLAIN_MIN
     ):
         return "strong_keyword"
     if auto_rules.matches_junk_domain(non_stamp_text, ctx.domains):
@@ -502,12 +507,16 @@ def _isolate_pages_candidate(
     if reason is None:
         return None
     r_stamps, r_non_stamps = split_compact_stamps(rem_tuples)
-    if _remainder_has_junk(ctx, [txt for _, _, txt in r_non_stamps]):
+    r_non_stamp_lines = [txt for _, _, txt in r_non_stamps]
+    if _remainder_has_junk(ctx, r_non_stamp_lines):
         return None
     if not r_non_stamps and (r_stamps or _plain_frac(ctx, cand.rem_rows) >= PLAIN_REMAINDER_MAX):
         return None
     band_lo, band_hi = band_span
-    return reason, (not r_stamps) and (band_lo <= cand.rem_rows[0] and band_hi >= cand.rem_rows[1])
+    has_weak_rem = _has_weak_non_dialogue_hit("\n".join(r_non_stamp_lines), ctx.words)
+    return reason, (not r_stamps) and (not has_weak_rem) and (
+        band_lo <= cand.rem_rows[0] and band_hi >= cand.rem_rows[1]
+    )
 
 
 def _isolate_candidate(

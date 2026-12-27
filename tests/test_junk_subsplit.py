@@ -605,3 +605,49 @@ def test_pages_blank_remainder_rejected_and_gutter_straddle_pad(tmp_path):
     )
     assert got is not None
     assert got.split_row == 212
+
+
+@budget(load="fs")
+def test_pages_weak_prefilter_excludes_safe_tlds_and_remainder_guards_scans_and_paired(tmp_path):
+    """Safe TLDs stay out of pages prefilter; remainder *scans clears clean flag; cross-stamp paired rejected."""
+    arr = _textured(1000, 1000)
+    arr[220:240] = 255
+    seg = _make_strip(tmp_path, arr, "guards.png", layout="pages")
+    words_full: ocr.WordLists = {
+        **WORDS,
+        "keywords": [*WORDS["keywords"], "*scans", "asura", "read on"],
+        "weak": [*WORDS["weak"], "*scans"],
+    }
+    ctx = _ctx(
+        seg,
+        lambda _im: [(40, 70, "READ ON ASURACOMIC.NET"), (90, 120, "Join us!"), (400, 440, "Story")],
+        words=words_full,
+    )
+    # Safe TLD / email must not pass weak-only prefilter; *scans must pass.
+    assert subsplit.passes_prefilter(ctx, 1000, _ev("follow me at twitter.com/author", 1000))[0] is False
+    assert subsplit.passes_prefilter(ctx, 1000, _ev("mail me@gmail.com", 1000))[0] is False
+    assert subsplit.passes_prefilter(ctx, 1000, _ev("NightScans", 1000))[0] is True
+    # Textured panel with corner stamp + dialogue 'Join us!' must NOT bypass stamp-only plainness gate.
+    assert (
+        subsplit.find_subsplit(
+            ctx,
+            (0, 1000),
+            _ev("READ ON ASURACOMIC.NET\nJoin us!\nStory", 1000),
+        )
+        is None
+    )
+    # Longer *scans sentence in remainder marks remainder_clean=False.
+    got_rem = subsplit.find_subsplit(
+        _ctx(
+            seg,
+            lambda _im: [
+                (40, 80, "JOIN OUR DISCORD"),
+                (400, 440, "Chapter brought to you by NightScans"),
+            ],
+            words=words_full,
+        ),
+        (0, 1000),
+        _ev("JOIN OUR DISCORD\nChapter brought to you by NightScans", 1000),
+    )
+    assert got_rem is not None
+    assert got_rem.remainder_clean is False

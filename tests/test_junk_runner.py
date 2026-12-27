@@ -1818,7 +1818,7 @@ def test_runner_pages_subsplit_cj_clears_when_banner_removed_and_remainder_clean
     assert all(ju.resolution is None for ju in cj_ju)
 
 
-@budget(load="fs")
+@budget(load="fs", seconds=1.5)
 def test_runner_pages_subsplit_cj_keeps_when_remainder_not_clean(tmp_path: Path):
     """When remainder is outside the 1800 norm-px OCR band, remainder_clean=False keeps CJ parent kept."""
     # Width=500, height=1100 -> 2200 norm-px (exceeds PAGES_EDGE_OCR_PX=1800).
@@ -1852,7 +1852,23 @@ def test_runner_pages_subsplit_cj_keeps_when_remainder_not_clean(tmp_path: Path)
     )
     res_rem = runner.run_chapter(seg, dec_both, base_opts)
     assert res_rem.status == "waiting"
-    assert any(q.rows == (180, 1100) for q in res_rem.questions)
+    rem_q = next(q for q in res_rem.questions if q.rows == (180, 1100))
+    # Deciding the uncovered remainder `contains junk` keeps the parent `contains junk` (`kept`) too.
+    dec_rem_cj = decision_store.Decisions.of_index(
+        decision_store.Index(
+            [_dec_row(211, "contains junk"), _dec_row(212, "junk"), _dec_row(213, "contains junk")],
+            [
+                (211, "signature", leaf["signature"], None),
+                (212, "signature", banner_q.key_value, None),
+                (213, "signature", rem_q.key_value, None),
+            ],
+        ),
+        "s",
+    )
+    res_rem_done = runner.run_chapter(seg, dec_rem_cj, base_opts)
+    assert res_rem_done.status == "done"
+    assert res_rem_done.dossier is not None
+    assert any(ju.nature == "contains junk" and ju.resolution == "kept" for ju in res_rem_done.dossier.judged_units)
 
 
 @budget(load="fs", seconds=2.0)
