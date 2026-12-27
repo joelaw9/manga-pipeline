@@ -415,6 +415,21 @@ def _has_paired_in_text(text: str, words: ocr.WordLists) -> bool:
     return any(ocr.normalize(h) in paired_set for h in ocr.text_hits(text, ocr.MAX_WEAK_PX + 1, unpaired))
 
 
+def _stamp_only_banner_reason(ctx: SubsplitContext, cand: _SeamCandidate, banner_text: str) -> str | None:
+    if cand.banner_nh > PAGES_PURE_BANNER_MAX_PX or _plain_frac(ctx, cand.banner_rows) < auto_rules.BAND_JUNK_PLAIN_MIN:
+        return None
+    if strong_non_dialogue_keywords(banner_text, ctx.words):
+        return "strong_keyword"
+    if auto_rules.matches_junk_domain(banner_text, ctx.domains):
+        return "junk_domain"
+    has_url_or_scans = has_non_safe_url(banner_text) or any(
+        ocr.normalize(h) == "*scans" for h in ocr.text_hits(banner_text, ocr.MAX_WEAK_PX, ctx.words)
+    )
+    if cand.banner_nh <= ocr.MAX_WEAK_PX and has_url_or_scans and ocr.text_hits(banner_text, cand.banner_nh, ctx.words):
+        return "url_keyword"
+    return "known_wording" if _matches_known_wording(ctx, banner_text, cand.banner_nh) else None
+
+
 def _pages_banner_reason(
     ctx: SubsplitContext,
     cand: _SeamCandidate,
@@ -422,27 +437,7 @@ def _pages_banner_reason(
     b_non_stamps: Sequence[ocr.Line],
 ) -> str | None:
     if not b_non_stamps:
-        if cand.banner_nh > PAGES_PURE_BANNER_MAX_PX:
-            return None
-        if _plain_frac(ctx, cand.banner_rows) < auto_rules.BAND_JUNK_PLAIN_MIN:
-            return None
-        if strong_non_dialogue_keywords(banner_text, ctx.words):
-            return "strong_keyword"
-        if auto_rules.matches_junk_domain(banner_text, ctx.domains):
-            return "junk_domain"
-        has_url_or_scans = has_non_safe_url(banner_text) or any(
-            ocr.normalize(h) == "*scans" for h in ocr.text_hits(banner_text, ocr.MAX_WEAK_PX, ctx.words)
-        )
-        if (
-            cand.banner_nh <= ocr.MAX_WEAK_PX
-            and has_url_or_scans
-            and bool(ocr.text_hits(banner_text, cand.banner_nh, ctx.words))
-        ):
-            return "url_keyword"
-        if _matches_known_wording(ctx, banner_text, cand.banner_nh):
-            return "known_wording"
-        return None
-
+        return _stamp_only_banner_reason(ctx, cand, banner_text)
     non_stamp_text = "\n".join(txt for _, _, txt in b_non_stamps)
     if strong_non_dialogue_keywords(non_stamp_text, ctx.words) or (
         strong_non_dialogue_keywords(banner_text, ctx.words) and _has_paired_in_text(non_stamp_text, ctx.words)
@@ -469,12 +464,17 @@ def _text_has_junk_signal(ctx: SubsplitContext, text: str) -> bool:
     return rw is not None and ctx.decisions.known_junk_wording_height(rw) is not None
 
 
-def _isolate_candidate(
-    ctx: SubsplitContext,
+def _remainder_has_junk(ctx: SubsplitContext, lines: Sequence[str]) -> bool:
+    joined = "\n".join(lines)
+    return any(_text_has_junk_signal(ctx, txt) for txt in lines) or (
+        bool(joined) and _text_has_junk_signal(ctx, joined)
+    )
+
+
+def _partition_band_lines(
     cand: _SeamCandidate,
     band_lines: Sequence[ocr.Line],
-    band_span: tuple[int, int],
-) -> tuple[str, bool] | None:
+) -> tuple[list[ocr.Line], list[ocr.Line]] | None:
     gs, ge = cand.seam_span
     if any(ltop + STRADDLE_PAD_PX < gs and lbot - STRADDLE_PAD_PX > ge for ltop, lbot, _ in band_lines):
         return None
@@ -486,41 +486,49 @@ def _isolate_candidate(
             banner_tuples.append(line)
         else:
             rem_tuples.append(line)
-    if not banner_tuples:
-        return None
-    banner_text = "\n".join(txt for _, _, txt in banner_tuples)
-    if ocr.is_suppressed(banner_text, ctx.words):
-        return None
+    return (banner_tuples, rem_tuples) if banner_tuples else None
 
-    if ctx.cv.layout != "pages":
-        reason = _banner_reason(ctx, banner_text, cand.banner_nh)
-        if reason is None:
-            return None
-        rem_lines = [txt for _, _, txt in rem_tuples]
-        rem_text = "\n".join(rem_lines)
-        if any(_text_has_junk_signal(ctx, txt) for txt in rem_lines) or (
-            rem_text and _text_has_junk_signal(ctx, rem_text)
-        ):
-            return None
-        return reason, False
 
+def _isolate_pages_candidate(
+    ctx: SubsplitContext,
+    cand: _SeamCandidate,
+    parts: tuple[list[ocr.Line], list[ocr.Line]],
+    banner_text: str,
+    band_span: tuple[int, int],
+) -> tuple[str, bool] | None:
+    banner_tuples, rem_tuples = parts
     _, b_non_stamps = split_compact_stamps(banner_tuples)
     reason = _pages_banner_reason(ctx, cand, banner_text, b_non_stamps)
     if reason is None:
         return None
     r_stamps, r_non_stamps = split_compact_stamps(rem_tuples)
-    r_non_stamp_lines = [txt for _, _, txt in r_non_stamps]
-    r_non_stamp_text = "\n".join(r_non_stamp_lines)
-    if any(_text_has_junk_signal(ctx, txt) for txt in r_non_stamp_lines) or (
-        r_non_stamp_text and _text_has_junk_signal(ctx, r_non_stamp_text)
-    ):
+    if _remainder_has_junk(ctx, [txt for _, _, txt in r_non_stamps]):
         return None
-    if not r_non_stamps:
-        if r_stamps or _plain_frac(ctx, cand.rem_rows) >= PLAIN_REMAINDER_MAX:
-            return None
+    if not r_non_stamps and (r_stamps or _plain_frac(ctx, cand.rem_rows) >= PLAIN_REMAINDER_MAX):
+        return None
     band_lo, band_hi = band_span
-    remainder_clean = (not r_stamps) and (band_lo <= cand.rem_rows[0] and band_hi >= cand.rem_rows[1])
-    return reason, remainder_clean
+    return reason, (not r_stamps) and (band_lo <= cand.rem_rows[0] and band_hi >= cand.rem_rows[1])
+
+
+def _isolate_candidate(
+    ctx: SubsplitContext,
+    cand: _SeamCandidate,
+    band_lines: Sequence[ocr.Line],
+    band_span: tuple[int, int],
+) -> tuple[str, bool] | None:
+    parts = _partition_band_lines(cand, band_lines)
+    if parts is None:
+        return None
+    banner_tuples, rem_tuples = parts
+    banner_text = "\n".join(txt for _, _, txt in banner_tuples)
+    if ocr.is_suppressed(banner_text, ctx.words):
+        return None
+    if ctx.cv.layout == "pages":
+        return _isolate_pages_candidate(ctx, cand, parts, banner_text, band_span)
+    reason = _banner_reason(ctx, banner_text, cand.banner_nh)
+    if reason is None or _remainder_has_junk(ctx, [txt for _, _, txt in rem_tuples]):
+        return None
+    return reason, False
 
 
 def _rank_key(

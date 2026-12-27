@@ -1814,7 +1814,8 @@ def test_runner_pages_subsplit_cj_clears_when_banner_removed_and_remainder_clean
     assert res_done.kept_notes == ()
     assert res_done.dossier is not None
     cj_ju = [ju for ju in res_done.dossier.judged_units if ju.nature == "contains junk"]
-    assert cj_ju and all(ju.resolution is None for ju in cj_ju)
+    assert cj_ju
+    assert all(ju.resolution is None for ju in cj_ju)
 
 
 @budget(load="fs")

@@ -1616,6 +1616,7 @@ def test_subsplit_clean_remainders_suppresses_only_matching_rows_and_cj_near(tmp
             geometry=None,
         ),
     ]
+
     # Flip 7 bits in the phash prefix (before '|') so it hits near (<=8) without matching lookup_units.
     def _flip_phash(sig_str: str) -> str:
         head, tail = sig_str.split("|", 1)

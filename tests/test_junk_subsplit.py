@@ -2,6 +2,7 @@
 
 from collections.abc import Sequence
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 from PIL import Image
@@ -47,7 +48,7 @@ def _textured(h: int, w: int, seed_bias: int = 0) -> np.ndarray:
 
 
 def _make_strip(
-    tmp_path: Path, arr: np.ndarray, name: str = "001.png", *, layout: str = "strip"
+    tmp_path: Path, arr: np.ndarray, name: str = "001.png", *, layout: Literal["strip", "pages"] = "strip"
 ) -> segment.SegmentResult:
     p = tmp_path / name
     Image.fromarray(arr, "RGB").save(p, "PNG")
@@ -192,7 +193,7 @@ def test_top_and_bottom_gutter_and_break_border_splits(tmp_path):
         _ev("join our discord\nhello there", 800),
     )
     assert got_top == subsplit.SubsplitCandidate(
-        192, "top", (0, 180), "strong_keyword", "gutter", (204, 800), False
+        192, "top", (0, 180), "strong_keyword", "gutter", (204, 800), remainder_clean=False
     )
 
     # Bottom gutter at [596, 620) -> split_row 608.
@@ -205,7 +206,7 @@ def test_top_and_bottom_gutter_and_break_border_splits(tmp_path):
         _ev("chapter ends\njoin our discord", 800),
     )
     assert got_bot == subsplit.SubsplitCandidate(
-        608, "bottom", (620, 800), "strong_keyword", "gutter", (0, 596), False
+        608, "bottom", (620, 800), "strong_keyword", "gutter", (0, 596), remainder_clean=False
     )
 
     # Break + horizontal border (solid dark banner meeting solid bright panel at row 200).
@@ -546,9 +547,11 @@ def test_pages_pure_border_seam_and_strict_gutter_edge_exclusion(tmp_path, monke
         {"row": 130, "start": 130, "end": 130, "kinds": ("break", "border"), "score": 5.0},
     ]
     monkeypatch.setattr(seams, "interior_seams", lambda *_args, **_kwargs: edge_seams)
+
     # Banner credit guard rejects the gutter's (0, 118) banner so only the row-130 break+border survives on pages.
     def only_edge_credit(_cv, br, _c):
         return [staff_credits.CreditRun(0, 10, ("원작",))] if br[1] == 118 else []
+
     got_edge = subsplit.find_subsplit(
         _ctx(
             seg_pages_bd,
