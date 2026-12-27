@@ -12,11 +12,12 @@ from contextlib import closing
 from http.client import parse_headers
 from typing import cast
 
+import numpy as np
 import pytest
 from PIL import Image
 
 from manga_pipeline import config, db, fleet
-from manga_pipeline.junk import decision_store, ocr, question_store, redecide
+from manga_pipeline.junk import badges, decision_store, ocr, question_store, redecide
 from scripts.human_review import batch_apply, marks, recover, reviewed, score, server, translate
 
 from tests.builders import add_series, adopted
@@ -1015,3 +1016,58 @@ def test_png_responses_send_private_cache_control_while_json_html_and_404_send_n
     item_st, item_headers, _ = exchange(app, "GET", f"/api/item/{uid}")
     assert item_st == 200
     assert item_headers["Cache-Control"] == "no-store"
+
+
+@budget(load="db", seconds=10)
+def test_apply_bulk_mixed_flip_to_contains_junk_and_guards(site):
+    """Bulk `POST /api/apply` flips mixed content + junk to `contains junk` in 1 act and refuses already-same/search."""
+    _, conn, app, _ = site
+    d_content = decide(conn, "T", KEY, "content")
+    d_cj = decide(conn, "U", KEY, "contains junk")
+    arr = np.full((60, 60, 3), 255, dtype=np.uint8)
+    arr[10:50, 10:50] = 85
+    search_kv = badges.search_key(badges.make(arr, (0, 0, 60, 60), 800, None))
+    with db.transaction(conn):
+        search_res = decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="U",
+                nature="junk",
+                determiner="human",
+                decided_at=AT,
+                keys=(decision_store.KeySpec("template", search_kv),),
+                found_by="search",
+                geometry='{"kind":"paint","fill":[255,255,255],"shape":false,"infill":false}',
+            ),
+        )
+        assert search_res.decision_id is not None
+        d_search = search_res.decision_id
+    d_junk = api(app, "/api/dataset")[1]["items"][0]["id"]
+    assert d_junk not in {d_content, d_cj, d_search}
+
+    status, got = apply(
+        app,
+        {
+            "acts": [
+                {"id": d_content, "flip": "contains junk"},
+                {"id": d_junk, "flip": "contains junk"},
+                {"id": d_cj, "flip": "contains junk"},
+                {"id": d_search, "flip": "contains junk"},
+            ]
+        },
+    )
+    assert status == 200, got
+    by_id = {r["id"]: r for r in got["acts"]["results"]}
+    assert by_id[d_content] == {"id": d_content, "ok": True}
+    assert by_id[d_junk] == {"id": d_junk, "ok": True}
+    assert by_id[d_cj]["ok"] is False
+    assert "contains junk already" in by_id[d_cj]["error"]
+    assert by_id[d_search]["ok"] is False
+    assert "search template decision" in by_id[d_search]["error"]
+
+    assert len(got["acts"]["created"]) == 1
+    wrote = decision_store.act_rows(conn, got["acts"]["created"][0]["act"], "wrote")
+    assert len(wrote) == 2
+    rows = [decision_store.get(conn, new_id) for new_id in wrote]
+    assert [r.nature for r in rows if r is not None] == ["contains junk", "contains junk"]
+    assert [decision_store.REVIEWED in r.tags for r in rows if r is not None] == [True, True]
