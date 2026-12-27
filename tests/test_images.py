@@ -771,22 +771,32 @@ def test_a_blank_without_a_mask_paints_as_the_flat_box():
     assert got.tobytes() == images.blank(page, box, fill).tobytes(), "a logo or --fill blank paints exactly as before"
 
 
+def _fake_inpainter(patch_rgb, patch_mask):
+    out = patch_rgb.copy()
+    outside = patch_rgb[~patch_mask]
+    fill = np.round(outside.mean(axis=0)).astype(np.uint8) if outside.size else np.zeros(3, dtype=np.uint8)
+    out[patch_mask] = fill
+    return out
+
+
 @budget(load="pure")
 def test_a_masked_blank_inpaints_only_under_its_mask():
     mask = np.zeros((20, 30), bool)
     mask[5:15, 10:20] = True  # a square across the 2 colours' border (x 30)
     box = (15, 10, 45, 30)
     page = _field((250, 250, 250), (20, 20, 20))
-    got = images.paint_blank(page, box, (0, 0, 0), images.mask_text(mask), flat=False)
+    got = images.inpaint_blank(page, box, images.mask_text(mask), _fake_inpainter)
     under = np.zeros((40, 60), bool)
     under[15:25, 25:35] = True
     assert np.array_equal(got[~under], page[~under]), "no pixel off the mask changes, the box's included"
     lo, hi = int(got[under].min()), int(got[under].max())
     assert 20 - 2 <= lo <= hi <= 250 + 2, f"the inpaint takes values between the 2 colours (rounding aside): {lo}..{hi}"
     white = np.full((40, 60, 3), 255, np.uint8)
-    assert (images.paint_blank(white, box, (0, 0, 0), images.mask_text(mask), flat=False) == 255).all(), (
+    assert (images.inpaint_blank(white, box, images.mask_text(mask), _fake_inpainter) == 255).all(), (
         "on white it stays white"
     )
+    with pytest.raises(ValueError, match="inpaint_blank"):
+        images.paint_blank(page, box, (0, 0, 0), images.mask_text(mask), flat=False)
 
 
 @budget(load="pure")
@@ -810,8 +820,8 @@ def test_a_masked_blank_at_the_page_corner_is_painted():
     page[:5, :5] = 0  # the stamp
     mask = np.zeros((8, 8), bool)
     mask[:6, :6] = True
-    got = images.paint_blank(page, (0, 0, 8, 8), (0, 0, 0), images.mask_text(mask), flat=False)
-    assert got[:5, :5].min() > 200, "a mark at the corner is inpainted from the white around it"
+    got = images.inpaint_blank(page, (0, 0, 8, 8), images.mask_text(mask), _fake_inpainter)
+    assert got[:5, :5].min() > 100, "a mark at the corner is inpainted from the pixels around it"
 
 
 @budget(load="pure")
@@ -826,4 +836,4 @@ def test_a_masked_blank_at_the_page_corner_is_painted():
 )
 def test_a_malformed_blank_mask_is_refused(mask, match):
     with pytest.raises(ValueError, match=match):
-        images.paint_blank(np.zeros((40, 60, 3), np.uint8), (0, 0, 30, 10), (0, 0, 0), mask, flat=False)
+        images.inpaint_blank(np.zeros((40, 60, 3), np.uint8), (0, 0, 30, 10), mask, _fake_inpainter)

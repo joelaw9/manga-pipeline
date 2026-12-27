@@ -100,6 +100,7 @@ PART_CHECKS = (
 PROCESS_CHECKS = (
     *PART_CHECKS,
     preflight.OCR_DEVICE,
+    preflight.INPAINT_MODEL,
     preflight.ML_MODEL,
     preflight.JUNK_WORD_LISTS,
     preflight.IMAGE_TOOLS,
@@ -132,6 +133,7 @@ RESOLVE_CHECKS = (
     preflight.CLAUDE_SETTINGS,
     preflight.SCRATCH_SPACE,
     preflight.OCR_DEVICE,
+    preflight.INPAINT_MODEL,
     preflight.JUNK_WORD_LISTS,
 )
 # junk cut reads downloads and retention originals on the share, extracts them into the scratch folder, and scans a
@@ -659,6 +661,10 @@ def junk_reach(cfg: config.Config, args: argparse.Namespace) -> None:
         )
 
 
+def _blank_extra_checks(args: argparse.Namespace) -> tuple[preflight.Check, ...]:
+    return (preflight.INPAINT_MODEL,) if args.infill else ()
+
+
 def _audit_extra_checks(args: argparse.Namespace) -> tuple[preflight.Check, ...]:
     return (preflight.SHARE_FOLDERS_PRESENT,) if args.answer is not None else ()
 
@@ -1166,7 +1172,7 @@ COMMANDS = {
     "junk undo": Command((), None, None, (), _unlocked(junk_undo)),
     "junk backup": Command((), None, None, (), _unlocked(junk_backup)),
     "junk cut": Command((), S, None, CUT_CHECKS, junk_cut),
-    "junk blank": Command((), S, None, BLANK_CHECKS, junk_blank),
+    "junk blank": Command((), S, None, BLANK_CHECKS, junk_blank, extra_checks=_blank_extra_checks),
     "junk inspect": Command((), None, None, INSPECT_CHECKS, _unlocked(junk_inspect)),
     "junk offer": Command((), None, None, (), _unlocked(junk_offer), extra_checks=_offer_extra_checks),
     "junk check": Command((), None, None, CHECK_CHECKS, _unlocked(junk_check)),

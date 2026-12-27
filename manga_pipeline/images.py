@@ -16,7 +16,6 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import IO, ReadOnly, TypedDict
 
-import cv2
 import imagehash
 import numpy as np
 from numpy.typing import NDArray
@@ -820,8 +819,27 @@ def _blank_copy(rgb: NDArray[np.uint8], box: Sequence[int], fill: Sequence[int])
     return out
 
 
-INPAINT_RADIUS = 3  # px: cv2.inpaint's neighbourhood (Telea) for a masked blank
-INPAINT_CONTEXT = 6  # px around a masked blank's box the inpaint reads its pixels from
+INPAINT_MODEL_SIZE = 512  # px: LaMa ONNX model square input size
+INPAINT_PATCH_PAD = 160  # px: minimum context padding around an infill box on each side
+
+type Inpainter = Callable[[NDArray[np.uint8], NDArray[np.bool_]], NDArray[np.uint8]]
+
+
+def inpaint_patch_bounds(w: int, h: int, box: Sequence[int]) -> Box:
+    """Return the clamped `(x0, y0, x1, y1)` context patch window centered on `box` for LaMa ONNX.
+
+    Shared by `inpaint_blank` and `runner.render_infill_audit_pair` so audit previews match published pixels exactly.
+    """
+    x0, y0, x1, y1 = (int(v) for v in box)
+    bw, bh = x1 - x0, y1 - y0
+    side = max(INPAINT_MODEL_SIZE, max(bw, bh) + 2 * INPAINT_PATCH_PAD)
+    side_w = min(w, side)
+    side_h = min(h, side)
+    cx = (x0 + x1) // 2
+    cy = (y0 + y1) // 2
+    px0 = max(0, min(w - side_w, cx - side_w // 2))
+    py0 = max(0, min(h - side_h, cy - side_h // 2))
+    return (px0, py0, px0 + side_w, py0 + side_h)
 
 
 def mask_text(mask: NDArray[np.bool_]) -> str:
@@ -850,35 +868,58 @@ def mask_of(text: str, box: Sequence[int]) -> NDArray[np.bool_]:
 
 
 def paint_blank(
-    rgb: NDArray[np.uint8], box: Sequence[int], fill: Sequence[int], mask: str | None, *, flat: bool
+    rgb: NDArray[np.uint8],
+    box: Sequence[int],
+    fill: Sequence[int],
+    mask: str | None,
+    *,
+    flat: bool,
 ) -> NDArray[np.uint8]:
-    """Return a copy of the page (RGB uint8 array) with 1 blank entry painted (SPEC "Junk decisions": badges).
+    """Return a copy of the page (RGB uint8 array) with 1 flat blank entry painted (SPEC "Junk decisions": badges).
 
     No mask: `box` filled with `fill` (blank). A mask (mask_text, the size of `box`): the pixels under it filled with
-    `fill` when `flat` (a badge match), else inpainted (OpenCV Telea, INPAINT_RADIUS: a box match on art in an edit
-    planned before mark-only paint) from those around them, read within INPAINT_CONTEXT px of the box; no pixel off
-    the mask changes. ValueError as blank, for a mask mask_of refuses, or for flat with no mask; the input is never
-    modified.
+    `fill` when `flat` (a badge match); no pixel off the mask changes. Masked non-flat inpainting uses `inpaint_blank`.
+    ValueError as blank, for a mask mask_of refuses, for flat with no mask, or for non-flat with a mask; the input is
+    never modified.
     """
     if mask is None:
         if flat:
             msg = "a flat blank paints its mask: it has none"
             raise ValueError(msg)
         return blank(rgb, box, fill)
+    if not flat:
+        msg = "masked inpaint uses images.inpaint_blank"
+        raise ValueError(msg)
     out = _blank_copy(rgb, box, fill)
     m = mask_of(mask, box)
     x0, y0, x1, y1 = box
-    if flat:
-        out[y0:y1, x0:x1][m] = fill
-        return out
+    out[y0:y1, x0:x1][m] = fill
+    return out
+
+
+def inpaint_blank(
+    rgb: NDArray[np.uint8],
+    box: Sequence[int],
+    mask: str,
+    inpainter: Inpainter,
+) -> NDArray[np.uint8]:
+    """Return a copy of the page (RGB uint8 array) with `mask` inside `box` inpainted by `inpainter`.
+
+    Runs `inpainter` (LaMa ONNX via `manga_pipeline/inpaint.py`) over `inpaint_patch_bounds(w, h, box)` and writes only
+    pixels under `mask` back into the copy; no pixel off the mask changes. Raises ValueError for a box outside the
+    page, a malformed mask, or an inpainter reply with wrong shape/dtype; the input is never modified.
+    """
+    out = _blank_copy(rgb, box, (0, 0, 0))
+    m = mask_of(mask, box)
+    x0, y0, x1, y1 = box
     h, w = out.shape[:2]
-    rx0, ry0 = max(0, x0 - INPAINT_CONTEXT), max(0, y0 - INPAINT_CONTEXT)
-    rx1, ry1 = min(w, x1 + INPAINT_CONTEXT), min(h, y1 + INPAINT_CONTEXT)
+    rx0, ry0, rx1, ry1 = inpaint_patch_bounds(w, h, box)
     region = np.ascontiguousarray(out[ry0:ry1, rx0:rx1])
     full = np.zeros(region.shape[:2], dtype=bool)
     full[y0 - ry0 : y1 - ry0, x0 - rx0 : x1 - rx0] = m
-    filled = np.asarray(
-        cv2.inpaint(region, full.astype(np.uint8) * CHANNEL_MAX, INPAINT_RADIUS, cv2.INPAINT_TELEA), dtype=np.uint8
-    )
+    filled = inpainter(region, full)
+    if filled.shape != region.shape or filled.dtype != np.uint8:
+        msg = f"inpainter returned shape={filled.shape} dtype={filled.dtype}, expected {region.shape} uint8"
+        raise ValueError(msg)
     out[ry0:ry1, rx0:rx1] = np.where(full[..., None], filled, region)
     return out

@@ -128,10 +128,8 @@ def test_runner_decided_junk_page_removed_and_keeps_other_page(tmp_path: Path):
     assert res.dossier.resolutions.get("removed", 0) >= 1
 
 
-@budget(load="fs")
-def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tmp_path: Path):
-    # Use a controlled `art` paint placement in ScanChapterResult to verify audit lifecycle deterministically.
-    # Keep a plain 240 region around the infill box with a dark mark inside and art elsewhere.
+def _infill_audit_fixture(tmp_path: Path):
+    """Build a 2-page segmented chapter with 1 art-ground infill placement on page 0."""
     p1_arr = np.full((120, 200, 3), 240, dtype=np.uint8)
     p1_arr[0:20, :] = _make_art(20, 200, seed=20)
     p1_arr[42:50, 82:98] = 20
@@ -163,13 +161,8 @@ def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tm
         active=True,
         geometry=json.dumps({"fill": None, "shape": False, "infill": True}),
     )
-    dec = decision_store.Decisions.of_index(
-        decision_store.Index([row], [(30, "template", raw_kv, None)]),
-        "s",
-    )
+    dec = decision_store.Decisions.of_index(decision_store.Index([row], [(30, "template", raw_kv, None)]), "s")
     tpl = next(iter(dec.search_templates().values()))
-    p_box = (78, 38, 102, 54)
-    p_mask = images.mask_text(np.ones((16, 24), dtype=bool))
     placement: propose_lookup.Placement = {
         "id": 1_000_100,
         "kind": "placement",
@@ -178,7 +171,7 @@ def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tm
         "key_value": raw_kv,
         "page": 0,
         "tight": (80, 40, 100, 52),
-        "box": p_box,
+        "box": (78, 38, 102, 54),
         "rows": (40, 52),
         "fill": (240, 240, 240),
         "ring_frac": 0.5,
@@ -187,50 +180,56 @@ def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tm
         "pad_top": 0,
         "pad_bottom": 0,
         "shape": False,
-        "mask": p_mask,
+        "mask": images.mask_text(np.ones((16, 24), dtype=bool)),
         "flat": False,
         "infill": True,
         "parent": None,
     }
-    extras = propose_lookup.PageScanExtras((placement,), (), (), {})
     scan = runner.ScanChapterResult(
         seg=seg,
-        extras=extras,
+        extras=propose_lookup.PageScanExtras((placement,), (), (), {}),
         evidence={},
         sightings=(),
         repeating=propose_lookup.RepeatingResult((), None, frozenset()),
         skipped_ocr_ids=frozenset(),
     )
+    return p1_arr, seg, row, raw_kv, dec, scan
 
-    # write_nothing=True skips audit PNG writes.
+
+@budget(load="fs")
+def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tmp_path: Path):
+    """Audit PNGs render under scratch, require audit_scratch_dir, and skip on write_nothing or removed pages."""
+    p1_arr, seg, row, raw_kv, dec, scan = _infill_audit_fixture(tmp_path)
+
     base_opts = _opts(write_nothing=True)._replace(series_aspects=(0.6,))
     res_wn = runner.run_chapter(seg, dec, base_opts, scan=scan)
     assert res_wn.status == "done"
     assert res_wn.dossier is not None
     assert res_wn.dossier.infill_audits == ()
 
-    # write_nothing=False without scratch dir fails fast.
     with pytest.raises(ValueError, match="audit_scratch_dir"):
         runner.run_chapter(seg, dec, base_opts._replace(write_nothing=False), scan=scan)
 
-    # write_nothing=False with scratch dir writes before.png / after.png and matching unit_no.
+    def _fake_inpainter(patch_rgb, patch_mask):
+        out = patch_rgb.copy()
+        out[patch_mask] = np.round(patch_rgb[~patch_mask].mean(axis=0)).astype(np.uint8)
+        return out
+
     scratch = tmp_path / "audit-scratch"
-    opts_aud = base_opts._replace(write_nothing=False, audit_scratch_dir=scratch, audit_folder_prefix="1-1")
+    opts_aud = base_opts._replace(
+        write_nothing=False, audit_scratch_dir=scratch, audit_folder_prefix="1-1", inpaint_fn=_fake_inpainter
+    )
     res_aud = runner.run_chapter(seg, dec, opts_aud, scan=scan)
     assert res_aud.status == "done"
     assert res_aud.dossier is not None
     assert len(res_aud.dossier.infill_audits) == 1
     audit = res_aud.dossier.infill_audits[0]
     assert res_aud.dossier.judged_units[audit.unit_no].resolution == "infilled"
-    assert (scratch / f"1-1-{audit.unit_no}" / "before.png").is_file()
-    assert (scratch / f"1-1-{audit.unit_no}" / "after.png").is_file()
-    # Verify images.paint_blank output was actually saved (after differs from before inside the mask).
     before_arr = np.asarray(Image.open(scratch / f"1-1-{audit.unit_no}" / "before.png").convert("RGB"))
     after_arr = np.asarray(Image.open(scratch / f"1-1-{audit.unit_no}" / "after.png").convert("RGB"))
     assert before_arr.shape == p1_arr.shape == after_arr.shape, "audit crops include clamped surrounding context"
     assert not np.array_equal(before_arr, after_arr), "infill audit after.png must reflect painted pixels"
 
-    # Removing page 0 suppresses the infill audit completely.
     leaf0 = next(u for u in seg.units if u["kind"] == "leaf" and u["page_index"] == 0)
     rm_row = row._replace(id=31, found_by=None, geometry=None)
     dec_rm = decision_store.Decisions.of_index(
@@ -247,27 +246,33 @@ def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tm
 
 @budget(load="pure")
 def test_render_infill_audit_pair_pads_clamps_and_matches_full_page_inpaint():
+    """Audit crop is byte-identical to full-page paint_blank on tall strips including edge-touching masks."""
     rng = np.random.default_rng(7)
-    arr = rng.integers(30, 230, size=(520, 600, 3), dtype=np.uint8)
+    arr = rng.integers(30, 230, size=(900, 600, 3), dtype=np.uint8)
     page = Image.fromarray(arr, "RGB")
     pad = runner.INFILL_AUDIT_PAD
-    assert pad >= images.INPAINT_CONTEXT
+
+    def _context_sensitive_inpainter(patch_rgb, patch_mask):
+        out = patch_rgb.copy()
+        # Depend on full patch mean + dimensions so any crop mismatch fails byte-equality immediately.
+        avg = np.round(patch_rgb.mean(axis=(0, 1))).astype(np.uint8)
+        out[patch_mask] = avg
+        return out
 
     cases = [
-        # interior box: full pad on all 4 sides
-        ((220, 200, 280, 240), (60 + 2 * pad, 40 + 2 * pad)),
+        # interior box: patch window (512x512) extends beyond INFILL_AUDIT_PAD (160)
+        ((260, 420, 320, 460), (60 + 2 * pad, 40 + 2 * pad)),
         # top-left edge box: clamped at (0, 0)
         ((0, 0, 50, 40), (50 + pad, 40 + pad)),
-        # bottom-right edge box: clamped at (600, 520)
-        ((550, 480, 600, 520), (50 + pad, 40 + pad)),
+        # bottom-right edge box: clamped at (600, 900)
+        ((550, 860, 600, 900), (50 + pad, 40 + pad)),
     ]
     for box, want_size in cases:
         x0, y0, x1, y1 = box
         bw, bh = x1 - x0, y1 - y0
-        # Edge-touching mask so OpenCV Telea actually samples INPAINT_CONTEXT pixels outside `box`.
         m = np.ones((bh, bw), dtype=bool)
         mask = images.mask_text(m)
-        before, after = runner.render_infill_audit_pair(page, box, mask)
+        before, after = runner.render_infill_audit_pair(page, box, mask, inpainter=_context_sensitive_inpainter)
         assert before.size == want_size
         assert after.size == want_size
 
@@ -275,7 +280,7 @@ def test_render_infill_audit_pair_pads_clamps_and_matches_full_page_inpaint():
         cy0 = max(0, y0 - pad)
         cx1 = min(page.width, x1 + pad)
         cy1 = min(page.height, y1 + pad)
-        full_painted = images.paint_blank(arr, list(box), [0, 0, 0], mask, flat=False)
+        full_painted = images.inpaint_blank(arr, list(box), mask, _context_sensitive_inpainter)
         assert np.array_equal(np.asarray(before), arr[cy0:cy1, cx0:cx1])
         assert np.array_equal(np.asarray(after), full_painted[cy0:cy1, cx0:cx1])
 

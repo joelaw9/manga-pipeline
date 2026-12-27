@@ -16,7 +16,7 @@ from pathlib import Path
 
 from PIL import features as pil_features
 
-from manga_pipeline import config, db, fleet
+from manga_pipeline import config, db, fleet, inpaint
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.convert import tools, vship
 from manga_pipeline.junk import ml_scorer, ocr
@@ -393,6 +393,11 @@ def ml_model(cfg: config.Config) -> str | None:
     return ml_scorer.check_bundle(cfg)
 
 
+def inpaint_model(cfg: config.Config) -> str | None:
+    """Check that the LaMa ONNX inpaint model exists and is readable and CPUExecutionProvider is available."""
+    return inpaint.check_model(cfg)
+
+
 PYTHON_VERSION = Check("runtime version", HARD, python_version)
 FREE_SPACE = Check("free disk space", SOFT, free_space)
 SHARE_SPACE = Check("share free space", SOFT, share_space)
@@ -405,6 +410,7 @@ DISCORD_SETTINGS = Check("discord settings", HARD, discord_settings)
 DISCORD_WEBHOOK = Check("discord webhook", HARD, discord_webhook)
 SHARE_OWNERSHIP = Check("share ownership", HARD, share_ownership)
 OCR_DEVICE = Check("OCR device", HARD, ocr_device)
+INPAINT_MODEL = Check("inpaint model", HARD, inpaint_model)
 ML_MODEL = Check("ML model", HARD, ml_model)
 ML_MODEL_SOFT = Check("ML model (review)", SOFT, ml_model)  # junk review only syncs embeddings with it
 JUNK_WORD_LISTS = Check("junk word lists", HARD, junk_word_lists)

@@ -89,6 +89,7 @@ class RunOptions(NamedTuple):
     rework: bool = False
     ocr_lines_fn: subsplit.OcrLinesFn | None = None
     staff_credits_fn: subsplit.StaffCreditsFn | None = None
+    inpaint_fn: images.Inpainter | None = None
 
 
 class MlDecisionDraft(NamedTuple):
@@ -838,21 +839,36 @@ def _clean_state(state: _LoopState) -> cleanup.CleanupResult:
     )
 
 
-def render_infill_audit_pair(im: Image.Image, box: images.Box, mask: str) -> tuple[Image.Image, Image.Image]:
+def render_infill_audit_pair(
+    im: Image.Image,
+    box: images.Box,
+    mask: str,
+    *,
+    inpainter: images.Inpainter,
+) -> tuple[Image.Image, Image.Image]:
     """Return `(before, after)` RGB crops padded by `INFILL_AUDIT_PAD` px (clamped to page bounds).
 
-    Cropping before painting is byte-identical to full-page `images.paint_blank` because
-    `INFILL_AUDIT_PAD >= images.INPAINT_CONTEXT`, while avoiding a full-page RGB copy on tall strips.
+    Crops the per-axis union of `images.inpaint_patch_bounds` and the audit crop, then invokes `images.inpaint_blank`
+    on the exact `inpaint_patch_bounds` slice so `after` is byte-identical to full-page inpainting without copying a
+    full tall strip.
     """
     x0, y0, x1, y1 = box
-    cx0 = max(0, x0 - INFILL_AUDIT_PAD)
-    cy0 = max(0, y0 - INFILL_AUDIT_PAD)
-    cx1 = min(im.width, x1 + INFILL_AUDIT_PAD)
-    cy1 = min(im.height, y1 + INFILL_AUDIT_PAD)
-    before = im.crop((cx0, cy0, cx1, cy1)).convert("RGB")
-    local_box = [x0 - cx0, y0 - cy0, x1 - cx0, y1 - cy0]
-    painted = images.paint_blank(np.asarray(before), local_box, [0, 0, 0], mask, flat=False)
-    return before, Image.fromarray(painted, "RGB")
+    ax0 = max(0, x0 - INFILL_AUDIT_PAD)
+    ay0 = max(0, y0 - INFILL_AUDIT_PAD)
+    ax1 = min(im.width, x1 + INFILL_AUDIT_PAD)
+    ay1 = min(im.height, y1 + INFILL_AUDIT_PAD)
+    px0, py0, px1, py1 = images.inpaint_patch_bounds(im.width, im.height, box)
+    ux0, uy0 = min(px0, ax0), min(py0, ay0)
+    ux1, uy1 = max(px1, ax1), max(py1, ay1)
+    union_im = im.crop((ux0, uy0, ux1, uy1)).convert("RGB")
+    union_arr = np.asarray(union_im).copy()
+    local_box = [x0 - px0, y0 - py0, x1 - px0, y1 - py0]
+    patch = union_arr[py0 - uy0 : py1 - uy0, px0 - ux0 : px1 - ux0]
+    painted_patch = images.inpaint_blank(patch, local_box, mask, inpainter)
+    union_arr[py0 - uy0 : py1 - uy0, px0 - ux0 : px1 - ux0] = painted_patch
+    before = union_im.crop((ax0 - ux0, ay0 - uy0, ax1 - ux0, ay1 - uy0))
+    after = Image.fromarray(union_arr[ay0 - uy0 : ay1 - uy0, ax0 - ux0 : ax1 - ux0], "RGB")
+    return before, after
 
 
 def _render_infill_audits(
@@ -873,6 +889,9 @@ def _render_infill_audits(
     if opts.audit_scratch_dir is None or opts.audit_folder_prefix is None:
         msg = "audit_scratch_dir and audit_folder_prefix are required when infill ops survive and write_nothing=False"
         raise ValueError(msg)
+    if opts.inpaint_fn is None:
+        msg = "RunOptions.inpaint_fn is required when infill ops survive and write_nothing=False"
+        raise ValueError(msg)
     drafts: list[dossier_store.InfillAuditDraft] = []
     files: list[tuple[Path, str]] = []
     for uid, cand in sorted(state.infill_candidates.items()):
@@ -887,7 +906,7 @@ def _render_infill_audits(
         if im is None:
             im = strip.open_page(lp["path"])
             state.native_cache[lp["path"]] = im
-        before, after = render_infill_audit_pair(im, cand.box, cand.mask)
+        before, after = render_infill_audit_pair(im, cand.box, cand.mask, inpainter=opts.inpaint_fn)
         rel = f"infill-audit/{opts.audit_folder_prefix}-{unit_no}"
         folder = opts.audit_scratch_dir / f"{opts.audit_folder_prefix}-{unit_no}"
         folder.mkdir(parents=True, exist_ok=True)

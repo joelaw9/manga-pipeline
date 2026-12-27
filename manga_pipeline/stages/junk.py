@@ -41,6 +41,7 @@ from manga_pipeline import (
     edit,
     errors,
     images,
+    inpaint,
     page_store,
     strip,
     volumes,
@@ -657,6 +658,7 @@ def _run_options(
 
     ocr_lines_fn = _make_ocr_lines_fn(ctx.cfg) if with_semantic else None
     staff_credits_fn = _make_staff_credits_fn(ctx.cfg) if with_semantic else None
+    inpaint_fn = inpaint.for_config(ctx.cfg) if with_semantic else None
     return runner.RunOptions(
         series_key=key,
         chapter_id=chapter["id"],
@@ -683,6 +685,7 @@ def _run_options(
         rework=workflow.is_rework(chapter),
         ocr_lines_fn=ocr_lines_fn,
         staff_credits_fn=staff_credits_fn,
+        inpaint_fn=inpaint_fn,
     )
 
 

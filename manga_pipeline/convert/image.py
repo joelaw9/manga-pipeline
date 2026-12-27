@@ -516,7 +516,13 @@ def reshape_kind(edits: plan.PlannedEdits) -> str:
     return "blank" if edits["blank"] else "lift"
 
 
-def paint_pages(chapter_plan: plan.ChapterPlan, x_dir: Path, out_dir: Path) -> dict[str, Path]:
+def paint_pages(
+    chapter_plan: plan.ChapterPlan,
+    x_dir: Path,
+    out_dir: Path,
+    *,
+    inpainter: images.Inpainter | None = None,
+) -> dict[str, Path]:
     """Apply the plan's lifts and blanks: {page name: its painted PNG in out_dir}, alpha kept ({} when it has none).
 
     A page's lifts, then its blanks in the plan's order, go into 1 PNG.
@@ -529,7 +535,14 @@ def paint_pages(chapter_plan: plan.ChapterPlan, x_dir: Path, out_dir: Path) -> d
         for one in (one for one in lifts if one.page == name):
             a = site_marks.lift(a, one)
         for b in (b for b in blanks if b["page"] == name):
-            a = images.paint_blank(a, b["box"], b["fill"], b["mask"], flat=b["flat"])
+            mask = b["mask"]
+            if mask is not None and not b["flat"]:
+                if inpainter is None:
+                    msg = f"masked infill on {name} requires an inpainter"
+                    raise ValueError(msg)
+                a = images.inpaint_blank(a, b["box"], mask, inpainter)
+            else:
+                a = images.paint_blank(a, b["box"], b["fill"], mask, flat=b["flat"])
         painted = Image.fromarray(a)
         if alpha:
             painted.putalpha(im.getchannel("A"))

@@ -113,6 +113,7 @@ SPEC = {
         [
             *PART_CHECKS,
             "OCR device",
+            "inpaint model",
             "ML model",
             "junk word lists",
             "image tools",
@@ -190,6 +191,7 @@ SPEC = {
             "Claude settings",
             "scratch space",
             "OCR device",
+            "inpaint model",
             "junk word lists",
         ],
     ),
@@ -283,6 +285,18 @@ def site_cfg(site):
 def log_files(site):
     folder = config.abs_path(site_cfg(site)["logging"]["dir"])
     return sorted(p.name for p in folder.iterdir()) if folder.exists() else []
+
+
+@budget(load="pure")
+def test_junk_blank_extra_checks_requires_inpaint_model_only_with_infill():
+    """Junk blank requires INPAINT_MODEL only when --infill is passed; flat blanks skip it."""
+    p = cli.parser()
+    flat_args = p.parse_args(["junk", "blank", "1:0", "0,0,10,10"])
+    infill_args = p.parse_args(["junk", "blank", "1:0", "0,0,10,10", "--infill"])
+    extra = cli.COMMANDS["junk blank"].extra_checks
+    assert extra is not None
+    assert extra(flat_args) == ()
+    assert extra(infill_args) == (preflight.INPAINT_MODEL,)
 
 
 @budget(load="fs")

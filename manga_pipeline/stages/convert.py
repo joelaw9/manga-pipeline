@@ -29,6 +29,7 @@ from manga_pipeline import (
     edit,
     handled,
     images,
+    inpaint,
     page_store,
     preflight,
     workflow,
@@ -459,7 +460,7 @@ def _encode(
         routed = _route(chapter, chapter_plan, None if cover is None else cover.cover)
         spread = _spread(ctx, chapter, routed, enc, work / "spread")
         sampling = _sampling(calibrate.rows(ctx.conn, chapter["series_id"]), routed, chapter["id"])
-        prepared = _pages(routed, scratch, sampling=sampling)
+        prepared = _pages(routed, scratch, sampling=sampling, cfg=ctx.cfg)
         routed.quality, calibrated = _calibrate(ctx, chapter, prepared.units, encoder=enc, work=work)
         calibrated = list(dict.fromkeys(spread + calibrated))
         rec = image.process_chapter(
@@ -505,7 +506,7 @@ class _Pages:
     units: dict[str, list[calibrate.Unit]]
 
 
-def _pages(chapter_plan: plan.RoutedPlan, scratch: Path, *, sampling: bool) -> _Pages:
+def _pages(chapter_plan: plan.RoutedPlan, scratch: Path, *, sampling: bool, cfg: config.Config) -> _Pages:
     """Make the pages the encode and the calibration read.
 
     Blanks and lifts apply to both outcomes of the rendered chapter they make; calibration samples take the unpainted
@@ -514,7 +515,9 @@ def _pages(chapter_plan: plan.RoutedPlan, scratch: Path, *, sampling: bool) -> _
     """
     x_dir = scratch / EXTRACTED
     avif_first = chapter_plan.outcomes.avif is not None
-    painted = image.paint_pages(chapter_plan, x_dir, scratch / "painted") if avif_first else {}
+    needs_inpaint = avif_first and any(b["mask"] is not None and not b["flat"] for b in chapter_plan.edits["blank"])
+    inpainter = inpaint.for_config(cfg) if needs_inpaint else None
+    painted = image.paint_pages(chapter_plan, x_dir, scratch / "painted", inpainter=inpainter) if avif_first else {}
     rendered: list[Path]
     encoded: list[Path]
     rendered = encoded = []

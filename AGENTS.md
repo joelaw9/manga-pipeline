@@ -18,6 +18,7 @@ For local OCR tests (and each fresh git worktree), fetch the 2 gitignored `PP-OC
 
 ```bash
 python -m scripts.fetch_ocr_models --dir models
+python -m scripts.fetch_inpaint_model --dir models
 ```
 
 The tests need a local PostgreSQL 17 server on `localhost:5432` with `max_connections = 300` (as its superuser: `ALTER SYSTEM SET max_connections = 300`, then restart the service), `pg_hba.conf` letting the test role in from this machine without a password (`host all mp_test 127.0.0.1/32 trust` and `host all mp_test ::1/128 trust`, above the other lines; then `SELECT pg_reload_conf()`), and the test role, which must never exist on the pipeline's own server:

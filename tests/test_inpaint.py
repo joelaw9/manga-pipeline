@@ -1,0 +1,140 @@
+"""Tests for local LaMa ONNX inpainting (`manga_pipeline/inpaint.py` and `images.inpaint_patch_bounds`)."""
+
+import threading
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+import pytest
+from numpy.typing import NDArray
+
+from manga_pipeline import images, inpaint
+
+from tests.builders import site_cfg
+from tests.timing import budget
+
+REPO_MODEL = Path(__file__).resolve().parent.parent / "models" / inpaint.MODEL_NAME
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("size", "box", "want"),
+    [
+        ((800, 1200), (350, 550, 450, 650), (144, 344, 656, 856)),
+        ((800, 1200), (0, 0, 40, 40), (0, 0, 512, 512)),
+        ((800, 1200), (760, 1160, 800, 1200), (288, 688, 800, 1200)),
+        ((300, 400), (100, 150, 200, 250), (0, 0, 300, 400)),
+        ((900, 1200), (200, 300, 500, 400), (40, 40, 660, 660)),
+    ],
+    ids=["center", "top-left", "bottom-right", "small-page", "wide-box-over-192"],
+)
+def test_inpaint_patch_bounds_centers_and_clamps(size, box, want):
+    """Patch window expands to at least 512 px or box+320 px and clamps inside page bounds."""
+    w, h = size
+    assert images.inpaint_patch_bounds(w, h, box) == want
+
+
+@budget(load="fs")
+@pytest.mark.real_inpaint
+def test_check_model_reports_missing_and_accepts_present_without_loading_session(tmp_path: Path, monkeypatch):
+    """check_model checks file readability and provider availability without constructing InferenceSession."""
+    cfg = site_cfg(tmp_path)
+    cfg["paths"]["ml_models"] = str(tmp_path / "empty-ml-models")
+    missing = inpaint.check_model(cfg)
+    assert missing is not None
+    assert "missing" in missing
+
+    target = inpaint.model_path(cfg)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_bytes(b"placeholder")
+    monkeypatch.setattr(inpaint.ort, "InferenceSession", lambda *_a, **_kw: pytest.fail("must not load session"))
+    monkeypatch.setattr(inpaint.ort, "get_available_providers", lambda: ["CPUExecutionProvider"])
+    assert inpaint.check_model(cfg) is None
+
+    monkeypatch.setattr(inpaint.ort, "get_available_providers", lambda: ["AzureExecutionProvider"])
+    no_cpu = inpaint.check_model(cfg)
+    assert no_cpu is not None
+    assert "CPUExecutionProvider" in no_cpu
+
+
+@budget(load="fs")
+@pytest.mark.real_inpaint
+def test_for_model_loads_lazily_and_caches_per_path(tmp_path: Path, monkeypatch):
+    """for_model opens no session until first call and reuses the cached session across subsequent calls."""
+    model_file = tmp_path / inpaint.MODEL_NAME
+    model_file.write_bytes(b"x")
+    loads: list[str] = []
+
+    class _FakeSession:
+        def __init__(self, path: str, _opts: object, providers: Any = None) -> None:
+            del providers
+            loads.append(path)
+
+        def run(self, _names: object, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            return [feed["image"] * 255.0]
+
+    monkeypatch.setattr(inpaint, "_sessions", {})
+    monkeypatch.setattr(inpaint.ort, "InferenceSession", _FakeSession)
+    fn = inpaint.for_model(model_file)
+    assert loads == []
+
+    patch = np.full((120, 200, 3), 80, dtype=np.uint8)
+    mask = np.zeros((120, 200), dtype=bool)
+    mask[10:30, 20:60] = True
+    out1 = fn(patch, mask)
+    out2 = fn(patch, mask)
+    assert len(loads) == 1
+    assert out1.shape == patch.shape
+    assert out1.dtype == np.uint8
+    assert out2.shape == patch.shape
+
+
+@budget(load="pure")
+def test_inpaint_patch_pads_non_square_resizes_and_validates_inputs():
+    """inpaint_patch reflect-pads non-square inputs to square, feeds [0,1] image and {0,1} mask, and unpads back."""
+    seen: list[tuple[tuple[int, ...], tuple[int, ...], float, float]] = []
+
+    class _FakeSession:
+        def run(
+            self,
+            output_names: Sequence[str] | None,
+            input_feed: Mapping[str, NDArray[np.float32]],
+        ) -> list[NDArray[np.float32]]:
+            del output_names
+            img = input_feed["image"]
+            msk = input_feed["mask"]
+            seen.append((img.shape, msk.shape, float(img.min()), float(msk.max())))
+            return [np.full_like(img, 180.0)]
+
+    patch = np.full((600, 700, 3), 64, dtype=np.uint8)
+    mask = np.zeros((600, 700), dtype=bool)
+    mask[50:52, 50:52] = True
+    out = inpaint.inpaint_patch(_FakeSession(), threading.Lock(), patch, mask)
+    assert out.shape == (600, 700, 3)
+    assert out.dtype == np.uint8
+    assert seen == [((1, 3, 512, 512), (1, 1, 512, 512), pytest.approx(64.0 / 255.0, abs=1e-3), 1.0)]
+    assert int(out[0, 0, 0]) == 180
+
+    with pytest.raises(ValueError, match="RGB"):
+        inpaint.inpaint_patch(_FakeSession(), threading.Lock(), np.zeros((10, 10), dtype=np.uint8), mask[:10, :10])
+    with pytest.raises(ValueError, match="match patch shape"):
+        inpaint.inpaint_patch(_FakeSession(), threading.Lock(), patch[:10, :10], mask[:20, :20])
+
+
+@budget(seconds=60.0, load="fs")
+@pytest.mark.real_inpaint
+@pytest.mark.skipif(not REPO_MODEL.is_file(), reason="LaMa ONNX model not fetched into models/")
+def test_real_lama_onnx_smoke_paints_only_mask_and_smooths_mark():
+    """Real LaMa ONNX fills a synthetic magenta box over a flat sky while leaving unmasked pixels byte-identical."""
+    page = np.full((520, 520, 3), (120, 170, 220), dtype=np.uint8)
+    box = (230, 230, 290, 270)
+    page[230:270, 230:290] = (255, 0, 255)
+    mask = np.ones((40, 60), dtype=bool)
+    fn = inpaint.for_model(REPO_MODEL)
+    out = images.inpaint_blank(page, box, images.mask_text(mask), fn)
+    under = np.zeros((520, 520), dtype=bool)
+    under[230:270, 230:290] = True
+    assert np.array_equal(out[~under], page[~under])
+    mean_rgb = out[under].mean(axis=0)
+    assert np.abs(mean_rgb - np.array([120, 170, 220])).max() < 25
