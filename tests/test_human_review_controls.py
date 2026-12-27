@@ -5,9 +5,12 @@ Requests go through the handler in memory (test_human_review_server's exchange);
 
 import json
 import re
+import shutil
+import subprocess
 import sys
 import threading
 from contextlib import closing
+from html.parser import HTMLParser
 
 import numpy as np
 import pytest
@@ -448,3 +451,433 @@ def test_index_html_has_pr74_controls_and_tabs():
     assert 'id="kindSel"' in html
     assert '<option value="signature">signature</option>' in html
     assert '<option value="page_end">page_end</option>' in html
+
+
+class _ScriptExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self._in_script = False
+        self.parts: list[str] = []
+
+    def handle_starttag(self, tag: str, _attrs: list[tuple[str, str | None]]) -> None:
+        if tag == "script":
+            self._in_script = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script":
+            self._in_script = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script:
+            self.parts.append(data)
+
+
+def _index_script() -> str:
+    parser = _ScriptExtractor()
+    parser.feed(server.INDEX.read_text(encoding="utf-8"))
+    assert parser.parts, "scripts/human_review/index.html must contain an inline <script>"
+    return "\n".join(parser.parts)
+
+
+def _run_index_js(driver_js: str) -> dict[str, object]:
+    """Execute the real inline script from `index.html` in a Node vm context and return JSON from `driver_js`."""
+    script_src = _index_script()
+    # Strip the auto-boot tail (`readHash();\nreloadDataset();`) so the test drives state cleanly.
+    boot = "readHash();\nreloadDataset();"
+    assert boot in script_src, "expected boot tail in index.html script"
+    body_src = script_src.replace(boot, "")
+    harness = (
+        r"""
+const vm = require("vm");
+const fs = require("fs");
+const src = fs.readFileSync(0, "utf8");
+const elements = new Map();
+function makeEl(id) {
+  return {
+    id,
+    value: "",
+    innerHTML: "",
+    textContent: "",
+    disabled: false,
+    title: "",
+    dataset: {},
+    classList: { toggle() {}, add() {}, remove() {}, contains() { return false; } },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+  };
+}
+const storage = new Map();
+const confirms = [];
+const sandbox = {
+  console,
+  JSON,
+  Set,
+  Map,
+  Array,
+  Object,
+  Number,
+  String,
+  Boolean,
+  Math,
+  Date,
+  URLSearchParams,
+  setTimeout: () => 0,
+  clearTimeout: () => {},
+  setInterval: () => 0,
+  clearInterval: () => {},
+  confirm: (msg) => { confirms.push(msg); return true; },
+  alert: () => {},
+  fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+  localStorage: {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  },
+  location: { hash: "" },
+  history: { pushState() {}, replaceState() {} },
+  window: { addEventListener() {}, scrollTo() {} },
+  document: {
+    body: { classList: { toggle() {}, add() {}, remove() {} } },
+    activeElement: null,
+    getElementById: (id) => {
+      if (!elements.has(id)) elements.set(id, makeEl(id));
+      return elements.get(id);
+    },
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    addEventListener() {},
+  },
+  Image: function () {},
+  __confirms: confirms,
+  __elements: elements,
+};
+vm.createContext(sandbox);
+vm.runInContext(src, sandbox);
+"""
+        + driver_js
+    )
+    node = shutil.which("node")
+    assert node is not None, "Node.js binary not found on PATH"
+    proc = subprocess.run(
+        [node, "-e", harness],
+        input=body_src,
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"node failed (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
+    return json.loads(proc.stdout)
+
+
+@budget(load="subprocess", seconds=5)
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_gallery_cards_stage_flip_contains_junk_and_respect_guards():
+    """Executes `index.html` Gallery card rendering and `actOn` staging for all 3 verdicts, search, and clusters."""
+    driver = r"""
+const out = vm.runInContext(`(() => {
+  function dec(id, verdict, opts = {}) {
+    return {
+      id,
+      unit: "u" + id,
+      cluster_id: opts.cluster_id ?? id,
+      verdict,
+      kind: opts.kind ?? "signature",
+      decider: "claude",
+      series_key: "S" + id,
+      decided_at: "2026-12-01",
+      source: null,
+      has_chain: false,
+      credit: false,
+      bundle: false,
+      no_train: false,
+      tags: [],
+      written_by: null,
+      direct_chapters: 1,
+      agreed_chapters: 0,
+      total_chapters: 1,
+      total_series: 1,
+      cluster_chapters: 1,
+      cluster_series: 1,
+      top_series: [],
+      img_source: "own",
+      ocr_text: "",
+      pending: false,
+      ml: { status: "no_image", prob: null },
+      subject: null,
+      origin: null,
+      subject_disagrees: false,
+      found_by: opts.found_by ?? null,
+      resolutions: {},
+    };
+  }
+  const d1 = dec(1, "content");
+  const d2 = dec(2, "junk");
+  const d3 = dec(3, "contains junk");
+  const d4 = dec(4, "junk", { found_by: "search", kind: "template" });
+  const d5 = dec(5, "junk", { cluster_id: 50 });
+  const d6 = dec(6, "junk", { cluster_id: 50 });
+  DATA = {
+    database_id: "db1",
+    decisions: { "1": d1, "2": d2, "3": d3, "4": d4, "5": d5, "6": d6 },
+    clusters: [
+      { cluster_id: 50, rep_id: 5, member_ids: [5, 6], verdict: "junk", kinds: ["signature"], deciders: ["claude"],
+        series_key: "S5", total_chapters: 2, total_series: 2, direct_chapters: 2, agreed_chapters: 0,
+        top_series: [], img_source: "own", ocr_text: "", ml: { status: "no_image", prob: null }, resolutions: {} },
+    ],
+    marks: {},
+    refresh: { done: true, at: "now" },
+    ml_meta: { off: true, done: true },
+    subjects: [],
+    origins: [],
+    tags: ["hard"],
+  };
+  loadStaged("db1");
+  UI.view = "gallery";
+  UI.mode = "individual";
+  UI.status = "all";
+  FILTERED = [d1, d2, d3, d4];
+  PAGE = 0;
+
+  function cardActions(html) {
+    const cards = html.split('<div class="g-card ').slice(1);
+    return cards.map(c => c.split('<div class="g-actions"')[1].split('</div>')[0]);
+  }
+
+  renderGallery();
+  const initialActions = cardActions(document.getElementById("app").innerHTML);
+
+  // Stage an OK mark on #2, then flip #2 -> contains junk: must clear mark and set STAGED.acts["2"].flip.
+  stageMark([2], "ok", "", false);
+  const hadMarkBeforeFlip = !!STAGED.marks["u2"];
+  actOn([2], "flip", "contains junk");
+  const afterContainsJunk = {
+    act: STAGED.acts["2"] ? { ...STAGED.acts["2"] } : null,
+    mark: STAGED.marks["u2"] || null,
+    html: document.getElementById("app").innerHTML,
+  };
+  const actionsAfterCj = cardActions(afterContainsJunk.html)[1];
+
+  // Switching flip target #2 -> content moves staged-active and updates STAGED.acts["2"].flip.
+  actOn([2], "flip", "content");
+  const afterSwitchToContent = {
+    act: STAGED.acts["2"] ? { ...STAGED.acts["2"] } : null,
+    actions: cardActions(document.getElementById("app").innerHTML)[1],
+  };
+
+  // No-op flip to own verdict (#3 is already contains junk) is pruned cleanly.
+  actOn([3], "flip", "contains junk");
+  const noopAct = STAGED.acts["3"] || null;
+
+  // Cluster mode: flipping cluster [5, 6] -> contains junk confirms once and stages both members.
+  UI.mode = "clusters";
+  FILTERED = DATA.clusters;
+  const confirmsBefore = __confirms.length;
+  actOn([5, 6], "flip", "contains junk");
+  const clusterResult = {
+    confirmed: __confirms.length - confirmsBefore,
+    act5: STAGED.acts["5"] ? { ...STAGED.acts["5"] } : null,
+    act6: STAGED.acts["6"] ? { ...STAGED.acts["6"] } : null,
+  };
+
+  // Focus view parity: actButtonsHtml uses the same flipTargets helper for all 3 verdicts.
+  UI.mode = "individual";
+  const focusBtns = {
+    content: actButtonsHtml(d1, d1, [1]),
+    junk: actButtonsHtml(d2, d2, [2]),
+    cj: actButtonsHtml(d3, d3, [3]),
+  };
+
+  return {
+    initialActions,
+    hadMarkBeforeFlip,
+    afterContainsJunkAct: afterContainsJunk.act,
+    afterContainsJunkMark: afterContainsJunk.mark,
+    actionsAfterCj,
+    hasStagedBadge: afterContainsJunk.html.includes("staged: flip → contains junk"),
+    afterSwitchToContent,
+    noopAct,
+    clusterResult,
+    focusBtns,
+  };
+})()`, sandbox);
+process.stdout.write(JSON.stringify(out));
+"""
+    got = _run_index_js(driver)
+    initial = got["initialActions"]
+    assert isinstance(initial, list)
+    assert len(initial) == 4
+    c_act, j_act, cj_act, search_act = initial
+
+    # Content card: Flip -> junk and Flip -> contains junk (never Flip -> content).
+    assert "Flip → junk" in c_act
+    assert "Flip → contains junk" in c_act
+    assert "Flip → content" not in c_act
+
+    # Junk card: Flip -> content and Flip -> contains junk (never Flip -> junk).
+    assert "Flip → content" in j_act
+    assert "Flip → contains junk" in j_act
+    assert "Flip → junk" not in j_act
+
+    # Contains junk card: Flip -> content and Flip -> junk (never Flip -> contains junk).
+    assert "Flip → content" in cj_act
+    assert "Flip → junk" in cj_act
+    assert "Flip → contains junk" not in cj_act
+
+    # Search card: no flip buttons at all.
+    assert "Flip →" not in search_act
+
+    # Staging flip -> contains junk clears conflicting mark, sets STAGED.acts, highlights only that button.
+    assert got["hadMarkBeforeFlip"] is True
+    assert got["afterContainsJunkAct"] == {"flip": "contains junk"}
+    assert got["afterContainsJunkMark"] is None
+    assert got["hasStagedBadge"] is True
+    assert "btn flip staged-active\" onclick=\"actOn([2], 'flip', 'contains junk')\"" in str(got["actionsAfterCj"])
+    assert "btn flip\" onclick=\"actOn([2], 'flip', 'content')\"" in str(got["actionsAfterCj"])
+
+    # Switching flip target updates STAGED.acts and moves staged-active.
+    switched = got["afterSwitchToContent"]
+    assert isinstance(switched, dict)
+    assert switched["act"] == {"flip": "content"}
+    assert "btn flip staged-active\" onclick=\"actOn([2], 'flip', 'content')\"" in str(switched["actions"])
+    assert "btn flip\" onclick=\"actOn([2], 'flip', 'contains junk')\"" in str(switched["actions"])
+
+    # Pruning no-op flip and cluster confirmation.
+    assert got["noopAct"] is None
+    assert got["clusterResult"] == {
+        "confirmed": 1,
+        "act5": {"flip": "contains junk"},
+        "act6": {"flip": "contains junk"},
+    }
+
+    # Focus view parity via shared flipTargets helper.
+    focus = got["focusBtns"]
+    assert isinstance(focus, dict)
+    assert "Flip → junk" in focus["content"]
+    assert "Flip → contains junk" in focus["content"]
+    assert "Flip → content" not in focus["content"]
+    assert "Flip → content" in focus["junk"]
+    assert "Flip → contains junk" in focus["junk"]
+    assert "Flip → junk" not in focus["junk"]
+    assert "Flip → content" in focus["cj"]
+    assert "Flip → junk" in focus["cj"]
+    assert "Flip → contains junk" not in focus["cj"]
+
+
+@budget(load="subprocess", seconds=5)
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_gallery_bulk_selection_bar_and_sel_flip_contains_junk():
+    """Executes `selBarHtml` and `selFlip` across single, mixed, all-3, and search selections."""
+    driver = r"""
+const out = vm.runInContext(`(() => {
+  function dec(id, verdict, found_by = null) {
+    return {
+      id, unit: "u" + id, cluster_id: id, verdict, kind: "signature", decider: "claude",
+      series_key: "S" + id, decided_at: "2026-12-01", source: null, has_chain: false,
+      credit: false, bundle: false, no_train: false, tags: [], written_by: null,
+      direct_chapters: 1, agreed_chapters: 0, total_chapters: 1, total_series: 1,
+      cluster_chapters: 1, cluster_series: 1, top_series: [], img_source: "own",
+      ocr_text: "", pending: false, ml: { status: "no_image", prob: null },
+      subject: null, origin: null, subject_disagrees: false, found_by, resolutions: {},
+    };
+  }
+  const d1 = dec(1, "content");
+  const d2 = dec(2, "junk");
+  const d3 = dec(3, "contains junk");
+  const d4 = dec(4, "junk", "search");
+  DATA = {
+    database_id: "db2",
+    decisions: { "1": d1, "2": d2, "3": d3, "4": d4 },
+    clusters: [],
+    marks: {},
+    refresh: { done: true, at: "now" },
+    ml_meta: { off: true, done: true },
+    subjects: [],
+    origins: [],
+    tags: [],
+  };
+  loadStaged("db2");
+  UI.view = "gallery";
+  UI.mode = "individual";
+  UI.status = "all";
+  FILTERED = [d1, d2, d3, d4];
+
+  function barFor(ids) {
+    SELECTED = new Set(ids);
+    return selBarHtml();
+  }
+
+  const bars = {
+    contentOnly: barFor([1]),
+    junkOnly: barFor([2]),
+    cjOnly: barFor([3]),
+    mixedContentJunk: barFor([1, 2]),
+    mixedContentCj: barFor([1, 3]),
+    mixedJunkCj: barFor([2, 3]),
+    mixedAllThree: barFor([1, 2, 3]),
+    withSearch: barFor([2, 4]),
+  };
+
+  // Guard refuses selFlip('contains junk') when selection contains an already-contains-junk item or search item.
+  const c0 = __confirms.length;
+  SELECTED = new Set([1, 3]);
+  selFlip("contains junk");
+  SELECTED = new Set([1, 4]);
+  selFlip("contains junk");
+  const guardConfirmed = __confirms.length - c0;
+  const guardStaged = { ...STAGED.acts };
+
+  // Bulk flip mixed [content, junk] -> contains junk clears marks, stages both, and clears selection.
+  stageMark([1], "ok", "", false);
+  SELECTED = new Set([1, 2]);
+  selFlip("contains junk");
+
+  return {
+    bars,
+    guardConfirmed,
+    guardStaged,
+    afterBulkActs: STAGED.acts,
+    afterBulkMarks: STAGED.marks,
+    afterBulkSelected: [...SELECTED],
+  };
+})()`, sandbox);
+process.stdout.write(JSON.stringify(out));
+"""
+    got = _run_index_js(driver)
+    bars = got["bars"]
+    assert isinstance(bars, dict)
+
+    assert "selFlip('junk')" in bars["contentOnly"]
+    assert "selFlip('contains junk')" in bars["contentOnly"]
+    assert "selFlip('content')" not in bars["contentOnly"]
+
+    assert "selFlip('content')" in bars["junkOnly"]
+    assert "selFlip('contains junk')" in bars["junkOnly"]
+    assert "selFlip('junk')" not in bars["junkOnly"]
+
+    assert "selFlip('content')" in bars["cjOnly"]
+    assert "selFlip('junk')" in bars["cjOnly"]
+    assert "selFlip('contains junk')" not in bars["cjOnly"]
+
+    assert "selFlip('contains junk')" in bars["mixedContentJunk"]
+    assert "selFlip('content')" not in bars["mixedContentJunk"]
+    assert "selFlip('junk')" not in bars["mixedContentJunk"]
+
+    assert "selFlip('junk')" in bars["mixedContentCj"]
+    assert "selFlip('contains junk')" not in bars["mixedContentCj"]
+
+    assert "selFlip('content')" in bars["mixedJunkCj"]
+    assert "selFlip('contains junk')" not in bars["mixedJunkCj"]
+
+    assert "disabled" in bars["mixedAllThree"]
+    assert "Flip (mixed verdicts)" in bars["mixedAllThree"]
+
+    assert "disabled" in bars["withSearch"]
+    assert "Flip (holds a search decision)" in bars["withSearch"]
+
+    assert got["guardConfirmed"] == 0
+    assert got["guardStaged"] == {}
+    assert got["afterBulkActs"] == {"1": {"flip": "contains junk"}, "2": {"flip": "contains junk"}}
+    assert got["afterBulkMarks"] == {}
+    assert got["afterBulkSelected"] == []
