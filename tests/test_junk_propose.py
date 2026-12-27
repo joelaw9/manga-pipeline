@@ -1541,3 +1541,108 @@ def test_prior_judgement_junk_unit_is_not_self_masked_by_masked_taken(tmp_path):
     )
     assert ocr_calls == 0, "prior-judgements-only junk leaf must not be self-masked or re-OCR'd"
     assert res.evidence[0].masked_taken == ()
+
+
+@budget(load="fs")
+def test_subsplit_clean_remainders_suppresses_only_matching_rows_and_cj_near(tmp_path):
+    """subsplit_clean_remainders suppresses member_of_proposed and contains-junk near only on matching rows."""
+    p0 = tmp_path / "cj.png"
+    Image.new("RGB", (200, 600), "white").save(p0)
+    cv = _canvas_from(str(p0), 200, 600, layout="pages")
+
+    sig_parent = "123456789abcdef0|0.7"
+    sig_clean = "fedcba9876543210|0.7"
+    sig_sibling = "00ff00ff00ff00ff|0.7"
+    sig_junk_near = "ff00ff00ff00ff00|0.7"
+    units = [
+        _unit(0, "leaf", (0, 600), sig_parent, zone="first", page=0, members=(1, 2, 3)),
+        _unit(1, "block", (0, 200), sig_clean, zone="first", page=0, parent=0),
+        _unit(2, "block", (200, 400), sig_sibling, zone="first", page=0, parent=0),
+        _unit(3, "block", (400, 600), sig_junk_near, zone="first", page=0, parent=0),
+    ]
+    dec_rows = [
+        decision_store.DecisionRow(
+            id=101,
+            series_key="s1",
+            nature="contains junk",
+            determiner="human",
+            subject=None,
+            origin=None,
+            tags=(),
+            command=None,
+            found_by=None,
+            resolves=None,
+            images=None,
+            decided_at="2026-01-01T00:00:00Z",
+            retired_by=None,
+            superseded_by=None,
+            active=True,
+            geometry=None,
+        ),
+        decision_store.DecisionRow(
+            id=102,
+            series_key="s1",
+            nature="contains junk",
+            determiner="human",
+            subject=None,
+            origin=None,
+            tags=(),
+            command=None,
+            found_by=None,
+            resolves=None,
+            images=None,
+            decided_at="2026-01-01T00:00:00Z",
+            retired_by=None,
+            superseded_by=None,
+            active=True,
+            geometry=None,
+        ),
+        decision_store.DecisionRow(
+            id=103,
+            series_key="s1",
+            nature="junk",
+            determiner="human",
+            subject=None,
+            origin=None,
+            tags=(),
+            command=None,
+            found_by=None,
+            resolves=None,
+            images=None,
+            decided_at="2026-01-01T00:00:00Z",
+            retired_by=None,
+            superseded_by=None,
+            active=True,
+            geometry=None,
+        ),
+    ]
+    # Flip 7 bits in the phash prefix (before '|') so it hits near (<=8) without matching lookup_units.
+    def _flip_phash(sig_str: str) -> str:
+        head, tail = sig_str.split("|", 1)
+        val = int(head, 16) ^ 0x7F
+        return f"{val:016x}|{tail}"
+
+    sig_clean_near = _flip_phash(sig_clean)
+    sig_junk_target = _flip_phash(sig_junk_near)
+    dec = decision_store.Decisions.of_index(
+        decision_store.index_of(
+            dec_rows,
+            [
+                (101, "signature", sig_parent, None),
+                (102, "signature", sig_clean_near, None),
+                (103, "signature", sig_junk_target, None),
+            ],
+        ),
+        "s1",
+    )
+    res = propose.run(
+        cv,
+        units,
+        dec,
+        propose.ProposeOptions(words=WORDS, subsplit_clean_remainders={(0, 200), (400, 600)}),
+    )
+    assert 1 not in res.proposals, "clean remainder suppresses member_of_proposed and contains-junk near"
+    assert 2 in res.proposals
+    assert propose.REASON_MEMBER_OF_PROPOSED in res.proposals[2].reasons
+    assert 3 in res.proposals
+    assert propose.REASON_NEAR in res.proposals[3].reasons, "junk near must NOT be suppressed"

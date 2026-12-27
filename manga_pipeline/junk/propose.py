@@ -227,6 +227,7 @@ class ProposeOptions(NamedTuple):
     prior_credit_start: int | None = None
     offered_ids: frozenset[int] = frozenset()
     masked_taken: Sequence[tuple[int, int]] = ()
+    subsplit_clean_remainders: Container[tuple[int, int]] = ()
 
 
 class ProposeResult(NamedTuple):
@@ -571,7 +572,9 @@ def _add_unit_cheap_reasons(
 ) -> list[str]:
     found: list[str] = []
     sig = images.sig_from_str(u["signature"])
-    if decisions.near(sig) is not None:
+    is_clean_remainder = u["rows"] in opts.subsplit_clean_remainders
+    near = decisions.near(sig)
+    if near is not None and not (is_clean_remainder and near.row.nature == "contains junk"):
         found.append(REASON_NEAR)
     if (
         opts.sightings is not None
@@ -581,7 +584,7 @@ def _add_unit_cheap_reasons(
     if credit_start is not None and u["ground"] == "own" and u["zone"] == "last" and u["rows"][0] >= credit_start:
         found.append(REASON_AFTER_CREDIT)
     parent_id = u["parent"]
-    if parent_id is not None:
+    if parent_id is not None and not is_clean_remainder:
         pj = judgements.get(parent_id)
         if pj is not None and pj.nature == "contains junk":
             found.append(REASON_MEMBER_OF_PROPOSED)
