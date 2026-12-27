@@ -9,7 +9,7 @@ from typing import Literal, NamedTuple
 
 from manga_pipeline import config, db, images
 from manga_pipeline.errors import Refused
-from manga_pipeline.junk import decision_store, groups, marks, question_store, reach
+from manga_pipeline.junk import decision_store, groups, question_store, reach
 
 REVIEW_ID_VARIABLE = "MANGA_JUNK_REVIEW_ID"  # set by junk review in Claude's environment
 NATURES = decision_store.NATURES
@@ -196,33 +196,6 @@ def format_listing(
     return out
 
 
-def _match_question(
-    decisions: decision_store.Decisions,
-    row: question_store.QuestionRow,
-) -> decision_store.DecisionMatch | None:
-    if row.key_kind == "signature":
-        try:
-            sig = images.sig_from_str(row.key_value)
-        except ValueError:
-            return None
-        wording: str | None = None
-        unit_height: int | None = None
-        for ek in row.meta.extra_keys:
-            if ek.key_kind == "wording":
-                wording, unit_height = ek.key_value, ek.unit_height
-                break
-        return decisions.decide_unit(row.meta.unit_kind, sig=sig, wording=wording, unit_height=unit_height)
-    if row.key_kind == "template" and row.meta.found_by == "spot":
-        for rep in row.meta.spot_reps or (row.key_value,):
-            try:
-                tpl = marks.Template.from_key(rep)
-            except (ValueError, OSError):
-                continue
-            if (m := decisions.decide_unit("spot", spot=tpl)) is not None:
-                return m
-    return None
-
-
 def _covered_reason(
     conn: db.Connection,
     row: question_store.QuestionRow,
@@ -233,7 +206,7 @@ def _covered_reason(
     for k in _lookup_unit_keys(row):
         if (existing := decision_store.active_on(conn, row.series_key, k.key_kind, k.key_value)) is not None:
             return f"decided by decision {existing.id} ({existing.nature})"
-    if (hit := _match_question(decisions, row)) is not None:
+    if (hit := question_store.question_match(decisions, row)) is not None:
         return f"decided by decision {hit.row.id} ({hit.row.nature})"
     return "no chapter waits on it"
 
@@ -405,7 +378,7 @@ def _record_one(
     )
     overrode_agreement = False
     if nature == "content":
-        hit = _match_question(decision_store.Decisions.of_index(opts.pre_index, row.series_key), row)
+        hit = question_store.question_match(decision_store.Decisions.of_index(opts.pre_index, row.series_key), row)
         overrode_agreement = hit is not None and hit.matched_by == "agreement"
     try:
         res = decision_store.upsert(conn, write, act_id=act_id, supersede=supersede)
@@ -522,7 +495,7 @@ def _check_batch_conflicts(
                         f"decision {active.id} ({active.nature})"
                     )
                     raise Refused(msg)
-            hit = _match_question(decisions, row)
+            hit = question_store.question_match(decisions, row)
             if hit is not None and hit.row.id in written and hit.row.nature != item.verdict:
                 msg = (
                     f"junk question {row.id} conflicts with another verdict in this batch: "

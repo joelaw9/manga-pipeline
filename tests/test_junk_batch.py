@@ -8,11 +8,12 @@ import os
 import subprocess
 from contextlib import closing
 
+import numpy as np
 import pytest
 from PIL import Image
 
 from manga_pipeline import cli, config, db, errors
-from manga_pipeline.junk import decision_store, groups, question_store, review, review_run
+from manga_pipeline.junk import decision_store, groups, marks, question_store, review, review_run
 
 from tests.builders import add_chapter, add_series, adopted, config_file, one
 from tests.timing import budget
@@ -300,6 +301,36 @@ def test_decide_of_a_covered_question_names_the_covering_row(site):
     row = one(conn, "SELECT id FROM decision")
     with pytest.raises(errors.Refused, match=f"closed at|decision {row}"):
         review.get_open(conn, first, None)
+
+
+def _spot(seed, shade=0):
+    """Return a spot template's key; `shade` changes its colour too little to make it another spot."""
+    rgb = np.zeros((10, 10, 3), dtype=np.uint8)
+    rgb[2:8, 2:8] = (seed * 90 + shade, 0, 200)
+    mask = np.zeros((10, 10), dtype=bool)
+    mask[1:9, 2:8] = True
+    return marks.Template(rgb, mask).key_text()
+
+
+@budget(load="db")
+def test_a_spot_question_is_covered_by_its_content_decision_before_its_junk_one(site):
+    cfg, conn = site
+    a = Series(cfg, conn, "A")
+    qid = a.question(FAR[0], unit_kind="spot", key_kind="template")
+    meta = {"unit_kind": "spot", "found_by": "spot", "spot_reps": [_spot(0), _spot(2)]}
+    with db.transaction(conn):
+        conn.execute("UPDATE question SET key_value = %s, meta = %s WHERE id = %s", (_spot(0), json.dumps(meta), qid))
+        ids = [
+            decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    "A", nature, "human", AT, (decision_store.KeySpec("template", key_),), found_by="spot"
+                ),
+            ).decision_id
+            for nature, key_ in (("junk", _spot(0, shade=1)), ("content", _spot(2, shade=1)))
+        ]
+    with pytest.raises(errors.Refused, match=rf"decision {ids[1]} \(content\)"):
+        review.get_open(conn, qid, None)
 
 
 @budget(load="db")

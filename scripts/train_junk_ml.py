@@ -53,6 +53,7 @@ from manga_pipeline.junk import (
     propose,
     question_store,
 )
+from scripts import legacy_info
 
 CACHE_DEFAULT = "state/ml-cache"
 CLIP_REPO = "Xenova/clip-vit-base-patch32"
@@ -87,7 +88,7 @@ KEEP_SKIPPED_REASONS = (
     *REWRITE_SOURCES,
 )
 
-# A legacy info.json's `kind` and `position.where` as v3 unit_kind/zone/page_end.
+# A legacy info.json's `kind` as v3 unit_kind.
 _LEGACY_KIND_MAP: dict[str, str] = {
     "block": "block",
     "piece": "block",
@@ -95,13 +96,6 @@ _LEGACY_KIND_MAP: dict[str, str] = {
     "band": "page_end",
     "probe": "probe",
 }
-_LEGACY_WHERE_MAP: dict[str, tuple[str, str | None]] = {
-    "head": ("first", None),
-    "tail": ("last", None),
-    "top": ("body", "top"),
-    "bottom": ("body", "bottom"),
-}
-
 _DECISION_ROWS_SQL = """
 SELECT id, series_key, nature, determiner, command, decided_at, images, key_value
 FROM (
@@ -383,7 +377,7 @@ def _parse_legacy_info(raw: Mapping[str, object], path: Path) -> ParsedInfo:
     pos_raw = raw.get("position")
     pos: Mapping[str, object] | None = pos_raw if _is_obj_dict(pos_raw) else None
     where = str(pos.get("where") or "").lower() if pos is not None else ""
-    zone, page_end = _LEGACY_WHERE_MAP.get(where, ("body", None))
+    zone, page_end = legacy_info.ZONES.get(where, ("body", None))
     text = str(raw.get("text") or "")
     reason = str(raw.get("reason") or "")
     rest = REST_REASON in reason
