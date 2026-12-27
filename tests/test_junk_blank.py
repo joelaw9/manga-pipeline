@@ -123,8 +123,10 @@ def test_unit_pair_and_infill_matches_sheets_layout_and_pagination():
         return patch_rgb.copy()
 
     flat_pair = blank.unit_pair(rgb, flat_m)
+    flat_vertical = blank.unit_pair(rgb, flat_m, vertical=True)
     infill_pair = blank.unit_pair(rgb, infill_m, inpainter=stub_inp)
     assert flat_pair.size == (2 * (bw + 32) + 4, bh + 32)
+    assert flat_vertical.size == (bw + 96, 2 * (bh + 96) + 4)
     assert infill_pair.size == (bw + 96, 2 * (bh + 96) + 4)
 
     tiles = [(f"match {i}", infill_pair) for i in range(10)]
@@ -133,6 +135,24 @@ def test_unit_pair_and_infill_matches_sheets_layout_and_pagination():
     for sh in sheets:
         assert sh.height <= groups.SHEET_LONG_EDGE
         assert sh.width * sh.height <= groups.SHEET_PIXELS
+
+    # Exact-fit (+4 bottom margin) and single over-tall tiles must stay within groups image caps.
+    edge_tiles = [(f"e{i}", Image.new("RGB", (492, 295), "white")) for i in range(5)]
+    edge_sheets = blank.infill_matches_sheets(edge_tiles)
+    assert len(edge_sheets) == 2
+    assert all(sh.height <= groups.SHEET_LONG_EDGE for sh in edge_sheets)
+    assert all(sh.width * sh.height <= groups.SHEET_PIXELS for sh in edge_sheets)
+
+    px_tiles = [(f"p{i}", Image.new("RGB", (960, 279), "white")) for i in range(4)]
+    px_sheets = blank.infill_matches_sheets(px_tiles)
+    assert len(px_sheets) == 2
+    assert all(sh.width * sh.height <= groups.SHEET_PIXELS for sh in px_sheets)
+
+    for size in [(696, 1576), (960, 1296)]:
+        tall_sheets = blank.infill_matches_sheets([("tall", Image.new("RGB", size, "white"))])
+        assert len(tall_sheets) == 1
+        assert tall_sheets[0].height <= groups.SHEET_LONG_EDGE
+        assert tall_sheets[0].width * tall_sheets[0].height <= groups.SHEET_PIXELS
 
 
 @budget(load="db", seconds=20)
@@ -165,13 +185,28 @@ def test_solid_box_and_shape_record_solid_and_preview_uses_inpaint(site, monkeyp
 @budget(load="db", seconds=20)
 def test_apply_if_clean_on_plain_ground_skips_preview_tiles(site, monkeypatch):
     """Clean --apply-if-clean with --fill builds 0 preview tiles and never loads the inpainter."""
-    calls: list[int] = []
-    monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: calls.append(1))
+    calls: list[str] = []
+    monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: calls.append("inpaint"))
+    monkeypatch.setattr(blank, "_save_sheets", lambda *_a, **_kw: calls.append("save_sheets"))
+    monkeypatch.setattr(blank, "page_tiles", lambda *_a, **_kw: calls.append("page_tiles"))
     args = blank.parse(f"{chapter_id(site)}:1", BOX, None, "0,0,0")
     with closing(db.connect(site.cfg)) as conn:
         act, _ = blank.apply_if_clean(site.cfg, conn, args)
     assert act is not None
     assert calls == []
+
+
+@budget(load="db", seconds=20)
+def test_apply_if_clean_with_infill_records_in_one_call_outside_resolve(site, monkeypatch):
+    """Outside junk resolve, blank --infill --apply-if-clean records directly in 1 call."""
+    monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: lambda patch_rgb, _mask: patch_rgb.copy())
+    args = blank.parse(f"{chapter_id(site)}:1", BOX, None, None, blank.BlankOptions(infill=True))
+    with closing(db.connect(site.cfg)) as conn:
+        act, out = blank.apply_if_clean(site.cfg, conn, args)
+        row = db.one_row(conn, "SELECT geometry FROM decision WHERE found_by = 'search'")
+    assert act is not None
+    assert any("paint decision" in line and "recorded" in line for line in out)
+    assert json.loads(row["geometry"]) == {"kind": "paint", "fill": None, "shape": True, "infill": True, "solid": True}
 
 
 @budget(load="db", seconds=20)

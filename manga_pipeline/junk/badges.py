@@ -580,7 +580,8 @@ def _shape_ring(
 ) -> tuple[tuple[int, int, int], float] | None:
     """Return a sighting's ring fill and share, None when no ring pixel is left.
 
-    Its ring: the RING px around its polygon grown by SHAPE_PAD, inside the page, less `boxes` (earlier blank boxes).
+    Its ring: the RING px around its polygon grown by `_poly_pad(b)`, inside the page, less `boxes` (earlier blank
+    boxes).
     """
     (rx0, ry0, rx1, ry1), grown = _polygon(b, tight, rgb.shape[:2])
     k = np.ones((2 * marks.RING + 1, 2 * marks.RING + 1), np.uint8)
@@ -599,8 +600,9 @@ def _shape_paint(page: NDArray[np.uint8], b: Badge, tight: images.Box) -> tuple[
     """Return a sighting's blank box and paint mask (images.mask_text), None when no pixel agrees.
 
     No contrast test as a box badge's: a traced shape holds its mark's own ground, and the masked correlation already
-    refuses a flat area. Its paint: the mask pixels within AGREE_TOL of the template, closed by SHAPE_CLOSE, grown by
-    SHAPE_PAD, inside the polygon grown by SHAPE_PAD; its blank box the paint's tight box.
+    refuses a flat area. When `b.solid` is True, its paint is the full polygon grown by `SOLID_PAD`; otherwise the mask
+    pixels within AGREE_TOL of the template, closed by SHAPE_CLOSE, grown by SHAPE_PAD, inside the polygon grown by
+    SHAPE_PAD. Its blank box is the paint's tight box.
     """
     bx, by, ex, ey = tight
     (rx0, ry0, _, _), grown = _polygon(b, tight, page.shape)

@@ -332,8 +332,20 @@ def test_file_fallback_resolver_sheets_guards_and_determiner(site, tmp_path, mon
         assert b_act is not None
 
 
+def _textured_badge_page(height=600, width=400, *, box=(20, 20, 60, 60)):
+    page = np.full((height, width, 3), 240, np.uint8)
+    for y in range(0, height, 10):
+        if (y // 10) % 2 == 0:
+            page[y : y + 10, :] = 120
+    x0, y0, x1, y1 = box
+    page[y0:y1, x0:x1] = (200, 30, 30)
+    page[y0 + 8 : y1 - 8, x0 + 8 : x1 - 8] = (240, 220, 40)
+    page[y0 + 15 : y1 - 15, x0 + 15 : x1 - 15] = (30, 30, 180)
+    return page
+
+
 def _setup_preview_gate(site, monkeypatch, tmp_path):
-    banner = _badge_page()
+    banner = _textured_badge_page()
     data = _cbz_bytes([banner])
     sig_str = images.sig_to_str(images.signature(Image.fromarray(banner)))
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
@@ -352,21 +364,26 @@ def _setup_preview_gate(site, monkeypatch, tmp_path):
     monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, resolve_id)
     monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(resolve_dir))
     scan_calls: list[int] = []
+    inp_calls: list[int] = []
     real_scan = cut.read_cbz
 
     def _spy_scan(cbz):
         scan_calls.append(1)
         return real_scan(cbz)
 
+    def _stub_inp(patch_rgb, _mask):
+        inp_calls.append(1)
+        return patch_rgb.copy()
+
     monkeypatch.setattr(cut, "read_cbz", _spy_scan)
-    monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: lambda patch_rgb, _mask: patch_rgb.copy())
-    return pf_id, dec_claude, resolve_dir, scan_calls
+    monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: _stub_inp)
+    return pf_id, dec_claude, resolve_dir, scan_calls, inp_calls
 
 
 @budget(load="db", seconds=20)
 def test_resolver_infill_preview_first_gate(site, monkeypatch, tmp_path):
     """Inside junk resolve, blank --infill --apply-if-clean previews on call 1 and records on call 2."""
-    pf_id, dec_claude, resolve_dir, scan_calls = _setup_preview_gate(site, monkeypatch, tmp_path)
+    pf_id, dec_claude, resolve_dir, scan_calls, inp_calls = _setup_preview_gate(site, monkeypatch, tmp_path)
     args = blank.parse(
         f"{pf_id}:0",
         "20,20,60,60",
@@ -376,10 +393,16 @@ def test_resolver_infill_preview_first_gate(site, monkeypatch, tmp_path):
     )
 
     with closing(db.connect(site.cfg)) as conn:
-        # Call 1: writes preview sheet + marker, records 0 decisions, never mentions --record.
+        # Call 1: writes vertical LaMa preview sheet + marker, records 0 decisions, never mentions --record.
         act1, out1 = blank.apply_if_clean(site.cfg, conn, args)
         assert act1 is None
-        assert any("matches: " in line for line in out1)
+        assert inp_calls, "call 1 must run the inpainter on the art-ground preview tile"
+        matches_line = next(line for line in out1 if line.startswith("matches: "))
+        matches_path = Path(matches_line.split("matches: ", 1)[1])
+        assert matches_path.is_file()
+        assert matches_path.parent == resolve_dir
+        with Image.open(matches_path) as m_im:
+            assert m_im.height > m_im.width
         assert all("--record" not in line for line in out1)
         assert db.one_row(conn, "SELECT count(*) FROM decision WHERE found_by = 'search'")[0] == 0
         digest = next(line.split()[1] for line in out1 if line.startswith("digest: "))
@@ -396,9 +419,11 @@ def test_resolver_infill_preview_first_gate(site, monkeypatch, tmp_path):
 
         # Call 2 with original state + cache hit: 0 extra cut.read_cbz scans, records, and unlinks marker.
         scan_calls.clear()
+        inp_calls.clear()
         act2, out2 = blank.apply_if_clean(site.cfg, conn, args)
         assert act2 is not None
         assert scan_calls == []
+        assert len(inp_calls) == 1, "call 2 renders unit.png with inpainter and builds 0 matches-sheet tiles"
         assert not marker.exists()
         assert any("paint decision" in line and "recorded" in line for line in out2)
         row = db.one_row(conn, "SELECT id, geometry FROM decision WHERE found_by = 'search'")

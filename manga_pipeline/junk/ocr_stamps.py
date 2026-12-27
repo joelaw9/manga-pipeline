@@ -289,6 +289,7 @@ def _is_companion(anchor: _NativeBox, cand: _NativeBox, profile: StampProfile) -
 
 
 def _grad_density(gray: NDArray[np.float32], x0: int, x1: int) -> float:
+    """Strong Sobel edge pixels normalized by band height only, favouring the unclipped side near a page edge."""
     if x1 - x0 < _ASURA_MIN_ZONE_PX or gray.shape[0] < _ASURA_MIN_ZONE_PX:
         return 0.0
     patch = gray[:, x0:x1]
