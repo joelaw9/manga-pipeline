@@ -374,7 +374,8 @@ def test_a_builder_whose_role_cannot_create_the_database_exits_4(tmp_path, missi
 def test_a_connection_the_server_ends_mid_run_exits_1_with_its_traceback(tmp_path, monkeypatch):
     cfg = adopted(tmp_path, logging={**base_cfg()["logging"], "dir": str(tmp_path / "logs")})
 
-    def ended_mid_run(cfg, conn):
+    def ended_mid_run(cfg, conn, *, scheduled=False):
+        assert not scheduled
         with closing(db.connect(cfg)) as server:
             server.execute("SELECT pg_terminate_backend(%s, 5000)", (conn.info.backend_pid,))
         conn.execute("SELECT 1")
@@ -384,6 +385,9 @@ def test_a_connection_the_server_ends_mid_run_exits_1_with_its_traceback(tmp_pat
     text = (config.abs_path(cfg["logging"]["dir"]) / "process.log").read_text(encoding="utf-8")
     assert text.count("Traceback") == 1, "logged with its traceback, once"
     assert "process: failed" in text, "logged with its traceback, once"
+    assert "OperationalError" in text or "AdminShutdown" in text, (
+        "the backend termination error is logged, not a wrapper mismatch"
+    )
 
 
 @budget(load="db")

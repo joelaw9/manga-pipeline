@@ -417,9 +417,9 @@ def test_export_kavita_error_in_the_scan_wait_charges_that_chapter_and_ends_the_
     real_request = export.request_scan
     requested = []
 
-    def request_scan(ctx):
+    def request_scan(ctx, **kwargs):
         requested.append(True)
-        real_request(ctx)
+        real_request(ctx, **kwargs)
 
     monkeypatch.setattr(world.kavita, "series", series)
     monkeypatch.setattr(export, "request_scan", request_scan)
