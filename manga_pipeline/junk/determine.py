@@ -95,6 +95,7 @@ class UnsafeJunkContext(NamedTuple):
     members_of: Mapping[int, Sequence[int]]
     margined_leaves: Mapping[int, int]
     remaining_proposals: Container[int]
+    judgements: Mapping[int, propose_lookup.Judgement]
 
 
 class MlJunkContext(NamedTuple):
@@ -358,14 +359,15 @@ def is_unsafe_junk(
         if child["kind"] != "block":
             continue
         is_child = child["parent"] == uid
+        child_j = uctx.judgements.get(child["id"])
+        # `all_units_by_id` holds blocks already cut up too: what is left of a marked one is art.
+        marked = child_j is not None and child_j.nature == "contains junk"
         same_page_end = (
             child["page_end"] is not None
             and page_idx is not None
             and any(p["page"] == page_idx for p in child["pages"])
         )
-        if child["page_end"] is not None and (is_child or same_page_end):
-            return True
-        if not is_margined and is_child:
+        if same_page_end or (is_child and (marked or not is_margined or child["page_end"] is not None)):
             return True
     return False
 

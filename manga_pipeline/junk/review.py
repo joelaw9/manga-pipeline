@@ -4,7 +4,7 @@
 Claude) is review_run. Operates on the `question`, `offer`, `decision`, `decision_key`, and `act` tables.
 """
 
-from collections.abc import Sequence
+from collections.abc import Container, Sequence
 from typing import Literal, NamedTuple
 
 from manga_pipeline import config, db, images
@@ -497,8 +497,9 @@ def _check_batch_conflicts(
     conn: db.Connection,
     rows: Sequence[question_store.QuestionRow],
     items: Sequence[BatchItem],
+    written: Container[int],
 ) -> None:
-    """Refuse when 2 items in a batch assign conflicting natures to matching keys of the same series."""
+    """Refuse when 2 items of a batch, whose decisions are `written`, conflict on matching keys of 1 series."""
     by_series: dict[str, list[tuple[question_store.QuestionRow, BatchItem]]] = {}
     for row, item in zip(rows, items, strict=True):
         if item.verdict == "unsure":
@@ -515,14 +516,14 @@ def _check_batch_conflicts(
         for row, item in entries:
             for k in _lookup_unit_keys(row):
                 active = decision_store.active_on(conn, series_key, k.key_kind, k.key_value)
-                if active is not None and active.nature != item.verdict:
+                if active is not None and active.id in written and active.nature != item.verdict:
                     msg = (
                         f"junk question {row.id} conflicts with another verdict in this batch: "
                         f"decision {active.id} ({active.nature})"
                     )
                     raise Refused(msg)
             hit = _match_question(decisions, row)
-            if hit is not None and hit.row.nature != item.verdict:
+            if hit is not None and hit.row.id in written and hit.row.nature != item.verdict:
                 msg = (
                     f"junk question {row.id} conflicts with another verdict in this batch: "
                     f"decision {hit.row.id} ({hit.row.nature})"
@@ -576,9 +577,18 @@ def decide_batch(
                 written.append(did)
         if unsure_ids:
             conn.execute("UPDATE question SET unsure = TRUE WHERE id = ANY(%s)", (unsure_ids,))
-        _check_batch_conflicts(conn, rows, normalized)
+        _check_batch_conflicts(conn, rows, normalized, set(written))
         _flush_reach(conn, reach_queue)
     return written
+
+
+def _extra_signature_decided(decisions: decision_store.Decisions, row: question_store.QuestionRow) -> bool:
+    """Whether a decision covers the sole block of a leaf question's page, on any chapter that asks it."""
+    return any(
+        decisions.decide_unit("block", sig=images.sig_from_str(ek.key_value)) is not None
+        for ek in row.meta.extra_keys
+        if ek.key_kind == "signature"
+    )
 
 
 def decide_junk_keeping_rest(
@@ -622,7 +632,7 @@ def decide_junk_keeping_rest(
         kept = [
             r
             for r in question_store.open_by_ids(conn, rest_ids)
-            if r.id in waited and question_store.is_open(r, decisions)
+            if r.id in waited and question_store.is_open(r, decisions) and not _extra_signature_decided(decisions, r)
         ]
         written.extend(_record(conn, kept, "content", review_id, _RecordOpts(at, kept_idx)))
     return kept, written

@@ -465,20 +465,7 @@ def _sig_match(decisions: decision_store.Decisions, row: QuestionRow) -> decisio
         if ek.key_kind == "wording":
             wording, unit_height = ek.key_value, ek.unit_height
             break
-    m = decisions.decide_unit(row.meta.unit_kind, sig=sig, wording=wording, unit_height=unit_height)
-    if m is not None:
-        return m
-    for ek in row.meta.extra_keys:
-        if ek.key_kind != "signature":
-            continue
-        try:
-            esig = images.sig_from_str(ek.key_value)
-        except ValueError:
-            continue
-        em = decisions.decide_unit("block", sig=esig, wording=wording, unit_height=unit_height)
-        if em is not None:
-            return em
-    return None
+    return decisions.decide_unit(row.meta.unit_kind, sig=sig, wording=wording, unit_height=unit_height)
 
 
 def _question_match(decisions: decision_store.Decisions, row: QuestionRow) -> decision_store.DecisionMatch | None:

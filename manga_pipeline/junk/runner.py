@@ -788,14 +788,9 @@ def _build_questions(state: _LoopState) -> tuple[WaitingQuestion, ...]:
     return tuple(out)
 
 
-def _waiting_keys(
-    proposals: Mapping[int, propose.Proposal],
-    active_units: Sequence[segment.Unit],
-    extras: propose_lookup.PageScanExtras,
-    evidence: Mapping[int, propose.UnitEvidence],
-) -> tuple[tuple[tuple[str, str], ...], tuple[WaitingUnit, ...]]:
-    by_id = {u["id"]: u for u in active_units}
-    s_by_id = {s["id"]: s for s in extras.spots}
+def _waiting_keys(state: _LoopState) -> tuple[tuple[tuple[str, str], ...], tuple[WaitingUnit, ...]]:
+    by_id = {u["id"]: u for u in state.active_units}
+    s_by_id = {s["id"]: s for s in state.extras.spots}
     keys_out: list[tuple[str, str]] = []
     units_out: list[WaitingUnit] = []
     seen: set[tuple[str, str]] = set()
@@ -805,8 +800,8 @@ def _waiting_keys(
             seen.add(pair)
             keys_out.append(pair)
 
-    for uid in sorted(proposals):
-        ev = evidence.get(uid)
+    for uid in sorted(state.final_proposals):
+        ev = state.evidence_cache.get(uid)
         wording = ev.wording if ev is not None else None
         unit_height = ev.unit_height if ev is not None else None
         if (u := by_id.get(uid)) is not None:
@@ -819,6 +814,10 @@ def _waiting_keys(
                     unit_height=unit_height if wording is not None else None,
                 )
             )
+            # A margined leaf is settled by its sole block's decision too.
+            sole_sig = _sole_block_sig(state, u)
+            if sole_sig is not None and state.margined_leaves[uid] not in state.all_judgements:
+                units_out.append(WaitingUnit(unit_kind="block", signature=sole_sig))
             if wording is not None:
                 _add(("wording", wording))
         elif (s := s_by_id.get(uid)) is not None:
@@ -1132,6 +1131,7 @@ def _score_proposals_for_ml(
         state.last_members_of,
         state.margined_leaves,
         state.final_proposals,
+        state.all_judgements,
     )
     out: list[determine.MlScoreCandidate] = []
     for uid, prop in sorted(state.final_proposals.items()):
@@ -1323,6 +1323,15 @@ def _maybe_run_ml(state: _LoopState) -> bool:
     return False
 
 
+def _drop_leaves_of_junk_blocks(state: _LoopState, det: determine.DetermineResult) -> None:
+    """Ask nothing about a margined leaf whose sole block is `junk`: nothing is left on the page."""
+    for leaf_id, block_id in state.margined_leaves.items():
+        # A block removed in an earlier round is no longer active: only `all_judgements` holds it.
+        block_j = det.judgements.get(block_id) or state.all_judgements.get(block_id)
+        if block_j is not None and block_j.nature == "junk":
+            det.remaining_proposals.pop(leaf_id, None)
+
+
 def _run_round(state: _LoopState) -> bool:
     """Execute 1 propose -> determine -> outcome -> resegment round; return True if another round is needed."""
     opts = state.opts
@@ -1355,6 +1364,7 @@ def _run_round(state: _LoopState) -> bool:
     det = determine.apply_rules(
         state.seg.cv, state.active_units, p_res, opts.words, known_repeating=state.known_repeating
     )
+    _drop_leaves_of_junk_blocks(state, det)
     _apply_acted_ml_sigs(state, det, p_res.lookup.members_of)
     _check_d18_offers(state, det)
     state.evidence_cache.update(p_res.evidence)
@@ -1443,7 +1453,7 @@ OFFER_HOLD_SUFFIX = " (D18)"
 
 
 def _d18_result(state: _LoopState, rounds_run: int) -> RunResult:
-    wait_keys, wait_units = _waiting_keys(state.final_proposals, state.active_units, state.extras, state.evidence_cache)
+    wait_keys, wait_units = _waiting_keys(state)
     questions = _build_questions(state)
     first = min(state.refused_offers.values(), key=lambda r: r.offer_id)
     reason = (
@@ -1467,7 +1477,7 @@ def _d18_result(state: _LoopState, rounds_run: int) -> RunResult:
 
 
 def _waiting_result(state: _LoopState, rounds_run: int) -> RunResult:
-    wait_keys, wait_units = _waiting_keys(state.final_proposals, state.active_units, state.extras, state.evidence_cache)
+    wait_keys, wait_units = _waiting_keys(state)
     questions = _build_questions(state)
     partial_edit: edit_mod.Edit | None = None
     reason: str | None = None

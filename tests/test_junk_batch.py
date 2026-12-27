@@ -59,11 +59,12 @@ class Series:
                 (self.chapter, self.series_id, self.name, AT),
             )
 
-    def question(self, tile, unit_kind="block", size=(200, 100), key_kind="signature"):
-        """Add an open question of this series with images; return its id."""
+    def question(self, tile, unit_kind="block", size=(200, 100), key_kind="signature", block=None):
+        """Add an open question of this series with images, of a page whose sole block is `block`; return its id."""
         k = key(tile)
         folder_name = f"{self.name}-{unit_kind}-{tile:x}"
-        meta = json.dumps({"unit_kind": unit_kind})
+        extra = [] if block is None else [["signature", key(block), None]]
+        meta = json.dumps({"unit_kind": unit_kind, "extra_keys": extra})
         with db.transaction(self.conn):
             qid = one(
                 self.conn,
@@ -234,6 +235,44 @@ def test_keep_rest_skips_a_near_question_the_new_junk_covers(site):
     assert [r["nature"] for r in decisions(conn)] == ["junk"], "only the junk row"
     q_near = question_store.open_by_ids(conn, [near])[0]
     assert not question_store.is_open(q_near, decision_store.Decisions(conn, "A")), "near question is covered"
+
+
+@budget(load="db")
+def test_keep_rest_leaves_alone_a_page_whose_block_the_new_junk_covers(site):
+    """2 pages of different margins around near blocks: `content` on the 2nd would outvote the new `junk`."""
+    cfg, conn = site
+    a = Series(cfg, conn, "A")
+    first = a.question(FAR[0], unit_kind="leaf", block=FAR[2])
+    a.question(FAR[1], unit_kind="leaf", block=FAR[2] ^ 1)
+    listed(cfg, conn)
+    kept, _ = review.decide_junk_keeping_rest(conn, [first], "r1", AT)
+    assert kept == [], "the page of the near block is not kept"
+    assert {r["nature"] for r in decisions(conn)} == {"junk"}
+
+
+def _batch(*pairs):
+    return [review.BatchItem(qid, verdict) for qid, verdict in pairs]
+
+
+@budget(load="db")
+def test_a_batch_conflicts_with_its_own_answers_only(site):
+    """An older `contains junk` on a page's block refuses no batch; 2 answers of the batch on 1 block do."""
+    cfg, conn = site
+    a = Series(cfg, conn, "A")
+    marked = a.question(FAR[2])
+    review.decide(conn, [marked], "contains junk", None, AT)
+    page = a.question(FAR[0], unit_kind="leaf", block=FAR[2])
+    other = a.question(FAR[1])
+    listed(cfg, conn)
+    written = review.decide_batch(conn, _batch((page, "content"), (other, "junk")), "r1", AT)
+    assert len(written) == 2, "both answers are recorded"
+    p1 = a.question(FAR[3], unit_kind="leaf", block=FAR[4])
+    p2 = a.question(FAR[3] ^ 0xFFFF, unit_kind="leaf", block=FAR[4])
+    listed(cfg, conn, "r2")
+    before = [tuple(r) for r in decisions(conn)]
+    with pytest.raises(errors.Refused, match="another verdict in this batch"):
+        review.decide_batch(conn, _batch((p1, "content"), (p2, "junk")), "r2", AT)
+    assert [tuple(r) for r in decisions(conn)] == before, "nothing is written"
 
 
 @budget(load="db")

@@ -581,6 +581,10 @@ def lookup_units(
 
     _lookup_spots(extras, decisions, judgements)
     _propagate_leaf_members(units, judgements)
+    for leaf_id, block_id in find_margined_leaves(units).items():
+        block_j = judgements.get(block_id)
+        if leaf_id not in judgements and block_j is not None and block_j.nature == "content":
+            judgements[leaf_id] = block_j
     return judgements
 
 

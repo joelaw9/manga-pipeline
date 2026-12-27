@@ -1,7 +1,7 @@
 """The question store (`manga_pipeline/junk/question_store.py`, schema step `0113_junk_redesign.sql`).
 
 Covers `open_or_join` (exact, near signature/template, monotonic `meta` merge, `question_open_unit` safety), `is_open`
-(an `offer` newer than a `content` decision, and `extra_keys`/`spot_reps`, included), `waited_on`, JSON validators,
+(an `offer` newer than a `content` decision, and `spot_reps`, included), `waited_on`, JSON validators,
 image rendering, `cleanup` (`CLOSED_KEEP`, `ORPHAN_KEEP_S`, `RESERVED_DIRS`), and `state.reset` preservation.
 """
 
@@ -250,8 +250,8 @@ def test_is_open_d18_guard_keeps_offered_unsure_open_while_content_predates_offe
 
 
 @budget(load="db")
-def test_is_open_matches_extra_keys_and_spot_reps(site):
-    """A decision on an `extra_keys` signature/wording or `spot_reps` template closes the question."""
+def test_is_open_matches_its_own_key_and_spot_reps_only(site):
+    """A decision on the question's own key or a `spot_reps` template answers it, one on its page's block does not."""
     _cfg, conn = site
     primary = _noise_sig(7)
     extra_sig = _noise_sig(8)
@@ -262,7 +262,7 @@ def test_is_open_matches_extra_keys_and_spot_reps(site):
             _draft(
                 primary,
                 question_store.QuestionMeta(
-                    unit_kind="block", extra_keys=(decision_store.KeySpec("signature", extra_sig),)
+                    unit_kind="leaf", extra_keys=(decision_store.KeySpec("signature", extra_sig),)
                 ),
             ),
             DECIDED_EARLY,
@@ -300,8 +300,19 @@ def test_is_open_matches_extra_keys_and_spot_reps(site):
         ),
     )
     decisions = decision_store.Decisions(conn, "S")
-    assert question_store.is_open(q_sig, decisions) is False
+    assert question_store.is_open(q_sig, decisions) is True, "still asked: listed until its own key is decided"
     assert question_store.is_open(q_spot, decisions) is False
+    _insert_decision(
+        conn,
+        decision_store.DecisionWrite(
+            series_key="S",
+            nature="content",
+            determiner="human",
+            decided_at=DECIDED_EARLY,
+            keys=(decision_store.KeySpec("signature", primary),),
+        ),
+    )
+    assert question_store.is_open(q_sig, decision_store.Decisions(conn, "S")) is False
 
 
 @budget(load="db")

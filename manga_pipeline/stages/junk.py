@@ -1320,13 +1320,13 @@ def _scan_wait_state(
     if not waiting and not scan_row.questions:
         return True
     decisions = decision_store.Decisions(conn, scan_row.series_key)
+    if any(_unit_decided(decisions, wu) for wu in waiting):
+        return True  # before the questions: a settled unit's question may still be open for another chapter
     if scan_row.questions:
         limit = int(cfg["junk"]["review_limit"])
         q_rows = question_store.open_by_ids(conn, scan_row.questions)
-        if len(q_rows) < len(set(scan_row.questions)):
-            return True
         offer_states = question_store.active_d18_offers(conn, [qr.id for qr in q_rows if qr.offered and qr.unsure])
-        if any(
+        if len(q_rows) < len(set(scan_row.questions)) or any(
             qr.closed_at is not None or not question_store.is_open(qr, decisions, offer_state=offer_states.get(qr.id))
             for qr in q_rows
         ):
@@ -1335,7 +1335,7 @@ def _scan_wait_state(
             if qr.unsure or qr.reviews >= limit:
                 why = "marked unsure" if qr.unsure else f"reached review limit ({limit})"
                 return workflow.NeedsHuman(f"junk question {qr.id} {why}")
-    return any(_unit_decided(decisions, wu) for wu in waiting)
+    return False
 
 
 def _current_scan_row(conn: db.Connection, chapter_id: int, emb_ver: str | None) -> scan_store.ScanRow | None:
