@@ -66,6 +66,7 @@ DIM, LIT = 170, 10  # luma: a letter's light (255 * (1 - THROUGH) = 179) is at l
 TOO_LIT = 190  # luma: the letters' median light is at most this (175-181 in 18 real groups), else the stamp is opaque
 WRONG_MAX = 0.02  # the share of the letters or of the plate with another light (at most .012 in 18 real groups)
 KNOWN_MIN = 40  # px of letters, and of plate, to tell by
+PLACE_OFF = 0.25  # px a found place may be off: only what is letter, or plate, at each corner of that counts
 FAR_OUT = 30  # levels outside 0-255 that make a lifted pixel out of range
 GROUP_OUT_MAX, MARK_OUT_MAX = 0.10, 0.15  # the share out of range of a group's median stamp, and of 1 stamp
 UNTOUCHED = 0.985  # a pixel letting more than this through is not lifted
@@ -547,11 +548,15 @@ def _light_is_right(size: _Size, group: _Group) -> bool:
     on_page = np.any([cv2.erode(size.on_page[i].astype(np.uint8), _K3) > 0 for i in group.members], axis=0)
     known = ((_stamp().picture.astype(np.float32) - PLATE) / (LETTER - PLATE)).clip(0, 1) * 255 * (1 - THROUGH)
     x, y = np.median([size.places[i].affine[:, 2] - size.corners[i] - group.at[i] for i in group.members], axis=0)
-    fit = np.array([[size.ratio, 0, x], [0, size.ratio, y]], dtype=np.float64)
     h, w = size.outline.shape
-    known = cv2.warpAffine(known, fit, (w, h), flags=cv2.INTER_LINEAR)
-    letters = (known >= DIM) & size.outline & on_page
-    plate = (cv2.dilate(known, _K3) < LIT) & (cv2.erode(size.outline.astype(np.uint8), RIM) > 0) & on_page
+    fits = [
+        np.array([[size.ratio, 0, x + dx], [0, size.ratio, y + dy]], dtype=np.float64)
+        for dx in (-PLACE_OFF, PLACE_OFF)
+        for dy in (-PLACE_OFF, PLACE_OFF)
+    ]
+    placed = np.stack([cv2.warpAffine(known, fit, (w, h), flags=cv2.INTER_LINEAR) for fit in fits])
+    letters = (placed.min(axis=0) >= DIM) & size.outline & on_page
+    plate = (cv2.dilate(placed.max(axis=0), _K3) < LIT) & (cv2.erode(size.outline.astype(np.uint8), RIM) > 0) & on_page
     if min(letters.sum(), plate.sum()) < KNOWN_MIN:
         return False
     dim = (cv2.dilate(group.light, _K3)[letters] < DIM).mean()

@@ -209,6 +209,16 @@ def test_stamps_of_any_size_and_place_are_lifted(monkeypatch, ratio, at):
 
 
 @budget(15.0)
+@pytest.mark.parametrize(("ratio", "at"), [(0.55, (150, 180)), (0.7, (150.45, 180)), (0.7, (150.3, 180.4))])
+def test_stamps_the_search_places_a_part_of_a_pixel_off_are_lifted(monkeypatch, tmp_path, ratio, at):
+    monkeypatch.setattr(sp, "RATIO", ratio)
+    pages = [one.save(tmp_path / f"{i:03d}.png") for i, one in enumerate(sp.stamped(8, at), 1)]
+    places = [place for page in pages for place in site_marks.find(page)]
+    assert len(places) >= site_marks.MIN_GROUP
+    assert len(site_marks.solve(places).lifts) == len(places)
+
+
+@budget(15.0)
 def test_opaque_stamps_are_left():
     white = np.full((420, 500, 3), 255, np.uint8)
     letters = (sp.stamp(np.zeros_like(white)).page / (1 - site_marks.THROUGH)).clip(0, 255).astype(np.uint8)
