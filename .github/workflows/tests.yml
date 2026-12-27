@@ -101,8 +101,7 @@ jobs:
       # CVE-2026-137940 (pillow 13.0.0, fix_versions: []): CWE-190 SIGFPE in ImageMath mod_I on signed 32-bit mode
       # "I" images with -1 operand. ImageMath is unused (0 hits in repo). Remove once Pillow ships a fix.
       - run: python -m pip_audit --strict --ignore-vuln CVE-2026-92786 --ignore-vuln CVE-2026-137940
-  # The same suite on Linux (the program also runs on the LXC), in shards. The database server is a throwaway container
-  # (from ECR Public's mirror of Docker Hub's official image: Docker Hub's anonymous pull limit refused runs), so
+  # The same suite on Linux (the program also runs on the LXC), in shards. The database server is a throwaway one, so
   # durability is off; the timeout ends a hung run.
   tests-linux-shard:
     name: tests-linux-shard
@@ -127,17 +126,18 @@ jobs:
             models/PP-OCRv6_rec_medium.onnx
           key: ocr-models-v6-med-92078b73-eef44482
       - run: python -m scripts.fetch_ocr_models --dir models
-      # pg_isready runs over TCP: the image's init-time server listens on the Unix socket only, so a socket check can pass early.
+      # From PostgreSQL's apt repository, not a container image: Docker Hub and ECR Public both refused runs for
+      # their anonymous download limits. Its own data folder: the runner's PostgreSQL 16 cluster holds port 5432's config.
       - name: PostgreSQL 17 for the tests
         run: |
-          docker run -d --name pg -p 5432:5432 -e POSTGRES_HOST_AUTH_METHOD=trust public.ecr.aws/docker/library/postgres:17 -c max_connections=300 -c fsync=off -c synchronous_commit=off -c full_page_writes=off
-          for i in $(seq 1 60); do
-            docker exec pg pg_isready -h 127.0.0.1 -U postgres && exit 0 || sleep 1
-          done
-          echo "PostgreSQL did not come up within 60 s" >&2
-          docker logs pg
-          exit 1
-      - run: docker exec pg psql -U postgres -v ON_ERROR_STOP=1 -c "CREATE ROLE mp_test LOGIN CREATEDB PASSWORD 'mp_test'"
+          sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
+          sudo apt-get install -y --no-install-recommends postgresql-17
+          bin=/usr/lib/postgresql/17/bin
+          $bin/initdb -D "$RUNNER_TEMP/pg" -U postgres --auth=trust --encoding=UTF8 --locale=en_US.UTF-8
+          $bin/pg_ctl -D "$RUNNER_TEMP/pg" -l "$RUNNER_TEMP/pg.log" -w start \
+            -o "-p 5432 -k /tmp -c max_connections=300 -c fsync=off -c synchronous_commit=off -c full_page_writes=off" \
+            || { cat "$RUNNER_TEMP/pg.log"; exit 1; }
+          $bin/psql -h localhost -U postgres -v ON_ERROR_STOP=1 -c "CREATE ROLE mp_test LOGIN CREATEDB PASSWORD 'mp_test'"
       - run: python -m pytest -q -n auto -rfEs --shard ${{ matrix.shard }}/${{ strategy.job-total }}
   tests-linux:
     name: tests-linux
