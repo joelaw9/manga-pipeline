@@ -626,7 +626,7 @@ def test_a_luma_check_on_a_colour_page_is_done_exactly(tmp_path):
     assert fails == ["luma-check-on-colour-page: 001.jpg"], "a colour page may not be compared in luma only"
 
 
-# ---------------------------------------------------------------- review fixes: edge outcomes and sampling rules
+# ---------------------------------------------------------------- edge outcomes and sampling rules
 
 
 @budget(load="pool")
@@ -1216,7 +1216,7 @@ def test_a_forced_avif_that_fails_goes_out_untouched_without_the_cover(site):
     assert result["cover_skipped"] == "its untouched pages (JPEG, PNG) share no cover format"
 
 
-# ---------------------------------------------------------------- convert notes (R15) and the status bound (D7)
+# ---------------------------------------------------------------- convert notes and how long status lists them
 
 
 def listed(site, chapter_id):
@@ -1572,7 +1572,7 @@ def test_convert_opens_download_once_and_never_zip_opens_staged_file(site, monke
 
 @budget(load="pure")
 def test_target_names_prefixes_leading_zero_cover_when_plain_order_differs_from_natural():
-    """M12: 00_cover.jpg / 0_cover.jpg gets 000- prefix so plain and natural orders agree."""
+    """00_cover.jpg / 0_cover.jpg gets 000- prefix so plain and natural orders agree."""
     for cover_name in ("00_cover.jpg", "0_cover.jpg"):
         got = convert_pages.target_names([(cover_name, images.JPEG), ("01.jpg", images.JPEG)])
         assert convert_pages.name_problems(got) == [], f"{cover_name}: {got}"
@@ -1581,7 +1581,7 @@ def test_target_names_prefixes_leading_zero_cover_when_plain_order_differs_from_
 
 @budget(load="fs", seconds=2)
 def test_page_size_reads_avif_dimensions_without_full_decode(tmp_path, monkeypatch):
-    """Minor #5: images.page_size reads AVIF dimensions header-only without calling images.open_image."""
+    """images.page_size reads AVIF dimensions header-only without calling images.open_image."""
     avif_path = tmp_path / "page.avif"
     rng = np.random.default_rng(7)
     arr = rng.integers(0, 256, (750, 550, 3), dtype=np.uint8)

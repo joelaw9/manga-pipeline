@@ -1,4 +1,4 @@
-"""Unit tests for Phase 4.2 `cleanup.py`."""
+"""Unit tests for `manga_pipeline.junk.cleanup`."""
 
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -154,7 +154,7 @@ def test_cleanup_blank_surviving_page_promotion_and_divide_ops(tmp_path: Path):
     assert res.kept_problem is None
     assert any(op["op"] == "remove_page" and op["page"] == 0 for op in res.edit["ops"])
 
-    # Exposed blank page behind a whole-page remove_rows outcome is dropped at Step 2 (T13).
+    # Exposed blank page behind a whole-page remove_rows outcome is dropped too.
     blank = np.full((300, 400, 3), 255, dtype=np.uint8)
     credit = _art_band(300, 400, val=60)
     cv_exp, cs_exp = _canvas_and_seams(tmp_path, [p1, blank, credit], layout="pages")

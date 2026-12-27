@@ -1,7 +1,6 @@
 """The external image tools (SPEC "Conversion"): run one, its stderr in the error.
 
-Paths come from config `tools.*` through the caller; nothing is searched on PATH. Copied from the bulk converter's
-optimizer/tools.py without its config read, WinGet search and version listing.
+Paths come from config `tools.*` through the caller; nothing is searched on PATH.
 """
 
 import logging

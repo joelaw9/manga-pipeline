@@ -1,7 +1,7 @@
 """A test world for the passthrough.
 
-An adopted site, a FakeSuwayomi over its downloads, a FakeKavita over its library, and builders for bulk-converted
-series, Suwayomi manga and complete downloads.
+An adopted site, a FakeSuwayomi over its downloads, a FakeKavita over its library, and builders for series
+with an `.optimizer.json` record, Suwayomi manga and complete downloads.
 """
 
 import hashlib
@@ -91,7 +91,7 @@ def comicinfo(**fields):
     return f'<?xml version="1.0" encoding="utf-8"?><ComicInfo>{body}</ComicInfo>'
 
 
-# A record's calibration as the bulk converter writes it: the colour group probed (fixed at q75), the gray group left
+# A record's calibration: the colour group probed (fixed at q75), the gray group left
 # unprobed (no gray page sampled), so a series of colour test pages converts with no calibration probes.
 CALIBRATION = {
     "groups": {
@@ -212,7 +212,7 @@ class World:
                 ocr.texts = _REAL_OCR_TEXTS
 
     def kavita_series(self, name, folder=None, *, bulk=BULK, basis="none", layout="pages", **names):
-        """Add a series Kavita holds in <library>/<folder or name>, with bulk-converted chapters and its record.
+        """Add a series Kavita holds in <library>/<folder or name>, with its bulk chapters and its record.
 
         Chapters: [(output, source file stem, number[, volume])]; its .optimizer.json takes bulk_record's basis and
         layout. Returns the Kavita series id.

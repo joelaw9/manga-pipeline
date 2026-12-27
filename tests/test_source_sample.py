@@ -281,7 +281,7 @@ def mapped_drive(world):
 
 
 def windows_roots(cfg, share, base):
-    r"""Return cfg with every share root moved from the folder share to base, written with backslashes.
+    r"""Return cfg with every share root pointing at base instead of the folder share, written with backslashes.
 
     base: a loopback administrative share (\\localhost\C$\...) or a mapped drive (Z:), as another Windows machine
     writes the root.

@@ -1,7 +1,7 @@
 """Execute a chapter plan (SPEC "Conversion").
 
-Copied from the bulk converter's optimizer/image.py without the post-check fallback; settings are constants (they must
-not drift from the bulk converter's), the page workers, the scorer and the tool paths are the caller's Encoder.
+Settings are constants (every chapter of the library is encoded alike); the page workers, the scorer and the tool paths
+are the caller's Encoder.
 
 process_chapter tries the plan's outcomes in order; a measured failure (the SSIMULACRA2 floor after the q90 retry, the
 AVIF size gate) moves to the next:

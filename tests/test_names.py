@@ -1,8 +1,7 @@
 """Chapter names (names; SPEC "Bad downloads", "Publishing").
 
 The library's file-name shapes (parse_name), the helper rules (number parts, ratings, titles, side labels, ComicInfo
-dates), a chapter's identity and its published file name. The parse tests are ported from the bulk converter's
-tests/test_structure.py.
+dates), a chapter's identity and its published file name.
 """
 
 import json
@@ -15,7 +14,7 @@ from manga_pipeline.names import MAIN, NON_CHAPTER, SIDE, UNNUMBERED, parse_name
 
 from tests.timing import budget
 
-# the bulk converter's structure.non_chapter_names: whole titles after the number
+# validate.non_chapter_names: whole titles after the number
 NAMES = ["Notice", "Break Notice", "Hiatus Notice", "Announcement", "Hiatus", "Author's Note"]
 
 
@@ -538,7 +537,7 @@ def test_identity_takes_the_comicinfo_number():
     )
 
 
-# file_name and chapter_title: the bulk converter's naming (SPEC "Publishing")
+# file_name and chapter_title: a published file's naming (SPEC "Publishing")
 
 
 @budget(load="pure")
@@ -597,12 +596,12 @@ def test_file_name_needs_a_number():
 
 @budget(load="pure")
 def test_parse_handles_non_decimal_comicinfo_number_on_hyphen_chapter_and_ignores_fullwidth_digits():
-    """M16: a hyphen chapter keeps its name's number beside a non-decimal ComicInfo Number; fullwidth digits miss."""
+    """A hyphen chapter keeps its name's number beside a non-decimal ComicInfo Number; fullwidth digits miss."""
     item = names.parse("Chapter 45-1", "45-1")
     assert item.number == "45.1"
     fw = names.parse("Chapter \uff12\uff16.\uff11\uff10")
     assert fw.number is None, f"fullwidth digits must not match ASCII chapter regex: {fw}"
-    # R6: fullwidth digits must not match CI_NUMBER, NUM_DOT, VOLUME_ONLY, SEASON_TAG, or RATING.
+    # Fullwidth digits must not match CI_NUMBER, NUM_DOT, VOLUME_ONLY, SEASON_TAG, or RATING.
     ci_fw = names.parse("Teaser", "\uff12\uff16.\uff11\uff10")
     assert ci_fw.number is None, f"CI_NUMBER must reject fullwidth digits: {ci_fw}"
     assert names.NUM_DOT.match("64. Title") is not None, "control: an ASCII number before the dot matches"

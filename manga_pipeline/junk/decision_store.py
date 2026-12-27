@@ -1,15 +1,15 @@
-"""The redesigned junk decision store (Phase 3.1; junk-redesign-spec "Decisions", "Whose decision applies").
+"""The junk decision store (SPEC "Junk decisions", Decisions).
 
-Stores series-scoped decisions in `decision`, their keys in `decision_key` (Open point 20 Option A: multiple distinct
-`signature` keys + 1 `wording` key may share 1 `decision_id`), and act logs in `act` / `act_row`.
+Stores series-scoped decisions in `decision`, their keys in `decision_key` (multiple distinct `signature` keys + 1
+`wording` key may share 1 `decision_id`), and act logs in `act` / `act_row`.
 
 Lookup precedence:
-1. Local first: own series beats cross-series agreement (no global decisions, D36).
+1. Local first: own series beats cross-series agreement (there are no global decisions).
 2. Nature: `content` > `contains junk` > `junk`.
 3. Determiner: non-`ml` before `ml`.
 4. Newest `decided_at`, then largest `id`.
 
-Cross-series agreement (Decisions 3.1(a), 3.2(a), 3.3(a)):
+Cross-series agreement:
 - Non-`ml` other-series active decisions only; never `contains junk`, never `spot`, never wording `content`.
 - Unanimous across all matching other-series rows (any disagreeing nature blocks agreement).
 - Suppressed by any own-series non-`ml` match or open unsure question on any key of the unit.
@@ -134,7 +134,7 @@ class DecisionMatch(NamedTuple):
 
 
 class DecisionWrite(NamedTuple):
-    """1 decision to write via `upsert` (never `determiner='import'`, D59)."""
+    """1 decision to write via `upsert` (never `determiner='import'`)."""
 
     series_key: str
     nature: str
@@ -152,7 +152,7 @@ class DecisionWrite(NamedTuple):
 
 
 class UpsertResult(NamedTuple):
-    """Outcome of a single `upsert` call (Option A per-key free/supersede/kept split)."""
+    """Outcome of a single `upsert` call (its keys split into free, superseded and kept)."""
 
     decision_id: int | None
     superseded_ids: tuple[int, ...]
@@ -439,7 +439,7 @@ class Index:
             self._wording_height[row.id] = unit_height
             self._own_wordings.setdefault(row.series_key, []).append(entry)
             # Keep 12-15-char non-ML wordings in the cross-series index so disagreeing content wordings break unanimity
-            # against 16+-char queries (Decision 3.1(a); _agreed_wording requires len >= WORDING_AGREE_MIN_LEN on
+            # against 16+-char queries (_agreed_wording requires len >= WORDING_AGREE_MIN_LEN on
             # junk supporters).
             if row.determiner != ML and row.nature != "contains junk":
                 self._other_wording_entries.append(entry)
@@ -605,7 +605,7 @@ def _qualify_sig_agreement(
     others: Sequence[DecisionRow],
     idx: Index,
 ) -> list[DecisionRow]:
-    """Apply Decision 3.3(a) unanimity and series-count rules to non-ML other-series signature hits."""
+    """Apply the unanimity and series-count rules to non-ML other-series signature hits."""
     natures = {r.nature for r in others}
     if not others or len(natures) != 1:
         return []
@@ -669,7 +669,7 @@ class Decisions:
         return DecisionMatch(best, "wording", "own", ratio=ratio)
 
     def own_spot(self, tpl: marks.Template) -> DecisionMatch | None:
-        """Return the winning own-series `spot` template match (Decision 3.2(a): no cross-series spot agreement)."""
+        """Return the winning own-series `spot` template match (there is no cross-series spot agreement)."""
         hits = [row for row, stored in self._index.own_spots(self.series_key) if marks.same_variant(stored, tpl)]
         row = _best_row(hits)
         return DecisionMatch(row, "template", "own") if row is not None else None
@@ -682,7 +682,7 @@ class Decisions:
         return DecisionMatch(_stand_in(qualified), "signature", "agreement")
 
     def _agreed_wording(self, wording: str, unit_height: int, *, ignore_height: bool = False) -> DecisionMatch | None:
-        """Decision 3.1(a): `junk` only, >= 2 other non-ML series, `within_height=True`, len >= 16, unanimous."""
+        """Return the agreed wording match: `junk` only, >= 2 other non-ML series, in height, len >= 16, unanimous."""
         if len(wording) < WORDING_AGREE_MIN_LEN:
             return None
         raw_hits = self._index.other_wording_index().lookup(wording, unit_height)
@@ -818,7 +818,7 @@ class Decisions:
         max_own: int = NEAR_THRESHOLD,
         max_other: int = NEAR_OTHER_SERIES,
     ) -> NearHit | None:
-        """Return nearest non-ML `junk`/`contains junk` `signature` decision (Decision 3.5(a)), or None.
+        """Return nearest non-ML `junk`/`contains junk` `signature` decision, or None.
 
         Skipped when an own-series non-ML `junk`/`contains junk` signature decision matches at the live rule.
         """
@@ -1085,9 +1085,9 @@ def _inherited_tags(w: DecisionWrite, sup_rows: Iterable[DecisionRow]) -> tuple[
 def upsert(
     conn: db.Connection, w: DecisionWrite, *, act_id: int | None = None, supersede: bool = False
 ) -> UpsertResult:
-    """Write `w` using Option A per-key semantics in the caller's transaction.
+    """Write `w` key by key in the caller's transaction.
 
-    - Refuses `determiner == 'import'` (D59) and wording on `'contains junk'` (D72).
+    - Refuses `determiner == 'import'` and wording on `'contains junk'`.
     - When `supersede=True`, requires `act_id` and lets non-`ml` writes supersede any active owner (`claude`/`human`
       included). Otherwise, only `ml`/`import` owners are supersedeable and `claude`/`human` owners are kept.
     - Requires `act_id` whenever any existing row is superseded so every replacement is traceable to an act.

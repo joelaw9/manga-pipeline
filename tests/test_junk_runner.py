@@ -1,4 +1,4 @@
-"""Unit tests for Phase 4.2 `runner.py` (2-pass scan + multi-round loop)."""
+"""Unit tests for `manga_pipeline.junk.runner` (2-pass scan + multi-round loop)."""
 
 import json
 from collections.abc import Sequence
@@ -468,7 +468,7 @@ def test_runner_retired_content_block_stays_protected_from_inter_taken(tmp_path:
 @budget(load="fs")
 def test_runner_preserves_credit_start_after_retiring_last_zone_junk(tmp_path: Path):
     # Strip whose last zone holds decided junk block A, then a void > BESIDE_GAP_MAX, then undecided block C.
-    # Round 1 removes & retires A; Round 2 must still propose C via persisted credit_start (Neon #2).
+    # Round 1 removes & retires A; Round 2 must still propose C via persisted credit_start.
     arr = np.full((640, 200, 3), 255, dtype=np.uint8)
     arr[0:180, :] = _make_art(180, 200, seed=81)
     # Void [180, 360) -> both blocks below sit squarely in the 'last' zone (midpoint 320).
@@ -737,7 +737,7 @@ def test_waiting_units_dedupes_cluster_spot_reps_and_keeps_proposal_count(tmp_pa
 
 @budget(load="fs")
 def test_waiting_question_carries_d58_chapters_page_end_and_semantic_fields(tmp_path: Path):
-    """`WaitingQuestion` populates D58 `chapters` (from sightings), `page_end`, deduped `cited`, and semantic flags."""
+    """`WaitingQuestion` populates `chapters` (from sightings), `page_end`, deduped `cited`, and semantic flags."""
     p1, n1, s1 = _save_page(tmp_path, "001.png", _make_art(300, 200, seed=71))
     p2, n2, s2 = _save_page(tmp_path, "002.png", _make_art(300, 200, seed=72))
     seg = segment.segment_chapter([p1, p2], [n1, n2], [s1, s2], layout="pages")
@@ -1276,7 +1276,7 @@ def test_runner_subsplit_pages_childless_and_fp_run3(tmp_path: Path):
     assert run2.status == "waiting"
     assert any(q.unit_kind == "leaf" and q.page == 0 for q in run2.questions)
 
-    # Deciding banner `junk` removes only (0, 90); PR #371 masks banner on leaf 0 -> done.
+    # Deciding banner `junk` removes only (0, 90); leaf 0 is judged with the banner masked -> done.
     dec_j = decision_store.Decisions.of_index(
         decision_store.Index([_dec_row(6, "junk")], [(6, "signature", banner_q.key_value, None)]), "s"
     )
@@ -1366,7 +1366,7 @@ def test_runner_subsplit_unsignable_child_keeps_original_and_no_oscillation(tmp_
 
 @budget(load="fs", seconds=1.0)
 def test_runner_subsplit_lone_junction_block_dedups_and_blocks_false_margined_leaf(tmp_path: Path):
-    # Finding #1: lone_junction multi-page block (0, 1000) overlaps leaf 0 (0, 500) and leaf 1 (500, 1000).
+    # A lone_junction multi-page block (0, 1000) overlaps leaf 0 (0, 500) and leaf 1 (500, 1000).
     # Realistic OCR returning "discord story" on block 2 (h=1000) must NOT leave a glued (0, 1000) question.
     a0 = _make_art(500, 500, seed=41)
     a0[90:102] = 255
@@ -1403,7 +1403,7 @@ def test_runner_subsplit_lone_junction_block_dedups_and_blocks_false_margined_le
     assert res.status == "waiting"
     assert [(q.unit_kind, q.rows) for q in res.questions] == [("block", (0, 90))]
 
-    # Finding #2: splitting a lone_junction block with a 350 px top banner on page 0 (0.70 of leaf 0, 0.35 of block 2)
+    # Splitting a lone_junction block with a 350 px top banner on page 0 (0.70 of leaf 0, 0.35 of block 2)
     # attaches c1=(0, 350) to leaf 0 while c2=(362, 1000) overlaps leaf 0 with parent=None.
     # find_margined_leaves must NOT classify leaf 0 as a margined leaf.
     b0 = _make_art(500, 500, seed=43)

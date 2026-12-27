@@ -1,8 +1,8 @@
-"""Dossier, judged_unit, and infill_audit storage (Phase 4.1).
+"""Dossier, judged_unit, and infill_audit storage (SPEC "Junk decisions", Dossier).
 
 Owns reads, writes, and unnamed-dossier garbage collection for `dossier`, `judged_unit`, and `infill_audit`.
 `published_file.junk_dossier` is the 1 authoritative owner of a file's current dossier; `dossier.published_file_id`
-is intentionally left NULL in Phase 4 so replace/join/restore never leave a stale pointer.
+is always written NULL, so a replace, join or restore never leaves a stale pointer.
 """
 
 import json

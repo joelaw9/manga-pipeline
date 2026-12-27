@@ -142,7 +142,7 @@ def test_age_rating_falls_back_to_mangadex_content_rating(rules, rating, comicin
 
 @budget()
 def test_find_duplicates_strips_rating_tags_before_digit_comparison():
-    """Minor #14: [R15] vs [R19] editions are marked Duplicate while Part 1 vs Part 2 stays excluded."""
+    """[R15] vs [R19] editions are marked Duplicate while Part 1 vs Part 2 stays excluded."""
     entries: list[merge.DuplicateEntry] = [
         {"series_id": 1, "library_id": 1, "name": "My Manga [R15]", "ids": {}},
         {"series_id": 2, "library_id": 1, "name": "My Manga [R19]", "ids": {}},

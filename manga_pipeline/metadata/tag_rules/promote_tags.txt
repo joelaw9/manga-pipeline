@@ -1,7 +1,7 @@
 # Tags written whenever any source carries them, at any weight (MangaBaka tags of
 # every weight, MangaUpdates categories), after the canonical conversion: so every
-# synonym in consolidation.csv that maps to one of these counts too. Add synonyms
-# to consolidation.csv, not here. One tag per line.
+# synonym in consolidation.csv that maps to one of these counts too. One tag per
+# line.
 # "Tag: weight" (core, defining or recurrent) also requires MangaBaka to weight the
 # tag at least that; unweighted tags and other sources' terms always qualify.
 Regression

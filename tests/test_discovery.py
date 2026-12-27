@@ -532,7 +532,7 @@ def test_discover_opens_download_cbz_once_and_persists_download_comicinfo(world,
 
 @budget(load="db")
 def test_handled_unnumbered_download_is_put_aside_before_place_unnumbered(world):
-    """M21: an already-handled unnumbered download is put aside and dropped instead of hitting needs_human."""
+    """An already-handled unnumbered download is put aside and dropped instead of hitting needs_human."""
     data = cbz(seed="oneshot-handled")
     chapter_id, path = discovered(world, "Oneshot", data=data)
     digest = archive.pages_digest(path)
@@ -550,7 +550,7 @@ def test_handled_unnumbered_download_is_put_aside_before_place_unnumbered(world)
 
 @budget(load="db")
 def test_existing_dated_excludes_redownloading_chapters_with_original(world):
-    """Minor #15: R8 date placement ignores chapters currently redownloading (redownload has 'original')."""
+    """Date placement ignores chapters currently redownloading (redownload has 'original')."""
     chapter_id, _ = discovered(world, "Oneshot", data=cbz(comicinfo=comicinfo(Year="2024", Month="5", Day="15")))
     ((sid,),) = world.rows("SELECT series_id FROM chapter WHERE id = %s", chapter_id)
     with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
@@ -577,7 +577,7 @@ def test_existing_dated_excludes_redownloading_chapters_with_original(world):
 
 @budget(load="db")
 def test_r8_placement_uses_published_files_waits_for_sibling_and_records_note(world):
-    """Checks R8 placement with published_file rows (0, main and side, nan), sibling wait, and placed note."""
+    """Checks date placement with published_file rows (0, main and side, nan), sibling wait, and placed note."""
     chapter_id, _ = discovered(world, "Oneshot", data=cbz(comicinfo=comicinfo(Year="2024", Month="3", Day="1")))
     ((sid,),) = world.rows("SELECT series_id FROM chapter WHERE id = %s", chapter_id)
     with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
@@ -607,7 +607,7 @@ def test_r8_placement_uses_published_files_waits_for_sibling_and_records_note(wo
     assert isinstance(waiting, workflow.Waiting)
     assert waiting.on == "baseline"
 
-    # Once sibling leaves discover, R8 places between published 0 and 2 -> 0.5 and stores placed note
+    # Once sibling leaves discover, the date places it between published 0 and 2 -> 0.5 and stores placed note
     with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
         conn.execute(
             "UPDATE chapter SET stage = 'validate', number = 99 WHERE download_path = 'downloads/Src/S/Sib.cbz'"

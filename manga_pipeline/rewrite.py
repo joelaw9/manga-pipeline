@@ -76,7 +76,7 @@ RENAME_BUSY = sql.SQL("""(EXISTS (SELECT 1 FROM published_file f WHERE f.series_
 # finish's file acts, each recorded in published_file.pending_step once done
 STEP_DATED, STEP_RETAINED, STEP_RENAMED, STEP_OLD_REMOVED, STEP_PARTS_REMOVED = 1, 2, 3, 4, 5
 # The columns of a file version (previous_values' "before"): what a restore writes back.
-# Keep legacy junk_chapter explicitly in VERSION until Phase 9 drops it so pre-cutover snapshots restore cleanly.
+# junk_chapter is no column of publish.ROW_VALUES: stored previous versions may hold it, and a restore writes it back.
 VERSION = tuple(
     dict.fromkeys((*publish.ROW_VALUES, "junk_chapter", "library_path", "size", "comicinfo_volume", "volume_source",
                    "comicinfo_title", "cover_state", "unedited", "original", "joined_parts"))
@@ -558,7 +558,7 @@ def _cover_text(cover: CoverChange | None) -> str:
 
 
 def _target(row: db.Row, volume: float | None, title: str) -> str:
-    """Return the stored path the rewritten file takes (D7.8).
+    """Return the stored path the rewritten file takes.
 
     A pipeline file is named for its new volume and title; a bulk file keeps its name.
     """
@@ -1089,9 +1089,9 @@ def _settle(conn: db.Connection, row: db.Row) -> None:
         elif row["pending_copy"]:  # a better copy: the row describes it now (SPEC "Retroactive updates")
             skip = ("size", "cover_state", "comicinfo_volume", "volume_source", "comicinfo_title")
             values = {k: v for k, v in row["pending_copy"]["values"].items() if k not in skip}
-            # Its original always: a copy queued before originals were recorded carries none, not the earlier one.
+            # Its original always: a stored pending_copy may carry none, and the replaced file's is not this copy's.
             values["original"] = row["pending_copy"].get("original")
-            # Pre-cutover pending_copy rows may carry junk_chapter and lack junk_dossier; set both in the 1 dict.
+            # A stored pending_copy may carry junk_chapter and lack junk_dossier: both are set in the 1 dict.
             values["junk_chapter"] = None
             values.setdefault("junk_dossier", None)
             extra_sets = sql.SQL(", joined_parts = NULL, ") + sql.SQL(", ").join(

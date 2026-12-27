@@ -607,7 +607,7 @@ def test_drain_reach_dual_caps_fallbacks_library_skip_and_atomicity(tmp_path, mo
         remaining = {e.published_file_id for e in reach.list_open(conn)}
         assert remaining == {pf_lib, pf_cap}
 
-        # Neon #3: once both caps are full, drain_reach stops before touching originals on disk
+        # Once both caps are full, drain_reach stops before touching originals on disk
         cfg["export"]["rewrites_open"] = 1
         called: list[int] = []
         orig_exists = export.rework.has_on_disk_original

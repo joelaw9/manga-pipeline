@@ -1,7 +1,7 @@
-"""The review tool's translations (plan human-review, Plan B, Design "Services and OCR"; step 1b).
+"""The review tool's translations.
 
 A unit's text, sent off the LAN to Google Translate's unofficial endpoint (translate_a/single, client=gtx, no key;
-any source language to English), as the old tool did. The text: the unit's stored OCR text when it holds Japanese,
+any source language to English). The text: the unit's stored OCR text when it holds Japanese,
 Chinese or Korean script; else its image read on the cpu (ocr.text) when that reads Japanese or Chinese; else the
 Korean recognizer's lines (ocr.lines, a line repeating the one before dropped) when they hold Hangul or there was no
 stored text; else the stored text. Kept by unit id in <paths.review>/translations.json (an entry of another VERSION is
@@ -23,10 +23,10 @@ from manga_pipeline.junk import ocr
 
 FILE = "translations.json"
 URL = "https://translate.googleapis.com/translate_a/single"
-VERSION = 3  # the old tool's cache version: its entries, migrated, are kept
+VERSION = 3  # an entry's `v`: the stored entries hold 3, and one of another version is not kept
 MAX_CHARS = 4500  # text sent per request
 TIMEOUT_S = 12
-DEVICE = "cpu"  # never the LXC's GPU, which process uses (plan B, Opus m7)
+DEVICE = "cpu"  # never the LXC's GPU, which process uses
 USER_AGENT = "Mozilla/5.0"  # the endpoint answers a browser's
 LANG_AT = 2  # the reply's item holding the detected language
 JA_ZH = re.compile(r"[぀-ヿ一-鿿]")  # kana and CJK ideographs
@@ -39,7 +39,7 @@ class Entry(TypedDict):
     """1 unit's translation: the text sent, its English, the detected language, where the text came from."""
 
     v: int
-    korean: str  # the text sent (the old tool's name: any language)
+    korean: str  # the text sent, in any language (the stored file's key)
     english: str
     lang: str
     text_source: TextSource

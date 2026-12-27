@@ -1,4 +1,4 @@
-"""`junk offer CHAPTER PAGE [START:END]` end to end (Phase 5.1; `offer` + `question` tables, D18)."""
+"""`junk offer CHAPTER PAGE [START:END]` end to end (`offer` + `question` tables)."""
 
 import io
 import json
@@ -83,7 +83,7 @@ def open_questions(site) -> list[question_store.QuestionRow]:
 
 
 def decide_question(site, q: question_store.QuestionRow, nature: str, *, decided_at: str | None = None) -> int:
-    """Write a decision directly via `decision_store.upsert` (PR 5.3 ports `junk decide`)."""
+    """Write a decision directly via `decision_store.upsert` (no `junk decide` run)."""
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
         at = decided_at or db.now(conn)
         act_id = decision_store.new_act(conn, "test", at)
@@ -215,7 +215,7 @@ def test_a_chapter_past_junk_or_claimed_at_junk_or_unknown_is_refused(site, tmp_
 
 @budget(load="pool", seconds=30)
 def test_d18_offer_on_stored_content_decision_opens_unsure_question_and_preserves_scan(site, tmp_path, capsys):
-    """D18: offer accepted when `content` predates it; scan opens `offered=True, unsure=True` question + needs_human."""
+    """Offer accepted when `content` predates it; scan opens `offered=True, unsure=True` question + needs_human."""
     chapter_id = at_junk(site)
     assert run_offer(site, tmp_path, capsys, chapter_id, 3)[0] == 0
     run_part(site.cfg, process)
@@ -283,7 +283,7 @@ def test_a_page_that_can_be_no_unit_is_refused(site, tmp_path, capsys, case):
 
 @budget(load="pool", seconds=30)
 def test_an_offer_on_a_strip_series_is_accepted_with_whole_page_or_row_range(site, tmp_path, capsys):
-    """Redesigned `offer` accepts both whole-page and `START:END` row-range offers on strip chapters."""
+    """`junk offer` accepts both whole-page and `START:END` row-range offers on strip chapters."""
     chapter_id = at_junk(site)
     with closing(db.connect(site.cfg)) as conn:
         conn.execute("UPDATE series_conversion SET layout = 'strip'")
@@ -379,7 +379,7 @@ def test_an_offered_image_of_a_stitched_chapter_opens_a_question_and_junk_drops_
 
 @budget(load="pool", seconds=60)
 def test_an_offered_image_with_prior_content_decision_holds_stitched_chapter_d18(site, tmp_path, capsys):
-    """D18 on a stitched chapter: prior `content` decision causes `offered=True, unsure=True` question + needs_human."""
+    """On a stitched chapter, a prior `content` decision causes `offered=True, unsure=True` question + needs_human."""
     first = at_junk(site, stitched_cbz(1))
     assert run_offer(site, tmp_path, capsys, first, 0)[0] == 0
     run_part(site.cfg, process)
@@ -408,7 +408,7 @@ def test_an_offered_image_with_prior_content_decision_holds_stitched_chapter_d18
 
 @budget(load="pool", seconds=30)
 def test_row_range_offer_runs_end_to_end_and_removes_rows(site, tmp_path, capsys):
-    """Neon #6: `junk offer CHAPTER PAGE START:END` opens a block question; deciding it junk removes those rows."""
+    """`junk offer CHAPTER PAGE START:END` opens a block question; deciding it junk removes those rows."""
     chapter_id = at_junk(site)
     code, out = run_offer(site, tmp_path, capsys, chapter_id, 3, "10:100")
     assert code == 0, out
@@ -428,7 +428,7 @@ def test_row_range_offer_runs_end_to_end_and_removes_rows(site, tmp_path, capsys
 @budget(load="pool", seconds=30)
 @pytest.mark.parametrize("rng_str", ["100:250", "200:300"], ids=["partially-past", "wholly-past"])
 def test_pre_validate_out_of_height_row_offer_holds_needs_human(site, tmp_path, capsys, rng_str):
-    """Neon #4 / Opus #5: unmeasured `START:END` exceeding page height holds `needs_human` without crashing."""
+    """An unmeasured `START:END` exceeding page height holds `needs_human` without crashing."""
     chapter_id = at_junk(site)
     with closing(db.connect(site.cfg)) as conn:
         conn.execute("DELETE FROM page WHERE chapter_id = %s", (chapter_id,))
@@ -524,19 +524,19 @@ def test_offer_file_refuses_original_queues_rework_attaches_and_withdraws(site, 
     assert code == 0
     assert "withdrawn" in out
     assert site.rows("SELECT page FROM offer WHERE chapter_id = %s", ch_id) == [(3,)]
-    # Row-range offer can be withdrawn with bare `--file ID PAGE --withdraw` (Neon #2)
+    # Row-range offer can be withdrawn with bare `--file ID PAGE --withdraw`
     code, out = run_offer(site, tmp_path, capsys, "--file", pf_no_orig, 5, "10:40")
     assert code == 0
     code, out = run_offer(site, tmp_path, capsys, "--file", pf_no_orig, 5, "--withdraw")
     assert code == 0
     assert "withdrawn" in out
-    # Pipeline file with on-disk original but source_name IS NULL is NOT refused as retained original (Neon #4)
+    # Pipeline file with on-disk original but source_name IS NULL is NOT refused as retained original
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
         conn.execute("UPDATE published_file SET source_name = NULL WHERE id = %s", (pf_orig,))
     code, out = run_offer(site, tmp_path, capsys, "--file", pf_orig, 2)
     assert code == 0
     assert "rework chapter" in out
-    # Origin='library' file refused on non-withdraw (Neon #7)
+    # Origin='library' file refused on non-withdraw
     code, out = run_offer(site, tmp_path, capsys, "--file", pf_lib, 2)
     assert code == 2
     assert "adopted" in out

@@ -1,4 +1,4 @@
--- Phase 7e-3: a better copy replacing its published file (SPEC "Library copies", "Retroactive updates"):
+-- Schema step 0059: a better copy replacing its published file (SPEC "Library copies", "Retroactive updates"):
 -- pending_copy holds the row values publish records for a new file (JSON), queued with the rewrite; finish's last
 -- step takes them. Cleared with the other pending columns.
 ALTER TABLE published_file ADD COLUMN pending_copy JSONB;

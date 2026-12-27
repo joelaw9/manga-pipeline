@@ -1,7 +1,7 @@
 """ComicInfo v2.1 (comicinfo; SPEC "Metadata", "Publishing").
 
 What Suwayomi writes vs what the metadata stage writes, every violation kind the validator reports, the value types,
-`field_ok`, `valid_fields`, `read_all` and `build`. Ported from the bulk converter's tests/test_comicinfo.py.
+`field_ok`, `valid_fields`, `read_all` and `build`.
 """
 
 import xml.etree.ElementTree as ET
@@ -338,7 +338,7 @@ def test_a_comicinfo_that_does_not_parse_gives_no_number_and_no_fields(tmp_path)
 
 @budget(load="pure")
 def test_build_strips_xml_control_chars_and_enforces_int32_int64_and_rating_bounds():
-    """M14: build strips XML 1.0 illegal control chars; field_ok enforces ASCII int32/int64 and 1-decimal rating."""
+    """comicinfo.build strips XML 1.0 illegal characters; field_ok enforces ASCII int32/int64 and 1-decimal rating."""
     xml = comicinfo.build({"Series": "Alpha\x0bBeta\x01", "Title": "\x0b", "Summary": "Line1\x0cLine2", "Number": "1"})
     assert comicinfo.read_all(xml) == {"Series": "AlphaBeta", "Summary": "Line1Line2", "Number": "1"}
     assert b"<Title" not in xml, "control-char-only field is omitted after stripping"

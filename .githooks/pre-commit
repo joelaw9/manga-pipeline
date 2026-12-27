@@ -1,5 +1,5 @@
 #!/bin/sh
-# Every commit scans staged changes for secrets with gitleaks.
+# Every commit scans staged changes for secrets with gitleaks, and the staged files' comments with comment_check.py.
 # A commit that concludes a merge (after conflicts, or after pre-merge-commit refused it) or a squash also runs the static
 # checks first: git runs this hook then, not pre-merge-commit.
 if ! command -v gitleaks >/dev/null 2>&1; then
@@ -7,6 +7,7 @@ if ! command -v gitleaks >/dev/null 2>&1; then
   exit 1
 fi
 gitleaks git --staged --redact --no-banner || exit 1
+python scripts/comment_check.py --staged || exit 1
 if git rev-parse -q --verify MERGE_HEAD >/dev/null; then
   exec "$(dirname "$0")/static-checks"
 fi

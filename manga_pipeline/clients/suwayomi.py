@@ -18,7 +18,7 @@ from manga_pipeline.replies.suwayomi import Chapter, ChapterPages, DownloadStatu
 PAGE_SIZE = 50  # library manga per query: the whole library in 1 query times out
 SOURCE_TIMEOUT = 120  # seconds; a source search or chapter fetch waits on the source's site
 # Suwayomi's own calls: its library update starves its 6-connection database pool for minutes at a time (up to ~35 min
-# seen, 2026-11-14), and it then answers late or not at all. A call that reaches a source keeps http.WAITS.
+# seen), and it then answers late or not at all. A call that reaches a source keeps http.WAITS.
 WAITS = (10, 20, 60, 180, 300)
 MAX_NAME_BYTES = 240  # UTF-8 bytes
 MANGAS_FOLDER = "mangas"  # the folder of downloads under Suwayomi's download root

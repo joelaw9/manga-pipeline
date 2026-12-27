@@ -59,7 +59,7 @@ def sync(ctx: workflow.Context, listing: Sequence[Series]) -> None:
             db.one_row(
                 conn, "UPDATE series SET kavita_series_id = %s WHERE id = %s RETURNING id", (kseries["id"], row["id"])
             )
-            # A new Kavita entity the old metadata tool never wrote: a lock on it is no longer the old tool's
+            # A new Kavita entity: it holds nothing series_import records, so a lock on it is a person's
             conn.execute("DELETE FROM series_import WHERE series_id = %s", (row["id"],))
             check.make_urgent(conn, row["id"])  # its check was put off while Kavita held no series
         holding.append((row, kseries))

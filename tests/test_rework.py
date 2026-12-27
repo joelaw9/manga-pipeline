@@ -1,4 +1,4 @@
-"""Tests for `manga_pipeline/rework.py`, `rewrite.py` rework support, `layout_changed`, and D7.1 empty rework."""
+"""Tests for `manga_pipeline/rework.py`, `rewrite.py` rework support, `layout_changed`, and an empty rework."""
 
 import dataclasses
 import io
@@ -582,7 +582,7 @@ def test_joined_preserves_reach_and_clears_invalidated_offers(tmp_path: Path, mo
 
 @budget(load="pool", seconds=30)
 def test_rework_comicinfo_sparse_pages_and_exact_progress_shift(tmp_path: Path, monkeypatch):
-    """Neon #1 & #8: sparse/unsorted `<Pages>` keep exact indices; progress shift counts only dropped pages < read."""
+    """Sparse/unsorted `<Pages>` keep exact indices; progress shift counts only dropped pages < read."""
     site = Site(tmp_path, monkeypatch)
     pages = [
         ("001.jpg", _img_bytes(_noise_page(1), "JPEG")),
@@ -654,7 +654,7 @@ def test_rework_comicinfo_sparse_pages_and_exact_progress_shift(tmp_path: Path, 
 
 @budget(load="pool", seconds=30)
 def test_rework_transfer_offers_dedupes_and_subsumes_rows(tmp_path: Path, monkeypatch):
-    """Neon #6: queueing a rework deduplicates identical pending offers and subsumes row offers under whole-page."""
+    """Queueing a rework deduplicates identical pending offers and subsumes row offers under whole-page."""
     site = Site(tmp_path, monkeypatch)
     pages = [("001.jpg", _img_bytes(_noise_page(1), "JPEG")), ("002.jpg", _img_bytes(_noise_page(2), "JPEG"))]
     _sid, pf_id, _lib_path, digest = _seed_series_and_file(site, pages)

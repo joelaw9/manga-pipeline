@@ -39,7 +39,7 @@ from manga_pipeline.metadata import check, covers
 from manga_pipeline.stages import discover
 
 log = logging.getLogger(__name__)
-MEASURE_BATCH = 25  # published files persisted per DB transaction during R13 backfill
+MEASURE_BATCH = 25  # published files persisted per DB transaction when stored ones lack measurements
 
 
 class PublishedFile(validation.Published):

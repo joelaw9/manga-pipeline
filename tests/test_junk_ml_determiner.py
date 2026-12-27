@@ -1,4 +1,4 @@
-"""Targeted tests for PR 6.2 ML determiner, deferred commits, safety guards, and e2e_regression fixes."""
+"""The ML determiner: its gates and safety guards, its deferred commits, and `e2e_regression`'s options and checks."""
 
 from contextlib import closing
 from dataclasses import replace

@@ -1,4 +1,4 @@
-# Tags and genres a top-up never adds (the old metadata tool's top_up_exclude), 1 per line
+# Tags and genres a top-up never adds, 1 per line
 Long Strip
 Full Color
 Based on a Novel

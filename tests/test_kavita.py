@@ -526,7 +526,7 @@ def test_local_path_rejects_dotdot_backslash_and_empty_segments_while_keeping_mi
 @budget(load="pure")
 @pytest.mark.skipif(os.name != "nt", reason="WindowsPath parses leading '<Drive>:' segments as drive prefixes")
 def test_local_path_rejects_windows_drive_segments_on_windows():
-    """R3: Kavita.local_path rejects leading Windows drive prefixes on Windows host Paths."""
+    """Kavita.local_path rejects leading Windows drive prefixes on Windows host Paths."""
     k, _ = client({}, path_map={ROOT: "F:/share/library"})
     for drive_seg in (f"{ROOT}/C: The Money/Ch.1.cbz", f"{ROOT}/F: The Money/Ch.1.cbz"):
         with pytest.raises(ValueError, match="invalid"):
@@ -535,7 +535,7 @@ def test_local_path_rejects_windows_drive_segments_on_windows():
 
 @budget(load="pure")
 def test_rename_series_writes_name_first_when_localized_holds_target_unless_swap_folder_is_name():
-    """M4/D3/R5: write name first when localizedName holds target name, unless swapping off a folder-matching name."""
+    """Write name first when localizedName holds target name, unless swapping off a folder-matching name."""
     # Case 1: folder is "Solo Leveling" (currently in localizedName), renaming to name="Solo Leveling", localized=""
     s1_start = {**kavita_series(7, "Na Honjaman"), "localizedName": "Solo Leveling", "originalName": "Na Honjaman"}
     s1_mid = {**s1_start, "name": "Solo Leveling", "nameLocked": True}
@@ -607,7 +607,7 @@ def test_rename_series_writes_name_first_when_localized_holds_target_unless_swap
 
 @budget(load="pure")
 def test_series_cover_caches_and_invalidates_on_upload_refresh_and_scan():
-    """Minor #6: series_cover caches per series_id and invalidates on upload_cover, refresh_covers, scan_library."""
+    """series_cover caches per series_id and invalidates on upload_cover, refresh_covers, scan_library."""
     kv, svc = client(
         {
             "/api/Series/7": {**kavita_series(7, "N"), "coverImage": "series7.png"},

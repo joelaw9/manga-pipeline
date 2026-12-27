@@ -3,8 +3,7 @@
 What goes to Kavita through its API and into every `ComicInfo.xml` written. `fields` is pure: the same records, ids
 and rules give the same fields; `stored` reads them from the database.
 
-From the old metadata tool's build_metadata (summary order, links, status), with the fields it never wrote (decision
-D7.11): status from MangaBaka (else AniList, else MangaDex), age rating from MangaBaka (else MangaDex contentRating),
+Status comes from MangaBaka (else AniList, else MangaDex), age rating from MangaBaka (else MangaDex contentRating),
 language from MangaDex, writers and pencillers from AniList's staff.
 """
 
@@ -57,7 +56,7 @@ class DuplicateEntry(TypedDict):
 
 
 def find_duplicates(entries: Sequence[DuplicateEntry], exempt: Collection[int] = ()) -> set[int]:
-    """Return the series ids in a same-library duplicate group (SPEC "Metadata", A8).
+    """Return the series ids in a same-library duplicate group (SPEC "Metadata").
 
     2 non-exempt series in the same library are duplicates when they share an agreed MangaUpdates, MangaDex or AniList
     id, or have the same non-empty normalized name after stripping up to 2 trailing bracketed suffixes. Series whose

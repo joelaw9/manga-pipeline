@@ -1,7 +1,5 @@
 """Calibrate series in bulk from a spread of their files, ahead of their conversions (SPEC "Calibration").
 
-Plan phase-10-29; per series in the pipeline since plan calibrate-spread-per-series.
-
 The series the convert stage would spread at its first conversion (in scope, ok, admitted, layout pages or strip,
 calibration_spread.due: no group fixed, no samples, at least 3 files), each spread by calibration_spread and written in
 1 transaction. --series takes the listed series whatever their groups and file count; --dry-run writes nothing.

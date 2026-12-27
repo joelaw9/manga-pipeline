@@ -323,7 +323,7 @@ def test_a_library_file_whose_pages_are_bigger_than_a_header_read_is_measured(wo
 
 @pytest.fixture
 def by_filename(tmp_path):
-    """Provide a series whose volume basis is `filename`, holding the bulk converter's Vol.1 Ch.3."""
+    """Provide a series whose volume basis is `filename`, holding the bulk file Vol.1 Ch.3."""
     w = CopyWorld(tmp_path, sources={"ranking": [BEST, "Src (EN)"], "download_timeout_hours": 24})
     w.kavita_series("Solo Leveling", bulk=(("Vol.1 Ch.3.cbz", "Grp_Vol.1 Chapter 3", "3", 1),), basis="filename")
     w.manga_id = w.manga("Solo Leveling")
@@ -413,7 +413,7 @@ def test_a_duplicate_dropped_at_junk_is_no_chapter_status_lists(world):
 def test_a_bulk_files_junk_comes_from_its_record_and_less_junk_is_better(world):
     record = world.library / "Solo Leveling" / ".optimizer.json"
     data = json.loads(record.read_text(encoding="utf-8"))
-    data["chapters"][0]["edits"]["drops"] = [3]  # the bulk converter dropped a credit page from Ch.1's download
+    data["chapters"][0]["edits"]["drops"] = [3]  # the record: Ch.1's download lost a credit page
     record.write_text(json.dumps(data), encoding="utf-8")
     through_junk(world, "Chapter 1")  # the same width; this download loses no page to junk
     ((stage, status, file_id),) = world.rows("SELECT stage, status, published_file_id FROM chapter")
@@ -925,7 +925,7 @@ def test_original_gives_an_adopted_files_bits_per_pixel(world):
     )
 
 
-# ---------------------------------------------------------------- the same chapter after junk (D3)
+# ---------------------------------------------------------------- the same chapter after junk
 
 
 def chapter_5_file(world):

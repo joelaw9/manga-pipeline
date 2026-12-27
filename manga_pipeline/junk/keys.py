@@ -1,8 +1,8 @@
-"""Wording keys and length-bucketed fuzzy lookup (SPEC "Junk decisions", Units & Proposals; Phase 1.3).
+"""Wording keys and length-bucketed fuzzy lookup (SPEC "Junk decisions", Units & Proposals).
 
-Wraps `ocr.normalize` and `rapidfuzz.distance.Indel` (exact LCS edit distance, identical to `difflib.SequenceMatcher`
-ratio on positive pairs in `phase1/wordings.json` at ~1,400x-3,000x speedup) with exact integer length bounds for
-`WORDING_RATIO = 0.8` and width-normalized height gating (`WORDING_HEIGHT_SHARE = 0.15`).
+Wraps `ocr.normalize` and `rapidfuzz.distance.Indel` (exact LCS edit distance; its ratio equals
+`difflib.SequenceMatcher`'s on 123 of 123 same-card pairs, ~1,400x-3,000x faster) with exact integer length bounds for
+the match ratio 0.8 and width-normalized height gating (`WORDING_HEIGHT_SHARE = 0.15`).
 """
 
 import math
@@ -15,8 +15,8 @@ from rapidfuzz.distance import Indel
 from manga_pipeline.junk import ocr
 
 WORDING_MIN_CHARS = 12
-_RATIO_NUM, _RATIO_DEN = 4, 5  # single source of truth for WORDING_RATIO = 0.8
-WORDING_HEIGHT_SHARE = 0.15  # Step 0 (phase1/wordings.json): keeps 115/123 same-card, blocks 14/16 glued mixed
+_RATIO_NUM, _RATIO_DEN = 4, 5  # the match ratio 0.8: 2 wordings at least this similar match
+WORDING_HEIGHT_SHARE = 0.15  # measured: keeps 115/123 same-card pairs, blocks 14/16 glued mixed ones
 
 
 class WordingEntry(NamedTuple):
@@ -54,7 +54,7 @@ def _check_normalized(text: str) -> None:
 
 
 def _length_bounds(length: int) -> tuple[int, int]:
-    """Exact inclusive integer length range for `WORDING_RATIO = _RATIO_NUM / _RATIO_DEN`."""
+    """Exact inclusive integer length range for the match ratio `_RATIO_NUM / _RATIO_DEN`."""
     span = 2 * _RATIO_DEN - _RATIO_NUM
     min_len = max(WORDING_MIN_CHARS, (_RATIO_NUM * length + span - 1) // span)
     max_len = (span * length) // _RATIO_NUM
@@ -112,7 +112,7 @@ def wording_matches(
     unit_height: int | None = None,
     height_share: float = WORDING_HEIGHT_SHARE,
 ) -> bool:
-    """Return True when two pre-normalized wording keys match at `>= WORDING_RATIO` and pass any height gate.
+    """Return True when two pre-normalized wording keys match at ratio `>= 0.8` and pass any height gate.
 
     Returns False when either string is shorter than `WORDING_MIN_CHARS`; raises `ValueError` if only 1 height is given.
     """
@@ -134,7 +134,7 @@ def wording_matches(
 
 
 class WordingIndex:
-    """Length-bucketed index for fuzzy wording lookups with exact integer length bounds at `WORDING_RATIO`.
+    """Length-bucketed index for fuzzy wording lookups with exact integer length bounds at the match ratio 0.8.
 
     `lookup` returns all matches (both `within_height=True` and `within_height=False`) so callers can distinguish
     direct wording lookups (`within_height=True`) from size-mismatch proposal reasons (`within_height=False`) in

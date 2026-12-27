@@ -1,7 +1,6 @@
-"""Page images (contracts section 1).
+"""Page images (SPEC "Conversion").
 
-Format detection from file contents, dimensions, decoding to 8-bit sRGB, and page classes. Copied from the bulk
-converter's optimizer/formats.py (its archive half is archive.py); reads no config.
+Format detection from file contents, dimensions, decoding to 8-bit sRGB, and page classes. Reads no config.
 """
 
 import base64
@@ -393,16 +392,15 @@ def page_class(rgb: NDArray[np.uint8], colour_block: float, tint_p99: float, lim
     return classify(rgb, colour_block, tint_p99, limits)[0]
 
 
-# ---------------------------------------------------------------- junk signature (bulk converter's optimizer/junk.py)
+# ---------------------------------------------------------------- junk signature
 # Frozen: the stored junk decisions (19,500 rows) were computed with these rules on Pillow + imagehash.
-PHASH_THRESHOLD = 6  # live rule: largest tile pHash Hamming distance (restitch.phash_threshold)
-ASPECT_TOLERANCE = 0.03  # live rule: aspect difference relative to the larger aspect (restitch.aspect_tolerance)
-# Near rule (junk_near: a single strip edge block near an approved row is a review candidate, never removed): d12
+PHASH_THRESHOLD = 6  # live rule: largest tile pHash Hamming distance
+ASPECT_TOLERANCE = 0.03  # live rule: aspect difference relative to the larger aspect
+# Near rule (a single strip edge block near an approved row is a review candidate, never removed): d12
 # took story panels, so 8; the live rule's 3 % kept re-uploaded credit variants (4-9 % taller) out, so 10 %.
 NEAR_THRESHOLD = 8
 NEAR_ASPECT_TOLERANCE = 0.10
-# Near caps (the bulk converter's per-scope caps, ported: plan phase-10-6 D7): NEAR_THRESHOLD for a decision of the
-# unit's series or a global one, NEAR_OTHER_SERIES for another series'.
+# Near caps: NEAR_THRESHOLD for a decision of the unit's series, NEAR_OTHER_SERIES for another series'.
 NEAR_OTHER_SERIES = 6
 UNIFORM_TOLERANCE = 10  # a page whose every channel's range is at most this is uniform: no signature
 
@@ -498,7 +496,7 @@ def sig_from_str(s: str) -> Signature:
     return _tiles(tiles), float(aspect)
 
 
-# ---------------------------------------------------------------- page pHash (bulk converter's optimizer/integrity.py)
+# ---------------------------------------------------------------- page pHash
 BLANK_STD = 3.0  # luma std below this on a 64x64 thumbnail = blank page
 THUMB = (64, 64)  # the luma thumbnail phash and the blank test read
 _N = np.arange(32)
@@ -517,7 +515,7 @@ def phash(thumb: NDArray[np.uint8]) -> int:
     return int(_BITS[(low > np.median(low)).ravel()].sum())
 
 
-# ---------------------------------------------------------------- chroma (bulk converter's optimizer/image.py)
+# ---------------------------------------------------------------- chroma
 JPEG_CHROMA = {0: "444", 1: "422", 2: "420"}  # Pillow's get_sampling values; -1 is any other sampling (4:4:0, 4:1:1)
 GRAY_JPEG_MODE = "L"  # single component: no chroma, get_sampling returns -1 for it
 _ISO_BOX_HEADER = 8  # ISOBMFF box header: 4-byte size + 4-byte type
@@ -599,12 +597,12 @@ def chroma(data: bytes, fmt: str) -> str:
 
 
 # ---------------------------------------------------------------- page measurement
-COLOUR_BLOCK = 22  # integrity.colour_block_spread: B&W compression noise <= 19.7, faintest real colour 25
-TINT_P99 = 6  # integrity.tint_p99_spread: no colour tile but p99 spread above this -> tinted
-MARK_LIMITS: dict[str, float] = {  # integrity's gray-mark limits (classify's `limits`)
-    "mark_max_frac": 0.01,  # coloured tiles / page tiles below this (pilot marks 0.13-0.45%, real colour from 2.56%)
-    "mark_max_w": 0.35,  # mark box width / page width at most (pilot max 28.7%)
-    "mark_max_h": 0.08,  # mark box height / page height at most (pilot max 6.0%)
+COLOUR_BLOCK = 22  # colour strength above this is colour: B&W compression noise <= 19.7, faintest real colour 25
+TINT_P99 = 6  # no colour tile but p99 spread above this -> tinted
+MARK_LIMITS: dict[str, float] = {  # the gray-mark limits (classify's `limits`)
+    "mark_max_frac": 0.01,  # coloured tiles / page tiles below this (marks measured 0.13-0.45%, real colour from 2.56%)
+    "mark_max_w": 0.35,  # mark box width / page width at most (measured max 28.7%)
+    "mark_max_h": 0.08,  # mark box height / page height at most (measured max 6.0%)
     "mark_min_area": 5000,  # mark box area (px2, dilated box) at least: badges >= 5376, faint specks 2048-4800
 }
 PAGE_FIELDS = (
@@ -672,9 +670,9 @@ class KnownPage(TypedDict, total=False):
 def _measure_decoded(data: bytes) -> Decoded:
     """Return the Decoded fields of a page from one decode.
 
-    width, height, blank and phash from the stored pixels' 64x64 luma thumbnail (as the bulk converter's integrity
-    check; phash None for a blank page), junk_signature and colour_class from the page composited onto white (open_flat,
-    as the bulk converter's page scan; junk_signature None for a uniform page).
+    width, height, blank and phash from the stored pixels' 64x64 luma thumbnail (phash None for a blank page),
+    junk_signature and colour_class from the page composited onto white (as open_flat; junk_signature None for a uniform
+    page).
     """
     with Image.open(io.BytesIO(data)) as raw:
         raw.load()

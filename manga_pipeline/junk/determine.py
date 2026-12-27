@@ -1,9 +1,9 @@
-"""Determination Phase 3.5 + Phase 6.2 ML determiner (SPEC "Junk decisions").
+"""Determination: deterministic rules and the ML determiner (SPEC "Junk decisions", Determine).
 
 Applies deterministic Rules 1 & 2 on top of Lookup + Propose (strictly scoped to `zone != 'body'`), plus the pure
 Determiner 2 ML gate (`ml_eligible`, `is_unsafe_junk`, `match_acted_ml_sig`, `apply_ml_junk`, `apply_ml_keep`):
-- Rule 1 (`auto_rules.RULE_DOMAIN_JUNK`, QR merged per D35): undecided proposed `block`, either in a `strip` chapter's
-  end zone OR a `page_end` block, `unit_height <= ocr.MAX_WEAK_PX` (800 px at 1000 px width), no interior
+- Rule 1 (`auto_rules.RULE_DOMAIN_JUNK`, junk QR codes included): undecided proposed `block`, either in a `strip`
+  chapter's end zone OR a `page_end` block, `unit_height <= ocr.MAX_WEAK_PX` (800 px at 1000 px width), no interior
   `gutter`/`break` seam (checking pixel breaks on demand via `seams.interior_seams`), no member inside it, with
   `domain_hit or qr_junk` (suppression already applied by `propose`).
 - Rule 2 (`RULE_BAND_OCR_JUNK`): undecided proposed `page_end` `block` in a `pages` chapter in `zone != 'body'`, with
@@ -65,7 +65,7 @@ class MlPredictionDraft(NamedTuple):
 
 
 class MlJunkDecision(NamedTuple):
-    """1 ML Auto-JUNK decision draft (D6.6: signature key(s) only, never wording)."""
+    """1 ML Auto-JUNK decision draft (signature key(s) only, never wording)."""
 
     placeholder_id: int
     unit_id: int
@@ -319,7 +319,7 @@ def ml_eligible(
     offered_ids: Container[int],
     has_open_question: Callable[[str], bool] | None,
 ) -> str | None:
-    """Return the v3 unit kind if `u` is eligible for ML scoring (D6.1), else None."""
+    """Return the v3 unit kind if `u` is eligible for ML scoring, else None."""
     if u["id"] in offered_ids:
         return None
     if has_open_question is not None and has_open_question(u["signature"]):
@@ -343,7 +343,7 @@ def is_unsafe_junk(
     *,
     norm_height: int | None,
 ) -> bool:
-    """Return True if Auto-JUNK must never act on `u` (semantic-only, D6.1 height cap, or unsafe leaf)."""
+    """Return True if Auto-JUNK must never act on `u` (semantic-only, over the height cap, or unsafe leaf)."""
     v3_kind = ml_features.ml_unit_kind(u["kind"], u["page_end"])
     if set(prop.reasons) == {propose.REASON_SEMANTIC} or not ml_features.auto_junk_eligible(v3_kind, norm_height):
         return True
@@ -428,7 +428,7 @@ def _classify_junk_hit(
 
 
 def apply_ml_junk(ctx: MlJunkContext, candidates: Sequence[MlScoreCandidate]) -> MlJunkResult:
-    """Evaluate ML junk hits with safety holds, shadow mode, audit sampling, near-audit hold, and Option A dedup."""
+    """Evaluate ML junk hits with safety holds, shadow mode, audit sampling, near-audit hold, and signature dedup."""
     preds: list[MlPredictionDraft] = []
     decisions: list[MlJunkDecision] = []
     judgements: dict[int, propose_lookup.Judgement] = {}

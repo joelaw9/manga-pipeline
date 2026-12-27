@@ -1,6 +1,6 @@
-"""`junk offer` (Phase 5.1; junk-redesign-spec "Units", "What is stored", D18): person-named regions in both layouts.
+"""`junk offer` (SPEC "Junk decisions", Units and decision commands): person-named regions in both layouts.
 
-Stores offers in the redesigned `offer` table (`region` JSON: `{"kind": "page"}` or `{"kind": "rows", "start": s,
+Stores offers in the `offer` table (`region` JSON: `{"kind": "page"}` or `{"kind": "rows", "start": s,
 "end": e}` in native page pixels). Supports both `pages` and `strip` chapters. Offering or withdrawing deletes the
 chapter's open scan (`scan`) so the next process run evaluates the updated offers.
 """
@@ -31,7 +31,7 @@ WHOLE_PAGE = OfferRegion("page")
 
 
 class OfferRow(NamedTuple):
-    """1 row of the redesigned `offer` table with `region` decoded."""
+    """1 row of the `offer` table with `region` decoded."""
 
     id: int
     chapter_id: int | None
@@ -270,7 +270,7 @@ def _page_lines(
     series: db.Row,
     target: tuple[int, OfferRegion, int],
 ) -> list[str]:
-    """Return what stored page measures and decisions say of the offer (D18 accepts stored `content`)."""
+    """Return what stored page measures and decisions say of the offer (stored `content` does not refuse it)."""
     page, region, review_limit = target
     rows = conn.execute(
         "SELECT page_index, name, height, junk_signature FROM page WHERE chapter_id = %s ORDER BY page_index",

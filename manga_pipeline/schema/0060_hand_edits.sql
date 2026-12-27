@@ -1,4 +1,4 @@
--- Phase 7g-1: hand edits of a series' chapters (SPEC "Retroactive updates", hand edits), written only by
+-- Schema step 0060: hand edits of a series' chapters (SPEC "Retroactive updates", hand edits), written only by
 -- `series edit`, kept by `state reset`. A chapter as a person names it: its season (NULL: none), whether it is a side
 -- story, and its number (names.fmt_num; a side story's own side number). title / volume NULL: that field not edited.
 CREATE TABLE naming_edit (

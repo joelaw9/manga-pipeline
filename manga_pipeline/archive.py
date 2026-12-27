@@ -1,8 +1,6 @@
-"""CBZ archives (contracts section 1; SPEC "Bad downloads", "Publishing").
+"""CBZ archives (SPEC "Bad downloads", "Publishing").
 
-Which members are pages and in what order, the content digest, and the deterministic store-mode writer. Copied from the
-bulk converter's optimizer/formats.py
-(archive half), pipeline.repack and record.pages_digest.
+Which members are pages and in what order, the content digest, and the deterministic store-mode writer.
 
 A file on the share is written as <name>.part, fsynced and tested, then renamed over its target (and the parent folder
 fsynced on POSIX), so a reader never sees half a file and a failed write leaves any existing target untouched.
@@ -24,7 +22,7 @@ IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp", ".avif", ".jxl"}
 JUNK_NAMES = {".ds_store", "thumbs.db", "desktop.ini"}
 JUNK_DIRS = {"__macosx"}
 COMICINFO = "ComicInfo.xml"
-COVER_STEM = "000_cover"  # the volume cover page the bulk converter inserts
+COVER_STEM = "000_cover"  # the volume cover page (convert.covers inserts it)
 FIXED_TIME = (1980, 1, 1, 0, 0, 0)  # every member's date: the same members give byte-identical archives
 # What reading an archive that is broken, truncated, CRC-bad or encrypted raises (SPEC "Validation"): such a download
 # is a bad download, not a failure of the stage reading it.
@@ -111,8 +109,8 @@ def sha1(data: bytes) -> str:
 def pages_digest(cbz: Path) -> str | None:
     r"""Return the content digest (SPEC "Bad downloads"): sha256 of the ordered page sha1 list, "\n"-joined.
 
-    None when the archive holds no pages (same value as an unreadable archive). The bulk converter's
-    record.pages_digest exactly, so its records' `pages_digest` compare with it.
+    None when the archive holds no pages (same value as an unreadable archive). Frozen: the `pages_digest` of
+    `.optimizer.json` records and the stored content digests compare with it.
     """
     with zipfile.ZipFile(cbz) as z:
         return sha1s_digest([sha1(z.read(n)) for n in archive_pages(z.namelist())])

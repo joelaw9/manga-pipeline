@@ -1,7 +1,7 @@
 """Volume covers (SPEC "Conversion").
 
-A cover handed over in `volume_cover` goes into the chapter as the page 000_cover, encoded like the chapter. Copied from
-the bulk converter's optimizer/covers.py (the insertion half; picking the chapter and fetching the image are intake's).
+A cover handed over in `volume_cover` goes into the chapter as the page 000_cover, encoded like the chapter. Picking
+the chapter and fetching the image are intake's.
 
 The cover is scaled down to the chapter's page width (most common width of its non-cover pages). Its AVIF is encoded
 and scored before the route is chosen (image.Encoder.cover): an AVIF cover that passed lets a chapter whose pages share

@@ -44,7 +44,6 @@ Saintess
 Childcare
 LitRPG
 Academy
-# Round 2 (top-up shortfall)
 Non-Human Protagonist
 Enemies to Lovers
 Defying Fate
@@ -54,7 +53,6 @@ Forbidden Love
 Commoner Female Lead
 Cohabitation
 Illness
-# Round 3 (MangaBaka capture, 2026-10-23)
 Royal Affairs
 Villainess
 Arranged Marriage
@@ -98,7 +96,7 @@ Vampires
 Zombies
 Monster Girls
 Gyaru
-# Round 4: story tags kavita_enrich's library held (copied 2026-11-20)
+# Story tags
 Acting
 Adoption
 Afterlife

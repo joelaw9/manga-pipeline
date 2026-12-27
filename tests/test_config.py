@@ -302,7 +302,7 @@ def test_ocr_workers_must_be_an_integer(value):
 
 @budget(load="fs")
 def test_config_read_rejects_invalid_utf8_with_byte_offset_only(tmp_path):
-    """Minor #12: invalid UTF-8 in config raises ConfigError with byte offset only (never leaking file bytes)."""
+    """Invalid UTF-8 in config raises ConfigError with byte offset only (never leaking file bytes)."""
     bad = tmp_path / "bad.yaml"
     bad.write_bytes(b"secret: \xff\xfe\n")
     with pytest.raises(config.ConfigError, match="not valid UTF-8 at byte 8") as exc:

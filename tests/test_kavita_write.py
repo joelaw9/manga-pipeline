@@ -1,4 +1,4 @@
-"""Series fields to Kavita (SPEC "Metadata"; decisions D7.10, D7.11, D7.22).
+"""Series fields to Kavita (SPEC "Metadata").
 
 Written locked by export from stored records, only what differs, never over a person's locked edit; a tag-rule change
 reaches Kavita with no source request.
@@ -558,7 +558,7 @@ def test_a_written_series_gaining_a_wrong_link_gets_only_the_removal(world):
     assert "mangabaka.org/99" not in meta(world, kavita_id)["webLinks"], "the link to another MangaBaka id removed"
 
 
-# ---------------------------------------------------------------- Phase 10.14 (A8: Duplicate tag)
+# ---------------------------------------------------------------- provider ids and the Duplicate tag
 
 
 @budget(load="pure")
@@ -771,7 +771,7 @@ def test_deleting_duplicate_peer_in_kavita_prunes_duplicate_from_survivor(world)
 def test_duplicate_pruned_from_imported_or_multi_tag_series_when_sources_give_no_tags(world):
     kid = checked(world, name="Solo Leveling", mb_id=50)
     sid = series_id(world, kid)
-    # Simulate kavita_enrich having written locked tags including Duplicate while sources now yield no tags.
+    # Locked tags `series_import` records, Duplicate among them, while the sources give no tags.
     world.kavita.metadata_rows[kid]["tags"] = [
         {"id": 1, "title": "ImportedTag"},
         {"id": 2, "title": "Duplicate"},
@@ -794,7 +794,7 @@ def test_duplicate_pruned_from_imported_or_multi_tag_series_when_sources_give_no
 def test_pruning_duplicate_when_sources_give_no_tags_does_not_lock_out_future_tags_and_adding_preserves_existing(
     world,
 ):
-    """M5: _list_key returns [] not None, and adding Duplicate with 0 source tags keeps existing Kavita tags."""
+    """_list_key returns [] not None, and adding Duplicate with 0 source tags keeps existing Kavita tags."""
     # Part 1: Adding Duplicate when sources give 0 tags preserves existing Kavita tags.
     kid_a = checked(world, name="Solo Leveling", mb_id=50)
     world.kavita.metadata_rows[kid_a]["tags"] = [{"id": 1, "title": "ExistingTag"}]
@@ -823,7 +823,7 @@ def test_pruning_duplicate_when_sources_give_no_tags_does_not_lock_out_future_ta
 
 @budget(5.0, load="db")
 def test_set_id_myanimelist_urgent_wait_and_novel_anilist_advance_kavita_writes(world):
-    """M6: set-id invalidates source fetched + raises data_version + export waits while urgent."""
+    """set-id invalidates source fetched + raises data_version + export waits while urgent."""
     kid = checked(world, name="Solo Leveling", mb_id=50)
     sid = series_id(world, kid)
     world.run(export)

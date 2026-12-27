@@ -43,7 +43,7 @@ FOLDER = "source"  # below paths.scratch: every sample's folder
 
 
 class SampleJunk(NamedTuple):
-    """Result of running redesigned junk (`write_nothing=True`) on 1 sampled chapter."""
+    """Result of running the junk pipeline (`write_nothing=True`) on 1 sampled chapter."""
 
     edit: edit.Edit
     problem: str | None

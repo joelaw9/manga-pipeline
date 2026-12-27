@@ -1,10 +1,8 @@
 """Page signatures and the one page measurement.
 
-images: signature, matches, sig_to_str / sig_from_str, phash, chroma, measure_pages; contracts section 1. The signature
-texts and pHashes pinned here were computed by the bulk converter's own optimizer.junk.signature and
-optimizer.integrity.phash on the real pages in tests/fixtures_pages/: the stored junk decisions compare only while these
-stay equal. Ported from the bulk converter's tests/test_restitch.py (text round trip), tests/test_junk_single.py (near
-rule) and tests/test_image.py (chroma).
+images: signature, matches, sig_to_str / sig_from_str, phash, chroma, measure_pages. The signature texts and pHashes
+pinned here, of the real pages in tests/fixtures_pages/, are frozen: the stored junk decisions compare only while these
+stay equal.
 """
 
 import hashlib
@@ -20,7 +18,7 @@ from manga_pipeline import images
 from tests import pages as fx
 from tests.timing import budget
 
-# signature texts computed by the bulk converter's optimizer.junk.signature (sig_to_str) on Image.open(file)
+# frozen signature texts (sig_to_str) of Image.open(file)
 FILE_SIGNATURES = {
     "endpage_akuyaku_ch17_p39.jpg": "d05a692d2f1e1e36:ddb1668c9b4e0c71|1.5466666666666666",
     "endpage_akuyaku_ch18_p37.jpg": "d05a792d2f06163f:c499b3c65f394cc4|1.5466666666666666",
@@ -50,7 +48,7 @@ NPZ_SIGNATURES = {
     "neverland_ch1_p2": "adf39691692c94b2:ec6cb43e91892b95|1.5",
     "yumekui_ch7_p17": "e0faafcae0c885ca:8d716687b49a619d|1.5",
 }
-# 64-bit pHashes computed by the bulk converter's optimizer.integrity.phash on its _decode thumbnail of each file
+# frozen 64-bit pHashes of each file's 64x64 luma thumbnail
 FILE_PHASHES = {
     "endpage_akuyaku_ch17_p39.jpg": "d0725adb64d93525",
     "endpage_akuyaku_ch18_p37.jpg": "c4d35a6af16c2d25",
@@ -88,7 +86,7 @@ def near(a, b):
 @budget(load="fs")
 @pytest.mark.parametrize("name", sorted(FILE_SIGNATURES))
 def test_a_real_page_signature_is_the_bulk_converters(name):
-    """The signature of a real page is the text the bulk converter's junk.signature gave it."""
+    """The signature of a real page is its frozen text: stored decisions compare by it."""
     assert images.sig_to_str(images.signature(Image.open(fx.PAGE_FIX / name))) == FILE_SIGNATURES[name], (
         "signature must stay equal to the bulk converter's, or stored decisions stop matching"
     )
@@ -96,7 +94,7 @@ def test_a_real_page_signature_is_the_bulk_converters(name):
 
 @budget(load="fs")
 def test_the_shrunk_real_edge_page_signatures_are_the_bulk_converters():
-    """12 real edge pages shrunk to 48x72: every signature is the text the bulk converter's junk.signature gave it."""
+    """12 real edge pages shrunk to 48x72: every signature is its frozen text."""
     d = np.load(fx.PAGE_FIX / "frames_pages.npz")
     got = {
         str(n): images.sig_to_str(images.signature(Image.fromarray(im)))
@@ -108,7 +106,7 @@ def test_the_shrunk_real_edge_page_signatures_are_the_bulk_converters():
 @budget(load="fs")
 @pytest.mark.parametrize("name", sorted(FILE_PHASHES))
 def test_a_real_page_phash_is_the_bulk_converters(name):
-    """The phash of a real page's 64x64 luma thumbnail is the bulk converter's integrity.phash of it."""
+    """The phash of a real page's 64x64 luma thumbnail is its frozen value."""
     with Image.open(fx.PAGE_FIX / name) as im:
         thumb = np.asarray(im.convert("L").resize(images.THUMB))
     assert f"{images.phash(thumb):016x}" == FILE_PHASHES[name], "phash must stay equal to the bulk converter's"
@@ -257,7 +255,7 @@ def jpeg_440():
         (fx.jpeg(fx.webtoon_page((64, 64)), subsampling=0), images.JPEG, "444"),
         (fx.jpeg(fx.webtoon_page((64, 64)), subsampling=1), images.JPEG, "422"),
         (fx.jpeg(fx.webtoon_page((64, 64)), subsampling=2), images.JPEG, "420"),
-        (gray_jpeg(), images.JPEG, "400"),  # one component: no chroma (used to be 524 false flags)
+        (gray_jpeg(), images.JPEG, "400"),  # one component: no chroma
         (jpeg_440(), images.JPEG, "444"),  # never below the source's chroma
         (fx.png(fx.webtoon_page((64, 64))), images.PNG, "444"),
         (fx.webp(fx.webtoon_page((64, 64)), lossless=True), images.WEBP_LOSSLESS, "444"),
@@ -283,7 +281,7 @@ def jpeg_440():
     ],
 )
 def test_chroma_follows_the_source(data, fmt, want):
-    """A source keeps its chroma (pilot volume covers scored 82.9-85.1 at 444)."""
+    """A source keeps its chroma (volume covers scored 82.9-85.1 at 444)."""
     assert images.chroma(data, fmt) == want, "chroma follows the source"
 
 

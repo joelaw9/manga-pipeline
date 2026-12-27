@@ -1,7 +1,4 @@
-"""Kavita's own series-name normalising and the names a Kavita series DTO matches on (SPEC "Services").
-
-Copied from the bulk converter (optimizer/kavita_match.py).
-"""
+"""Kavita's own series-name normalising and the names a Kavita series DTO matches on (SPEC "Services")."""
 
 import unicodedata
 

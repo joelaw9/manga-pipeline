@@ -16,10 +16,6 @@ Pass 2 (current `scan` row): re-segments deterministically, searches active `sea
 - `Waiting("junk_decision", {"proposals": n})` updating `scan.document["waiting_keys"]` and
   `scan.document["waiting_units"]`, or
 - `NeedsHuman(reason)` clearing open `scan` rows.
-
-The `# LEGACY (drop in Phase 5)` section keeps only the non-`chapter_edit` helpers still referenced by Phase 5/7
-modules (`junk/band_cut.py`, `junk/check.py`, `junk/cut.py`, `junk/inspect_pages.py`, `junk/review.py`, `junk/show.py`,
-`page_removal.py`, `strip_cut.py`, `scripts/human_review/{junk_queue,recover}.py`).
 """
 
 import dataclasses
@@ -520,7 +516,7 @@ def _waiting_units_from_doc(raw: Json | None) -> tuple[runner.WaitingUnit, ...]:
     return tuple(out)
 
 
-# ---------------------------------------------------------------- redesigned 2-pass runner
+# ---------------------------------------------------------------- 2-pass runner
 
 
 def _delete_open_scans(conn: db.Connection, chapter_id: int) -> None:

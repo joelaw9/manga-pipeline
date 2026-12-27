@@ -906,10 +906,9 @@ def test_a_luma_check_refuses_pages_that_differ_only_in_alpha():
 
 
 # ---------------------------------------------------------------- page modes: the lossless and AVIF decisions
-# The modes and their planned class, jpeg_feed and the routes they reach are the bulk converter's image matrix
-# (avif-conversion tests/test_image_matrix.py PAGES and its jpeg_feed assertion); the tool, its arguments, jpeg_gray,
-# keep_icc and the verify mode follow from its image.lossless_page / encode_page, which convert.image copies. The fakes
-# do not run the real tools: what they make of these arguments is the convert sample check's.
+# Each mode's planned class, jpeg_feed and the route it reaches, then the tool, its arguments, jpeg_gray, keep_icc and
+# the verify mode convert.image gives it. The fakes do not run the real tools: what those make of these arguments is not
+# tested here.
 
 
 def _matrix_colour():
@@ -928,10 +927,7 @@ def _gray16():
 
 
 def _transparent(im):
-    """Return im with rows 0-31 fully transparent over black and rows 32-47 half transparent.
-
-    As the matrix's with_alpha.
-    """
+    """Return im with rows 0-31 fully transparent over black and rows 32-47 half transparent."""
     a = np.full(im.size[::-1], 255, np.uint8)
     rgb = np.asarray(im).copy()
     a[:32], a[32:48] = 0, 128

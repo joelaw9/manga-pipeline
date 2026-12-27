@@ -273,7 +273,7 @@ def test_rewrite_drop_of_a_failed_kavita_wait_leaves_the_cover_refresh_to_the_ne
 
 @budget(load="db", seconds=10)
 def test_better_copy_writes_published_file_id_atomically_in_done_record_and_layout_changed_clears_only_took_file(world):
-    """M2: after_junk returns Take without writing chapter; layout_changed clears only took_file better copies."""
+    """after_junk returns Take without writing chapter; layout_changed clears only took_file better copies."""
     library(world)
     copy(world, width=20)
     for part in (intake, intake):
@@ -319,7 +319,7 @@ def test_better_copy_writes_published_file_id_atomically_in_done_record_and_layo
 
 @budget(load="db", seconds=10)
 def test_library_copy_reads_pending_path_when_library_path_moved(world):
-    """M2: library_copy._file_path falls back to pending_path when library_path was already renamed."""
+    """library_copy._file_path falls back to pending_path when library_path was already renamed."""
     library(world)
     copy(world, width=20)
     for part in (intake, intake):
@@ -348,7 +348,7 @@ def test_library_copy_reads_pending_path_when_library_path_moved(world):
 
 @budget(load="db", seconds=10)
 def test_take_record_raises_and_rolls_back_when_file_becomes_busy_mid_junk(world):
-    """M2: if FILE_BUSY flips between after_junk and Done.record, record raises RuntimeError and rolls back."""
+    """If FILE_BUSY flips between after_junk and Done.record, record raises RuntimeError and rolls back."""
     library(world)
     copy(world, width=20)
     for part in (intake, intake):
@@ -376,7 +376,7 @@ def test_take_record_raises_and_rolls_back_when_file_becomes_busy_mid_junk(world
 @budget(load="db", seconds=10)
 @pytest.mark.parametrize("origin", ["bulk", "library"])
 def test_a_download_taken_past_the_same_chapter_test_replaces_its_file(world, origin):
-    """A held download a person took replaces its file (SPEC "Library copies"; 3537, 2026-12-07)."""
+    """A held download a person took replaces its file (SPEC "Library copies")."""
     library(world)
     download = copy(world, width=16, n=8)  # 8 pages against the file's 4: not the same chapter
     for part in (intake, intake, process):

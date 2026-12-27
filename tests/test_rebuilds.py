@@ -1,4 +1,4 @@
-"""Rebuilds (SPEC "Retroactive updates"; plan phase-10-9d): a pipeline file rebuilt from its original in retention."""
+"""Rebuilds (SPEC "Retroactive updates"): a pipeline file rebuilt from its original in retention."""
 
 import argparse
 import os

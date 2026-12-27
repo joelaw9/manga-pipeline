@@ -1,4 +1,4 @@
-"""Phase 7 end-to-end verification (plan §6, all 8 checks, offline).
+"""End-to-end checks of reach, rework, restores, the resolver and the infill audit (8 checks, offline).
 
 Covers:
 1. Decision change (`redecide.redecide`) populates `reach` for matching confirmed published files.

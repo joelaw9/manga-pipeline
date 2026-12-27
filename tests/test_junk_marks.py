@@ -1,17 +1,15 @@
 """Logo marks (SPEC "Junk decisions": units, keys; junk/marks.py; images.blank).
 
-Measuring in the gray-mark box, the ring test, variant matching, variants and a variant's decision, the blank. Ported
-from the bulk converter's tests/test_marks.py; its Library tests (decisions, supersession, scopes, persistence) are
-covered by the redesigned decision store tests.
+Measuring in the gray-mark box, the ring test, variant matching, variants and a variant's decision, the blank.
 
-Fixtures are tiny PNG crops of the real marks in "Akuyaku Kizoku to shite Hitsuyou na Sore" (pilot originals):
+Fixtures are tiny PNG crops of the real marks in "Akuyaku Kizoku to shite Hitsuyou na Sore":
   marks_scans_plain / _plain_b  RESET-SCANS.CO on a plain white margin (ch6 p2, p17; blankable)
   marks_scans_scaled            RESET-SCANS.CO at a larger scale (ch7 p6; blankable)
   marks_scans_busy              RESET-SCANS.CO next to panel art (ch6 p1; ring too busy)
   marks_scan_co                 RESET-SCAN.CO on screentone-ish art (ch10 p3)
   marks_scan_org                RESET-SCAN.ORG (ch15 p3)
   marks_screentone              RESET-SCAN.ORG on dark screentone (ch15 p11; ring refused)
-Each crop is pasted on a white 1200 x 1723 canvas (the pilot's page size), so the page is gray except for the badge.
+Each crop is pasted on a white 1200 x 1723 canvas (that series' page size), so the page is gray except for the badge.
 Synthetic pages (a solid badge on a 200 x 200 white page) pin the documented thresholds by hand calculation.
 """
 
@@ -38,7 +36,7 @@ def mark_crop(name):
 
 
 def mark_page(name, at=MARK_AT, size=(1200, 1723)):
-    """Return the crop pasted on a white page of the pilot's size: gray except for the badge."""
+    """Return the crop pasted on a white page of 1200 x 1723: gray except for the badge."""
     canvas = np.full((size[1], size[0], 3), 255, np.uint8)
     c = mark_crop(name)
     canvas[at[1] : at[1] + c.shape[0], at[0] : at[0] + c.shape[1]] = c
@@ -94,7 +92,7 @@ def solid(rgb, h=20, w=40, mask=None):
 
 @pytest.fixture(scope="module")
 def templates():
-    """Provide the templates of the 7 pilot crops, in NAMES order (immutable, shared by the module).
+    """Provide the templates of the 7 crops, in NAMES order (immutable, shared by the module).
 
     Measuring the 7 1200x1723 pages takes ~0.1 s, charged to the first test that uses it: those tests carry a 0.5 s
     budget.
@@ -107,7 +105,7 @@ def templates():
 
 @budget(load="pure")
 def test_one_badge_is_found_by_parts_b_mark_box():
-    """RESET-SCANS.CO pasted at (100, 100): Part B's mark box covers the badge's start and its 159 px width."""
+    """RESET-SCANS.CO pasted at (100, 100): the gray-mark box covers the badge's start and its 159 px width."""
     x0, y0, x1, _y1 = found_box(mark_page("marks_scans_plain.png"))
     assert x0 <= AT[0] + 40, "box must start at the badge's left"
     assert y0 <= AT[1] + 40, "box must start at the badge's top"
@@ -122,7 +120,7 @@ def test_gray_page_has_no_mark():
 
 @budget(load="pure")
 def test_two_badges_are_no_gray_mark():
-    """Two badges make a colour page (Part B): no gray-mark box, nothing to measure."""
+    """Two badges make a colour page: no gray-mark box, nothing to measure."""
     rgb = mark_page("marks_scans_plain.png")
     c = mark_crop("marks_scans_plain.png")
     rgb[900 : 900 + c.shape[0], 700 : 700 + c.shape[1]] = c
@@ -154,7 +152,7 @@ def test_box_without_strong_colour_has_no_mark():
 @budget(load="pure")
 def test_specks_with_no_solid_overlap_have_no_mark():
     """Before the Real Heroine Steps In, Eva_Chapter 52 p031: 116 specks whose solid rows and columns don't meet."""
-    # mark box (128, 0, 184, 96) on the 800x2000 page; building the template from them failed the series
+    # mark box (128, 0, 184, 96) on the 800x2000 page; their tight box is empty, so no template can be built
     crop = np.asarray(Image.open(fx.PAGE_FIX / "marks_heroine_ch52_p031.png").convert("RGB"))
     assert marks.measure(crop, (0, 0, crop.shape[1], crop.shape[0])) is None
 
@@ -410,8 +408,8 @@ def test_representatives_skip_templates_an_earlier_one_covers():
     assert len(marks.representatives(ts)) == 2
 
 
-# Variant rule (marks.resolve): one logo variant (e.g. Reset Scans' RESET-SCANS.CO, 63 pilot pages, several
-# representatives) decided from its representatives' deciding rows.
+# Variant rule (marks.resolve): one logo variant (e.g. Reset Scans' RESET-SCANS.CO, several representatives)
+# decided from its representatives' deciding rows.
 def row(row_id, verdict, series_key) -> db.Row:
     """Return a store row as a lookup returns it."""
     return db_row(id=row_id, verdict=verdict, series_key=series_key)
@@ -426,9 +424,9 @@ K, GK = row(3, "keep", AK), row(4, "keep", "")
     ("ds", "keep"), [([A, K], K), ([None, K], K), ([A, GK], GK)], ids=["after-approval", "after-pending", "global-keep"]
 )
 def test_a_keep_on_any_representative_wins(ds, keep):
-    """A keep on any representative decides the variant, a global one too.
+    """A keep on any representative decides the variant.
 
-    Plan L5: a candidate a decision covers never leaves its variant undecided.
+    A candidate a decision covers never leaves its variant undecided.
     """
     assert marks.resolve(ds) == keep
 
@@ -442,9 +440,7 @@ def test_one_shared_decision_decides():
 @budget(load="pure")
 @pytest.mark.parametrize("ds", [[None, A, None], [None, A]], ids=["among-pending", "after-pending"])
 def test_an_approval_on_any_representative_decides(ds):
-    """LikeManga.io: one of How to Survive...'s 28 representatives matched an approval."""
-    # approved globally in Can We Become Family_ (m9e9298da); How to Survive...'s variant mceea7fb4 was asked again
-    # in batch 6
+    """An approval on any representative decides the variant, also when the first ones are undecided."""
     assert marks.resolve(ds) == A
 
 

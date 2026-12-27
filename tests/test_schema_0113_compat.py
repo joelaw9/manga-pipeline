@@ -1,4 +1,4 @@
-"""Compatibility tests for additive schema step 0113_junk_redesign on main (Phase 8a)."""
+"""Compatibility tests for the additive schema step 0113_junk_redesign."""
 
 import json
 import os

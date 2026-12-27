@@ -1,4 +1,4 @@
-"""The junk review smoke test (plan phase-10-8, D3; SPEC "Junk decisions", Review).
+"""The junk review smoke test (SPEC "Junk decisions", Review).
 
 Runs 1 real junk review on fixture chapters, apart from the pipeline: a scratch database on the local test server
 (the test role, which never exists on the pipeline's server) and a scratch share under 1 scratch folder. 1 strip series

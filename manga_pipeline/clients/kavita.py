@@ -2,8 +2,8 @@
 
 The token, the reads, the library scan request, path mapping and a series' folder.
 
-Endpoints as verified against Kavita v0.9.1.4 by the bulk converter's client (optimizer/kavita.py), which this is
-ported from. 1 object per run: it keeps the token, the library folders and whether Kavita was found unreachable.
+Endpoints as verified against Kavita v0.9.1.4. 1 object per run: it keeps the token, the library folders and whether
+Kavita was found unreachable.
 """
 
 import base64

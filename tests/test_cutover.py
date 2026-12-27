@@ -1,4 +1,4 @@
-"""Exhaustive tests for Phase 8b cutover, rollback, ml_embeddings decided_roots, and sample_published."""
+"""Exhaustive tests for cutover, rollback, ml_embeddings decided_roots, and sample_published."""
 
 import json
 from contextlib import closing

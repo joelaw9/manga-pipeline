@@ -1,6 +1,6 @@
 """A new chapter's name next to its series' published chapters (metadata/naming; SPEC "Publishing").
 
-The bulk converter's settled path per rule, its MangaDex aggregate reading, and real bulk records resolved back.
+Each rule beside settled chapters, the MangaDex aggregate reading, and the records of real series resolved back.
 """
 
 import dataclasses
@@ -164,7 +164,7 @@ def test_a_season_end_and_the_next_chapter_resolve_together():
     ids=["mid-season", "next-season-tag", "end-marker-closes-the-open-volume"],
 )
 def test_recorded_season_volumes_are_season_ends_when_their_markers_are_gone(new_rows, want):
-    """User decision 2026-11-15: markers only a download's ComicInfo Title held are not in the record.
+    """Markers only a download's ComicInfo Title held are not in the record.
 
     Each recorded volume but the highest ends at its highest chapter, and the highest stays open until a marker closes
     it.
@@ -176,7 +176,7 @@ def test_recorded_season_volumes_are_season_ends_when_their_markers_are_gone(new
 
 @budget(load="pure")
 def test_a_season_tag_after_a_recorded_closed_volume_invents_no_second_end():
-    """Review 7c-3: volume 1 recorded closed at 50, 51 recorded in volume 2.
+    """Volume 1 recorded closed at 50, 51 recorded in volume 2.
 
     A season-2 tag at 52 keeps volume 2, since season 1's end is known.
     """
@@ -190,10 +190,10 @@ def test_a_season_tag_after_a_recorded_closed_volume_invents_no_second_end():
 
 @budget(load="pure")
 def test_a_none_series_with_an_override_file_takes_its_volumes():
-    """User 2026-11-15: a `none` series' override file gives a new chapter the override's volume.
+    """A `none` series' override file gives a new chapter the override's volume.
 
-    A `none` series whose override file re-volumed its recorded chapters gives a new chapter the override's volume, in
-    order with its neighbours; MangaDex never fills it.
+    Its recorded chapters hold the override's volumes too, and the new one stands in order with its neighbours; MangaDex
+    never fills it.
     """
     rows = [settled(1, 1, "override"), settled(2, 2, "override"), new(3), new(9)]
     overrides = {"volumes": {1: "1", 2: "2-5"}}
@@ -288,7 +288,7 @@ def test_a_number_mangadex_lists_with_no_volume_takes_no_family_volume():
 
 @budget(load="pure")
 def test_a_filename_series_gap_fill_takes_exact_mangadex_numbers_only():
-    """Plan review mangadex-family-volume, Opus finding 1: a family volume never vetoes a filename series' fill."""
+    """A family volume never vetoes a filename series' fill."""
     rows = [settled(15, 3, "filename"), settled(16, 3, "filename"), new(17)]
     mangadex = {"15.1": "4", "15.2": "4", "16": "3", "17": "3"}
     assert volume_of("filename", rows, 17, mangadex=mangadex) == (3, "mangadex"), (

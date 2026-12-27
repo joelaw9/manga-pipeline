@@ -1,7 +1,6 @@
 """Episode lists of the official platforms (SPEC "Metadata", platform lists): posts, titles and season markers read.
 
-Posts classified, titles cleaned, season markers read; the bulk converter's optimizer/sources/episodes.py, ported
-whole. Pure.
+Posts classified, titles cleaned, season markers read. Pure.
 
 Neither Tapas nor Webtoons has a season or volume field: seasons come only from finale and premiere markers in episode
 titles. An episode record, in site order:
@@ -10,8 +9,8 @@ titles. An episode record, in site order:
    non-chapter), "season_marker": {"type": "end" | "start", "season": int} | {"type": "main_end", "season": None} |
    None, "date", "id"}
 The season-marker patterns are also the resolver's for chapter titles (metadata/naming.py `season_ends`). Season
-markers and labels are read from free-form titles by the bulk converter's patterns, kept as they were so a chapter gets
-the volume the converter would give it (flat text heuristics, not a structured format).
+markers and labels are read from free-form titles by flat text heuristics, not a structured format. The patterns are
+frozen: the volumes of the published chapters come from them, and a new chapter's must agree.
 """
 
 import re

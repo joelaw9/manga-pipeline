@@ -235,7 +235,7 @@ SPEC = {
 
 @budget(load="pure")
 def test_command_spec_covers_all_commands():
-    """Minor #22: ARGV and SPEC cover every entry in cli.COMMANDS."""
+    """ARGV and SPEC cover every entry in cli.COMMANDS."""
     assert set(ARGV) == set(SPEC) == set(cli.COMMANDS)
 
 
@@ -830,7 +830,7 @@ def test_state_doctor_warns_and_skips_windows_unusable_paths(tmp_path, monkeypat
 @budget(load="db", seconds=5)
 @pytest.mark.skipif(os.name == "nt", reason="POSIX accepts colons in filenames")
 def test_state_doctor_checks_colon_paths_on_posix(tmp_path, monkeypatch, capsys):
-    """R1: on POSIX, state doctor checks colon paths instead of skipping them (exit 1 missing, exit 0 present)."""
+    """On POSIX, state doctor checks colon paths instead of skipping them (exit 1 missing, exit 0 present)."""
     site = Site(tmp_path, monkeypatch)
     cfg = site.cfg
     lib_root = config.abs_path(cfg["paths"]["library"])
@@ -875,7 +875,7 @@ def test_state_doctor_checks_colon_paths_on_posix(tmp_path, monkeypatch, capsys)
     ],
 )
 def test_unlocked_read_only_commands_exit_2_without_database(tmp_path, monkeypatch, capsys, argv):
-    """M26: all 6 unlocked read-only commands exit 2 (Refused) when no database is built."""
+    """All 6 unlocked read-only commands exit 2 (Refused) when no database is built."""
     site = Site(tmp_path, monkeypatch)
     cfg = site.cfg
     cfg["database"]["name"] = f"{cfg['database']['name']}_missing"
@@ -888,7 +888,7 @@ def test_unlocked_read_only_commands_exit_2_without_database(tmp_path, monkeypat
 def test_state_doctor_exits_1_on_kavita_refused_key_and_preserves_suwayomi_problems_on_timeout(
     tmp_path, monkeypatch, capsys
 ):
-    """M27: state doctor exits 1 on Kavita 401 refused key and preserves Suwayomi problems found before timeout."""
+    """`state doctor` exits 1 on Kavita 401 refused key and preserves Suwayomi problems found before timeout."""
     site = Site(tmp_path, monkeypatch)
     cfg = site.cfg
     lib_root = config.abs_path(cfg["paths"]["library"])

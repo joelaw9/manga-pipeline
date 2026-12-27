@@ -597,7 +597,7 @@ def test_a_lost_claim_clears_written_question_state_on_record(site, monkeypatch)
 
 @budget(load="db", seconds=5)
 def test_after_junk_cleans_claim_dir_outside_tx_when_library_copy_drops(site, tmp_path, monkeypatch):
-    """PR 4.5b F7: `chapter_checks.after_junk` removes `claim_dir` outside DB tx on Dropped/NeedsHuman."""
+    """`chapter_checks.after_junk` removes `claim_dir` outside DB tx on Dropped/NeedsHuman."""
     site.download("Alpha", 2, cbz(credit=False))
     run_part(site.cfg, intake)
     claim_dir = tmp_path / "claim-f7"
@@ -904,7 +904,7 @@ def test_a_spot_is_painted_over_in_the_published_chapter_only_when_junk(site, na
         assert spread > 100
 
 
-# ---------------------------------------------------------------- bands at 1 chapter (D5.16)
+# ---------------------------------------------------------------- bands at 1 chapter
 
 
 def band_ocr(im, _device, _model_dir):
@@ -915,10 +915,9 @@ def band_ocr(im, _device, _model_dir):
 def band_cbz(seed, on, pages=8, *, on_seed=None, wide_on=None):
     """Return a page-format chapter of 600 x 852 art pages.
 
-    Page `on` (a download index) has the same WARNING band stacked over it behind a gutter in every chapter (as
-    tests/test_junk_page.banded_chapter). `on_seed` fixes page `on`'s art seed across chapters and fills the other pages
-    with random noise so only page `on` recurs; `wide_on` gives an unbanded edge page a different width (480 x 852) so
-    it is offered as a size candidate.
+    Page `on` (a download index) has the same WARNING band stacked over it behind a gutter in every chapter.
+    `on_seed` fixes page `on`'s art seed across chapters and fills the other pages with random noise so only page `on`
+    recurs; `wide_on` gives an unbanded edge page a different width (480 x 852) so it is offered as a size candidate.
     """
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as z:
@@ -1085,7 +1084,7 @@ def test_a_chapter_joining_a_question_cleaned_up_meanwhile_stays_ready_then_writ
 
 @budget(load="db", seconds=10)
 def test_unsure_question_answered_without_closed_at_ends_wait_instead_of_needs_human(site):
-    """Neon #1: `junk_decision_over` returns True when an `unsure` question (`closed_at IS NULL`) is answered."""
+    """`junk_decision_over` returns True when an `unsure` question (`closed_at IS NULL`) is answered."""
     site.download("Alpha", 2, cbz(credit=True))
     site.parts()
     qs = open_questions(site)
@@ -1463,7 +1462,7 @@ def test_a_decide_failing_after_its_extraction_leaves_no_scratch_folder(site, mo
     assert not list(config.abs_path(site.cfg["paths"]["scratch"]).rglob("junk")), "the stage's folder is removed"
 
 
-# ---------------------------------------------------------------- R19: page aspects from every live chapter
+# ---------------------------------------------------------------- page aspects from every live chapter
 
 
 def sized_cbz(size, pages, seed):
@@ -1617,7 +1616,7 @@ def test_junk_records_a_re_sliced_chapters_page_count_in_its_edit(site):
     assert div["pages"] == 28, "junk recorded chapter 3's 28 pages in its edit"
 
 
-# ---------------------------------------------------------------- agreement of other series (plan phase-10-6, step 2)
+# ---------------------------------------------------------------- agreement of other series
 
 
 def agree(cfg, key, nature="junk"):
@@ -1709,7 +1708,7 @@ def test_unsure_question_is_held_for_human_despite_other_series_agreement(site):
 
 @budget(load="db", seconds=15)
 def test_override_layout_change_rescans_waiting_junk_and_pulls_convert_chapter_back(site, monkeypatch):
-    """M1: changing layout in <rules_key>.yaml wakes waiting junk chapters and pulls convert chapters back."""
+    """Changing `layout` in <rules_key>.yaml wakes waiting junk chapters and pulls convert chapters back."""
     site.download("Alpha", 1, cbz(seed="wait-ch", credit=True))
     site.download("Alpha", 2, cbz(seed="clean-ch", credit=False))
     site.parts()
@@ -1740,7 +1739,7 @@ def test_override_layout_change_rescans_waiting_junk_and_pulls_convert_chapter_b
 
 @budget(load="db", seconds=15)
 def test_override_layout_invalid_yaml_marks_needs_human_in_junk_run_and_decision_over(site):
-    """M1: malformed override YAML marks the chapter needs_human in both junk.run and junk_decision_over."""
+    """Malformed override YAML marks the chapter needs_human in both junk.run and junk_decision_over."""
     # Case 1: junk.run path (fresh chapter at junk).
     site.download("BadRun", 1, cbz(seed="bad-run", credit=False))
     run_part(site.cfg, intake)
@@ -1769,7 +1768,7 @@ def test_override_layout_invalid_yaml_marks_needs_human_in_junk_run_and_decision
 
 @budget(load="db", seconds=5)
 def test_clean_staging_propagates_share_oserror(site, monkeypatch):
-    """Minor #16: process.clean_staging uses iterdir() so share OSErrors propagate instead of being swallowed."""
+    """`process.clean_staging` uses iterdir() so share OSErrors propagate instead of being swallowed."""
     staging = config.abs_path(site.cfg["paths"]["staging"])
     real_iterdir = Path.iterdir
 
@@ -1925,7 +1924,7 @@ def test_junk_stage_drops_delete_scan(site, path_kind):
 
 @budget(load="pool", seconds=30)
 def test_pass1_skips_semantic_lookup_and_pass2_writes_d58_info_json(site, monkeypatch):
-    """Pass 1 never calls `make_semantic_lookup`; Pass 2 opens a semantic question with D58 `info.json` fields."""
+    """Pass 1 never calls `make_semantic_lookup`; Pass 2 opens a semantic question and writes its `info.json` fields."""
     site.cfg["junk"]["ml_model"] = "clip_test"
     monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "")
     spec = ml_scorer.SemanticSpec("clip_test", "a" * 64, np.zeros(4, dtype=np.float32), 0.0)

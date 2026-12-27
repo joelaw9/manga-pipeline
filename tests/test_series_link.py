@@ -1,4 +1,4 @@
-"""`series link` and the status lines Phase 3 adds (SPEC "Series identification", "CLI")."""
+"""`series link` and status's unmatched downloads and unconfirmed files (SPEC "Series identification", "CLI")."""
 
 from contextlib import closing
 
@@ -186,7 +186,7 @@ def test_merged_chapters_past_junk_go_back_to_junk(world):
 
 @budget(load="db")
 def test_link_converting_held_new_clears_admit_name_and_calibration_while_existing_kavita_keeps_calibration(world):
-    """M23: converting a held new series clears admit_name and stale calibration; linking a 2nd manga keeps it."""
+    """Converting a held new series clears admit_name and stale calibration; linking a 2nd manga keeps it."""
     # Case 1: held new series with admit_name and calibration converted in place to a Kavita series
     kid = world.kavita_series("Solo Leveling")
     manga = world.manga("Solo Leveling Alt")

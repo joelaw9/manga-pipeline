@@ -1,28 +1,28 @@
-"""The review tool's server (plan human-review, Plan B, step 1a): the list of every active junk decision, read live.
+"""The review tool's server: the list of every active junk decision, read live.
 
     python -m scripts.human_review.server [--bind 127.0.0.1] [--port 8765] [--allow-host HOST:PORT]... [--config PATH]
 
-Binds 127.0.0.1 unless --bind names another IPv4 address (plan step 3, D1: the LXC binds 0.0.0.0). Bound beyond
+Binds 127.0.0.1 unless --bind names another IPv4 address (the LXC binds 0.0.0.0). Bound beyond
 loopback it needs review.token (at least TOKEN_MIN URL-safe characters). With a token, GET /?token=T sets it as an
 HttpOnly, SameSite=Strict cookie and redirects to /; every other request needs that cookie, else 401. A request's Host
 must be 127.0.0.1:PORT, localhost:PORT or an --allow-host value. No query string is ever logged. 1 daemon thread
 refreshes the map
 (refresh.py): a full pass at start, then a tick every REFRESH_MIN when the store or the sightings moved. The list reads
 the active decisions live in 1 snapshot per request and joins the last refresh's stats by unit. An OK is the decision's
-reviewed tag, written in place in 1 write transaction (reviewed.py, plan junk-tags); Later and a note are kept in
+reviewed tag, written in place in 1 write transaction (reviewed.py); Later and a note are kept in
 <paths.review>/marks.json (marks.py). Staged Queue decisions, Decisions acts (retire, flip, labels, feedback tags,
 no-train), and Marks (ok, later, clear + note) apply in 1 batch through POST /api/apply (batch_apply.py); Undo runs
 immediately through POST /api/undo. It writes nothing else to the
 database and never applies a schema step (db.open_database, builds=False). A 2nd daemon thread scores the units with
 images (score.py, the 1 writer of <paths.review>/ml_scores.json); a POST recovers a unit's images (recover.py, then
 scores it) or translates its text (translate.py); a background run recovers up to PRECACHE_MAX units, 1 at a time.
-The Queue tab (junk_queue.py, plan queue-review) lists the open junk candidates and the junk-stage needs_human chapters
+The Queue tab (junk_queue.py) lists the open junk candidates and the junk-stage needs_human chapters
 and makes ready again the chapters a decision frees. The
-Status tab reads the pipeline's state, read only (dashboard.py, plan status-dashboard E1: /api/status and
-/api/status/charts/<range>); its controls (plan status-controls E2: POST /api/status/<pause|stop|resume|rebuild>)
+Status tab reads the pipeline's state, read only (dashboard.py: /api/status and
+/api/status/charts/<range>); its controls (POST /api/status/<pause|stop|resume|rebuild>)
 pause, stop and resume the automation in-process as `state pause [--stop-runs]` and `state resume` do, and rebuild
-chosen files in chunks through `rewrite rebuild` (dashboard.Controls). A batch link (plan
-gallery-batches) names decision ids; POST /api/units resolves them, any state, to units, read only.
+chosen files in chunks through `rewrite rebuild` (dashboard.Controls). A batch link
+names decision ids; POST /api/units resolves them, any state, to units, read only.
 
 Stale code: at start it records the schema steps it was loaded with and the fleet version the database stores (the
 start is refused when that version is not this program's: fleet.problem); before each refresh and each act it reads
@@ -81,7 +81,7 @@ log = logging.getLogger("manga_pipeline.human_review")  # under the package logg
 REFRESH_MIN = 15
 PORT = 8765
 HOST = "127.0.0.1"
-TOKEN_MIN = 32  # characters a token needs when the server is bound beyond loopback (plan D1)
+TOKEN_MIN = 32  # characters a token needs when the server is bound beyond loopback
 TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")  # secrets.token_urlsafe's
 COOKIE = "review_token"
 COOKIE_AGE = 400 * 24 * 3600  # seconds: the longest a browser keeps a cookie
@@ -91,7 +91,7 @@ TEXT_SHOWN = 120  # OCR text characters the list carries for search
 TEXT_READ_WORKERS = 16  # concurrent info.json reads over SMB during refresh
 TOP_SHOWN = 3  # series names the list carries per item
 PRECACHE_MAX = 50  # units 1 background recovery run takes
-# Folders the program empties, purges, scans or lists: paths.review must not be in one (plan B2 F6).
+# Folders the program empties, purges, scans or lists: paths.review must not be in one.
 NOT_UNDER = ("staging", "scratch", "candidates", "retention", "library", "downloads")
 LIST = db.sql.SQL(
     """SELECT d.id, d.series_key, d.nature, d.determiner, d.subject, d.origin, d.tags, d.command,
@@ -208,9 +208,9 @@ def _is_obj_dict(value: object) -> TypeIs[dict[object, object]]:
     return isinstance(value, dict)
 
 
-# LEGACY: isolated reader for pre-redesign `info.json` (`kind` / `reason` / `text`).
+# A legacy `info.json` holds `kind`, `reason` and `text`, and no `unit_kind`.
 def _read_legacy_info(dest: Path) -> tuple[str, str] | None:
-    """Return `(text, reason)` from a pre-redesign `info.json` (`kind` != cut/paint), else None."""
+    """Return `(text, reason)` from a legacy `info.json` (`kind` != cut/paint), else None."""
     try:
         raw: object = json.loads((dest / "info.json").read_bytes())
     except (OSError, ValueError):
@@ -990,7 +990,7 @@ class App:
         }
 
     def reach_list(self) -> dashboard.ReachSummary:
-        """Return open `reach` entries for the Status tab (H13)."""
+        """Return open `reach` entries for the Status tab."""
         return dashboard.reach_listing(self.cfg)
 
 

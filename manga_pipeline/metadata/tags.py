@@ -2,10 +2,9 @@
 
 Pure: the same records and rule files always give the same lists, with no source request.
 
-Ported from the old metadata tool (`kavita_enrich.py` build_metadata, consolidate, derive_tags, top_up). Changes:
-- decision D7.6: a top-up adds only consolidation targets and allowlist entries, never a name because other library
-  series use it, so a series' tags never depend on the order series are written;
-- a top-up takes `top_up_last.txt` names (generic tags) after every other candidate;
+- A top-up adds only consolidation targets and allowlist entries, never a name because other library series use it, so a
+  series' tags never depend on the order series are written.
+- A top-up takes `top_up_last.txt` names (generic tags) after every other candidate.
 - MangaBaka's tags marked as genres join its genres.
 
 Order: the sources' lists, the consolidation table, derived and promoted tags, the top-up.
@@ -393,7 +392,7 @@ def _term_weights(mb: MangaBakaSeries | None, other_terms: Iterable[str], table:
     """Return {term key: rank in RULE_WEIGHTS}: each MangaBaka tag's best weight.
 
     Another term ranks 0 unless it is spelt exactly as a MangaBaka tag. MangaBaka carries MangaUpdates' categories and
-    weights the low-vote ones incidental, so a raw category it repeats keeps MangaBaka's weight (as the old tool did).
+    weights the low-vote ones incidental, so a raw category it repeats keeps MangaBaka's weight.
     """
     if not mb:
         return {}

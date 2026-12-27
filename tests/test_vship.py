@@ -1,7 +1,6 @@
 """The Vship binding (convert.vship; SPEC "Conversion").
 
 Synthetic manga and webtoon pages scored on the real GPU (marked gpu: run with --vship PATH), and the fail-fast paths.
-Ported from the bulk converter's tests/test_vship.py.
 """
 
 import ctypes

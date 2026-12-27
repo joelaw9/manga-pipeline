@@ -17,13 +17,13 @@ from manga_pipeline.metadata import ids, sources
 from manga_pipeline.metadata.records import SeriesRecords
 from manga_pipeline.replies.sources import AniListHit, MangaBakaSeries, MangaUpdatesSeries
 
-CLOSE_RATIO = 90  # rapidfuzz ratio of the lenient keys (D7.18's threshold)
+CLOSE_RATIO = 90  # rapidfuzz ratio of the lenient keys at least this counts as close
 PREFIX_LENGTH = 15  # a lenient key at least this long that starts the other counts as close (a cut-off title)
 NAMES_TRIED = 4  # names searched per source (MangaDex: 8, as MangaDex search matches less)
 MANGADEX_NAMES_TRIED = 8
 MANGAUPDATES_ASSOCIATED_CHECKED = 3
 SUFFIXES_STRIPPED = 2
-# A trailing bracketed suffix ("(Official)", "〘Official〙"): flat text, the old metadata tool's brackets
+# A trailing bracketed suffix ("(Official)", "〘Official〙"), in flat text
 OPENING = "([«〘≪【{<" + chr(0xFF08)  # and the fullwidth left parenthesis
 CLOSING = ")]»〙≫】}>" + chr(0xFF09)
 TRAILING_BRACKETS = re.compile(
@@ -74,7 +74,7 @@ def variants(series_names: Sequence[str]) -> list[str]:
 
 
 def lookup_names(series_names: Sequence[str], records: SeriesRecords) -> list[str]:
-    """Return the AniList and MangaDex search names (the old tool's order).
+    """Return the AniList and MangaDex search names, in the order tried.
 
     The series' names, then MangaBaka's main title (MangaUpdates' when there is no MangaBaka record), then the
     suffix-stripped names (`variants`), then MangaBaka's (else MangaUpdates') other titles. 1 per lenient key.

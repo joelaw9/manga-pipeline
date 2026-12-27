@@ -1,4 +1,4 @@
-"""`junk resolve` (SPEC "Junk decisions", The resolver; P10(b)): Claude's geometry resolver runner.
+"""`junk resolve` (SPEC "Junk decisions", The resolver): Claude's geometry resolver runner.
 
 Runs `claude -p` over unattempted worklist items (`resolver_store.worklist`), reusing `review_run`'s Claude command,
 child config, transcript logging, token scrubbing, and process-group kill.

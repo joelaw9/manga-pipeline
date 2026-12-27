@@ -38,7 +38,7 @@ def checked(world, english, romaji=None, **where):
     where: name (default "Ore Dake"), folder (default the name), al_id (its AniList id, default AL),
     bulk (its chapters).
 
-    Its files carry name as ComicInfo Series, as the bulk converter wrote it.
+    Its files carry name as ComicInfo Series.
     """
     name, folder, al_id = where.get("name", "Ore Dake"), where.get("folder"), where.get("al_id", AL)
     world.kavita_series(name, folder, bulk=where.get("bulk", BULK))
@@ -785,7 +785,7 @@ def test_series_rename_rewrites_subfolder_comicinfo_without_recreating_kavita_se
 
 @budget(load="db", seconds=15)
 def test_rename_rerun_after_wait_0_waits_for_kavita_before_dropping_localized_name(world, tmp_path, monkeypatch):
-    """M3: rerun after --wait 0 moved the folder waits for Kavita to follow before dropping localizedName."""
+    """Rerun after --wait 0 moved the folder waits for Kavita to follow before dropping localizedName."""
     sid = checked(world, "Solo Leveling", romaji="Ore Dake Level Up")
     kid, _ = kavita(world, sid)
     # Give originalName != old_name ("Ore Dake") so Kavita would fail if localizedName dropped prematurely.
@@ -818,7 +818,7 @@ def test_rename_rerun_after_wait_0_waits_for_kavita_before_dropping_localized_na
 
 @budget(load="db", seconds=10)
 def test_rename_leaves_series_when_chosen_name_leaves_no_safe_folder_name(world):
-    """Minor #17c: rename.check leaves a series whose chosen name strips to an empty folder name."""
+    """rename.check leaves a series whose chosen name strips to an empty folder name."""
     sid = checked(world, "Solo Leveling")
     kid, _ = kavita(world, sid)
     # Series already holds name "..." so name_changes is False and only the folder rename is due.

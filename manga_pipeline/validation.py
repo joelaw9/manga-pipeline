@@ -13,13 +13,13 @@ from typing import Literal, TypedDict
 
 from manga_pipeline import archive, comicinfo, images, measures, names, volumes
 
-MISLABEL_HAMMING = 6  # pHash bits: the old integrity.flag_mislabelled threshold
+MISLABEL_HAMMING = 6  # pHash bits: pages at most this far apart are the same page
 MISLABEL_SHARE = 0.90  # of a chapter's non-blank pages
-SHORT_RATIO = 0.40  # of the series' median strip length (old integrity.short_chapter_ratio)
+SHORT_RATIO = 0.40  # of the series' median strip length
 MIN_PUBLISHED = 3  # published files with measurements before the series-wide checks run
 UNDECODABLE_FORMATS = {images.UNKNOWN}  # no decoder here: an unknown format to a person, not a bad copy
 ROTATED = range(2, 9)  # EXIF orientations that turn or mirror a page; 1 is upright, 0 and others read as upright
-WIDTH_OUTLIER = 0.15  # a page width this far from the chapter's median is noted (old integrity.WIDTH_OUTLIER)
+WIDTH_OUTLIER = 0.15  # a page width this far from the chapter's median is noted
 WEBP_MAX_SIDE = 16383  # a page this tall was stitched to WebP's limit and scaled down: its length is unreliable
 BLANK_NOTE = "blank pages:"  # the 2 routine notes; status counts them apart for done chapters
 WIDTH_NOTE = "width outliers:"

@@ -1,4 +1,4 @@
-"""The fakes later phases test against behave like the services where it matters (SPEC "Tests", "Services").
+"""The fakes behave like the services where it matters (SPEC "Tests", "Services").
 
 The download flag and file names of Suwayomi, and Kavita's scans (name matching, deleted and recreated series, stale
 sizes, folderPath).

@@ -1,4 +1,4 @@
-"""`junk blank` (PR 5.2; junk-redesign-spec "Geometry commands"): paint templates on `decision_store`."""
+"""`junk blank` (SPEC "Junk decisions", decision commands): paint templates on `decision_store`."""
 
 import io
 import json

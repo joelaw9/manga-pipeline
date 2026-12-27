@@ -19,8 +19,8 @@ from PIL import Image, ImageDraw, ImageFont
 from manga_pipeline import config, images
 from manga_pipeline.junk import question_store
 
-GROUP_DISTANCE = 10  # the bulk converter's review.group_threshold
-GROUP_ASPECT = 0.10  # the bulk converter's review.group_aspect_tolerance
+GROUP_DISTANCE = 10  # keys are near when every tile's pHash is within this many bits ...
+GROUP_ASPECT = 0.10  # ... and their aspects within this fraction
 SHEET_LONG_EDGE = 1568  # px: the model reads an image this long on its long edge without scaling it down
 SHEET_PIXELS = 1_150_000  # nor one of more pixels than this
 PER_ROW = 4  # members side by side on a sheet

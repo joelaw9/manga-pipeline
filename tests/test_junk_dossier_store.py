@@ -1,4 +1,4 @@
-"""Tests for `manga_pipeline.junk.dossier_store` (Phase 4.1)."""
+"""Tests for `manga_pipeline.junk.dossier_store`."""
 
 import json
 from contextlib import closing

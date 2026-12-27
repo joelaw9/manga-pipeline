@@ -164,7 +164,7 @@ def test_smoke_all_checks_metadata_sources_and_skips_missing_claude(tmp_path, mo
 @budget(load="subprocess", seconds=10)
 @pytest.mark.usefixtures("services")
 def test_smoke_claude_scrubs_pipeline_secrets_from_subprocess_env(tmp_path, monkeypatch):
-    """Minor #9: smoke._claude runs claude --version with MANGA_PIPELINE_* secrets scrubbed from env."""
+    """smoke._claude runs claude --version with MANGA_PIPELINE_* secrets scrubbed from env."""
     monkeypatch.setattr(metadata_sources, "new_sources", fake_sources)
     monkeypatch.setenv("MANGA_PIPELINE_KAVITA_API_KEY", "secret-key-123")
     monkeypatch.setenv("MANGA_PIPELINE_JUNK_CLAUDE_TOKEN", "secret-tok-456")

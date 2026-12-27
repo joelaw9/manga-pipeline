@@ -1,8 +1,7 @@
-"""Page images (images; contracts section 1).
+"""Page images (images; SPEC "Conversion").
 
 The formats present in the library (JPEG, PNG, lossy/lossless WebP, AVIF, GIF), header-only dimensions, open_image's
 decode rules, real alpha (open_flat), to_gray, save_png and the page classes (gray-mark included).
-Ported from the bulk converter's tests/test_formats.py and tests/test_alpha_pages.py.
 """
 
 import io
@@ -21,7 +20,7 @@ from tests.builders import present
 from tests.timing import budget
 
 WINDOWS_CMYK = Path(r"C:\Windows\System32\spool\drivers\color\RSWOP.icm")
-# the bulk converter's integrity section: colour_block_spread 22, tint_p99_spread 6, mark caps 1% / 35% / 8% / 5000 px2
+# page_class's limits: colour_block_spread 22, tint_p99_spread 6, mark caps 1% / 35% / 8% / 5000 px2
 LIMITS = {
     "colour_block_spread": 22,
     "tint_p99_spread": 6,
@@ -52,7 +51,7 @@ def badge_page(*badges, fill=(0, 200, 220)):
 
 
 def page_class(rgb, limits=LIMITS):
-    """images.page_class with the bulk converter's thresholds."""
+    """images.page_class with LIMITS' thresholds."""
     return images.page_class(rgb, limits["colour_block_spread"], limits["tint_p99_spread"], limits)
 
 
@@ -707,7 +706,7 @@ def test_a_jxl_page_is_measured(tmp_path):
 
 @budget(load="fs")
 def test_from_loaded_and_to_gray_tolerate_malformed_icc_profiles():
-    """M15: corrupt ICC profile bytes do not crash from_loaded or to_gray."""
+    """Corrupt ICC profile bytes do not crash from_loaded or to_gray."""
     src = fx.manga_page((40, 40)).convert("RGB")
     data_no_srgb = fx.encode(src, "PNG", icc_profile=b"corrupt-icc-header")
     im, alpha = images.open_image(data_no_srgb)
@@ -722,7 +721,7 @@ def test_from_loaded_and_to_gray_tolerate_malformed_icc_profiles():
 
 @budget(load="fs")
 def test_measure_pages_rejects_mismatched_known_page_count(tmp_path):
-    """M18: measure_pages raises ValueError when known page indexes do not match archive page count."""
+    """measure_pages raises ValueError when known page indexes do not match archive page count."""
     p1 = fx.jpeg(fx.manga_page((60, 80), seed=1))
     p2 = fx.jpeg(fx.manga_page((60, 80), seed=2))
     cbz2 = fx.cbz(tmp_path / "two.cbz", {"001.jpg": p1, "002.jpg": p2})

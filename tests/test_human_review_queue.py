@@ -1,4 +1,4 @@
-"""The review tool's Queue tab over the redesigned `question`, `scan`, `decision` tables."""
+"""The review tool's Queue tab over the `question`, `scan`, `decision` tables."""
 
 import itertools
 import json

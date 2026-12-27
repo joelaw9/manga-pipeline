@@ -1,11 +1,11 @@
-"""Segment phase: pixels to blocks and leaves (SPEC "Junk decisions", Units; Phase 1.2 + 1.4).
+"""Segment phase: pixels to blocks and leaves (SPEC "Junk decisions", Units).
 
 Segments a chapter's stacked canvas into non-noise `block` and `leaf` units using voids, agreed junctions, and (for
-non-stitched tall `pages` pages across the whole chapter, D46) closest interior seams within `+-TALL_PAGE_WINDOW` of
-`excess` (no minimum block height, D3). `segment_chapter` runs in 1 streaming pass over `seams.find_seams`, signing
+non-stitched tall `pages` pages across the whole chapter) closest interior seams within `+-TALL_PAGE_WINDOW` of
+`excess` (no minimum block height). `segment_chapter` runs in 1 streaming pass over `seams.find_seams`, signing
 end-zone leaves (`pages` layout with `cv.split is None` only; `strip` emits blocks only) from native pages and blocks
-from scaled page crops without re-decoding pages (flushing at every settled agreed junction and void). All filtering
-of `page_end` blocks belongs in Propose/Determination, not Segment.
+from scaled page crops without re-decoding pages (flushing at every settled agreed junction and void). Segment
+filters no `page_end` block: Propose and Determination do.
 """
 
 import base64
@@ -26,8 +26,8 @@ from manga_pipeline.junk import canvas, seams
 from manga_pipeline.replies import Json
 
 SEGMENT_VERSION = 4
-BAND_SEARCH = 0.12  # page-end block reach share of canvas page_th (matches page_units.BAND["band_search"])
-TALL_PAGE_WINDOW = 0.03  # +-3% of page_th around excess (D46 exception, phase1/whole_chapter_tall_funnel.json)
+BAND_SEARCH = 0.12  # page-end block reach share of canvas page_th
+TALL_PAGE_WINDOW = 0.03  # +-3% of page_th around excess where a seam splits a tall page
 
 type UnitKind = Literal["block", "leaf"]
 type Ground = Literal["own"]
@@ -146,7 +146,7 @@ def segment_range(
 
 
 def _sign_crop(im: Image.Image) -> str | None:
-    """Return signature text for `im`, or None when uniform or unsignable (D20 noise filter)."""
+    """Return signature text for `im`, or None when uniform or unsignable (noise is not a unit)."""
     if images.is_uniform(im):
         return None
     sig = images.signature(im)
@@ -175,7 +175,7 @@ def _page_end_tag(
     is_first: bool,
     is_last: bool,
 ) -> PageEnd | None:
-    """Return `'top'` or `'bottom'` for a page-end block on a tall non-stitched page (inv. D10), else None."""
+    """Return `'top'` or `'bottom'` for a page-end block on a tall non-stitched page, else None."""
     geom = _tall_geometry(cv, page_pos)
     if geom is None:
         return None
@@ -400,7 +400,7 @@ def _tall_page_splits(
     cs: seams.CanvasSeams,
     cache: dict[str, Image.Image],
 ) -> tuple[int, ...]:
-    """Find whole-chapter interior seam splits within +-3% of `excess` on tall non-stitched `pages` pages (D46)."""
+    """Find whole-chapter interior seam splits within +-3% of `excess` on tall non-stitched `pages` pages."""
     if cv.split is not None or cv.page_shape is None:
         return ()
     first_set = set(cv.end_zones.first_pages)
@@ -417,7 +417,7 @@ def _tall_page_splits(
             for vs, ve in cs.voids
             if vs < p_end and ve > p_top and not (vs <= p_top and ve >= p_end)
         ]
-        # ponytail: full-page interior_seams matches the measured funnel; window if profiling warrants it later.
+        # ponytail: interior_seams scans the full page, not only the windows its 2 cuts are picked in.
         interior = seams.interior_seams(cv, p_top, p_end, canvas_seams=cs, cache=cache)
         top = _pick_tall_side(page_voids, interior, (p_top, p_end), geom, "top")
         bot = _pick_tall_side(page_voids, interior, (p_top, p_end), geom, "bottom")
@@ -562,7 +562,7 @@ def segment_canvas(
     extra_splits = _tall_page_splits(cv, cs, cache)
 
     for b0, b1 in segment_range(cv, cs, extra_splits=extra_splits):
-        # Exact-fill dedup (spec "Units"): drop a block that fills a leaf's page identically.
+        # Exact-fill dedup: drop a block that fills a leaf's page identically.
         pos = _containing_page_pos(cv, (b0, b1))
         if pos is not None and pos in leaf_by_pos:
             lp = cv.pages[pos]
@@ -616,7 +616,7 @@ def resegment_range(
     taken: Sequence[tuple[int, int]] = (),
     cache: dict[str, Image.Image] | None = None,
 ) -> list[Unit]:
-    """Incrementally re-segment canvas `rows` `[lo, hi)` after `taken` rows are removed (D9).
+    """Incrementally re-segment canvas `rows` `[lo, hi)` after `taken` rows are removed.
 
     Does not mutate `result.units` (including any leaf's `members` list); callers record new member links themselves.
     """

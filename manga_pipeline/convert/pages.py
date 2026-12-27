@@ -1,8 +1,7 @@
 """Per-page reads the convert stage needs beyond images.measure_pages (SPEC "Conversion").
 
 Whether avifenc may read a JPEG itself, whether jpegtran can gray it, the lossless pixel check, and the names pages are
-extracted under. Copied from the bulk converter's optimizer/image.py (jpeg_feed) and optimizer/integrity.py
-(grayscale_jpeg, pixels_match, _target_names).
+extracted under.
 """
 
 import io
@@ -172,7 +171,7 @@ def _page_ext(name: str, fmt: str) -> str:
 
 
 def target_names(names_formats: Sequence[tuple[str, str]]) -> list[str]:
-    """Return the page file names the bulk converter extracts to ([(archive member name, format)] in reading order).
+    """Return the file names pages are extracted to ([(archive member name, format)] in reading order).
 
     001, 002, ... (at least 3 digits) in reading order. Cover-named pages (archive.is_cover_name) keep their names when
     that keeps every page at its place in natural order; else each one but 000_cover gets the number of the numbered

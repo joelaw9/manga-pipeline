@@ -599,7 +599,7 @@ def test_long_paths_on_windows_need_the_registry_value_1(monkeypatch, value, pro
 @pytest.mark.skipif(sys.platform != "win32", reason="winreg exists only on Windows")
 @budget(load="pure")
 def test_real_long_paths_value_reads_windows_registry_and_handles_missing_value(monkeypatch):
-    """M25: Exercise the real preflight.long_paths_value() unmocked via conftest.REAL_LONG_PATHS_VALUE."""
+    """Exercise the real preflight.long_paths_value() unmocked via conftest.REAL_LONG_PATHS_VALUE."""
     assert sys.platform == "win32"
     live = REAL_LONG_PATHS_VALUE()
     assert live is None or isinstance(live, int), f"expected int or None from live registry, got {live!r}"

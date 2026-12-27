@@ -1,4 +1,4 @@
-"""scripts/review_smoke.py (plan phase-10-8, D3)."""
+"""scripts/review_smoke.py."""
 
 import io
 import json

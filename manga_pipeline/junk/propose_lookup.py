@@ -1,12 +1,12 @@
-"""Propose Phase 3.3: single-pass overlay scan, nesting, initial lookup, and repeating/credit_start.
+"""Propose's lookup: single-pass overlay scan, nesting, initial lookup, and repeating/credit_start.
 
 Combines:
 - Single per-page decode pass: `badges.find` (`ground='plain'` vs `'art'`), `marks.measure_logo` (guarded by
   `cv.split is None`), and `text_features` (last-zone `pages` pages).
 - Unbadged spot filtering against `ground='plain'` placements only (`unbadged`), variant clustering
   (`marks.cluster` / `marks.representatives`), and innermost-parent nesting (`placement -> block -> leaf`).
-- Open point 20 Option A 1-block margined leaf mapping (`page_end is None`).
-- Initial lookup + D19/D34/D63 propagation (overlays judged by own key only; own `content`/`junk` leaf propagates over
+- 1-block margined leaf mapping (`find_margined_leaves`; `page_end is None`).
+- Initial lookup + leaf-member propagation (overlays judged by own key only; own `content`/`junk` leaf propagates over
   undecided/agreement child blocks; agreement `junk` leaf propagates to undecided sibling blocks; `content` child block
   upgrades `junk` leaf to `contains junk`).
 - `compute_repeating_and_credit_start`: strictly over `ground == 'own'` `junk` (`block`/`leaf` only, never overlays;
@@ -158,7 +158,7 @@ class RepeatingResult(NamedTuple):
 
 
 class LookupResult(NamedTuple):
-    """Output of `propose_lookup.run`: judgements, Option A leaves, parent/member maps, extras, repeating."""
+    """Output of `propose_lookup.run`: judgements, margined leaves, parent/member maps, extras, repeating."""
 
     judgements: dict[int, Judgement]
     margined_leaves: dict[int, int]
@@ -448,7 +448,7 @@ def _child_blocks_by_leaf(units: Sequence[segment.Unit]) -> dict[int, list[segme
 
 
 def find_margined_leaves(units: Sequence[segment.Unit]) -> dict[int, int]:
-    """Return `{leaf_id: sole_block_id}` for 1-block margined leaves with `page_end is None` (Option A)."""
+    """Return `{leaf_id: sole_block_id}` for 1-block margined leaves with `page_end is None`."""
     leaf_rows = {u["id"]: u["rows"] for u in units if u["kind"] == "leaf"}
     active_blocks = [u for u in units if u["kind"] == "block"]
     children = _child_blocks_by_leaf(units)
@@ -504,7 +504,7 @@ def _propagate_leaf_members(
     units: Sequence[segment.Unit],
     judgements: dict[int, Judgement],
 ) -> None:
-    """Apply D19/D34/D63 propagation between leaves and their direct block members."""
+    """Propagate judgements between leaves and their direct block members (the module docstring's rules)."""
     children = _child_blocks_by_leaf(units)
     for u in units:
         if u["kind"] != "leaf":
@@ -556,7 +556,7 @@ def lookup_units(
     *,
     wordings: Mapping[int, tuple[str, int]] | None = None,
 ) -> dict[int, Judgement]:
-    """Run direct lookups for leaves, blocks, placements, and spots, then propagate D19/D34/D63."""
+    """Run direct lookups for leaves, blocks, placements, and spots, then propagate between leaves and members."""
     judgements: dict[int, Judgement] = {}
     search_by_id = {t.decision.id: t for t in decisions.search_templates().values()}
 
@@ -648,7 +648,7 @@ def compute_repeating_and_credit_start(
         pj = judgements.get(parent_id)
         return pj is not None and pj.decision_id == j.decision_id
 
-    # Collapse inherited children and Option A margined leaf + sole block matching the SAME decision_id directly
+    # Collapse inherited children and a margined leaf + sole block matching the SAME decision_id directly
     # (never collapse a child matching a different repeating decision inside a junk leaf), and exclude ml decisions.
     dec_counts = Counter(
         j.decision_id
@@ -683,7 +683,7 @@ def compute_repeating_and_credit_start(
             if j.determiner not in ("agreement", "ml", "rule") and not images.unsignable(sig):
                 pair = ("signature", u["signature"])
                 repeating[pair] = scan_store.Sighting(*pair)
-    # Option A: if a margined leaf's sole block is a watermark (e.g. matches a body block), mark the leaf too so its
+    # If a margined leaf's sole block is a watermark (e.g. matches a body block), mark the leaf too so its
     # margin-inclusive rows[0] cannot anchor credit_start (without adding the leaf's sig to repeating_keys).
     for leaf_id, block_id in find_margined_leaves(units).items():
         if block_id in watermark_ids and leaf_id in last_junk_ids:
@@ -709,7 +709,7 @@ def run(
     decisions: decision_store.Decisions,
     opts: RunOptions | None = None,
 ) -> LookupResult:
-    """Execute the full PR 3.3 lookup pass (overlay scan, Option A leaves, D19/D34/D63, repeating/credit_start)."""
+    """Execute the full lookup pass (overlay scan, margined leaves, propagation, repeating/credit_start)."""
     known_repeating, wordings, modal_width = opts or RunOptions()
     search_tpls = list(decisions.search_templates().values())
     extras = scan_page_extras(cv, units, search_tpls, ScanExtrasOptions(modal_width=modal_width))

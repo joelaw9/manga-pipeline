@@ -55,7 +55,7 @@ def knowledge(conn):
                 (d3, True, "template", "cG5n|800", None),
             ],
         )
-        # Add 1 wording key on a plain content decision (contains junk holds no wording key per D72).
+        # Add 1 wording key on a plain content decision (contains junk holds no wording key).
         d4 = one(
             conn,
             """INSERT INTO decision (series_key, nature, determiner, decided_at, written_by)

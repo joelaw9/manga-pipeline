@@ -1,4 +1,4 @@
-"""Decision journal export and replay over the redesigned junk decision store (D5.6).
+"""Decision journal export and replay over the junk decision store (SPEC "Junk decisions").
 
 Exports active decisions (including `determiner='import'` so human tag/label/`no-train` edits on
 converted rows survive export/replay; non-geometry before geometry, with `resolves` serialized by
@@ -7,7 +7,7 @@ Note: in-place `set_tags`/`set_subject_origin`/`set_reviewed` edits preserve `de
 full export (`--since-decision-id 0`) is required to capture them. Replays a journal idempotently
 in 3 passes inside 1 transaction: non-geometry decisions, geometry decisions (remapping `resolves`
 by target key), and retirements. `import` entries are metadata-only on replay (never passed to
-`upsert`, matching D59). Shared by `tests/e2e_regression.py` and Phase 8b's cutover script.
+`upsert`).
 
 Usage, from the project root:
     python -m scripts.junk_journal export --out FILE [--config PATH] [--since-decision-id N] [--since-act-id N]

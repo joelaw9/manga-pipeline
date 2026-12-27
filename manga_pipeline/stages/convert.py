@@ -1,9 +1,8 @@
 """Stage convert (SPEC "Chapter stages", "Conversion", "Calibration"): re-encode the pages into a staged CBZ.
 
-Re-encode the download's pages as the bulk converter does and write the store-mode CBZ of pages at
-<paths.staging>/<database id, first 8 characters>-<chapter id>-<claim count>.cbz. The database id in the name keeps a
-file left in staging by another database from passing as this chapter's output; the claim count keeps 2 claims of 1
-chapter from writing 1 file.
+Re-encode the download's pages and write the store-mode CBZ of pages at <paths.staging>/<database id, first 8
+characters>-<chapter id>-<claim count>.cbz. The database id in the name keeps a file left in staging by another database
+from passing as this chapter's output; the claim count keeps 2 claims of 1 chapter from writing 1 file.
 
 Every work file is in <paths.scratch>/<chapter id>-<claim count>/, removed when the stage ends, whatever the outcome;
 the folders a killed run left are removed by process at its start (process.clean_scratch), not here. Nothing is written
@@ -510,8 +509,7 @@ def _pages(chapter_plan: plan.RoutedPlan, scratch: Path, *, sampling: bool, cfg:
     """Make the pages the encode and the calibration read.
 
     Blanks and lifts apply to both outcomes of the rendered chapter they make; calibration samples take the unpainted
-    pages (as the bulk converter), so a rendered chapter with either is rendered unpainted too when a group wants its
-    samples (sampling).
+    pages, so a rendered chapter with either is rendered unpainted too when a group wants its samples (sampling).
     """
     x_dir = scratch / EXTRACTED
     avif_first = chapter_plan.outcomes.avif is not None

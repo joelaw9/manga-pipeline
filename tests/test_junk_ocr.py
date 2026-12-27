@@ -358,7 +358,7 @@ def test_more_workers_make_more_engines_while_one_is_idle(monkeypatch, tmp_path)
 
     class SlowQueue(queue.Queue):
         def get(self, *, block=True, timeout=None):
-            if block:  # a slow waiting take: the old code checked the queue, left the lock and waited here
+            if block:  # a slow waiting take: only a caller with no engine left to make may wait here
                 time.sleep(0.1)
             return super().get(block=block, timeout=timeout)
 

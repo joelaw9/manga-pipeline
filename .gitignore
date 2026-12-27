@@ -11,7 +11,7 @@ agent-workspace/
 rules/naming/*
 !rules/naming/.gitkeep
 
-# Phase 0 throwaway scripts (kept locally as a rebuild record)
+# Throwaway scripts, kept locally
 spikes/
 
 # Claude Code personal settings

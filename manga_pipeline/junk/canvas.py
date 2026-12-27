@@ -1,9 +1,9 @@
 """Stacked chapter canvas, end zones, and native page coordinate mapping (SPEC "Junk decisions").
 
-Implements the junk redesign's canvas model: a chapter's non-cover pages stacked into 1 column at their most common
-width, with end zones (`pages`: first 3 and last 3 content pages, halved when 6 or fewer with the extra page in the
-last zone, Step 0 D76 A1 confirmed 0 missed split credit pages across 821 slice-merged edits; `strip`: pixel-bounded
-`STRIP_END_ZONE_PX` normalized to 1,000 px width from each end, capped at chapter midpoint, Open Point 14),
+The canvas model: a chapter's non-cover pages stacked into 1 column at their most common width, with end zones
+(`pages`: first 3 and last 3 content pages, counted as files before any merge (this misses 0 split credit pages across
+821 slice-merged edits), halved when 6 or fewer with the extra page in the last zone; `strip`: pixel-bounded
+`STRIP_END_ZONE_PX` normalized to 1,000 px width from each end, capped at chapter midpoint),
 proportional mapping between canvas rows and native page coordinates (matching `strip.strip_layout` exactly, including
 `th == 0` extreme slivers), and the single canonical `Split` / `split_of` check for stitched or re-sliced page
 chapters.
@@ -21,7 +21,7 @@ from PIL import Image
 from manga_pipeline import images, strip
 
 END_ZONE_PAGES = 3  # pages layout: first and last N content pages forming the end zones (halved when <= 6)
-STRIP_END_ZONE_PX = 8000  # strip layout: end zone depth from each end, normalized to 1,000 px width (Open Point 14)
+STRIP_END_ZONE_PX = 8000  # strip layout: end zone depth from each end, normalized to 1,000 px width
 type Layout = Literal["strip", "pages"]
 type Zone = Literal["first", "last", "body"]
 

@@ -1,6 +1,6 @@
 """The calibration spread (manga_pipeline/calibration_spread.py, scripts/calibrate_spread.py; SPEC "Calibration").
 
-A series calibrated as the bulk converter did, from 3 of its files spread over the series: the spread itself, mostly
+A series calibrated from 3 of its files spread over the series: the spread itself, mostly
 through the bulk script's run, and its file list. The convert stage's spread: tests/test_convert_stage.py. Tools and
 scorer are the fakes.
 """
@@ -108,7 +108,7 @@ def lossy_webp(n, seed=0, size=(96, 128)):
     return [(f"{i:03d}.webp", webp(colour(size=size, seed=seed * 100 + i))) for i in range(1, n + 1)]
 
 
-# ---------------------------------------------------------------- the bulk converter's selection
+# ---------------------------------------------------------------- the selection of files and units
 
 
 @budget(load="pure")

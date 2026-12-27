@@ -51,7 +51,7 @@ def test_journal_round_trip_geometry_resolves_retire_and_idempotency(tmp_path: P
     tpl_cut = _tpl_key(10)
 
     with closing(db.connect(src_cfg)) as src, closing(db.connect(dst_cfg)) as dst:
-        # Non-geometry decision with Option A multi-keys (sig + wording) and labels/tags.
+        # Non-geometry decision with multiple keys (sig + wording) and labels/tags.
         d_target = _upsert(
             src,
             decision_store.DecisionWrite(
@@ -407,7 +407,7 @@ def test_journal_path_guard_ml_blocked_secondary_supersede_and_tag_clear(tmp_pat
         rep_ml = junk_journal.replay_journal(dst, ml_journal)
         assert (rep_ml.applied, rep_ml.skipped, len(rep_ml.superseded)) == (0, 1, 0)
 
-        # Option A secondary-key supersession + clearing inherited no-train/reviewed on replay 1 + decided_at kept.
+        # Secondary-key supersession + clearing inherited no-train/reviewed on replay 1 + decided_at kept.
         orig_ts = "2026-02-03T04:05:06Z"
         multi_journal = {
             "version": junk_journal.JOURNAL_VERSION,

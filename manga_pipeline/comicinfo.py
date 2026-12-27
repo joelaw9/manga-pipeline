@@ -1,7 +1,6 @@
 """ComicInfo.xml (SPEC "Metadata", "Publishing").
 
-Validation against the v2.1 schema (no lxml needed), reading fields and building a file. Copied from the bulk
-converter's optimizer/comicinfo.py; `from_kavita` comes with Phase 7c.
+Validation against the v2.1 schema (no lxml needed), reading fields and building a file.
 """
 
 import re

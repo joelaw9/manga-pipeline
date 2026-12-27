@@ -1,4 +1,4 @@
-"""`junk blank` (PR 5.2; junk-redesign-spec "Geometry commands", D4, O7): remembered paint templates on `decision`.
+"""`junk blank` (SPEC "Junk decisions", decision commands): remembered paint templates on `decision`.
 
 - `junk blank CHAPTER:PAGE X0,Y0,X1,Y1 [--fill R,G,B] [--infill] [--resolves ID] [--record DIGEST]`
 - `junk blank CHAPTER X0,Y0,X1,Y1 [--fill R,G,B] [--infill] [--resolves ID] [--record DIGEST]` (strip rows, 1 page)
@@ -6,8 +6,7 @@
 
 Writes `found_by='search'` decisions with `geometry={"kind": "paint", "fill": ..., "shape": ..., "infill": ...}` via
 `decision_store.upsert` and snapshots under `<paths.candidates>/decided/` via `question_store.write_decided_images`.
-Overlap refusal is scoped strictly to active `tpl.kind == "paint"` templates of the series. Keeps `unit_pair`,
-`page_tiles`, and `matches_sheet` for Phase 7 `junk/sweep.py`.
+Overlap refusal is scoped strictly to active `tpl.kind == "paint"` templates of the series.
 """
 
 import hashlib
@@ -172,7 +171,7 @@ def state(conn: db.Connection, key: str) -> Json:
 
 
 def _check_resolver_infill(conn: db.Connection, args: BlankArgs) -> None:
-    """Refuse `--infill` inside `junk resolve` when resolving an `ml`-determined decision (SPEC L209)."""
+    """Refuse `--infill` inside `junk resolve` when resolving an `ml`-determined decision (SPEC "Junk decisions")."""
     if not args.infill or resolver_store.active_resolve() is None:
         return
     if cut.resolve_determiner(conn, args.resolves) == decision_store.ML:

@@ -645,7 +645,7 @@ def test_read_caches_handle_negative_manga_and_queue_write_invalidations():
 
 @budget(load="pure")
 def test_ping_is_sent_once_more_at_once_and_marks_unreachable(monkeypatch):
-    """M13/R4: ping() is resent once with no wait, and _from_source + ping 500 twice -> Unreachable."""
+    """ping() is resent once with no wait, and _from_source + ping 500 twice -> Unreachable."""
     clock = Clock()
     monkeypatch.setattr(http, "time", clock)
     transport = Transport(TimeoutError("pool starved"), TimeoutError("pool starved"), Reply(PING))

@@ -1,4 +1,4 @@
-"""Unit tests for `manga_pipeline.junk.segment` (Phase 1.2: Segment)."""
+"""Unit tests for `manga_pipeline.junk.segment`."""
 
 import numpy as np
 import pytest
@@ -99,7 +99,7 @@ def test_segment_chapter_tags_page_end_blocks_in_canvas_rows(tmp_path):
 def test_segment_chapter_respects_short_blocks_and_resegment_range_assigns_new_ids(tmp_path):
     rng = np.random.default_rng(4)
     # 200 px wide -> void_min = 10 px.
-    # Include a 6 px block with 2-row texture (< old 40 px min height, D3: no minimum height).
+    # Include a 6 px block with 2-row texture (a block has no minimum height).
     p = tmp_path / "001.png"
     arr = np.full((220, 200, 3), 255, dtype=np.uint8)
     arr[0:80] = _textured(rng, 80, 200, 15)

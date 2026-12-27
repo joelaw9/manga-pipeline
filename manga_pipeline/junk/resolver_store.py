@@ -1,10 +1,10 @@
-"""Resolver attempt storage, scope file, and worklist query (SPEC "Junk decisions", The resolver; P10(b)).
+"""Resolver attempt storage, scope file, and worklist query (SPEC "Junk decisions", The resolver).
 
 Owns:
 - `resolver_attempt` reads/writes/clears keyed by `METHOD_VERSION` (near-key matching in Python via
   `images.matches` / `keys.wording_matches` / `marks.same_variant`, never exact `md5(key_value)` SQL joins).
 - The `worklist` query over current dossiers (`published_file.junk_dossier`) of confirmed published files
-  (`judged_unit.resolution = 'kept'`). Joined files (`junk_dossier IS NULL`) are excluded automatically (D73).
+  (`judged_unit.resolution = 'kept'`). Joined files (`junk_dossier IS NULL`) are excluded automatically.
 - Active resolver session environment (`MANGA_JUNK_RESOLVE_ID` + `MANGA_JUNK_RESOLVE_DIR`) and `scope.json`
   atomic read/write (`read_scope` is the single JSON reader for `scope.json`).
 """

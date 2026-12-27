@@ -1,4 +1,4 @@
-"""The review tool's refresh over the redesigned tables (`decision`, `decision_key`, `act_row`, `sighting`, `question`).
+"""The review tool's refresh over the junk tables (`decision`, `decision_key`, `act_row`, `sighting`, `question`).
 
 Maps every sighted unit `(series_key, key_kind, md5(key_value))` to the active decision(s) deciding it via
 `decision_store.Decisions.of_index`. A full pass decides every unit; a tick re-decides only units affected by new

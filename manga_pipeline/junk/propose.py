@@ -1,16 +1,17 @@
-"""Propose Phase 3.4: cheap reasons, lazy OCR/QR/CLIP evidence, masking, parent suppression, and sightings.
+"""Propose phase: cheap reasons, lazy OCR/QR/CLIP evidence, masking, parent suppression, and sightings.
 
-Follows `agent-workspace/junk-redesign/phase3/plan.md` PR 3.4 and `junk-redesign-spec.md` ("Proposals"):
-- 7 cheap reasons: `near` (Decision 3.5(a) on `block` & `leaf`), `recurring` (`>= 3` distinct chapters),
+The rules (SPEC "Junk decisions", Questions & proposals):
+- 7 cheap reasons: `near` (on `block` & `leaf`), `recurring` (`>= 3` distinct chapters),
   `after_credit_start`, `beside_taken` (`< 200` px norm height within `80` px norm gap), `member_of_proposed`
-  (`contains junk` parents only), `shape_outlier` (reusing `page_units.page_candidates`, using `cv.end_zones`,
+  (`contains junk` parents only), `shape_outlier` (`page_candidates` over `cv.end_zones`,
   excluding banded pages from `mid`, subtracting untrimmed decided `junk` `page_end` rows, and excluding
-  `lone_junction` slivers from `"short"`), and `last_page_plain_colour` (reusing `page_units.end_text_page`).
-- Option A margined-leaf lift + skip parent ONLY when a recursive descendant is **proposed & undecided**.
+  `lone_junction` slivers from `"short"`), and `last_page_plain_colour` (`end_text_page`).
+- 1-block margined-leaf lift (its sole block's reasons move onto the leaf) + skip parent ONLY when a recursive
+  descendant is **proposed & undecided**.
 - Lazy OCR/QR/CLIP evidence runs on every end-zone unit, every `page_end` block (including `zone == 'body'`), every
   short mid-chapter `block` (`body_block`, at most `BODY_TEXT_HEIGHT_MAX`: a site's ad line standing alone), every unit
-  proposed by any cheap reason, and every undecided spot (OCR/QR on spot box, no CLIP) — skipping **only** under
-  Decision 3.4(a) (unit, and for a leaf every direct member block, already decided `content` by own-series non-`ml`).
+  proposed by any cheap reason, and every undecided spot (OCR/QR on spot box, no CLIP) — skipping **only** a
+  unit that, with every direct member block of a leaf, is already decided `content` by own-series non-`ml`.
 - Recursive masking removes decided `junk` descendants and projected overlapping `junk` placements/spots before
   OCR/QR/CLIP; separate native and canvas-width page caches prevent mismatched-width corruption.
 - Wording re-lookup iterates cleanly (up to `MAX_CONVERGE_ROUNDS`), re-extracting evidence for ancestors whose masked
@@ -271,7 +272,7 @@ def _skip_evidence(
     by_id: Mapping[int, segment.Unit],
     members_of: Mapping[int, Sequence[int]],
 ) -> bool:
-    """Decision 3.4(a): skip OCR/QR/CLIP ONLY when unit (and for a leaf, every member block) is own non-ML content."""
+    """Skip OCR/QR/CLIP ONLY when the unit (and for a leaf, every member block) is own non-ML content."""
     if not _is_own_non_ml_content(judgements.get(u["id"])):
         return False
     if u["kind"] != "leaf":
@@ -515,7 +516,7 @@ def default_taken_ranges(
     units: Sequence[segment.Unit],
     lookup: propose_lookup.LookupResult,
 ) -> tuple[tuple[int, int], ...]:
-    """Return rows of non-repeating `ground == 'own'` decided `junk` units (Phase 3 seam for Phase 4's edit)."""
+    """Return rows of non-repeating `ground == 'own'` decided `junk` units."""
     wm = lookup.repeating.watermark_unit_ids
     return tuple(
         u["rows"]
@@ -1054,7 +1055,7 @@ def _lift_margined_leaf_reasons(
     reasons: dict[int, list[str]],
     evidence: dict[int, UnitEvidence],
 ) -> None:
-    """Option A: lift an undecided sole block's reasons and semantic metadata onto its undecided margined leaf."""
+    """Lift an undecided sole block's reasons and semantic metadata onto its undecided margined leaf."""
     for leaf_id, block_id in margined_leaves.items():
         if leaf_id in judgements or block_id in judgements or block_id not in reasons:
             continue
@@ -1275,7 +1276,7 @@ def run(
     decisions: decision_store.Decisions,
     opts: ProposeOptions,
 ) -> ProposeResult:
-    """Execute the full Phase 3.4 propose pass, converging masks and cheap reasons across wording re-lookup."""
+    """Execute the full propose pass, converging masks and cheap reasons across wording re-lookup."""
     by_id = {u["id"]: u for u in units}
     base_active: set[int] = set(by_id)
     if opts.precomputed_extras is not None:

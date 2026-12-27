@@ -557,7 +557,7 @@
   .lightbox img { max-width: 95vw; max-height: 92vh; box-shadow: 0 10px 40px rgba(0,0,0,0.8); cursor: zoom-out; }
 </style>
 <style>
-  /* The Status tab (plan status-dashboard, E1) */
+  /* The Status tab */
   .st-wrap { padding: 16px; display: flex; flex-direction: column; gap: 16px; }
   .st-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
   .st-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; overflow-x: auto; }
@@ -730,11 +730,11 @@ const UI = {
   img: "all",
   search: "",
   range: "7d",  // the Status tab's chart range
-  qshow: "candidates",  // the Queue view's list and filters (plan queue-review)
+  qshow: "candidates",  // the Queue view's list and filters
   qstate: "all",
   qseries: "all",
   qkind: "all",
-  ids: "",  // a batch link's decision ids (plan gallery-batches): the Decisions list shows only their units
+  ids: "",  // a batch link's decision ids: the Decisions list shows only their units
   title: "",  // the batch link's title, shown as text
 };
 const DEFAULT_UI = { ...UI };
@@ -2038,7 +2038,7 @@ function selOk() {
   selClear();
 }
 
-// The Status tab (plan status-dashboard, E1): /api/status (the Now panel, worker and stage health) and
+// The Status tab: /api/status (the Now panel, worker and stage health) and
 // /api/status/charts/<range>, read on each draw and on Refresh (no timer). Charts are stacked bars in inline SVG,
 // stacked by the dimension picked per chart; a chart that failed shows its error.
 const STATUS_RANGES = ["24h", "7d", "30d", "90d", "all"];
@@ -2166,7 +2166,7 @@ async function stRebuildReach() {
     + (out.json.output ? `<pre class="st-line">${esc(out.json.output.trimEnd())}</pre>` : ""));
 }
 
-// The Status tab's controls (plan status-controls, E2): each button names its CLI line and asks first. Pause, Stop runs
+// The Status tab's controls: each button names its CLI line and asks first. Pause, Stop runs
 // and Resume do not wait: Refresh shows the scheduled runs still running. Rebuild sends comma/space-separated file ids
 // to POST /api/status/rebuild.
 let ST_REBUILD = false;
@@ -2288,7 +2288,7 @@ function stChart(name, c, buckets) {
   return `<div class="st-card">${head}${pick}${svg}${legend}</div>`;
 }
 
-// A batch link (plan gallery-batches): #view=gallery&ids=1,2,3&title=T shows only those decisions' units, in
+// A batch link: #view=gallery&ids=1,2,3&title=T shows only those decisions' units, in
 // Individual mode with every review status, so an act touches only the batch's decisions and every card stays in
 // view. POST /api/units resolves the ids (any state) to units once per ids value: a unit never changes.
 const BATCHES = new Map();  // ids value -> {ids, bad, units: {id: unit} | null, missing, error, wrote: Set of units}
@@ -2423,7 +2423,7 @@ function render() {
   else if (UI.view === "worklist") renderWorklist();
   else if (UI.view === "audit") renderAudit();
   else if (UI.view === "status") {
-    // fetched on entering the tab, a range change and Refresh only (plan E1: on demand); a dataset reload redraws
+    // fetched on entering the tab, a range change and Refresh only; a dataset reload redraws
     if (STATUS && LAST_VIEW === "status" && STATUS.charts.range === UI.range) drawStatus();
     else renderStatus();
   }
@@ -2720,7 +2720,7 @@ function autoReload() {
   else reloadDataset();
 }
 
-// The Queue view (plan queue-review): the open junk candidates (open_rows order) and the junk-stage needs_human
+// The Queue view: the open junk candidates (open_rows order) and the junk-stage needs_human
 // chapters, read live from /api/queue. A decision is junk decide's, as a person: all or none.
 let QDATA = null;  // /api/queue's reply
 const QSEL = new Map();  // selected candidate id -> its marked verdict (junk, keep or null)

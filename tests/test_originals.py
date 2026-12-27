@@ -1,4 +1,4 @@
-"""Originals and previous versions (SPEC "Publishing", "Retroactive updates"; plan phase-10-9).
+"""Originals and previous versions (SPEC "Publishing", "Retroactive updates").
 
 A published file's row records where its download was kept (its original), and a replace by a download chapter where
 the replaced file was kept (its previous version).

@@ -1,4 +1,4 @@
-"""A library series' adoption (SPEC "State"): a series with no bulk-converter record takes its baseline from its files.
+"""A library series' adoption (SPEC "State"): with no `.optimizer.json` record, its baseline is taken from its files.
 
 `prepare` does every read (Kavita's file list, each file's member list and `ComicInfo.xml`, the layout sample, the
 volume basis) and writes nothing; `baseline.take` records its result in 1 transaction.
@@ -55,7 +55,7 @@ class UnreadableError(ValueError):
 
 @dataclass(frozen=True)
 class Problem:
-    """Why a series cannot be adopted (D7): `kind` groups it, `text` names the file."""
+    """Why a series cannot be adopted: `kind` groups it, `text` names the file."""
 
     kind: str
     text: str
@@ -145,7 +145,7 @@ def reason(problems: Sequence[Problem]) -> str:
 
 
 def prepare(ctx: workflow.Context, series: db.Row, folder: str | Problem) -> Prepared | list[Problem]:
-    """Read everything the series' adoption records (steps 1-4), writing nothing; or the problems that hold it (D7).
+    """Read everything the series' adoption records, writing nothing; or the problems that hold it.
 
     folder: folder_of's answer for the series, read once by the caller. A share error raises Unreachable, as does a
     missing file while the share is not mounted; a Kavita error reply raises as the client raises it.
@@ -264,7 +264,7 @@ def _listed(
 ) -> tuple[str, list[str], list[Problem]] | list[Problem]:
     """Return (folder, the .cbz paths in it, the problems of the other listed files), or the series' own problem.
 
-    folder: the stored one, else Kavita's (step 1: folder_of).
+    folder: the stored one, else Kavita's (folder_of).
     """
     kavita_id = series["kavita_series_id"]
     if isinstance(folder, Problem):
@@ -293,7 +293,7 @@ def _listed(
 
 
 def _read(ctx: workflow.Context, paths: list[str], problems: list[Problem]) -> list[File]:
-    """Plan each path no published row holds (step 2); a file's problem goes to problems."""
+    """Plan each path no published row holds; a file's problem goes to problems."""
     held = {
         r[0] for r in ctx.conn.execute("SELECT library_path FROM published_file WHERE library_path = ANY(%s)", (paths,))
     }
@@ -355,7 +355,7 @@ def _own_volume(f: File) -> int | float | None:
 
 
 def _layout(ctx: workflow.Context, series: db.Row, files: list[File]) -> tuple[str, str] | Problem | None:
-    """Return the layout to record (step 3): None when the series has one, its override file's, else measured."""
+    """Return the layout to record: None when the series has one, its override file's, else measured."""
     if ctx.conn.execute("SELECT 1 FROM series_conversion WHERE series_id = %s", (series["id"],)).fetchone():
         return None
     overrides = config.abs_path(ctx.cfg["paths"]["naming_overrides"])
@@ -490,7 +490,7 @@ def _classify(chapters: list[list[Path]], genres: list[str]) -> tuple[str, str, 
 
 
 def _basis(ctx: workflow.Context, series: db.Row, files: list[File]) -> str | Problem | None:
-    """Return the volume basis to record (step 4): None when the series has one, else chosen as a new series' is.
+    """Return the volume basis to record: None when the series has one, else chosen as a new series' is.
 
     Over its stored published files, the adopted ones and its open chapters.
     """

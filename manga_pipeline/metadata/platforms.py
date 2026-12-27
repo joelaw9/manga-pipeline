@@ -1,8 +1,7 @@
 """Official platforms of a series (SPEC "Metadata", platform lists): its platform page, and its list's volumes, titles.
 
 Which Tapas or Webtoons page a series' links name, and what its stored episode list gives the resolver (volumes from
-season breaks, chapter and side-story titles). Pure; the bulk converter's optimizer/naming.py `_platform_for`,
-`platform_volumes`, `chapter_titles`, `side_titles`.
+season breaks, chapter and side-story titles). Pure.
 """
 
 import urllib.parse

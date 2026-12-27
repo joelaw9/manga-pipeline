@@ -1,4 +1,4 @@
-"""Redesigned chapter edit schema, validation, normalization, and junk measure (Phase 4.1).
+"""Chapter edit schema, validation, normalization, and junk measure (SPEC "Junk decisions", The chapter edit).
 
 Canonical JSON document stored at `dossier.document["edit"]`:
     {"version": 1, "ops": [...]}
@@ -134,7 +134,7 @@ type EditOp = RemovePageOp | RemoveRowsOp | BlankOp | InfillOp | MergeOp | Divid
 
 
 class Edit(TypedDict):
-    """Top-level redesigned edit document."""
+    """Top-level edit document."""
 
     version: Literal[1]
     ops: list[EditOp]
@@ -714,7 +714,7 @@ def _page_at(pages: Sequence[PageMeasure], idx: int, label: str) -> PageMeasure:
 
 
 def junk_measure(edit: Edit, layout: str, pages: Sequence[PageMeasure]) -> float:
-    """Compute the junk measure for an `Edit` (Decisions 4.1 & 4.7).
+    """Compute the junk measure for an `Edit`.
 
     `pages` must hold every page of the chapter (cover-named pages included) in download-index order.
     - `pages`: count of `remove_page` ops only (sub-page `remove_rows` count 0).

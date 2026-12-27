@@ -628,7 +628,7 @@ def test_ml_gate_end_to_end_in_junk_stage(tmp_path, monkeypatch, caplog, mode):
         ), "ML Auto-JUNK records model_id in decision.command and act.command"
         decided_root = Path(site.cfg["paths"]["candidates"]) / question_store.DECIDED
         assert all((decided_root / r[4] / "unit.png").is_file() for r in ml_rows)
-        # D6.6: ML Auto-JUNK writes signature key(s) only (no wording key).
+        # ML Auto-JUNK writes signature key(s) only (no wording key).
         for did, *_ in ml_rows:
             kinds = {k for (k,) in site.rows("SELECT key_kind FROM decision_key WHERE decision_id = %s", did)}
             assert kinds == {"signature"}, "D6.6: ML Auto-JUNK writes signature keys only"
@@ -1453,7 +1453,7 @@ def test_semantic_match_other_own_cold_start_global_empty_and_page_linear():
     assert own_hit.cited == [53054]
     assert "CLIP similarity to own decision 53054" in own_hit.reasons[0]
 
-    # 4. Cold-start (0 own keeps) + high other_max_keep blocks false positive (all_max_keep guard, e.g. file 41444)
+    # 4. Cold-start (0 own keeps) + high other_max_keep blocks false positive (all_max_keep guard)
     bank_cold = _make_semantic_bank(
         [
             (60001, "MySeries", 1, _unit_vec(0.952, 0.3061)),  # own junk 0.952

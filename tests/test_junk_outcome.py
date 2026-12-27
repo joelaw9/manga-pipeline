@@ -1,4 +1,4 @@
-"""Unit tests for Phase 4.2 `outcome.py` and remembered-cut geometry in `decision_store` / `propose_lookup`."""
+"""Unit tests for `manga_pipeline.junk.outcome` and remembered-cut geometry in `decision_store` / `propose_lookup`."""
 
 import json
 from pathlib import Path
@@ -130,7 +130,7 @@ def test_paint_mask_covers_search_and_infill_safety():
     small_mask = images.mask_text(np.zeros((14, 14), dtype=bool))
     assert not outcome.paint_mask_covers_search(small_mask, full_box, badge.mask, (42, 42, 52, 52))
 
-    # Complex textured art within LaMa caps now passes (old Telea plainness/crossings limits dropped).
+    # Complex textured art within the LaMa caps passes.
     busy_rgb = np.full((100, 100, 3), 240, dtype=np.uint8)
     for x in (41, 44, 47, 50):
         busy_rgb[30:70, x] = 0

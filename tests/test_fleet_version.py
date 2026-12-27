@@ -155,7 +155,7 @@ def test_a_database_with_no_version_stops_every_machine(cfg):
 
 @budget(load="pure")
 def test_jpegtran_s_build_date_is_left_out_and_package_names_are_read_from_requirements(monkeypatch):
-    """T2: REAL_FLEET_TOOLS strips jpegtran's `(build ...)` suffix from stderr; package_name strips extras/pins."""
+    """REAL_FLEET_TOOLS strips jpegtran's `(build ...)` suffix from stderr; package_name strips extras/pins."""
     cfg = base_cfg()
 
     def fake_run(exe, *args, timeout=None):

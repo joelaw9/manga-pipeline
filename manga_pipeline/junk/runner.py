@@ -1,10 +1,10 @@
 """2-pass multi-round junk runner: scan-only pass + converging decide/outcome/cleanup loop (SPEC "Junk decisions").
 
-Single owner of the redesigned junk loop (`phase4/plan.md` §4):
+Single owner of the junk loop:
 - `scan_chapter(...)`: Pass 1 (scan-only: Segment + `scan_page_extras` + initial evidence/OCR pass, no deciding).
 - `run_chapter(...)`: Pass 2 (multi-round `propose -> determine -> outcome -> resegment`, capped at `MAX_ROUNDS = 10`,
   followed by `cleanup.clean`, surviving `infill_audit` PNG rendering to scratch, and `DossierDraft` assembly).
-- `write_nothing=True` skips all audit PNG writes (used by `source_sample.py` and Step 4.3 oracle evaluation).
+- `write_nothing=True` skips all audit PNG writes (a run that only predicts or samples).
 """
 
 from collections import Counter
@@ -42,7 +42,7 @@ from manga_pipeline.junk import (
 )
 from manga_pipeline.replies import Json
 
-MAX_ROUNDS = 10  # D21: settled in Phase 6 test batch (max observed 3 across 428 chapters).
+MAX_ROUNDS = 10  # at most 3 were seen across 428 chapters
 MAX_SUBSPLITS = 12  # caps proposal-time edge sub-splits per chapter so cascading splits stay bounded
 _MIN_SPLIT_CHILDREN = 2  # a sub-split must yield at least 2 signable child blocks
 INFILL_AUDIT_PAD = 160  # px surrounding page context around infill box (matches images.INPAINT_PATCH_PAD)
@@ -150,7 +150,7 @@ class WaitingQuestion(NamedTuple):
 
 
 class RefusedOffer(NamedTuple):
-    """1 D18 offer blocked by a stored `content` decision predating `offer.offered_at`."""
+    """1 offer blocked by a stored `content` decision predating `offer.offered_at`."""
 
     unit_id: int
     offer_id: int
@@ -983,7 +983,7 @@ def _build_dossier(
 
 
 def _protected_ranges(state: _LoopState) -> list[tuple[int, int]]:
-    # Include retired units (e.g., content / contains-junk blocks split mid-loop) so D6 protection persists.
+    # Include retired units (e.g., content / contains-junk blocks split mid-loop) so cleanup never removes their rows.
     rows_by_id: dict[int, tuple[int, int]] = {uid: u["rows"] for uid, u in state.all_units_by_id.items()}
     rows_by_id.update({p["id"]: p["rows"] for p in state.extras.placements})
     rows_by_id.update({sid: s["rows"] for sid, s in state.all_spots_by_id.items()})
@@ -1401,7 +1401,7 @@ def scan_chapter(
 ) -> ScanChapterResult:
     """Pass 1 (scan-only): scan overlays, extract initial Propose evidence/OCR, emit sightings, decide nothing.
 
-    Raises `propose.NonConvergenceError` or `propose.NeedsHumanError` for the caller (PR 4.5b) to report `needs_human`.
+    Raises `propose.NonConvergenceError` or `propose.NeedsHumanError` for the caller to report `needs_human`.
     """
     if extras is None:
         search_tpls = list(decisions.search_templates().values())

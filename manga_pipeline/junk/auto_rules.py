@@ -1,8 +1,8 @@
 """Deterministic non-ML junk rules (SPEC "Junk decisions"): band metrics, band verdicts, QR URLs, pure-junk domains.
 
 Pure functions of image arrays, OCR text, config word lists, and `junk_domains.PURE_JUNK_DOMAINS` — no database,
-workflow, or client imports. Every auto-junk rule runs only on units that no stored decision (series keep, global keep,
-or agreement) covers: a series keep always beats any rule.
+workflow, or client imports. Every auto-junk rule runs only on units that no stored decision (the series' own or
+agreement) covers: a stored decision always beats any rule.
 """
 
 import re
@@ -19,8 +19,8 @@ PLAIN_DELTA = 12  # luma distance from outer border median counted as plain back
 SEAM_INK_DELTA = 25  # luma distance from each seam edge's own median counted as seam ink
 SEAM_ROWS = 3  # px: top and bottom row thickness checked for cut-seam ink continuity
 QR_MIN_SIDE = 24  # px: minimum image side passed to cv2.QRCodeDetector
-BAND_JUNK_PLAIN_MIN = 0.75  # band-ocr-junk: OCR keyword hit + plain_frac >= this (Exp 2: 17/17 = 100%)
-BAND_KEEP_SEAM_MIN = 0.25  # band-art-keep (D1a): no OCR kw + seam_ink > this (Exp 2 & per-edge check: 42.6% recall)
+BAND_JUNK_PLAIN_MIN = 0.75  # band-ocr-junk: OCR keyword hit + plain_frac >= this (measured: 17/17 = 100%)
+BAND_KEEP_SEAM_MIN = 0.25  # band-art-keep: no OCR kw + seam_ink > this (measured per edge: 42.6% recall)
 
 RULE_DOMAIN_JUNK = "rule:domain-junk"
 RULE_QR_JUNK = "rule:qr-junk"
@@ -64,7 +64,7 @@ def band_metrics(rgb: NDArray[np.uint8]) -> BandMetrics:
 
 
 def qr_urls(rgb: NDArray[np.uint8]) -> list[str]:
-    """Return non-empty decoded QR strings in an RGB uint8 image (`cv2.QRCodeDetector.detectAndDecodeMulti`, D2a)."""
+    """Return non-empty decoded QR strings in an RGB uint8 image (`cv2.QRCodeDetector.detectAndDecodeMulti`)."""
     if rgb.size == 0 or min(rgb.shape[:2]) < QR_MIN_SIDE:
         return []
     try:

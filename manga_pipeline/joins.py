@@ -57,7 +57,7 @@ def queue(ctx: workflow.Context) -> None:
     (logged; the comparison holds it).
     """
     conn, cap = ctx.conn, ctx.cfg["export"]["rewrites_open"]
-    if rewrite.open_count(conn) >= cap:  # nothing read while the cap is full (at 0 until the pilot)
+    if rewrite.open_count(conn) >= cap:  # nothing read while the cap is full (a cap of 0 always is)
         return
     overrides = config.abs_path(ctx.cfg["paths"]["naming_overrides"])
     made = 0

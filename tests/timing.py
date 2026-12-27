@@ -1,12 +1,12 @@
 """Per-test time budgets: tag tests with @budget, run them through this module, get a timing report.
 
-Copy this file into the project's test package (for example tests/timing.py). Python 3.12+ (unittest addDuration).
+Python 3.12+ (unittest addDuration).
 
     python -m tests.timing discover -s tests -t .          # unittest; any `python -m unittest` arguments work
     python -m tests.timing --timings out.json tests.test_x  # custom report path
 
 Over-budget tests are reported, never failed. Budgets are set for a serial run: a parallel run passes
-check_budgets=False to report(). pytest wiring: see the skill's references/timing.md.
+check_budgets=False to report(). pytest wiring: tests/conftest.py.
 """
 
 import argparse

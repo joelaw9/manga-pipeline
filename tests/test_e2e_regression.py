@@ -753,7 +753,7 @@ def test_wire_platforms_populates_tapas_and_webtoons_fakes():
     ids=["none", "agreement", "cross-target-agreement", "rule", "ml", "oracle", "claude", "import"],
 )
 def test_method_from_row_distinguishes_own_global_and_cross_target_agreement(row, chapter_sk, mode, expected):
-    """Checks decision method attribution across redesigned determiners and cross-series agreement."""
+    """Checks decision method attribution across determiners and cross-series agreement."""
     assert e2e_regression.method_from_row(row, chapter_sk, mode) == expected
 
 

@@ -4,11 +4,10 @@ Adds ComicInfo.xml to the staged CBZ and settles the file's name in the series f
 
 The download's ComicInfo.xml is kept field by field where a field is valid for the schema (Suwayomi writes Day, Month
 and Year out of schema order: build orders them), except what this stage writes itself: the series' fields from its
-stored records (a series whose records give no genres and no tags keeps the download's Genre and Tags), the
-chapter's source, Manga, SeriesGroup and the pages. Series and LocalizedSeries are the series';
-Number, Title, Volume and the file name are the bulk converter's, resolved with the series' other chapters
-(chapter_names.resolve); a better copy's are its file's (_copy_name), a volumeless main file's volume the one the
-export comparison gives a published file with none (rewrite_plan.changes).
+stored records (a series whose records give no genres and no tags keeps the download's Genre and Tags), the chapter's
+source, Manga, SeriesGroup and the pages. Series and LocalizedSeries are the series'; Number, Title, Volume and the file
+name are resolved with the series' other chapters (chapter_names.resolve); a better copy's are its file's (_copy_name),
+a volumeless main file's volume the one the export comparison gives a published file with none (rewrite_plan.changes).
 """
 
 import json

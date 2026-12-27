@@ -307,7 +307,7 @@ def _run_cleanup(cfg: config.Config, conn: db.Connection) -> bool:
 
 
 def _sync_embeddings(cfg: config.Config, conn: db.Connection) -> None:
-    """Best-effort H5 embedding sync for active non-ML `decided/` images (matches `ML_MODEL_SOFT`)."""
+    """Best-effort embedding sync for active non-ML `decided/` images (matches `ML_MODEL_SOFT`)."""
     if not cfg["junk"]["ml_model"].strip():
         return
     try:

@@ -1,9 +1,9 @@
-"""Working scan, sighting, and repeating-key storage (Phase 3.2; junk-redesign-spec "What is stored").
+"""Working scan, sighting, and repeating-key storage (SPEC "Junk decisions", Questions & proposals).
 
 Owns `scan`, `sighting`, and `repeating_key`:
 - `scan`: an open chapter's working JSON document, checked by `scanned_sql` / `is_current` on `series_id`, `series_key`,
   `layout`, `content_digest`, `segment_version`, and nullable `ocr_version` / `embedding_version` (`IS NOT DISTINCT
-  FROM`). Does NOT check `search_templates` hashes: templates are searched fresh on every run (spec line 81).
+  FROM`). Does NOT check `search_templates` hashes: templates are searched fresh on every run.
 - `sighting`: `(series_key, identity, key_kind, key_value)` rows feeding recurrence counts and reach. `SightingIndex`
   deduplicates `key_value -> set[identity]` BEFORE parsing any key, matches signatures via aspect binning +
   `images.matches` / `images.matches_many`, matches wordings ratio-only via `keys.WordingIndex(unit_height=1)`, and
@@ -162,7 +162,7 @@ def scanned_sql(
 ) -> sql.Composable:
     """Return the SQL predicate for chapter `c` holding a current `scan` row.
 
-    Does NOT check `search_templates` hashes: templates are searched fresh per run (spec line 81).
+    Does NOT check `search_templates` hashes: templates are searched fresh per run.
     """
     if isinstance(segment_version, bool) or segment_version < 1:
         msg = f"segment_version must be >= 1, got {segment_version!r}"

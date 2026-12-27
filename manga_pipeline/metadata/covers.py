@@ -1,9 +1,8 @@
 """A series' cover (SPEC "Metadata checks", Covers) and its volumes' covers (SPEC "Metadata", Volume covers).
 
-A series' cover is picked at each check by the old metadata tool's rule (`mangadex-en-vol1-v1`), stored
-content-addressed under `<paths.covers>/series/`, recorded in `series_cover`. A covered volume's cover is MangaDex's
-cover of exactly that volume (the bulk converter's `volume_covers`), stored under `<paths.covers>/volume/`, recorded
-in `series_volume_cover`.
+A series' cover is picked at each check by `pick`'s rule, stored content-addressed under `<paths.covers>/series/`,
+recorded in `series_cover`. A covered volume's cover is MangaDex's cover of exactly that volume, stored under
+`<paths.covers>/volume/`, recorded in `series_volume_cover`.
 """
 
 import hashlib
@@ -59,7 +58,7 @@ def pick(
 ) -> Cover | None:
     """Return the series' cover, written under paths.covers, or None when no source beats Kavita's current cover.
 
-    Rule (SPEC "Metadata checks", Covers, A3):
+    Rule (SPEC "Metadata checks", Covers):
     1. A Suwayomi thumbnail at least WIDE_ENOUGH (1500 px) wide wins immediately.
     2. Else MangaDex's chosen cover wins when at least as wide as Suwayomi's widest thumbnail.
     3. Else the widest of AniList and Suwayomi wins only when strictly wider than Kavita's current uploaded cover

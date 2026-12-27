@@ -127,9 +127,8 @@ def _pair(source: str, value: str | int | None) -> Pair | None:
 def description_ids(text: str | None) -> list[Pair]:
     """Return the AniList, MangaUpdates and MangaDex ids that series pages linked in free text name, in text order.
 
-    The old metadata tool's link forms: scheme and `www.` optional, the id captured up to the first character outside
-    its form, so Markdown or HTML around a link is no part of it. A match of a URL substring in free text, not a parse
-    of the text.
+    The link forms: scheme and `www.` optional, the id captured up to the first character outside its form, so Markdown
+    or HTML around a link is no part of it. A match of a URL substring in free text, not a parse of the text.
     """
     found: list[tuple[int, Pair]] = []
     for source, pattern in DESCRIPTION_LINKS:

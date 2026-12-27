@@ -1,8 +1,8 @@
 """AVIF quality per series and encode group (SPEC "Calibration").
 
-The bulk converter's rule (optimizer/calibrate.py: the ladder, the pass rule, the choice), applied to samples gathered a
-few chapters at a time: every sample page is encoded and scored at q80 and at each ladder step, the scores are stored,
-and the quality is chosen from them once enough are stored.
+The rule (the ladder, the pass rule, the choice) is applied to samples gathered a few chapters at a time: every sample
+page is encoded and scored at q80 and at each ladder step, the scores are stored, and the quality is chosen from them
+once enough are stored.
 
 Rows: series_calibration (schema 0030). A group with no row is open, with no samples.
 """
@@ -19,8 +19,8 @@ from manga_pipeline.convert import image, plan, record_reader
 
 CEILING = image.AVIF_QUALITY  # 80: an open group's quality, and the q a sample must pass to be counted
 LADDER = (75, 70, 65, 60, 55, 50)  # probed qualities, highest first
-PER_CHAPTER = 14  # sample pages a chapter adds per group (the bulk converter's 40 pages over 3 chapters)
-MIN_SAMPLES = 20  # samples that fix a group (the bulk converter's calibration_min_pages; no chapter minimum)
+PER_CHAPTER = 14  # sample pages a chapter adds per group (about 40 over 3 chapters)
+MIN_SAMPLES = 20  # samples that fix a group (no chapter minimum)
 MIN_COUNTED = 20  # samples passing at CEILING a probe needs to pass
 MEAN_MIN = 85  # a probe's mean score at least this
 
@@ -103,8 +103,7 @@ def units(chapter_plan: plan.RoutedPlan, x_dir: Path, rendered: Sequence[Path]) 
     """Return {group: [unit]} of the pages a plan's AVIF outcome encodes.
 
     Its page files in x_dir, or its rendered PNGs when it renders, minus cover-named pages and rendered pages made from
-    them (as the bulk converter's calib_units): {"path", "sha1", "class", "yuv", "fmt", "jpeg_feed", "rendered"}. Empty
-    when its first outcome is not AVIF.
+    them: {"path", "sha1", "class", "yuv", "fmt", "jpeg_feed", "rendered"}. Empty when its first outcome is not AVIF.
     """
     if chapter_plan.outcomes.avif is None:
         return {}
@@ -201,10 +200,10 @@ def probe(encoder: image.Encoder, picked: Sequence[Unit], work_dir: Path) -> dic
 def choose(samples: Sequence[NewSample]) -> tuple[int, str] | None:
     """Return (q, why) once the samples can fix the group, else None.
 
-    They can with MIN_SAMPLES samples, from any number of chapters (the bulk converter's rule). The samples scoring at
-    least the floor at CEILING are counted (the others are left out of every probe). Down the LADDER, a probe fails
-    with fewer than MIN_COUNTED counted samples, a mean below MEAN_MIN or a minimum below the floor; the quality is the
-    last step before the first failure, else CEILING.
+    They can with MIN_SAMPLES samples, from any number of chapters. The samples scoring at least the floor at CEILING
+    are counted (the others are left out of every probe). Down the LADDER, a probe fails with fewer than MIN_COUNTED
+    counted samples, a mean below MEAN_MIN or a minimum below the floor; the quality is the last step before the first
+    failure, else CEILING.
     """
     floor = image.SCORE_FLOOR
     counted = [s for s in samples if s["scores"][str(CEILING)][0] >= floor]
@@ -272,7 +271,7 @@ def add(
 
 
 def from_record(record: record_reader.Record) -> dict[str, tuple[int, str]]:
-    """Return the fixed groups of a bulk-converter record ({group: (q, why)}): those it probed (non-empty probes).
+    """Return the fixed groups of an `.optimizer.json` record ({group: (q, why)}): those it probed (non-empty probes).
 
     Whatever scorer it was made with. Unprobed and absent groups are left open.
     """
