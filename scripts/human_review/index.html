@@ -709,7 +709,6 @@ let STATE = {};
 let ITEM_CACHE = {};
 let KAVITA_CACHE = {};
 let TRANS = {};  // unit -> its translation (translations.json's entry)
-let IMG_BUST = {};  // unit -> a query string that makes the browser fetch a recovered image again
 let AUTO_KO = localStorage.getItem("review_auto_ko") === "1";
 let FILTERED = [];
 let IDX = 0;
@@ -898,6 +897,7 @@ function itemKey(item) {
 }
 
 function applyFilters(keepCurrentId = false) {
+  cancelGalleryPreload();
   const want = WANT;
   WANT = null;
   const prevKey = want ? want.item : keepCurrentId && FILTERED[IDX] ? itemKey(FILTERED[IDX]) : null;
@@ -1033,16 +1033,87 @@ function imgBadgeHtml(rep) {
   return `<span class="badge img-${esc(rep.img_source)}">${esc(map[rep.img_source] || rep.img_source)}</span>`;
 }
 
+function unitImgUrl(rep, which = "unit") {
+  const epoch = DATA?.img_epoch || "";
+  const ver = rep.img_ver ? (epoch ? `${epoch}-${rep.img_ver}` : String(rep.img_ver)) : epoch;
+  return `/api/image/${rep.unit}/${which}${ver ? `?v=${ver}` : ""}`;
+}
+
 function prefetchNext() {
   for (const offset of [1, 2]) {
     const nxt = FILTERED[IDX + offset];
     if (!nxt) continue;
     const rep = repDecision(nxt);
     if (rep.img_source !== "none") {
-      const i1 = new Image(); i1.src = `/api/image/${rep.unit}/unit`;
-      const i2 = new Image(); i2.src = `/api/image/${rep.unit}/context`;
+      const i1 = new Image(); i1.src = unitImgUrl(rep, "unit");
+      const i2 = new Image(); i2.src = unitImgUrl(rep, "context");
     }
   }
+}
+
+const GALLERY_PRELOAD_DELAY_MS = 250;
+const GALLERY_PRELOAD_CONCURRENCY = 2;
+const PRELOAD_ABORT_SRC = "data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///ywAAAAAAQABAAACAUwAOw==";
+let GALLERY_PRELOAD = null;
+let GALLERY_PRELOAD_TOKEN = 0;
+
+function cancelGalleryPreload() {
+  GALLERY_PRELOAD_TOKEN += 1;
+  const cur = GALLERY_PRELOAD;
+  if (!cur) return;
+  if (cur.timer !== null) clearTimeout(cur.timer);
+  for (const img of cur.inFlight) {
+    img.onload = null;
+    img.onerror = null;
+    img.src = PRELOAD_ABORT_SRC;
+  }
+  cur.inFlight.clear();
+  GALLERY_PRELOAD = null;
+}
+
+function preloadNextGalleryPage() {
+  cancelGalleryPreload();
+  if (UI.view !== "gallery" || !FILTERED.length) return;
+  const start = (PAGE + 1) * PAGE_SIZE;
+  if (start >= FILTERED.length) return;
+  const urls = [];
+  const seen = new Set();
+  for (const item of FILTERED.slice(start, start + PAGE_SIZE)) {
+    const rep = repDecision(item);
+    if (!rep || rep.img_source === "none") continue;
+    const url = unitImgUrl(rep, "unit");
+    if (seen.has(url)) continue;
+    seen.add(url);
+    urls.push(url);
+  }
+  if (!urls.length) return;
+  const token = ++GALLERY_PRELOAD_TOKEN;
+  const state = { timer: null, inFlight: new Set() };
+  GALLERY_PRELOAD = state;
+  let nextIdx = 0;
+  const pump = () => {
+    if (token !== GALLERY_PRELOAD_TOKEN) return;
+    while (state.inFlight.size < GALLERY_PRELOAD_CONCURRENCY && nextIdx < urls.length) {
+      const url = urls[nextIdx++];
+      const img = new Image();
+      state.inFlight.add(img);
+      const done = () => {
+        img.onload = null;
+        img.onerror = null;
+        state.inFlight.delete(img);
+        if (token !== GALLERY_PRELOAD_TOKEN) return;
+        if (nextIdx < urls.length) pump();
+        else if (state.inFlight.size === 0 && GALLERY_PRELOAD === state) GALLERY_PRELOAD = null;
+      };
+      img.onload = done;
+      img.onerror = done;
+      img.src = url;
+    }
+  };
+  state.timer = setTimeout(() => {
+    state.timer = null;
+    pump();
+  }, GALLERY_PRELOAD_DELAY_MS);
 }
 
 // Staged actions buffer (persisted in localStorage per database_id; applied via POST /api/apply).
@@ -1648,14 +1719,14 @@ function renderFocus() {
         <div class="img-pane">
           <div class="img-pane-head"><span>UNIT (decision #${rep.id})</span><span>Click to zoom</span></div>
           <div class="img-stage">
-            <img src="/api/image/${rep.unit}/unit${IMG_BUST[rep.unit] || ""}" alt="unit" onclick="openLightbox(this.src)"
+            <img src="${unitImgUrl(rep, "unit")}" alt="unit" onclick="openLightbox(this.src)"
                  onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'img-placeholder',textContent:'Could not load/extract unit image.'}))" />
           </div>
         </div>
         <div class="img-pane">
           <div class="img-pane-head"><span>CONTEXT</span><span>${rep.img_source === "recovered" ? `<button class="btn" id="recBtn" style="padding:1px 6px;font-size:11px;" onclick="triggerRecover('${rep.unit}', false)">Recover again</button>` : ""}</span></div>
           <div class="img-stage">
-            <img src="/api/image/${rep.unit}/context${IMG_BUST[rep.unit] || ""}" alt="context" onclick="openLightbox(this.src)"
+            <img src="${unitImgUrl(rep, "context")}" alt="context" onclick="openLightbox(this.src)"
                  onerror="this.replaceWith(Object.assign(document.createElement('div'),{className:'img-placeholder',textContent:'Could not load/extract context image.'}))" />
           </div>
         </div>
@@ -1777,6 +1848,7 @@ function actGalleryPage(action) {
 function renderGallery() {
   const app = document.getElementById("app");
   if (!FILTERED.length) {
+    cancelGalleryPreload();
     app.innerHTML = `<div class="focus-card" style="padding:40px; text-align:center; color:var(--muted);">No items match the current filters.</div>`;
     return;
   }
@@ -1814,7 +1886,7 @@ function renderGallery() {
           <label class="g-sel-wrap" title="Select (shift-click: a range)" onclick="event.stopPropagation()"><input type="checkbox" class="g-sel" aria-label="Select #${rep.id}" ${sel ? "checked" : ""} onclick="toggleSel(${globalIdx}, event)" /></label>
           <div class="g-thumb">
             ${rep.img_source !== "none"
-              ? `<img loading="lazy" src="/api/image/${rep.unit}/unit" alt="unit" />`
+              ? `<img loading="lazy" src="${unitImgUrl(rep, "unit")}" alt="unit" />`
               : `<span style="color:var(--muted);font-size:12px;">No image</span>`}
           </div>
           <div class="g-body">
@@ -1843,6 +1915,7 @@ function renderGallery() {
     </div>
     <div style="margin-top:14px;">${pageBar}</div>
   `;
+  preloadNextGalleryPage();
 }
 
 function updatePageTone() {
@@ -2317,6 +2390,7 @@ function readHash() {
 }
 
 function render() {
+  cancelGalleryPreload();
   updateHeaderStats();
   drawBatchBar();
   updatePageTone();
@@ -2437,7 +2511,6 @@ async function triggerRecover(unit, suwayomi) {
     const j = await res.json();
     if (!j.ok) { alert("Recovery failed: " + (j.error || res.status)); return; }
     if (j.ml_error) alert("Recovered, but scoring it failed: " + j.ml_error);
-    IMG_BUST[unit] = "?v=" + Date.now();
     delete TRANS[unit];
     await reloadDataset();
   } finally {
@@ -2552,7 +2625,7 @@ function adapt(raw) {
       direct_chapters: it.dc || 0, agreed_chapters: it.ac || 0,
       total_chapters: it.tc || 0, total_series: it.ts || 0, cluster_chapters: it.cc || it.tc || 0,
       cluster_series: it.cs || it.ts || 0, top_series: (it.top || []).map(s => ({ series: s, chapters: "" })),
-      img_source: it.img, ocr_text: it.t, pending: it.p && it.tc === undefined,
+      img_source: it.img, img_ver: it.iv || 0, ocr_text: it.t, pending: it.p && it.tc === undefined,
       ml: it.ml, subject: it.sb || null, origin: it.or || null, subject_disagrees: !!it.sd, found_by: it.fb || null,
       resolutions: it.res || {},
     };
@@ -2574,7 +2647,7 @@ function adapt(raw) {
       img_source: rep.img_source, ocr_text: rep.ocr_text, ml: rep.ml, resolutions: mergedRes,
     };
   });
-  const data = { database_id: raw.database_id || "", decisions, clusters, marks: raw.marks, refresh: raw.refresh, ml_meta: raw.ml_meta,
+  const data = { database_id: raw.database_id || "", img_epoch: raw.img_epoch || "", decisions, clusters, marks: raw.marks, refresh: raw.refresh, ml_meta: raw.ml_meta,
     recovered_eligible_count: raw.recovered_eligible_count,
     subjects: raw.subjects || [], origins: raw.origins || [], tags: raw.tags || [],
     scope_note: "Every active junk decision, read live; counts from the last refresh (all of sighting)." };

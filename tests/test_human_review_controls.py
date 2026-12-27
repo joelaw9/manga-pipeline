@@ -5,9 +5,12 @@ Requests go through the handler in memory (test_human_review_server's exchange);
 
 import json
 import re
+import shutil
+import subprocess
 import sys
 import threading
 from contextlib import closing
+from html.parser import HTMLParser
 
 import numpy as np
 import pytest
@@ -448,3 +451,348 @@ def test_index_html_has_pr74_controls_and_tabs():
     assert 'id="kindSel"' in html
     assert '<option value="signature">signature</option>' in html
     assert '<option value="page_end">page_end</option>' in html
+
+
+class _PreloadScriptExtractor(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self._in_script = False
+        self.parts: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        del attrs
+        if tag == "script":
+            self._in_script = True
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "script":
+            self._in_script = False
+
+    def handle_data(self, data: str) -> None:
+        if self._in_script:
+            self.parts.append(data)
+
+
+def _run_gallery_preload_js(driver_js: str):
+    """Execute the real inline script from `index.html` with fake timers and `Image` in Node vm."""
+    parser = _PreloadScriptExtractor()
+    parser.feed(server.INDEX.read_text(encoding="utf-8"))
+    script_src = "\n".join(parser.parts)
+    boot = "readHash();\nreloadDataset();"
+    assert boot in script_src, "expected boot tail in index.html script"
+    body_src = script_src.replace(boot, "")
+    harness = r"""
+const vm = require("vm");
+const fs = require("fs");
+const src = fs.readFileSync(0, "utf8");
+const elements = new Map();
+function makeEl(id) {
+  return {
+    id,
+    value: "",
+    innerHTML: "",
+    textContent: "",
+    disabled: false,
+    title: "",
+    dataset: {},
+    classList: { toggle() {}, add() {}, remove() {}, contains() { return false; } },
+    querySelectorAll() { return []; },
+    querySelector() { return null; },
+  };
+}
+let nextTimerId = 1;
+const timers = new Map();
+const clearedTimers = [];
+const images = [];
+let activeImages = 0;
+let maxActiveImages = 0;
+class FakeImage {
+  constructor() {
+    this._src = "";
+    this._settled = false;
+    this.aborted = false;
+    this.onload = null;
+    this.onerror = null;
+  }
+  get src() { return this._src; }
+  set src(v) {
+    const next = String(v);
+    if (next.startsWith("data:")) {
+      if (!this._settled) {
+        this._settled = true;
+        this.aborted = true;
+        activeImages -= 1;
+      }
+      this._src = next;
+      return;
+    }
+    this._src = next;
+    activeImages += 1;
+    if (activeImages > maxActiveImages) maxActiveImages = activeImages;
+    images.push(this);
+  }
+  finish(ok = true) {
+    if (this._settled) return;
+    this._settled = true;
+    activeImages -= 1;
+    const cb = ok ? this.onload : this.onerror;
+    if (typeof cb === "function") cb();
+  }
+}
+const storage = new Map();
+const sandbox = {
+  console,
+  JSON,
+  Set,
+  Map,
+  Array,
+  Object,
+  Number,
+  String,
+  Boolean,
+  Math,
+  Date,
+  URLSearchParams,
+  setTimeout: (fn, ms) => {
+    const id = nextTimerId++;
+    timers.set(id, { fn, ms });
+    return id;
+  },
+  clearTimeout: (id) => {
+    if (timers.delete(id)) clearedTimers.push(id);
+  },
+  setInterval: () => 0,
+  clearInterval: () => {},
+  confirm: () => true,
+  alert: () => {},
+  fetch: () => Promise.resolve({ ok: true, json: () => Promise.resolve({}) }),
+  localStorage: {
+    getItem: (k) => (storage.has(k) ? storage.get(k) : null),
+    setItem: (k, v) => storage.set(k, String(v)),
+    removeItem: (k) => storage.delete(k),
+  },
+  location: { hash: "" },
+  history: { pushState() {}, replaceState() {} },
+  window: { addEventListener() {}, scrollTo() {} },
+  document: {
+    body: { classList: { toggle() {}, add() {}, remove() {} } },
+    activeElement: null,
+    getElementById: (id) => {
+      if (!elements.has(id)) elements.set(id, makeEl(id));
+      return elements.get(id);
+    },
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    addEventListener() {},
+  },
+  Image: FakeImage,
+  __timers: timers,
+  __clearedTimers: clearedTimers,
+  __images: images,
+  __elements: elements,
+  __stats: () => ({ activeImages, maxActiveImages }),
+  __flushTimers: () => {
+    const pending = [...timers.entries()];
+    timers.clear();
+    for (const [, entry] of pending) entry.fn();
+  },
+  __resetStats: () => {
+    images.length = 0;
+    activeImages = 0;
+    maxActiveImages = 0;
+  },
+};
+vm.createContext(sandbox);
+vm.runInContext(src, sandbox);
+"""
+    node = shutil.which("node")
+    assert node is not None, "Node.js binary not found on PATH"
+    proc = subprocess.run(
+        [node, "-e", harness],
+        input=body_src + "\n(() => {\n" + driver_js + "\n})();\n",
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"node failed (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
+    return json.loads(proc.stdout)
+
+
+@budget(load="subprocess", seconds=10)
+def test_gallery_preload_defers_caps_concurrency_and_skips_imageless():
+    """Gallery preloads only PAGE+1 unit thumbnails after a delay, capped at concurrency limit, skipping imageless."""
+    driver = r"""
+const items = [];
+for (let i = 1; i <= 60; i++) {
+  const img = (i === 27 || i === 30) ? "none" : "own";
+  const it = {
+    u: "u" + i, id: i, s: "S" + i, k: "signature", v: "junk", d: "claude",
+    sb: null, or: null, sd: false, fb: null, at: "2026-12-01", src: null,
+    tg: [], wb: null, img, t: "", p: false,
+    ml: { status: "pending", ml_verdict: null, prob: null, lin_prob: null },
+    res: {}, tc: 100 - i, ts: 1, dc: 1, ac: 0, cl: i, cc: 100 - i, cs: 1,
+  };
+  if (i === 1) it.iv = 3;
+  if (i === 26) it.iv = 2;
+  items.push(it);
+}
+DATA = adapt({
+  database_id: "db1", img_epoch: "ep1", items, marks: {},
+  refresh: { done: true, at: "", error: "" }, ml_meta: { off: true, done: true },
+  recovered_eligible_count: 0, subjects: [], origins: [], tags: [],
+});
+STATE = statesOf(DATA);
+UI.view = "gallery";
+UI.mode = "individual";
+applyFilters(false);
+
+const beforeTimerCount = __images.length;
+const pendingTimerMs = [...__timers.values()].map(t => t.ms);
+const galleryHtml = __elements.get("app").innerHTML;
+
+__flushTimers();
+const afterTimerStarted = __images.map(im => im.src);
+const afterTimerActive = __stats().activeImages;
+
+let step = 0;
+while (step < __images.length && step < 100) {
+  const im = __images[step];
+  // Alternate onload and onerror so both paths advance the queue.
+  im.finish(step % 2 === 0);
+  step += 1;
+}
+
+console.log(JSON.stringify({
+  beforeTimerCount,
+  pendingTimerMs,
+  galleryHasEpochVer: galleryHtml.includes('/api/image/u1/unit?v=ep1-3'),
+  galleryHasEpoch: galleryHtml.includes('/api/image/u2/unit?v=ep1'),
+  afterTimerStarted,
+  afterTimerActive,
+  allStarted: __images.map(im => im.src),
+  stats: __stats(),
+  preloadAfterDrain: GALLERY_PRELOAD,
+  concurrency: GALLERY_PRELOAD_CONCURRENCY,
+}));
+"""
+    got = _run_gallery_preload_js(driver)
+    assert got["beforeTimerCount"] == 0, "preload must be deferred so current page thumbnails start first"
+    assert len(got["pendingTimerMs"]) == 1
+    assert got["pendingTimerMs"][0] > 0
+    assert got["galleryHasEpochVer"] is True, "gallery thumbnails must include epoch and recovery version"
+    assert got["galleryHasEpoch"] is True, "gallery thumbnails must include server img_epoch"
+    assert got["afterTimerActive"] == got["concurrency"]
+    assert got["afterTimerStarted"] == ["/api/image/u25/unit?v=ep1", "/api/image/u26/unit?v=ep1-2"]
+
+    expected_urls = [
+        f"/api/image/u{i}/unit?v=ep1-2" if i == 26 else f"/api/image/u{i}/unit?v=ep1"
+        for i in range(25, 49)
+        if i not in (27, 30)
+    ]
+    assert got["allStarted"] == expected_urls, "must preload only PAGE+1 unit thumbnails with images"
+    assert got["stats"]["maxActiveImages"] == got["concurrency"]
+    assert got["stats"]["activeImages"] == 0
+    assert got["preloadAfterDrain"] is None, "completed preload controller must drop references"
+
+
+@budget(load="subprocess", seconds=10)
+def test_gallery_preload_cancels_on_page_filter_and_view_switch():
+    """Page change, filter change, view change, and last-page boundary cancel or skip gallery preloading."""
+    driver = r"""
+const items = [];
+for (let i = 1; i <= 60; i++) {
+  items.push({
+    u: "u" + i, id: i, s: "S" + i, k: "signature", v: i <= 30 ? "junk" : "content", d: "claude",
+    sb: null, or: null, sd: false, fb: null, at: "2026-12-01", src: null,
+    tg: [], wb: null, img: "own", t: "", p: false,
+    ml: { status: "pending", ml_verdict: null, prob: null, lin_prob: null },
+    res: {}, tc: 100 - i, ts: 1, dc: 1, ac: 0, cl: i, cc: 100 - i, cs: 1,
+  });
+}
+DATA = adapt({
+  database_id: "db1", items, marks: {},
+  refresh: { done: true, at: "", error: "" }, ml_meta: { off: true, done: true },
+  recovered_eligible_count: 0, subjects: [], origins: [], tags: [],
+});
+STATE = statesOf(DATA);
+UI.view = "gallery";
+UI.mode = "individual";
+applyFilters(false);
+
+// Case 1: switch page before timer fires -> page 0's timer is cleared, only page 2 loads.
+const firstTimerCount = __timers.size;
+goPage(1);
+const clearedAfterPageSwitch = __clearedTimers.length;
+__flushTimers();
+const page2Started = __images.map(im => im.src);
+
+// Case 2: filter change while page 2 preload is in flight -> detach, abort, ignore stale.
+const staleImg = __images[0];
+const staleOnloadBefore = typeof staleImg.onload;
+UI.verdict = "junk";
+applyFilters(false);
+const staleOnloadAfterFilter = staleImg.onload;
+const staleAbortedAfterFilter = staleImg.aborted;
+const countAfterFilterBeforeStale = __images.length;
+staleImg.finish(true);
+const countAfterStaleFinish = __images.length;
+
+// Flush filter's preload (junk has 30 items -> page 1 has u25..u30), then switch to Focus view mid-flight.
+__resetStats();
+__flushTimers();
+const midFlightBeforeFocus = __images.map(im => im.src);
+const midImg = __images[0];
+UI.view = "focus";
+render();
+const preloadInFocus = GALLERY_PRELOAD;
+const midOnloadAfterFocus = midImg.onload;
+const midAbortedAfterFocus = midImg.aborted;
+const timersInFocus = __timers.size;
+const countInFocusBeforeStale = __images.length;
+midImg.finish(true);
+const countInFocusAfterStale = __images.length;
+
+// Case 3: last page in gallery schedules 0 timers.
+UI.view = "gallery";
+UI.verdict = "all";
+applyFilters(false);
+__timers.clear();
+goPage(2);
+const timersOnLastPage = __timers.size;
+
+console.log(JSON.stringify({
+  firstTimerCount,
+  clearedAfterPageSwitch,
+  page2Started,
+  staleOnloadBefore,
+  staleOnloadAfterFilter,
+  staleAbortedAfterFilter,
+  countAfterFilterBeforeStale,
+  countAfterStaleFinish,
+  midFlightBeforeFocus,
+  preloadInFocus,
+  midOnloadAfterFocus,
+  midAbortedAfterFocus,
+  timersInFocus,
+  countInFocusBeforeStale,
+  countInFocusAfterStale,
+  timersOnLastPage,
+}));
+"""
+    got = _run_gallery_preload_js(driver)
+    assert got["firstTimerCount"] == 1
+    assert got["clearedAfterPageSwitch"] >= 1
+    assert got["page2Started"] == ["/api/image/u49/unit", "/api/image/u50/unit"]
+    assert got["staleOnloadBefore"] == "function"
+    assert got["staleOnloadAfterFilter"] is None, "cancelled in-flight images must detach onload"
+    assert got["staleAbortedAfterFilter"] is True, "cancelled in-flight images must abort the network fetch"
+    assert got["countAfterStaleFinish"] == got["countAfterFilterBeforeStale"]
+    assert got["midFlightBeforeFocus"] == ["/api/image/u25/unit", "/api/image/u26/unit"]
+    assert got["preloadInFocus"] is None
+    assert got["midOnloadAfterFocus"] is None
+    assert got["midAbortedAfterFocus"] is True
+    assert got["timersInFocus"] == 0, "focus view must not schedule gallery preload"
+    assert got["countInFocusAfterStale"] == got["countInFocusBeforeStale"]
+    assert got["timersOnLastPage"] == 0, "last gallery page has no next page to preload"
