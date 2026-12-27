@@ -1,7 +1,8 @@
 """Published-file reach tracking and `infill_audit` answering (SPEC "Junk decisions").
 
 `reach` holds confirmed published files touched by a decision change or new remembered geometry until rebuilt or
-reworked. `record_for_decision` matches sightings (including inactive/retired decisions' `decision_key` rows and joined
+reworked. `record_since_dossier` looks back at a file's confirm for the changes made while it was in flight.
+`record_for_decision` matches sightings (including inactive/retired decisions' `decision_key` rows and joined
 file parts) purely from the database; `record_for_files` records geometry-search hits; `delete_for_decisions` clears
 stale rows on undo; `answer_infill_audit` verifies on-disk originals before opening its transaction, disables infill on
 still-active decisions via an undoable act, and cleans audit PNGs post-commit.
@@ -46,14 +47,14 @@ class _SeriesFiles(NamedTuple):
     with_original: dict[int, str]
 
 
-def _load_series_files(conn: db.Connection, series_key: str) -> _SeriesFiles:
+def _load_series_files(conn: db.Connection, series_key: str, only_file: int | None = None) -> _SeriesFiles:
     rows = conn.execute(
         """SELECT pf.id, pf.identity, pf.joined_parts, pf.original
         FROM published_file pf
         JOIN series s ON s.id = pf.series_id
-        WHERE s.rules_key = %s AND pf.state = 'confirmed'
+        WHERE s.rules_key = %s AND pf.state = 'confirmed' AND (%s::bigint IS NULL OR pf.id = %s)
         ORDER BY pf.id""",
-        (series_key,),
+        (series_key, only_file, only_file),
     ).fetchall()
     direct: dict[str, list[int]] = {}
     joined: dict[tuple[str | None, str | None, str], list[tuple[int, int]]] = {}
@@ -178,14 +179,17 @@ def _match_series_pairs(
     series_key: str,
     items: Sequence[tuple[decision_store.DecisionRow, tuple[decision_store.KeySpec, ...]]],
     exclude_files: Collection[int],
+    only_file: int | None = None,
 ) -> tuple[list[tuple[int, int]], _SeriesFiles]:
-    files = _load_series_files(conn, series_key)
+    files = _load_series_files(conn, series_key, only_file)
     key_kinds = sorted({k.key_kind for _, ks in items for k in ks})
     if not key_kinds or (not files.direct and not files.joined):
         return [], files
+    identities = None if only_file is None else list(files.direct)
     sightings = conn.execute(
-        "SELECT DISTINCT identity, key_kind, key_value FROM sighting WHERE series_key = %s AND key_kind = ANY(%s)",
-        (series_key, key_kinds),
+        """SELECT DISTINCT identity, key_kind, key_value FROM sighting
+        WHERE series_key = %s AND key_kind = ANY(%s) AND (%s::text[] IS NULL OR identity = ANY(%s))""",
+        (series_key, key_kinds, identities, identities),
     ).fetchall()
     if not sightings:
         return [], files
@@ -249,12 +253,14 @@ def record_for_decision(
     *,
     extra_keys: Mapping[int, Sequence[decision_store.KeySpec]] | None = None,
     exclude_files: Collection[int] = (),
+    only_file: int | None = None,
 ) -> int:
     """Insert `reach` rows for confirmed published files whose sightings match `decision_ids` (active or not).
 
     Reads `decision_key` without `WHERE active` so retired/undone decisions match sightings; `found_by='search'`
     templates match via `decision_store.search_template_id`. Maps joined files (`joined_parts`) from `<whole>.<k>`
-    part identities. Returns the count of newly inserted rows.
+    part identities. `only_file` limits the match to that file and the sightings of its own identity, not of joined
+    parts. Returns the count of newly inserted rows.
     """
     db.require_transaction(conn, "record_for_decision")
     if not decision_ids:
@@ -262,11 +268,42 @@ def record_for_decision(
     by_series = _collect_decision_keys(conn, decision_ids, extra_keys)
     all_pairs: list[tuple[int, int]] = []
     for series_key, items in by_series.items():
-        pairs, _ = _match_series_pairs(conn, series_key, items, exclude_files)
+        pairs, _ = _match_series_pairs(conn, series_key, items, exclude_files, only_file)
         all_pairs.extend(pairs)
     if not all_pairs:
         return 0
     return _insert_pairs(conn, all_pairs, db.now(conn))
+
+
+def record_since_dossier(conn: db.Connection, file_id: int) -> int:
+    """List a just confirmed file for the decisions changed since its junk run started; return the inserted count.
+
+    Changed: retired, superseded or restored (ML ones too), or written by Claude or a person; `content` written over
+    nothing only when the run removed something by agreement. A file without a dossier is skipped.
+    """
+    db.require_transaction(conn, "record_since_dossier")
+    changed = conn.execute(
+        """WITH run AS (
+            SELECT d.series_key, d.decided_at, EXISTS (
+                SELECT 1 FROM judged_unit j
+                WHERE j.dossier_id = d.id AND j.determiner = 'agreement' AND j.resolution <> 'kept'
+            ) AS agreed
+            FROM published_file pf JOIN dossier d ON d.id = pf.junk_dossier
+            WHERE pf.id = %s
+        )
+        SELECT dec.id FROM decision dec
+        JOIN run ON run.series_key = dec.series_key
+        LEFT JOIN decision newer ON newer.id = dec.superseded_by
+        WHERE (dec.decided_at >= run.decided_at AND dec.determiner <> 'ml' AND (dec.nature <> 'content' OR run.agreed))
+            OR newer.decided_at >= run.decided_at
+            OR EXISTS (
+                SELECT 1 FROM act_row ar JOIN act a ON a.id = ar.act
+                WHERE ar.decision = dec.id AND ar.change IN ('retired', 'restored') AND a.at >= run.decided_at
+            )
+        ORDER BY dec.id""",
+        (file_id,),
+    ).fetchall()
+    return record_for_decision(conn, [int(r[0]) for r in changed], only_file=file_id)
 
 
 def record_for_files(conn: db.Connection, file_ids: Sequence[int], decision_id: int) -> int:

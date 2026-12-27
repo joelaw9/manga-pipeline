@@ -44,6 +44,16 @@ def _write_unit(folder: Path, *, unit_kind: str = "block", command: str | None =
         (folder / "info.json").write_text(json.dumps(info), encoding="utf-8")
 
 
+@budget(load="fs")
+@pytest.mark.parametrize(("where", "zone"), [("head", "first"), ("tail", "last")])
+def test_a_legacy_piece_of_an_end_zone_is_read_as_a_block_of_that_zone(tmp_path, where, zone):
+    _write_unit(tmp_path, command="junk decide")
+    info = {"kind": "piece", "position": {"where": where, "rows": [0, 120]}}
+    (tmp_path / "info.json").write_text(json.dumps(info), encoding="utf-8")
+    got = score.read_inputs(tmp_path)
+    assert (got.unit_kind, got.zone, got.page_end) == ("block", zone, None)
+
+
 @budget(load="pure")
 def test_ml_of_reports_v3_statuses_for_signature_and_non_signature():
     assert server.ml_of(None, "template", "junk", "own", META)["status"] == "not_scorable"

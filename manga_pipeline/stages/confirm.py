@@ -1,11 +1,12 @@
 """Stage confirm (SPEC "Chapter stages", "Publishing"): confirm a published file once Kavita lists it.
 
 Once Kavita lists the published file in its series with the size on disk, the download is removed the retention way
-and the published file is confirmed. Until then the chapter waits on kavita_scan; a series Kavita no longer holds is
-needs_human.
+and the published file is confirmed, then listed in `reach` for the junk decisions changed since its junk run. Until
+then the chapter waits on kavita_scan; a series Kavita no longer holds is needs_human.
 """
 
 from manga_pipeline import config, db, errors, kavita_link, preflight, retention, workflow
+from manga_pipeline.junk import reach
 
 
 def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
@@ -36,11 +37,12 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     original = None if kept is None else config.to_stored(ctx.cfg, kept)
 
     def record(conn: db.Connection) -> None:
-        db.one_row(
+        (file_id,) = db.one_row(
             conn,
             "UPDATE published_file SET state = 'confirmed', original = %s WHERE library_path = %s RETURNING id",
             (original, chapter["library_path"]),
         )
+        reach.record_since_dossier(conn, file_id)
 
     return workflow.Done(record)
 

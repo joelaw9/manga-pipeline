@@ -115,19 +115,12 @@ def _decision_row(decision_id: int) -> decision_store.DecisionRow:
     )
 
 
-def _near_only(signature: str, *, cut: str | None = None) -> decision_store.Decisions:
-    """Return series "S" with 1 junk decision near `signature` (8 bits off a tile): it proposes, decides nothing.
-
-    cut: the signature of a unit the series has decided junk.
-    """
+def _near_only(signature: str) -> decision_store.Decisions:
+    """Return series "S" with 1 junk decision near `signature` (8 bits off a tile): it proposes, decides nothing."""
     tiles, aspect = images.sig_from_str(signature)
     near = images.sig_to_str((tuple(t ^ 0xFF for t in tiles), aspect))
-    keys = [(501, "signature", near, None)]
-    rows = [_decision_row(501)]
-    if cut is not None:
-        rows.append(_decision_row(502))
-        keys.append((502, "signature", cut, None))
-    return decision_store.Decisions.of_index(decision_store.Index(rows, keys), "S")
+    index = decision_store.Index([_decision_row(501)], [(501, "signature", near, None)])
+    return decision_store.Decisions.of_index(index, "S")
 
 
 @budget(load="pure")
@@ -184,7 +177,7 @@ def test_is_unsafe_junk_flags_semantic_only_and_banded_or_retired_child_leaves()
     sole_blk = _unit(14, "block", (100, 1300), SIG_NEAR_A, extra=(13, 2, None, "last"))
     all_units = {u["id"]: u for u in (leaf_clean, leaf_banded, retired_band, leaf_margined, sole_blk)}
 
-    uctx = determine.UnsafeJunkContext(all_units, {13: [14]}, {13: 14}, frozenset())
+    uctx = determine.UnsafeJunkContext(all_units, {13: [14]}, {13: 14}, frozenset(), {})
     assert (
         determine.is_unsafe_junk(leaf_clean, propose.Proposal(10, (propose.REASON_SEMANTIC,)), uctx, norm_height=1400)
         is True
@@ -201,7 +194,7 @@ def test_is_unsafe_junk_flags_semantic_only_and_banded_or_retired_child_leaves()
         determine.is_unsafe_junk(leaf_margined, propose.Proposal(13, (propose.REASON_KEYWORD,)), uctx, norm_height=1400)
         is False
     )
-    uctx_prop = determine.UnsafeJunkContext(all_units, {13: [14]}, {13: 14}, frozenset({14}))
+    uctx_prop = determine.UnsafeJunkContext(all_units, {13: [14]}, {13: 14}, frozenset({14}), {})
     assert (
         determine.is_unsafe_junk(
             leaf_margined, propose.Proposal(13, (propose.REASON_KEYWORD,)), uctx_prop, norm_height=1400
@@ -211,11 +204,25 @@ def test_is_unsafe_junk_flags_semantic_only_and_banded_or_retired_child_leaves()
 
 
 @budget(load="pure")
+def test_is_unsafe_junk_holds_a_page_with_a_contains_junk_block_also_once_it_is_cut_up():
+    """`all_units_by_id` keeps a cut block: its judgement holds the page whatever block is its sole one now."""
+    leaf = _unit(1, "leaf", (0, 1400), SIG_A, extra=(None, 0, None, "last"))
+    marked = _unit(2, "block", (100, 1300), SIG_B, extra=(1, 0, None, "last"))
+    rest = _unit(3, "block", (100, 1200), SIG_C, extra=(1, 0, None, "last"))
+    units = {u["id"]: u for u in (leaf, marked, rest)}
+    prop = propose.Proposal(1, (propose.REASON_KEYWORD,))
+    judged = {2: propose_lookup.Judgement("contains junk", "human", 9, "signature", "own")}
+    for sole, judgements, want in ((2, judged, True), (3, judged, True), (3, {}, False)):
+        uctx = determine.UnsafeJunkContext(units, {1: [sole]}, {1: sole}, frozenset(), judgements)
+        assert determine.is_unsafe_junk(leaf, prop, uctx, norm_height=1400) is want
+
+
+@budget(load="pure")
 def test_is_unsafe_junk_enforces_d61_block_auto_junk_height_cap():
     blk = _unit(1, "block", (0, 200), SIG_A)
     pe = _unit(2, "block", (0, 1200), SIG_B, extra=(None, 0, "top", "first"))
     leaf = _unit(3, "leaf", (0, 1800), SIG_C, extra=(None, 1, None, "last"))
-    uctx = determine.UnsafeJunkContext({1: blk, 2: pe, 3: leaf}, {}, {}, frozenset())
+    uctx = determine.UnsafeJunkContext({1: blk, 2: pe, 3: leaf}, {}, {}, frozenset(), {})
     kw = propose.Proposal(1, (propose.REASON_KEYWORD,))
     assert determine.is_unsafe_junk(blk, kw, uctx, norm_height=ml_features.MAX_BLOCK_AUTO_JUNK_PX) is False
     assert determine.is_unsafe_junk(blk, kw, uctx, norm_height=ml_features.MAX_BLOCK_AUTO_JUNK_PX + 1) is True
@@ -279,7 +286,6 @@ def _run_keep(
     seg: segment.SegmentResult,
     dec: decision_store.Decisions,
     texts: dict[int, str],
-    scan: runner.ScanChapterResult | None = None,
 ) -> runner.RunResult:
     """Run `seg` with every unit scored a keep, `.com` a weak keyword, and each unit's OCR text by its height."""
     opts = runner.RunOptions(
@@ -292,7 +298,7 @@ def _run_keep(
         ml_score_fn=lambda _inp: KEEP_SCORE,
         write_nothing=True,
     )
-    return runner.run_chapter(seg, dec, opts, scan=scan)
+    return runner.run_chapter(seg, dec, opts)
 
 
 @budget(load="fs")
@@ -335,38 +341,6 @@ def test_a_page_never_read_is_asked_when_its_only_block_names_a_site(
     res = _run_keep(seg, _near_only(block["signature"]), {900: text})
     assert res.status == want
     assert [q.key_value for q in res.questions] == ([leaf["signature"]] if want == "waiting" else [])
-
-
-@budget(load="fs")
-def test_a_page_whose_only_block_was_cut_is_not_held_for_that_blocks_text(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
-    seg, leaf, block = _body_page(tmp_path)
-    ad = propose.UnitEvidence(
-        ocr_text="read at site.com",
-        wording=None,
-        unit_height=900,
-        text_hits=(),
-        domain_hit=False,
-        qr_urls=(),
-        qr_junk=False,
-        clip_b64=None,
-        semantic_hit=False,
-        semantic_reasons=(),
-        band_metrics=None,
-    )
-    scan = runner.ScanChapterResult(
-        seg=seg,
-        extras=propose_lookup.PageScanExtras((), (), (), {}),
-        evidence={block["id"]: ad},
-        sightings=(),
-        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
-        skipped_ocr_ids=frozenset(),
-    )
-    res = _run_keep(seg, _near_only(leaf["signature"], cut=block["signature"]), {}, scan)
-    assert [(p.key_value, p.outcome) for p in res.ml_predictions] == [(leaf["signature"], "acted")]
-    assert res.status == "done"
 
 
 @budget(load="fs")

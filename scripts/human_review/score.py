@@ -24,6 +24,7 @@ from PIL import Image
 
 from manga_pipeline import config, db
 from manga_pipeline.junk import decision_store, ml_features, ml_scorer, ocr, propose, question_store
+from scripts import legacy_info
 from scripts.human_review import refresh
 
 log = logging.getLogger("manga_pipeline.human_review.score")
@@ -49,14 +50,13 @@ UNIT_ROW = db.sql.SQL(
     " AND dk.key_kind = 'signature' AND d.{} ORDER BY d.id, dk.key_value"
 ).format(decision_store.ACTIVE)
 
-# A legacy `info.json`'s `kind` and `position.where` as unit_kind, zone and page_end.
-_LEGACY_KIND_MAP: dict[str, str] = {"block": "block", "probe": "block", "band": "page_end", "page": "leaf"}
-_LEGACY_WHERE_MAP: dict[str, tuple[str, str | None]] = {
-    "first": ("first", None),
-    "last": ("last", None),
-    "top": ("body", "top"),
-    "bottom": ("body", "bottom"),
-    "body": ("body", None),
+# A legacy `info.json`'s `kind` as unit_kind.
+_LEGACY_KIND_MAP: dict[str, str] = {
+    "block": "block",
+    "piece": "block",
+    "probe": "block",
+    "band": "page_end",
+    "page": "leaf",
 }
 _ROWS_PAIR_LEN = 2
 
@@ -209,7 +209,7 @@ def _parse_legacy_info(raw: Mapping[object, object], path: Path, rgb: NDArray[np
     pos_raw = raw.get("position")
     pos = pos_raw if _is_obj_dict(pos_raw) else None
     where = str(pos.get("where") or "").lower() if pos is not None else ""
-    zone, page_end = _LEGACY_WHERE_MAP.get(where, ("body", None))
+    zone, page_end = legacy_info.ZONES.get(where, ("body", None))
     rows, height = _block_rows_height(unit_kind, pos)
     chapters = _int_or_none(raw.get("chapters"))
     return Inputs(

@@ -8,7 +8,7 @@ Combines:
 - 1-block margined leaf mapping (`find_margined_leaves`; `page_end is None`).
 - Initial lookup + leaf-member propagation (overlays judged by own key only; own `content`/`junk` leaf propagates over
   undecided/agreement child blocks; agreement `junk` leaf propagates to undecided sibling blocks; `content` child block
-  upgrades `junk` leaf to `contains junk`).
+  upgrades `junk` leaf to `contains junk`; an undecided margined leaf takes its sole block's `content`).
 - `compute_repeating_and_credit_start`: strictly over `ground == 'own'` `junk` (`block`/`leaf` only, never overlays;
   excludes `agreement`/`ml`/`rule` from `repeating_key` only; excludes `page_end == 'top'` from `credit_start`).
 """
@@ -581,6 +581,10 @@ def lookup_units(
 
     _lookup_spots(extras, decisions, judgements)
     _propagate_leaf_members(units, judgements)
+    for leaf_id, block_id in find_margined_leaves(units).items():
+        block_j = judgements.get(block_id)
+        if leaf_id not in judgements and block_j is not None and block_j.nature == "content":
+            judgements[leaf_id] = block_j
     return judgements
 
 
