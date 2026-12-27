@@ -390,6 +390,7 @@ class Index:
         self._all_sigs: list[tuple[DecisionRow, images.Signature]] = []
         self._sig_bins: dict[tuple[int, int], list[BinnedSig]] = {}
         self._own_wordings: dict[str, list[keys.WordingEntry]] = {}
+        self._wording_height: dict[int, int] = {}
         self._other_wording_entries: list[keys.WordingEntry] = []
         self._other_wording_len: dict[int, int] = {}
         self._own_spots: dict[str, list[tuple[DecisionRow, marks.Template]]] = {}
@@ -425,6 +426,7 @@ class Index:
             if unit_height is None:
                 return
             entry = keys.WordingEntry(row.id, key_value, unit_height)
+            self._wording_height[row.id] = unit_height
             self._own_wordings.setdefault(row.series_key, []).append(entry)
             # Keep 12-15-char non-ML wordings in the cross-series index so disagreeing content wordings break unanimity
             # against 16+-char queries (Decision 3.1(a); _agreed_wording requires len >= WORDING_AGREE_MIN_LEN on
@@ -478,6 +480,10 @@ class Index:
     def other_wording_len(self, decision_id: int) -> int:
         """Return character length of a cross-series wording entry."""
         return self._other_wording_len.get(decision_id, 0)
+
+    def wording_height(self, decision_id: int) -> int | None:
+        """Return width-normalized unit height stored on `decision_id`'s wording key, or None."""
+        return self._wording_height.get(decision_id)
 
     def own_spots(self, series_key: str) -> list[tuple[DecisionRow, marks.Template]]:
         """Return active own-series `spot` template decisions."""
@@ -753,6 +759,16 @@ class Decisions:
     def has_wording_any_height(self, wording: str) -> bool:
         """Return True when pre-normalized `wording` would match own-series or qualified agreement ignoring height."""
         return self.decide_wording_any_height(wording) is not None
+
+    def known_junk_wording_height(self, wording: str) -> int | None:
+        """Return stored unit height for a known non-ML `junk` wording match (own or unanimous agreement), or None."""
+        m = self.decide_wording_any_height(wording)
+        if m is None or m.row.nature != "junk" or m.row.determiner == ML:
+            return None
+        if m.matched_by == "own":
+            return self._index.wording_height(m.row.id)
+        heights = sorted(h for did in m.row.agreeing if (h := self._index.wording_height(did)) is not None)
+        return heights[len(heights) // 2] if heights else None
 
     def decide_unit(
         self,

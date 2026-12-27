@@ -2132,3 +2132,43 @@ def test_pass2_template_added_after_pass1_filters_cached_logos(site, tmp_path, m
         else:
             assert isinstance(out2, junk_stage.Finished)
             assert any(op["op"] == "blank" for op in out2.edit["ops"])
+
+
+@budget(load="db")
+def test_run_options_wires_subsplit_callbacks_independent_of_emb_ver(tmp_path, monkeypatch):
+    """Pass 2 wires sub-split hooks even with `ml_model == ''`; Pass 1 and `predict_scan` leave them None."""
+    site = Site(tmp_path, monkeypatch)
+    site.download("Alpha", 1, cbz(2))
+    seen_pass1: list[runner.RunOptions] = []
+    seen_pass2: list[runner.RunOptions] = []
+    orig_scan = runner.scan_chapter
+    orig_run = runner.run_chapter
+
+    def capture_scan(seg, dec, opts, *, extras=None):
+        seen_pass1.append(opts)
+        return orig_scan(seg, dec, opts, extras=extras)
+
+    def capture_run(seg, dec, opts, *, scan=None):
+        seen_pass2.append(opts)
+        return orig_run(seg, dec, opts, scan=scan)
+
+    monkeypatch.setattr(runner, "scan_chapter", capture_scan)
+    monkeypatch.setattr(runner, "run_chapter", capture_run)
+    site.parts()
+    assert seen_pass1
+    assert seen_pass1[-1].ocr_lines_fn is None
+    assert seen_pass1[-1].staff_credits_fn is None
+    assert seen_pass2
+    assert seen_pass2[-1].ocr_lines_fn is not None
+    assert seen_pass2[-1].staff_credits_fn is not None
+
+    with closing(db.connect(site.cfg)) as conn:
+        ch = db.one_row(conn, "SELECT * FROM chapter")
+        series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (ch["series_id"],))
+        sr = scan_store.load_scan(conn, ch["id"])
+        if sr is not None:
+            junk_stage.predict_scan(
+                site.cfg, conn, junk_stage.PredictTarget(ch, series, sr, {}, tmp_path / "pred_subsplit")
+            )
+            assert seen_pass2[-1].ocr_lines_fn is None
+            assert seen_pass2[-1].staff_credits_fn is None

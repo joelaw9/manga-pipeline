@@ -857,3 +857,150 @@ def test_infilled_judged_unit_writes_infill_audit_row(tmp_path):
         audits = dossier_store.load_infill_audits(conn, did)
         assert len(audits) == 1
         assert (audits[0].decision_id, audits[0].images, audits[0].answer) == (paint_id, "infill-audit/d1-0", None)
+
+
+@budget(load="db")
+def test_known_junk_wording_height(tmp_path):
+    """`known_junk_wording_height` returns own height or unanimous cross-series int median, else None."""
+    cfg = site_cfg(tmp_path)
+    w_own = "read fastest only at example own junk"
+    w_content = "official author note copyright line"
+    w_cj = "contains junk wording should stay none"
+    w_unsure = "open unsure question blocks agreement"
+    w_agree = "join our discord for fastest updates"
+    w_disagree = "disagreeing cross series wording line"
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            decision_store.upsert(
+                conn,
+                DecisionWrite(
+                    "s1",
+                    "junk",
+                    "human",
+                    "2026-12-20T00:00:00Z",
+                    (KeySpec("signature", _sig(0x1111_2222_3333_4444)), KeySpec("wording", w_own, 240)),
+                ),
+            )
+            decision_store.upsert(
+                conn,
+                DecisionWrite(
+                    "s1",
+                    "content",
+                    "human",
+                    "2026-12-20T00:00:00Z",
+                    (KeySpec("signature", _sig(0x2222_3333_4444_5555)), KeySpec("wording", w_content, 180)),
+                ),
+            )
+            decision_store.upsert(
+                conn,
+                DecisionWrite(
+                    "s1",
+                    "contains junk",
+                    "human",
+                    "2026-12-20T00:00:00Z",
+                    (KeySpec("signature", _sig(0x3333_4444_5555_6666)),),
+                ),
+            )
+            # Even-length cross-series agreement (2 series: 200 and 201 -> heights[1] == 201, strict int).
+            decision_store.upsert(
+                conn,
+                DecisionWrite(
+                    "s2",
+                    "junk",
+                    "human",
+                    "2026-12-20T00:00:00Z",
+                    (KeySpec("signature", _sig(0x4444_5555_6666_7777)), KeySpec("wording", w_agree, 200)),
+                ),
+            )
+            decision_store.upsert(
+                conn,
+                DecisionWrite(
+                    "s3",
+                    "junk",
+                    "human",
+                    "2026-12-20T00:00:00Z",
+                    (KeySpec("signature", _sig(0x5555_6666_7777_8888)), KeySpec("wording", w_agree, 201)),
+                ),
+            )
+            # Legacy/imported contains-junk wording row (nature != junk) -> None.
+            cj_row_id = db.one_row(
+                conn,
+                """INSERT INTO decision (series_key, nature, determiner, decided_at)
+                VALUES ('s1', 'contains junk', 'human', '2026-12-20T00:00:00Z') RETURNING id""",
+            )[0]
+            conn.execute(
+                """INSERT INTO decision_key (decision_id, series_key, key_kind, key_value, unit_height, active)
+                VALUES (%s, 's1', 'wording', %s, 300, TRUE)""",
+                (cj_row_id, w_cj),
+            )
+            # Own-series ML junk wording row (determiner == ml) -> None.
+            w_ml = "ml junk wording must be ignored"
+            ml_row_id = db.one_row(
+                conn,
+                """INSERT INTO decision (series_key, nature, determiner, decided_at)
+                VALUES ('s1', 'junk', 'ml', '2026-12-20T00:00:00Z') RETURNING id""",
+            )[0]
+            conn.execute(
+                """INSERT INTO decision_key (decision_id, series_key, key_kind, key_value, unit_height, active)
+                VALUES (%s, 's1', 'wording', %s, 250, TRUE)""",
+                (ml_row_id, w_ml),
+            )
+            # Disagreeing cross-series wording -> None.
+            decision_store.upsert(
+                conn,
+                DecisionWrite(
+                    "s2",
+                    "junk",
+                    "human",
+                    "2026-12-20T00:00:00Z",
+                    (KeySpec("signature", _sig(0x6666_7777_8888_9999)), KeySpec("wording", w_disagree, 200)),
+                ),
+            )
+            decision_store.upsert(
+                conn,
+                DecisionWrite(
+                    "s3",
+                    "content",
+                    "human",
+                    "2026-12-20T00:00:00Z",
+                    (KeySpec("signature", _sig(0x7777_8888_9999_AAAA)), KeySpec("wording", w_disagree, 200)),
+                ),
+            )
+            # Open unsure question in s1 suppresses cross-series agreement.
+            decision_store.upsert(
+                conn,
+                DecisionWrite(
+                    "s2",
+                    "junk",
+                    "human",
+                    "2026-12-20T00:00:00Z",
+                    (KeySpec("signature", _sig(0x8888_9999_AAAA_BBBB)), KeySpec("wording", w_unsure, 210)),
+                ),
+            )
+            decision_store.upsert(
+                conn,
+                DecisionWrite(
+                    "s3",
+                    "junk",
+                    "human",
+                    "2026-12-20T00:00:00Z",
+                    (KeySpec("signature", _sig(0x9999_AAAA_BBBB_CCCC)), KeySpec("wording", w_unsure, 220)),
+                ),
+            )
+            conn.execute(
+                """INSERT INTO question (series_key, key_kind, key_value, unsure, reasons, folder, created_at)
+                VALUES ('s1', 'wording', %s, TRUE, '[]', 'q-unsure-1', '2026-12-20T00:00:00Z')""",
+                (w_unsure,),
+            )
+
+        dec = decision_store.Decisions(conn, "s1")
+        assert dec.known_junk_wording_height(w_own) == 240
+        assert dec.known_junk_wording_height(w_content) is None
+        assert dec.known_junk_wording_height(w_cj) is None
+        assert dec.known_junk_wording_height(w_ml) is None
+        assert dec.known_junk_wording_height(w_unsure) is None
+        assert dec.known_junk_wording_height(w_disagree) is None
+        agreed = dec.known_junk_wording_height(w_agree)
+        assert agreed == 201
+        assert type(agreed) is int
+        assert dec.known_junk_wording_height("never seen anywhere before") is None
