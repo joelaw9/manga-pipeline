@@ -36,9 +36,13 @@ Order:
 This is a non-interactive headless run: never ask whether to continue, and process EVERY item in the manifest before stopping (do not stop after 1 series or 1-2 items).
 
 1. For each item in the manifest, read the picture of each `place` line first. It shows where the site's text was read:
-   the box in red, the rulers and `box` in page `page`'s own pixels. The box covers the text only, so a logo beside it
-   needs a larger one. `cut` and `blank` take `FILE_ID:PAGE` and the page's own pixels. On a strip, `--seams` takes
-   `strip_rows` instead, never a page. Then, per item:
+   the box in red, the rulers and `box` in page `page`'s own pixels. The box covers the text only: when a logo
+   stands beside it, choose the larger box before your first try.
+   Rows come in 2 kinds, and mixing them up cuts story art:
+   - `box` and the picture's rulers are page rows. Give them to `cut` or `blank` with the page: `FILE_ID:PAGE`.
+   - On a strip, `strip_rows` and every row a seam sheet prints are strip rows. `--seams` takes them, never a page, and
+     `cut` takes them without a page: `cut --file FILE_ID START:END`.
+   Then, per item:
    - The picture shows a banner or card standing apart from the art: draw the seams around the place once, and `cut` it
      if the rows on both sides are clear.
    - It shows a mark on the art: try `blank` on it once. If refused, record `no_safe_geometry`. Never `cut` it, and

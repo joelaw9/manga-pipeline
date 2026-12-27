@@ -13,7 +13,7 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import archive, config, db, images, workflow
-from manga_pipeline.junk import canvas, cut, groups, locate, ocr, resolver_store, segment
+from manga_pipeline.junk import canvas, cut, groups, locate, ocr, resolve_run, resolver_store, segment
 
 from tests.test_junk_stage import Site
 from tests.timing import budget
@@ -165,6 +165,56 @@ def test_a_place_never_crosses_a_page_and_near_lines_join(tmp_path):
         (1, (50, 0, 250, 70)),
         (1, (50, 500, 250, 520)),
     ], "lines join within 1 page, are split where 2 pages meet, and far lines stay apart"
+
+
+@budget(load="pure")
+def test_marks_side_by_side_but_far_apart_are_2_places(tmp_path):
+    Image.new("RGB", (1000, 2000)).save(tmp_path / "0.png")
+    cv = canvas.build_canvas([tmp_path / "0.png"], ["0.png"], [(1000, 2000)], layout="strip")
+    lines = [(20, 500, 120, 540), (880, 505, 980, 545), (20, 560, 200, 600)]
+    assert [s.box for s in locate.join_lines(cv, lines)] == [(20, 500, 200, 600), (880, 505, 980, 545)], (
+        "2 corner marks do not make 1 box over the art between them"
+    )
+
+
+@budget(load="pure")
+def test_the_manifest_gives_pages_boxes_strip_rows_and_the_count():
+    place = locate.Place(3, (10, 20, 30, 40), (920, 940), Path("p-1.png"))
+    on_strip = locate.Found((place,), 1, is_strip=True, reason=None)
+    on_pages = locate.Found((place,), 4, is_strip=False, reason=None)
+    assert resolve_run.place_lines(on_strip) == ["  place: page=3 box=10,20,30,40 strip_rows=920:940 picture=p-1.png"]
+    assert resolve_run.place_lines(on_pages) == [
+        "  place: page=3 box=10,20,30,40 picture=p-1.png",
+        "  places: the first 1 of 4",
+    ]
+
+
+@budget(load="db")
+def test_the_exact_unit_wins_over_an_earlier_near_one_and_places_are_capped(site, tmp_path, monkeypatch):
+    boxes = [(100, y, 300, y + 40) for y in (100, 400, 700, 1000)]
+    cbz = config.abs_path(site.cfg["paths"]["library"]) / "Alpha" / "Alpha.cbz"
+    pages = [marked(21), marked(22, *boxes), art(23)]
+    write_cbz(cbz, [(f"{i:03}.png", p) for i, p in enumerate(pages)])
+
+    def read(arr):
+        red = (arr[..., 0] > 200) & (arr[..., 1] < 60)
+        rows = np.flatnonzero(red.any(axis=1))
+        return [
+            ((250, int(r[0]), 750, int(r[-1]) + 1), SITE_LINE)
+            for r in np.split(rows, np.flatnonzero(np.diff(rows) > 1) + 1)
+            if len(r)
+        ]
+
+    monkeypatch.setattr(ocr, "_new_reader", lambda _device, _model_dir: read)
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with closing(db.connect(site.cfg)) as conn:
+        fid = publish(conn, site.cfg, cbz)
+        key = key_of_red(cbz, tmp_path, "pages")
+        monkeypatch.setattr(resolver_store, "keys_match", lambda _kind, _a, _b: True)  # every unit is near the key
+        (found,) = locate.locate(site.cfg, conn, [item(fid, key)], tmp_path / "work", dest)
+    assert found.total == len(boxes)
+    assert [p.page for p in found.places] == [1] * locate.MAX_PLACES, "the unit with the item's own key is read"
 
 
 @budget(load="db")

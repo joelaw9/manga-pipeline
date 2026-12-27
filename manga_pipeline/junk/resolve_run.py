@@ -124,7 +124,8 @@ def _decided_image_dir(cfg: config.Config, name: str | None) -> Path | None:
     return dec_dir if dec_dir.is_relative_to(allowed_root) else None
 
 
-def _place_lines(found: locate.Found) -> list[str]:
+def place_lines(found: locate.Found) -> list[str]:
+    """Return an item's manifest lines on where its mark lies."""
     if found.reason is not None:
         return [f"  place: not found ({found.reason})"]
     out: list[str] = []
@@ -155,7 +156,7 @@ def _build_manifest(
             if (dec_dir := _decided_image_dir(cfg, it.decision_images)) is not None:
                 lines.append(f"  decided_unit: {dec_dir / 'unit.png'}")
                 lines.append(f"  decided_context: {dec_dir / 'context.png'}")
-            lines += _place_lines(found)
+            lines += place_lines(found)
     return "\n".join(lines)
 
 
@@ -191,7 +192,7 @@ def _run_session(cfg: config.Config, conn: db.Connection, session: _SessionCtx) 
     items, folder, resolve_id, resolve_dir, scope_items = session
     folder.mkdir(parents=True, exist_ok=True)
     resolve_dir.mkdir(parents=True, exist_ok=True)
-    # Keep redacted child YAML in parent `folder` so Read(<resolve_dir>/**) sees sheets & scope.json only.
+    # Keep redacted child YAML in parent `folder` so Read(<resolve_dir>/**) sees only sheets, pictures & scope.json.
     child = folder / f"{resolve_id}.yaml"
     child.write_bytes(yaml.safe_dump(review_run.child_config(cfg), sort_keys=False).encode("utf-8"))
     resolver_store.write_scope(resolve_dir, resolve_id, [it.series_key for it in items], scope_items)
@@ -251,6 +252,9 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
         )
     except SystemExit:
         terminated = True
+        raise
+    except Exception as e:
+        result = f"error: {type(e).__name__}: {e}"
         raise
     finally:
         shutil.rmtree(folder, ignore_errors=True)

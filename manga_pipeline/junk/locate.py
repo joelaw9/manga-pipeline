@@ -21,7 +21,7 @@ from manga_pipeline.junk import auto_rules, canvas, cut, groups, ocr, resolver_s
 
 log = logging.getLogger(__name__)
 
-JOIN_SHARE = 0.3  # lines at most this share of the page's width apart, one below the other, are 1 place
+JOIN_SHARE = 0.3  # lines at most this share of the page's width apart, across and down, are 1 place
 SLIVER_SHARE = 0.2  # a line's part on a page is dropped when it is under this share of the line's height
 MAX_PLACES = 3  # places given per item, top first
 MARGIN = 300  # px of the page shown around a place
@@ -85,16 +85,22 @@ def _on_pages(cv: canvas.Canvas, box: Box) -> list[_Span]:
     return out
 
 
+def _near(a: Box, b: Box, gap: float) -> bool:
+    """Return whether 2 boxes lie at most `gap` px apart, both across and down."""
+    return max(b[0] - a[2], a[0] - b[2], b[1] - a[3], a[1] - b[3]) <= gap
+
+
 def join_lines(cv: canvas.Canvas, lines: Sequence[Box]) -> list[_Span]:
     """Return the canvas boxes `lines` as places, top first: joined when near, never across 2 pages."""
     out: list[_Span] = []
     for span in sorted((s for line in lines for s in _on_pages(cv, line)), key=lambda s: (s.pos, s.box[1])):
-        if out and out[-1].pos == span.pos:
-            (ax0, ay0, ax1, ay1), (bx0, by0, bx1, by1) = out[-1].box, span.box
-            if by0 - ay1 <= JOIN_SHARE * cv.pages[span.pos]["w"]:
-                out[-1] = _Span(span.pos, (min(ax0, bx0), ay0, max(ax1, bx1), max(ay1, by1)))
-                continue
-        out.append(span)
+        gap = JOIN_SHARE * cv.pages[span.pos]["w"]
+        near = next((i for i, o in enumerate(out) if o.pos == span.pos and _near(o.box, span.box, gap)), None)
+        if near is None:
+            out.append(span)
+            continue
+        (ax0, ay0, ax1, ay1), (bx0, by0, bx1, by1) = out[near].box, span.box
+        out[near] = _Span(span.pos, (min(ax0, bx0), min(ay0, by0), max(ax1, bx1), max(ay1, by1)))
     return out
 
 
@@ -104,11 +110,11 @@ def _names_site(line: str, words: ocr.WordLists) -> bool:
 
 
 def _match(seg: segment.SegmentResult, item: resolver_store.WorklistItem) -> segment.Unit | None:
-    """Return the unit matching the item's own key, else the first matching another key of its group."""
+    """Return the unit with the item's own key, else near it, else the same for another key of its group."""
     for key in (item.key_value, *(k for k in item.member_keys if k != item.key_value)):
-        for unit in seg.units:
-            if resolver_store.keys_match("signature", unit["signature"], key):
-                return unit
+        near = [u for u in seg.units if resolver_store.keys_match("signature", u["signature"], key)]
+        if near:
+            return next((u for u in near if u["signature"] == key), near[0])
     return None
 
 
@@ -159,18 +165,17 @@ def _open(cfg: config.Config, conn: db.Connection, file_id: int, work: Path) -> 
         if cbz is None:
             return "its file is not on this machine"
         pages = cut.read_cbz(cbz)
-        if pages is None:
-            return "its archive cannot be read"
-        paths, names, sizes = cut.extract_to(work, cut.target_tag(file_id, is_file=True), pages)
-        layout: canvas.Layout = "strip" if series.kind == "strip" else "pages"
-        try:
-            seg = segment.segment_chapter(
-                paths, names, sizes, layout=layout, aspects=series.page_aspect if layout == "pages" else None
-            )
-        except images.DECODE_ERRORS as e:
-            if errors.is_share_error(e):
-                raise
-            return f"a page cannot be decoded: {type(e).__name__}"
+    if pages is None:
+        return "its archive cannot be read"
+    paths, names, sizes = cut.extract_to(work, cut.target_tag(file_id, is_file=True), pages)
+    layout: canvas.Layout = "strip" if series.kind == "strip" else "pages"
+    aspects = series.page_aspect if layout == "pages" else None
+    try:
+        seg = segment.segment_chapter(paths, names, sizes, layout=layout, aspects=aspects)
+    except images.DECODE_ERRORS as e:
+        if errors.is_share_error(e):
+            raise
+        return f"a page cannot be decoded: {type(e).__name__}"
     return _File(seg, pages.indexes)
 
 
@@ -189,7 +194,7 @@ def _find(cfg: config.Config, file: _File, item: resolver_store.WorklistItem, st
     for n, (pos, box) in enumerate(spans[:MAX_PLACES], 1):
         p = cv.pages[pos]
         sy = p["th"] / p["h"]
-        rows = (p["top"] + math.floor(box[1] * sy), p["top"] + math.ceil(box[3] * sy))
+        rows = (p["top"] + math.floor(box[1] * sy), p["top"] + min(p["th"], math.ceil(box[3] * sy)))
         picture = stem.with_name(f"{stem.name}-{n}.png")
         _draw(p["path"], box, picture)
         out.append(Place(file.indexes[p["page"]], box, rows, picture))

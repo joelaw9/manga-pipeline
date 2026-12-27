@@ -21,6 +21,7 @@ from manga_pipeline.junk import (
     decision_store,
     dossier_store,
     inspect_pages,
+    locate,
     marks,
     ocr,
     question_store,
@@ -548,6 +549,17 @@ def test_resolve_run_timeout_batch_slice_outside_decided_and_unreachable(site, m
     def _boom(_cfg, _name):
         svc = "share"
         raise workflow.Unreachable(svc, "down")
+
+    def _ocr_down(*_args):
+        msg = "OCR engine failed"
+        raise RuntimeError(msg)
+
+    with monkeypatch.context() as patch, closing(db.connect(run_cfg)) as conn:
+        patch.setattr(locate, "locate", _ocr_down)
+        with pytest.raises(RuntimeError):
+            resolve_run.run(run_cfg, conn)
+        assert workflow.get_meta(conn, "junk-resolve.last_result") == "error: RuntimeError: OCR engine failed"
+        assert db.one_row(conn, "SELECT count(*) FROM resolver_attempt")[0] == 0, "no attempt is used up"
 
     monkeypatch.setattr(question_store, "kept_images", _boom)
     with closing(db.connect(run_cfg)) as conn:
