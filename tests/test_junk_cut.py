@@ -10,8 +10,19 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import cli, config, db, workflow
-from manga_pipeline.junk import badges, cut, decision_store, ocr, question_store, reach, sheet_draw, staff_credits
+from manga_pipeline import archive, cli, config, db, edit, images, workflow
+from manga_pipeline.junk import (
+    badges,
+    cut,
+    decision_store,
+    dossier_store,
+    ocr,
+    question_store,
+    reach,
+    resolver_store,
+    sheet_draw,
+    staff_credits,
+)
 
 from tests.builders import config_file
 from tests.test_junk_stage import Site
@@ -539,3 +550,264 @@ def test_seams_strip_draws_thin_gutter_and_clipped_void_when_downscaled(site):
     with Image.open(sheet) as im:
         blue_px = sum(1 for px in im.get_flattened_data() if px == cut.BLUE)
     assert blue_px > 0, "downscaled thin gutter and clipped void must paint blue pixels"
+
+
+def _seed_dossier_for_file(site, pf_id, content_digest, ops):
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        sid = int(db.one_row(conn, "SELECT series_id FROM published_file WHERE id = %s", (pf_id,))[0])
+        skey = str(db.one_row(conn, "SELECT rules_key FROM series WHERE id = %s", (sid,))[0])
+        draft = dossier_store.DossierDraft(
+            series_key=skey,
+            chapter_id=None,
+            content_digest=content_digest,
+            decided_at=db.now(conn),
+            rounds=1,
+            units=1,
+            proposals=1,
+            natures={"junk": 1},
+            resolutions={"removed": 1},
+            segment_version=3,
+            ocr_version="v1",
+            document={"edit": {"version": edit.EDIT_VERSION, "ops": ops}},
+            judged_units=(),
+        )
+        did = dossier_store.save_dossier(conn, draft)
+        conn.execute("UPDATE published_file SET junk_dossier = %s WHERE id = %s", (did, pf_id))
+        return did
+
+
+def _setup_wash_file(site, series, layout, arrays, ops):
+    name = f"{series.lower()}.cbz"
+    data = _cbz(arrays)
+    site.world.kavita_series(series, layout=layout)
+    site.mangas[series] = site.world.manga(series)
+    site.download(series, 1, data)
+    site.parts()
+    pf_id = _publish_cbz(site, series, data, name=name)
+    cbz = config.abs_path(site.cfg["paths"]["library"]) / series / name
+    digest = archive.pages_digest(cbz)
+    assert digest is not None
+    did = _seed_dossier_for_file(site, pf_id, digest, ops)
+    return pf_id, did
+
+
+@budget(load="db", seconds=30)
+def test_seams_file_washes_and_lists_dossier_removed_ranges_and_notes_digest_mismatch(site):
+    """`cut --file --seams` washes dossier-removed rows before paste on strip/pages and skips on digest mismatch."""
+    pf_pages, did_pages = _setup_wash_file(
+        site,
+        "BookWash",
+        "pages",
+        [np.full((400, 400, 3), 250, np.uint8), np.full((400, 400, 3), 250, np.uint8)],
+        [
+            {"op": "remove_page", "page": 0, "cause": {"kind": "unit", "unit": 0, "decision": 1, "rule": None}},
+            {
+                "op": "remove_rows",
+                "page": 1,
+                "rows": [50, 150],
+                "cause": {"kind": "unit", "unit": 1, "decision": 2, "rule": None},
+            },
+        ],
+    )
+    lines = cut.seams_sheet(site.cfg, [str(pf_pages), "0"], is_file=True)
+    assert any("  already removed " in ln and "0:400" in ln for ln in lines), lines
+    (sheet0,) = sheets_of("\n".join(lines))
+    with Image.open(sheet0) as im:
+        assert im.getpixel((cut.RULER_W + 20, 200)) == (189, 189, 189), "removed page pixels must wash toward GREY"
+        assert im.getpixel((2, 200)) in {cut.WHITE, cut.BLACK}, "ruler lane must not wash"
+        assert im.getpixel((cut.RULER_W + 400 + 20, 200)) == cut.WHITE, "label lane must not wash"
+
+    lines1 = cut.seams_sheet(site.cfg, [str(pf_pages), "1"], is_file=True)
+    assert any("  already removed " in ln and "50:150" in ln for ln in lines1), lines1
+    (sheet1,) = sheets_of("\n".join(lines1))
+    with Image.open(sheet1) as im:
+        assert im.getpixel((cut.RULER_W + 20, 100)) == (189, 189, 189)
+        assert im.getpixel((cut.RULER_W + 20, 250)) == (250, 250, 250)
+
+    # Digest mismatch on pages skips wash and prints note
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE dossier SET content_digest = 'mismatch-digest' WHERE id = %s", (did_pages,))
+    lines_mm = cut.seams_sheet(site.cfg, [str(pf_pages), "1"], is_file=True)
+    note = "note: opened archive differs from junk_dossier; already-removed overlay skipped"
+    assert any(note in ln for ln in lines_mm)
+    assert not any("  already removed " in ln for ln in lines_mm)
+    (sheet_mm,) = sheets_of("\n".join(lines_mm))
+    with Image.open(sheet_mm) as im:
+        assert im.getpixel((cut.RULER_W + 20, 100)) == (250, 250, 250)
+
+    # Strip layout
+    pf_strip, _ = _setup_wash_file(
+        site,
+        "StripWash",
+        "strip",
+        [np.full((600, 400, 3), 250, np.uint8)],
+        [
+            {
+                "op": "remove_rows",
+                "page": 0,
+                "rows": [100, 220],
+                "cause": {"kind": "unit", "unit": 0, "decision": 3, "rule": None},
+            },
+        ],
+    )
+    s_lines = cut.seams_sheet(site.cfg, [str(pf_strip), "0:400"], is_file=True)
+    assert any("  already removed " in ln and "100:220" in ln for ln in s_lines), s_lines
+    (s_sheet,) = sheets_of("\n".join(s_lines))
+    with Image.open(s_sheet) as im:
+        assert im.getpixel((cut.RULER_W + 20, 150)) == (189, 189, 189)
+        assert im.getpixel((cut.RULER_W + 20, 300)) == (250, 250, 250)
+        assert im.getpixel((cut.RULER_W + 400 + 20, 150)) == cut.WHITE
+
+
+@budget(load="db", seconds=30)
+def test_cut_refuses_already_removed_rows_and_anchor_before_two_stage_check(site, tmp_path, monkeypatch):
+    """`cut` refuses covered rows/anchor when `--resolves` is set or inside `junk resolve`, before stage-2 check."""
+    page = _banner_page(height=1200, width=400, y=100, banner_h=80, seed=1)
+    # 2nd unremoved banner at y=500..580
+    page2 = _banner_page(height=1200, width=400, y=500, banner_h=80, seed=2)
+    page[500:580, :] = page2[500:580, :]
+    data = _cbz([page])
+    ch = _download_chapter(site, data, series="CutGuard", layout="strip", number=1)
+    pf_id = _publish_cbz(site, "CutGuard", data, name="g001.cbz")
+    cbz = config.abs_path(site.cfg["paths"]["library"]) / "CutGuard" / "g001.cbz"
+    digest = archive.pages_digest(cbz)
+    assert digest is not None
+
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        dec_id = decision_store.new_act(conn, "seed", db.now(conn))
+        res_dec = decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="CutGuard",
+                nature="contains junk",
+                determiner="claude",
+                decided_at=db.now(conn),
+                keys=(decision_store.KeySpec("signature", images.sig_to_str(images.signature(Image.fromarray(page)))),),
+                command="seed",
+            ),
+            act_id=dec_id,
+        )
+        assert res_dec.decision_id is not None
+        resolves_id = res_dec.decision_id
+        did = dossier_store.save_dossier(
+            conn,
+            dossier_store.DossierDraft(
+                series_key="CutGuard",
+                chapter_id=ch,
+                content_digest=digest,
+                decided_at=db.now(conn),
+                rounds=1,
+                units=1,
+                proposals=1,
+                natures={"junk": 1},
+                resolutions={"removed": 1},
+                segment_version=3,
+                ocr_version="v1",
+                document={
+                    "edit": {
+                        "version": edit.EDIT_VERSION,
+                        "ops": [
+                            {
+                                "op": "remove_rows",
+                                "page": 0,
+                                "rows": [110, 170],  # covers anchor [110, 170) inside cut [100, 180)
+                                "cause": {"kind": "unit", "unit": 0, "decision": 1, "rule": None},
+                            },
+                            {
+                                "op": "remove_rows",
+                                "page": 0,
+                                "rows": [550, 600],  # partial overlap on 2nd banner bottom only (anchor 510:570)
+                                "cause": {"kind": "unit", "unit": 1, "decision": 2, "rule": None},
+                            },
+                        ],
+                    }
+                },
+                judged_units=(),
+            ),
+        )
+        conn.execute("UPDATE published_file SET junk_dossier = %s WHERE id = %s", (did, pf_id))
+        conn.execute("UPDATE chapter SET published_file_id = %s WHERE id = %s", (pf_id, ch))
+
+    stage2_calls = 0
+
+    def _fake_stage2(*_args, **_kwargs):
+        nonlocal stage2_calls
+        stage2_calls += 1
+        return cut.CheckSummary(0, 0, 0, 0, 0, 0, [], [], [])
+
+    monkeypatch.setattr(cut, "_run_two_stage_check", _fake_stage2)
+
+    # A & B: --file with --resolves refuses when anchor [110, 170) is covered (even if cut rows 100:180 extend out).
+    with pytest.raises(workflow.Refused, match="already removed"):
+        cut.propose(site.cfg, cut.parse(f"{pf_id}:0", "100:180", resolves=resolves_id, is_file=True))
+    assert stage2_calls == 0
+
+    # C: inside junk resolve with --resolves omitted still refuses.
+    resolve_dir = tmp_path / "r-guard"
+    resolver_store.write_scope(resolve_dir, "rg", ["CutGuard"], [])
+    monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, "rg")
+    monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(resolve_dir))
+    with pytest.raises(workflow.Refused, match="already removed"):
+        cut.propose(site.cfg, cut.parse(f"{pf_id}:0", "100:180", is_file=True))
+    assert stage2_calls == 0
+    monkeypatch.delenv(resolver_store.RESOLVE_ID_VARIABLE)
+    monkeypatch.delenv(resolver_store.RESOLVE_DIR_VARIABLE)
+
+    # D: chapter-ID with pub_fallback dossier + --resolves refuses.
+    with pytest.raises(workflow.Refused, match="already removed"):
+        cut.propose(site.cfg, cut.parse(f"{ch}:0", "110:170", resolves=resolves_id, is_file=False))
+    assert stage2_calls == 0
+
+    # E: outside junk resolve with --resolves omitted is allowed.
+    cut.propose(site.cfg, cut.parse(f"{pf_id}:0", "100:180", is_file=True))
+    assert stage2_calls == 1
+
+    # F: unremoved rows (500:580) are allowed even with --resolves.
+    cut.propose(site.cfg, cut.parse(f"{pf_id}:0", "500:580", resolves=resolves_id, is_file=True))
+    assert stage2_calls == 2
+
+    # G: digest mismatch skips refusal and allows cut.
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE dossier SET content_digest = 'mismatch' WHERE id = %s", (did,))
+    cut.propose(site.cfg, cut.parse(f"{pf_id}:0", "100:180", resolves=resolves_id, is_file=True))
+    assert stage2_calls == 3
+
+
+@budget(load="db", seconds=30)
+def test_seams_strip_skips_removed_zero_height_sliver_page_and_default_read_skips_cover(site, tmp_path):
+    """Strip seam sheet skips a removed `th == 0` sliver page instead of crashing; default `read_cbz` omits digest."""
+    sliver = np.full((1, 1600, 3), 255, np.uint8)  # at modal width 400: round(1 * 400 / 1600) == 0
+    body_a = np.full((600, 400, 3), 250, np.uint8)
+    body_b = np.full((600, 400, 3), 250, np.uint8)
+    pf_id, _ = _setup_wash_file(
+        site,
+        "SliverStrip",
+        "strip",
+        [sliver, body_a, body_b],
+        [
+            {"op": "remove_page", "page": 0, "cause": {"kind": "cleanup", "reason": "blank_end"}},
+            {
+                "op": "remove_rows",
+                "page": 1,
+                "rows": [50, 150],
+                "cause": {"kind": "unit", "unit": 0, "decision": 1, "rule": None},
+            },
+        ],
+    )
+    lines = cut.seams_sheet(site.cfg, [str(pf_id), "0:300"], is_file=True)
+    assert any("  already removed 50:150 (100 px)" in ln for ln in lines), lines
+
+    # Default read_cbz(cbz) skips cover member reads and digest hashing.
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("cover.png", b"not-a-valid-image-cover")
+        img = io.BytesIO()
+        Image.fromarray(body_a).save(img, format="PNG")
+        z.writestr("001.png", img.getvalue())
+    cbz = tmp_path / "with_cover.cbz"
+    cbz.write_bytes(buf.getvalue())
+    pages = cut.read_cbz(cbz)
+    assert pages is not None
+    assert pages.digest is None
+    assert pages.indexes == [0]
+    assert pages.names[pages.indexes[0]] == "001.png"

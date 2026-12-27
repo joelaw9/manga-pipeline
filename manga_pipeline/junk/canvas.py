@@ -232,6 +232,17 @@ def to_page_spans(cv: Canvas, start: int, end: int) -> list[PageSpan]:
     return spans
 
 
+def merge_spans(spans: Sequence[tuple[int, int]]) -> tuple[tuple[int, int], ...]:
+    """Return sorted, merged non-empty half-open intervals `[start, end)` (overlapping or adjacent joined)."""
+    merged: list[tuple[int, int]] = []
+    for a, b in sorted((s, e) for s, e in spans if s < e):
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
+        else:
+            merged.append((a, b))
+    return tuple(merged)
+
+
 def from_page_span(cv: Canvas, page: int, y0: int, y1: int) -> tuple[int, int]:
     """Project native pixel rows [y0, y1) of content archive index `page` onto canvas rows."""
     target = next((p for p in cv.pages if p["page"] == page), None)

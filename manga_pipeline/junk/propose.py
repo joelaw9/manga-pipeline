@@ -190,6 +190,7 @@ class UnitEvidence(NamedTuple):
     masked_ids: frozenset[int] = frozenset()
     semantic_cited: tuple[int, ...] = ()
     semantic_own_series: bool = False
+    masked_taken: tuple[tuple[int, int], ...] = ()
 
 
 class Proposal(NamedTuple):
@@ -223,6 +224,7 @@ class ProposeOptions(NamedTuple):
     prior_units: Sequence[segment.Unit] = ()
     prior_credit_start: int | None = None
     offered_ids: frozenset[int] = frozenset()
+    masked_taken: Sequence[tuple[int, int]] = ()
 
 
 class ProposeResult(NamedTuple):
@@ -301,6 +303,84 @@ def _lone_junction_pages(
     return out
 
 
+def _edge_trim_bounds(
+    p_top: int,
+    p_end: int,
+    spans: Sequence[tuple[int, int]],
+    blank_rows: NDArray[np.bool_] | None,
+) -> tuple[int, int, int, int]:
+    """Return `(top_edge, top_gap_end, bot_edge, bot_gap_start)` consuming only blank-bridged edge junk spans."""
+    top_edge = p_top
+    for a, b in spans:
+        can_bridge = a <= top_edge or (blank_rows is not None and _only_blank_between(top_edge, a, blank_rows))
+        if not can_bridge:
+            break
+        top_edge = max(top_edge, b)
+    top_gap_end = top_edge
+    if top_edge > p_top and blank_rows is not None:
+        limit = min(p_end, len(blank_rows))
+        while top_gap_end < limit and bool(blank_rows[top_gap_end]):
+            top_gap_end += 1
+
+    bot_edge = p_end
+    for a, b in reversed(spans):
+        can_bridge = b >= bot_edge or (blank_rows is not None and _only_blank_between(b, bot_edge, blank_rows))
+        if not can_bridge:
+            break
+        bot_edge = min(bot_edge, a)
+    bot_gap_start = bot_edge
+    if bot_edge < p_end and blank_rows is not None:
+        low = max(p_top, 0)
+        while bot_gap_start > low and bot_gap_start - 1 < len(blank_rows) and bool(blank_rows[bot_gap_start - 1]):
+            bot_gap_start -= 1
+    return top_edge, top_gap_end, bot_edge, bot_gap_start
+
+
+def _page_junk_spans(
+    lp: canvas.CanvasPage,
+    shape_units: Mapping[int, segment.Unit],
+    judgements: Mapping[int, propose_lookup.Judgement],
+    opts: ProposeOptions,
+) -> tuple[tuple[int, int], ...]:
+    p_top, p_end = lp["top"], lp["top"] + lp["th"]
+    leaf_ids = {u["id"] for u in shape_units.values() if u["kind"] == "leaf" and u["page_index"] == lp["page"]}
+    prior_j = opts.prior_judgements or {}
+    raw: list[tuple[int, int]] = [
+        (max(p_top, a), min(p_end, b)) for a, b in opts.masked_taken if b > p_top and a < p_end
+    ]
+    for u in shape_units.values():
+        if u["kind"] != "block":
+            continue
+        j = judgements.get(u["id"]) or prior_j.get(u["id"])
+        if j is None or j.nature != "junk":
+            continue
+        if j.from_parent is not None and j.from_parent in leaf_ids:
+            continue
+        if not any(sp["page"] == lp["page"] for sp in u["pages"]):
+            continue
+        u0, u1 = u["rows"]
+        if u1 > p_top and u0 < p_end:
+            raw.append((max(p_top, u0), min(p_end, u1)))
+    return canvas.merge_spans(raw)
+
+
+def _clamp_cropped_sizes(
+    sizes: list[strip.Size],
+    target_a: float,
+    dropped: set[int],
+    intervals: Mapping[int, tuple[int, int]],
+) -> dict[int, strip.Size]:
+    kept_for_w = [sizes[i] for i in range(len(sizes)) if i not in dropped] or list(sizes)
+    modal_w = Counter(w for w, _ in kept_for_w).most_common(1)[0][0]
+    cropped: dict[int, strip.Size] = {}
+    for pos, (min_h, max_h) in intervals.items():
+        w = sizes[pos][0]
+        wr = w / modal_w
+        eff_a = target_a / 2 if SPREAD_WIDTH[0] <= wr <= SPREAD_WIDTH[1] else target_a
+        cropped[pos] = (w, max(min_h, min(max_h, round(w * eff_a))))
+    return cropped
+
+
 def _page_end_scope(
     cv: canvas.Canvas,
     units: Sequence[segment.Unit],
@@ -310,33 +390,41 @@ def _page_end_scope(
     page_pos = {lp["page"]: i for i, lp in enumerate(cv.pages)}
     sizes = [(lp["w"], lp["h"]) for lp in cv.pages]
     banded_pos: set[int] = set()
-    top_cuts: dict[int, int] = {}
-    bot_cuts: dict[int, int] = {}
+    dropped: set[int] = set()
+    intervals: dict[int, tuple[int, int]] = {}
     shape_units = {u["id"]: u for u in opts.prior_units}
     shape_units.update({u["id"]: u for u in units})
-    prior_j = opts.prior_judgements or {}
     for u in shape_units.values():
         if u["kind"] != "block" or u["page_end"] is None:
             continue
-        j = judgements.get(u["id"]) or prior_j.get(u["id"])
-        is_junk = j is not None and j.nature == "junk"
         for sp in u["pages"]:
             pos = page_pos.get(sp["page"])
-            if pos is None:
-                continue
-            banded_pos.add(pos)
-            if not is_junk:
-                continue
-            if u["page_end"] == "top":
-                top_cuts[pos] = max(top_cuts.get(pos, 0), 0, sp["y1"])
-            else:
-                bot_cuts[pos] = max(bot_cuts.get(pos, 0), 0, cv.pages[pos]["h"] - sp["y0"])
-    cropped: dict[int, strip.Size] = {
-        pos: (sizes[pos][0], max(1, sizes[pos][1] - top_cuts.get(pos, 0) - bot_cuts.get(pos, 0)))
-        for pos in set(top_cuts) | set(bot_cuts)
-    }
+            if pos is not None:
+                banded_pos.add(pos)
+    for pos, lp in enumerate(cv.pages):
+        if lp["th"] <= 0:
+            continue
+        spans = _page_junk_spans(lp, shape_units, judgements, opts)
+        if not spans:
+            continue
+        p_top, p_end = lp["top"], lp["top"] + lp["th"]
+        top_edge, top_gap_end, bot_edge, bot_gap_start = _edge_trim_bounds(p_top, p_end, spans, opts.blank_rows)
+        if top_edge <= p_top and bot_edge >= p_end:
+            continue
+        banded_pos.add(pos)
+        if top_edge >= bot_edge or top_gap_end >= bot_gap_start:
+            dropped.add(pos)
+            continue
+        scale = lp["h"] / lp["th"]
+        min_h = max(1, lp["h"] - round((top_gap_end - p_top) * scale) - round((p_end - bot_gap_start) * scale))
+        max_h = max(min_h, lp["h"] - round((top_edge - p_top) * scale) - round((p_end - bot_edge) * scale))
+        intervals[pos] = (min_h, max_h)
+    non_banded = [sizes[i] for i in range(len(sizes)) if i not in banded_pos and i not in dropped]
+    aspects = opts.series_aspects if opts.series_aspects is not None else ([cv.page_shape] if cv.page_shape else None)
+    target_a = strip.chapter_shape(non_banded) or strip.series_shape(aspects)
+    cropped = _clamp_cropped_sizes(sizes, target_a, dropped, intervals)
     edge_pos = sorted({*cv.end_zones.first_pages, *cv.end_zones.last_pages})
-    return sizes, SizeScope(edge=edge_pos, mid_exclude=banded_pos, cropped=cropped)
+    return sizes, SizeScope(edge=edge_pos, mid_exclude=banded_pos, dropped=dropped, cropped=cropped)
 
 
 def _shape_outlier_reasons(
@@ -678,8 +766,25 @@ def _mask_overlay_box(
         arr[y0:y1, x0:x1] = fill
 
 
-def _render_masked_full(ctx: _EvidenceContext, u: segment.Unit) -> Image.Image:
-    """Render masked image including maskable junk descendants and overlapping junk placements/spots."""
+def _masked_taken_for(ctx: _EvidenceContext, u: segment.Unit) -> tuple[tuple[int, int], ...]:
+    """Return merged rows of `opts.masked_taken` overlapping `u`, skipping self-masking of removed junk units."""
+    r0, r1 = u["rows"]
+    merged = canvas.merge_spans([(max(r0, a), min(r1, b)) for a, b in ctx.opts.masked_taken if b > r0 and a < r1])
+    if not merged:
+        return ()
+    # Because spans are filtered and clamped to [r0, r1), sibling spans outside u cannot appear in merged.
+    j = ctx.lookup.judgements.get(u["id"]) or (ctx.opts.prior_judgements or {}).get(u["id"])
+    if j is not None and j.nature == "junk" and merged == ((r0, r1),):
+        return ()
+    return merged
+
+
+def _render_masked_full(
+    ctx: _EvidenceContext,
+    u: segment.Unit,
+    mask_taken: tuple[tuple[int, int], ...],
+) -> Image.Image:
+    """Render masked image covering junk descendants, overlapping junk overlays, and prior removed rows."""
     r0, r1 = u["rows"]
     im = canvas.render_rows(ctx.cv, r0, r1, ctx.render_cache)
     arr = np.array(im, copy=True)
@@ -691,6 +796,12 @@ def _render_masked_full(ctx: _EvidenceContext, u: segment.Unit) -> Image.Image:
         child_u = ctx.by_id[did]
         y0 = max(0, child_u["rows"][0] - r0)
         y1 = min(h_px, child_u["rows"][1] - r0)
+        if y0 < y1:
+            arr[y0:y1, :] = fill
+
+    for a, b in mask_taken:
+        y0 = max(0, a - r0)
+        y1 = min(h_px, b - r0)
         if y0 < y1:
             arr[y0:y1, :] = fill
 
@@ -706,6 +817,7 @@ def _render_masked_full(ctx: _EvidenceContext, u: segment.Unit) -> Image.Image:
 class _PendingUnit(NamedTuple):
     unit: segment.Unit
     mask_ids: frozenset[int]
+    mask_taken: tuple[tuple[int, int], ...]
     nh: int
     masked: Image.Image
 
@@ -716,10 +828,15 @@ class _PendingSpot(NamedTuple):
     crop: Image.Image
 
 
-def _prepare_unit(ctx: _EvidenceContext, u: segment.Unit, mask_ids: frozenset[int]) -> _PendingUnit:
+def _prepare_unit(
+    ctx: _EvidenceContext,
+    u: segment.Unit,
+    mask_ids: frozenset[int],
+    mask_taken: tuple[tuple[int, int], ...],
+) -> _PendingUnit:
     nh = norm_height(u["rows"][1] - u["rows"][0], ctx.cv.width)
-    masked = _render_masked_full(ctx, u)
-    return _PendingUnit(u, mask_ids, nh, masked)
+    masked = _render_masked_full(ctx, u, mask_taken)
+    return _PendingUnit(u, mask_ids, mask_taken, nh, masked)
 
 
 def _prepare_spot(ctx: _EvidenceContext, spot: propose_lookup.Spot) -> _PendingSpot | UnitEvidence:
@@ -784,6 +901,7 @@ def _finish_unit(ctx: _EvidenceContext, item: _PendingUnit, raw_text: str) -> Un
         semantic_reasons=(),
         band_metrics=b_metrics,
         masked_ids=item.mask_ids,
+        masked_taken=item.mask_taken,
     )
 
 
@@ -1040,10 +1158,11 @@ def _gather_pending_evidence(
                 skipped_ocr.add(uid)
             continue
         mask_ids = _masked_junk_ids(ctx, u)
+        mask_taken = _masked_taken_for(ctx, u)
         cached = evidence.get(uid)
-        if cached is not None and cached.masked_ids == mask_ids:
+        if cached is not None and cached.masked_ids == mask_ids and cached.masked_taken == mask_taken:
             continue
-        pending_units.append(_prepare_unit(ctx, u, mask_ids))
+        pending_units.append(_prepare_unit(ctx, u, mask_ids, mask_taken))
     for s in ctx.lookup.extras.spots:
         sid = s["id"]
         if sid in ctx.lookup.judgements or sid in evidence:

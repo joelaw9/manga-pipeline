@@ -33,7 +33,11 @@ Order:
 
 This is a non-interactive headless run: never ask whether to continue, and process EVERY item in the manifest before stopping (do not stop after 1 series or 1-2 items).
 
-1. For each item in the manifest, inspect its pages/seams/decided images and attempt safe geometry with
+1. For each item in the manifest, inspect `decided_unit`/`decided_context` first when present, then call
+   `cut --file --seams` using the manifest's `target:` line: on `pages` layout pass `page=N` (same chapter) or
+   `head`/`tail` matching `zone=first`/`zone=last`; on `strip` layout pass `rows=START:END` (for same-chapter
+   `QuestionInfo`; `page_rows=` are native page rows, not strip canvas rows) or `head`/`tail` matching
+   `zone=first`/`zone=last`. Never cut ranges washed grey or marked `already removed`. Attempt safe geometry with
    `--apply-if-clean` (passing `--resolves DECISION_ID` when present).
 2. For EVERY item, call `{prefix} resolve-record ITEM_ID resolved|no_safe_geometry|failed`.
 3. Stop. Do not read any other file and do not run any other command.
