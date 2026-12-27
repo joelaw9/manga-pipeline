@@ -234,6 +234,7 @@ class _LoopState:
     subsplit_attempted: set[tuple[int, int]] = field(default_factory=set)
     subsplits_done: int = 0
     stamp_rows: dict[int, tuple[int, int]] = field(default_factory=dict)
+    ml_kept_ids: set[int] = field(default_factory=set)
 
 
 def overlay_start_id(seg: segment.SegmentResult) -> int:
@@ -998,7 +999,13 @@ def _protected_ranges(state: _LoopState) -> list[tuple[int, int]]:
         for u in state.active_units
         if u["id"] not in state.all_resolutions and propose.body_block(u, state.seg.cv.width)
     ]
-    return kept + undecided
+    # A page that lost rows is no longer the unit ML kept: protecting it would publish what is left of a junk page.
+    ml_kept = [
+        rows_by_id[uid]
+        for uid in sorted(state.ml_kept_ids)
+        if not any(_ranges_overlap(rows_by_id[uid], taken) for taken in state.all_taken)
+    ]
+    return kept + undecided + ml_kept
 
 
 def _accumulate_unique(
@@ -1319,6 +1326,10 @@ def _maybe_run_ml(state: _LoopState) -> bool:
         _note_ml_prediction(state.ml_predictions, p)
     for uid in suppressed:
         state.final_proposals.pop(uid, None)
+        state.ml_kept_ids.add(uid)
+        # A margined leaf is asked about in its sole block's place, e.g. for the line between 2 cut ads.
+        if (block_id := state.margined_leaves.get(uid)) is not None:
+            state.ml_kept_ids.add(block_id)
     _flush_held_keeps(state)
     return False
 

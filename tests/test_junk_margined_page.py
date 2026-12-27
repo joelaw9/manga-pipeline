@@ -238,3 +238,50 @@ def test_a_waiting_page_also_waits_on_its_undecided_block(tmp_path: Path):
     assert [(w.unit_kind, w.signature) for w in res.waiting_units] == [("leaf", leaf), ("block", block)]
     res = _run(seg, _decisions(looks_junk, (1, "contains junk", block)))
     assert [(w.unit_kind, w.signature) for w in res.waiting_units] == [("leaf", leaf)]
+
+
+# ---------------------------------------------------------------- lines the ML model keeps
+
+
+AD_1, LINE, AD_2 = (40, 660, 1000, 21), (790, 30, 400, 9), (900, 500, 1000, 23)
+
+
+@budget(load="fs", seconds=2)
+def test_a_line_ml_keeps_between_2_ads_on_the_last_page_stays(tmp_path: Path):
+    """Once both ads are cut the line is asked about through its page; ML keeping the page keeps the line."""
+    seg = _segment(tmp_path, [*FULL, _page(AD_1, LINE, AD_2)])
+    _, (ad_1, _, ad_2) = _last_page(seg)
+    res = _run(seg, _decisions((1, "junk", ad_1["signature"]), (2, "junk", ad_2["signature"])), "keep")
+    assert res.status == "done"
+    assert _touched(res, LAST, 100, 600)
+    assert _touched(res, LAST, 1000, 1300)
+    assert not _touched(res, LAST, 790, 820)
+
+
+@budget(load="fs", seconds=2)
+def test_a_speck_between_2_junk_blocks_does_not_keep_their_page(tmp_path: Path):
+    """ML keeps the page, but both its blocks are junk: it goes whole, not as a page holding 1 speck."""
+    page = _page((40, 660, 800, 21), (900, 400, 800, 23))
+    page[790:796, 480:520] = 0
+    seg = _segment(tmp_path, [*FULL, page])
+    _, blocks = _last_page(seg)
+    res = _run(seg, _decisions(*((i, "junk", b["signature"]) for i, b in enumerate(blocks))), "keep")
+    assert (res.status, _ops(res)) == ("done", ["remove_page"])
+
+
+@budget(load="fs", seconds=2)
+def test_a_line_ml_keeps_between_2_ads_of_a_strip_stays(tmp_path: Path):
+    arr = np.full((18000, 1000, 3), 255, np.uint8)
+    for top, h, seed in ((0, 6000, 1), (6100, 5000, 2), (11200, 5000, 3), (16400, 300, 4), (16850, 300, 8)):
+        arr[top : top + h] = _art(h, 1000, seed)
+    arr[16760:16790, 300:700] = _art(30, 400, 9)
+    arr[17300:17900] = _art(600, 1000, 10)
+    seg = _segment(tmp_path, [arr[:9000], arr[9000:]], layout="strip")
+    ad_1, line, ad_2 = (
+        next(u for u in seg.units if u["kind"] == "block" and abs(u["rows"][0] - top) < 10)
+        for top in (16400, 16760, 16850)
+    )
+    res = _run(seg, _decisions((1, "junk", ad_1["signature"]), (2, "junk", ad_2["signature"])), "keep")
+    assert res.status == "done"
+    assert (line["signature"], "acted") in [(p.key_value, p.outcome) for p in res.ml_predictions]
+    assert not _touched(res, 1, 7760, 7790)
