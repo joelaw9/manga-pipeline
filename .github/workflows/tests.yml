@@ -10,7 +10,8 @@ on:
   pull_request:
   schedule:
     - cron: "0 6 * * 1"
-# pytest-xdist already runs 1 worker per core: a worker's OpenMP (LightGBM) and OpenBLAS pools stay at 1 thread.
+# pytest-xdist already runs 1 worker per core, so a worker's OpenBLAS pool stays at 1 thread, and on Linux its OpenMP
+# pool (LightGBM) too: Microsoft's OpenMP runtime ignores the limit.
 env:
   OMP_THREAD_LIMIT: 1
   OPENBLAS_NUM_THREADS: 1
