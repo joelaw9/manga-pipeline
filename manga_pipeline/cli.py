@@ -1106,7 +1106,7 @@ COMMANDS = {
         S,
         "intake",
         INTAKE_CHECKS,
-        lambda cfg, _args, conn: intake.run(cfg, locked_connection(conn)),
+        lambda cfg, args, conn: intake.run(cfg, locked_connection(conn), scheduled=args.scheduled),
         automated=True,
     ),
     "process": Command(
@@ -1114,7 +1114,7 @@ COMMANDS = {
         S,
         "process",
         PROCESS_CHECKS,
-        lambda cfg, _args, conn: process.run(cfg, locked_connection(conn)),
+        lambda cfg, args, conn: process.run(cfg, locked_connection(conn), scheduled=args.scheduled),
         automated=True,
     ),
     "export": Command(
@@ -1122,7 +1122,7 @@ COMMANDS = {
         S,
         "export",
         EXPORT_CHECKS,
-        lambda cfg, _args, conn: export.run(cfg, locked_connection(conn)),
+        lambda cfg, args, conn: export.run(cfg, locked_connection(conn), scheduled=args.scheduled),
         automated=True,
     ),
     "status": Command((), None, None, (), _unlocked(lambda cfg, _args: _lines(status.run(cfg)))),

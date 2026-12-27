@@ -49,9 +49,9 @@ RUN_BUDGET_S = 3 * 3600  # a run stops claiming after this long: it ends before 
 _clock = time.monotonic  # the wait passes' and the run budget's clock (a test patches it)
 
 
-def run(cfg: config.Config, conn: db.Connection) -> None:
+def run(cfg: config.Config, conn: db.Connection, *, scheduled: bool = False) -> None:
     """conn: the command's connection, holding its run lock (cli.main)."""
-    workflow.run_part(workflow.context(cfg, conn, "process"), work)
+    workflow.run_part(workflow.context(cfg, conn, "process", scheduled=scheduled), work)
 
 
 def work(ctx: workflow.Context) -> None:

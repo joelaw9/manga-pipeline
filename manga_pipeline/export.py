@@ -7,6 +7,7 @@ requests at most 1 library scan. Last, it sends the queued reports to Discord (S
 """
 
 import contextlib
+import dataclasses
 import logging
 import shutil
 from collections.abc import Callable
@@ -41,9 +42,9 @@ log = logging.getLogger(__name__)
 REQUESTED_AT = "export.kavita_scan_requested_at"  # meta: when the last library scan request succeeded
 
 
-def run(cfg: config.Config, conn: db.Connection) -> None:
+def run(cfg: config.Config, conn: db.Connection, *, scheduled: bool = False) -> None:
     """conn: the command's connection, holding its run lock (cli.main)."""
-    workflow.run_part(workflow.context(cfg, conn, "export"), work)
+    workflow.run_part(workflow.context(cfg, conn, "export", scheduled=scheduled), work)
 
 
 def work(ctx: workflow.Context) -> None:
@@ -77,25 +78,29 @@ def _work(ctx: workflow.Context) -> None:
     joins.queue(ctx)  # SPEC "Split chapters": under the same cap
     workflow.drain(ctx, {"comicinfo": _comicinfo})
     for series_id in workflow.series_with_ready(ctx, ("publish",)):
+        if workflow.paused(ctx):
+            break
         # A new series Kavita does not hold yet is published by new_series (SPEC "Publishing": it lands whole)
         if not _in_kavita(ctx, series_id) or folder_moved(ctx, series_id):
             continue
         workflow.drain(ctx, {"publish": _publish}, series_id)
     # Every queued rewrite, this run's and what a crash or a reset left: 1 try a run
     finished = rewrite.finish_all(ctx)
-    # Kavita unreachable here ends the run: what is left all needs Kavita. An error reply charges its chapter and ends
-    # the check for the run (SPEC "Chapter stages").
-    workflow.end_waits(ctx, "kavita_scan", confirm.wait_over, stop_on=(http.HttpError,))
-    # Confirm before the new series and the request: every chapter a run published before is then indexed or waiting
-    # on kavita_scan, so the awaited test sees it.
-    workflow.drain(ctx, {"confirm": confirm.run})
+    if not workflow.paused(ctx):
+        # Kavita unreachable here ends the run: what is left all needs Kavita. An error reply charges its chapter and
+        # ends the check for the run (SPEC "Chapter stages").
+        workflow.end_waits(ctx, "kavita_scan", confirm.wait_over, stop_on=(http.HttpError,))
+        # Confirm before the new series and the request: every chapter a run published before is then indexed or
+        # waiting on kavita_scan, so the awaited test sees it.
+        workflow.drain(ctx, {"confirm": confirm.run})
     with workflow.share_errors():
         new_series(ctx)
-    rewrite.restore_all(ctx, skip=finished)
-    # Kavita holds series writes while its scan runs: written by a run when no scan is awaited
-    if scan_awaited(ctx) is None:
-        with workflow.share_errors():
-            kavita_write.run(ctx)
+    if not workflow.paused(ctx):
+        rewrite.restore_all(ctx, skip=finished)
+        # Kavita holds series writes while its scan runs: written by a run when no scan is awaited
+        if scan_awaited(ctx) is None:
+            with workflow.share_errors():
+                kavita_write.run(ctx)
     request_scan(ctx)
 
 
@@ -126,9 +131,11 @@ def new_series(ctx: workflow.Context) -> None:
     Ready: none of its chapters ready or claimed before publish, and its batch open (nothing published, or not yet
     followed by a scan request). Every one ready lands under the run's 1 library scan.
     """
-    if scan_awaited(ctx) is not None:
+    if scan_awaited(ctx) is not None or workflow.paused(ctx):
         return
     for series_id in workflow.series_with_ready(ctx, ("publish",)):
+        if workflow.paused(ctx):
+            break
         series = db.one_row(
             ctx.conn,
             """SELECT s.*, EXISTS (SELECT 1 FROM chapter c WHERE c.series_id = s.id
@@ -142,7 +149,8 @@ def new_series(ctx: workflow.Context) -> None:
         if series["published"] and not series["scan_due"]:
             continue  # its batch's scan is requested: the rest waits for its Kavita id
         if _folder_ready(ctx, series):
-            workflow.drain(ctx, {"publish": publish.run}, series_id)
+            # A new series that started landing must finish landing whole (SPEC "Publishing").
+            workflow.drain(dataclasses.replace(ctx, scheduled=False), {"publish": publish.run}, series_id)
 
 
 def _folder_ready(ctx: workflow.Context, series: db.Row) -> bool:
