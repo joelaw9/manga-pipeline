@@ -23,7 +23,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-from manga_pipeline import archive, config, db, errors, images, strip, workflow
+from manga_pipeline import archive, config, db, errors, images, inpaint, strip, workflow
 from manga_pipeline.junk import badges, cut, decision_store, outcome, question_store, reach, resolver_store
 from manga_pipeline.replies import Json
 
@@ -43,7 +43,7 @@ type Points = tuple[tuple[int, int], ...]
 
 
 class BlankArgs(NamedTuple):
-    """`junk blank`'s arguments: target id, page, box, polygon points, fill override, infill, resolves, file flag."""
+    """`junk blank`'s arguments: target id, page, box, polygon points, fill, infill, solid, resolves, file flag."""
 
     chapter: int
     page: int | None
@@ -51,6 +51,7 @@ class BlankArgs(NamedTuple):
     points: Points
     fill: tuple[int, int, int] | None
     infill: bool = False
+    solid: bool = False
     resolves: int | None = None
     is_file: bool = False
 
@@ -96,6 +97,7 @@ class BlankOptions(NamedTuple):
     """Optional flags for `blank.parse`."""
 
     infill: bool = False
+    solid: bool = False
     resolves: int | None = None
     is_file: bool = False
 
@@ -122,6 +124,9 @@ def parse(
     if opt.resolves is not None and opt.resolves <= 0:
         msg = f"--resolves must be a positive decision id, got {opt.resolves}"
         raise workflow.Refused(msg)
+    if opt.solid and colour is None and not opt.infill:
+        msg = "junk blank --solid requires --infill or --fill"
+        raise workflow.Refused(msg)
     page = int(parts[1]) if len(parts) == FORM_PARTS else None
     return BlankArgs(
         int(parts[0]),
@@ -130,6 +135,7 @@ def parse(
         points,
         colour,
         infill=opt.infill,
+        solid=opt.solid,
         resolves=opt.resolves,
         is_file=opt.is_file,
     )
@@ -141,10 +147,11 @@ def command_text(args: BlankArgs) -> str:
     where = f"{args.chapter}" if args.page is None else f"{args.chapter}:{args.page}"
     fill = "" if args.fill is None else " --fill " + ",".join(map(str, args.fill))
     inf = " --infill" if args.infill else ""
+    sol = " --solid" if args.solid else ""
     res = "" if args.resolves is None else f" --resolves {args.resolves}"
     if args.points:
-        return f"junk blank {flag}{where} --shape {' '.join(f'{x},{y}' for x, y in args.points)}{fill}{inf}{res}"
-    return f"junk blank {flag}{where} {','.join(map(str, args.box))}{fill}{inf}{res}"
+        return f"junk blank {flag}{where} --shape {' '.join(f'{x},{y}' for x, y in args.points)}{fill}{inf}{sol}{res}"
+    return f"junk blank {flag}{where} {','.join(map(str, args.box))}{fill}{inf}{sol}{res}"
 
 
 class _Inputs(NamedTuple):
@@ -281,8 +288,15 @@ def _on_page(args: BlankArgs, pages: _Pages) -> tuple[int, images.Box, Points]:
     raise workflow.Refused(msg)
 
 
+class InfillPreview(NamedTuple):
+    """Optional LaMa preview settings for `page_tiles`."""
+
+    inpainter: images.Inpainter
+    badge: badges.Badge
+
+
 class _Plan(NamedTuple):
-    """A proposal: inputs, badge, named page, box, shape, matches by content page, tiles, and digest."""
+    """A proposal: inputs, badge, named page, box, shape, matches by content page, and digest."""
 
     inputs: _Inputs
     badge: badges.Badge
@@ -291,7 +305,6 @@ class _Plan(NamedTuple):
     box: images.Box
     points: Points
     found: list[badges.Finds]
-    tiles: list[tuple[str, Image.Image]]
     digest: str
     summary: cut.CheckSummary | None = None
 
@@ -313,9 +326,9 @@ def _pick_own_match(
             if not outcome.paint_mask_covers_search(m.mask, m.box, badge.mask, m.tight):
                 msg = f"chapter {args.chapter}: --infill refused (paint mask does not cover search mask)"
                 raise workflow.Refused(msg)
-            ok, why, plain, crossings = outcome.infill_safety(rgb, m.box, m.mask)
+            ok, why = outcome.infill_safety(rgb, m.box, m.mask)
             if not ok:
-                msg = f"chapter {args.chapter}: --infill refused ({why}; plain {plain:.2f}, crossings {crossings})"
+                msg = f"chapter {args.chapter}: --infill refused ({why})"
                 raise workflow.Refused(msg)
             return m
         msg = (
@@ -397,6 +410,42 @@ def _run_paint_check(
     )
 
 
+def _make_badge(
+    args: BlankArgs,
+    rgb: np.ndarray,
+    box: images.Box,
+    points: Points,
+    width: int,
+) -> badges.Badge:
+    if points:
+        return badges.make_shape(rgb, points, width, args.fill, solid=args.solid)
+    if args.solid:
+        x0, y0, x1, y1 = box
+        corners = ((x0, y0), (x1 - 1, y0), (x1 - 1, y1 - 1), (x0, y1 - 1))
+        return badges.make_shape(rgb, corners, width, args.fill, solid=True)
+    return badges.make(rgb, box, width, args.fill)
+
+
+def _plan_form(args: BlankArgs, page: int, box: images.Box, points: Points, badge: badges.Badge) -> list[Json]:
+    form: list[Json] = [
+        "blank",
+        "file" if args.is_file else "chapter",
+        args.chapter,
+        page,
+        list(box),
+        badges.search_key(badge),
+    ]
+    if points:
+        form.append([[x, y] for x, y in points])
+    if args.infill:
+        form.append("infill")
+    if args.solid:
+        form.append("solid")
+    if args.resolves is not None:
+        form.append(["resolves", args.resolves])
+    return form
+
+
 def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tuple[_Plan, _Pages]:
     label = cut.target_label(args.chapter, is_file=args.is_file)
     with db.read_only_snapshot(cfg) as conn:
@@ -418,48 +467,21 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
     n, box, points = _on_page(args, pages)
     rgb = _decode(label, pages.raws[n])
     try:
-        badge = (
-            badges.make_shape(rgb, points, pages.width, args.fill)
-            if points
-            else badges.make(rgb, box, pages.width, args.fill)
-        )
+        badge = _make_badge(args, rgb, box, points, pages.width)
     except ValueError as e:
         msg = f"{label}: {e}"
         raise workflow.Refused(msg) from None
     own = _pick_own_match(args, rgb, box, badge, badges.find(rgb, [badge], pages.width))
     _check_paint_overlap(args, inp, rgb, pages.width, own)
     found: list[badges.Finds] = []
-    tiles: list[tuple[str, Image.Image]] = []
     for i, r in enumerate(pages.raws):
         page_rgb = rgb if i == n else _decode(label, r)
         found.append(badges.find(page_rgb, [badge], pages.width))
-        own_page = pages.indexes[i]
-        tiles.extend(
-            page_tiles(
-                f"page {own_page}",
-                page_rgb,
-                [badges.as_found("", own_page, m) for m in found[-1].matches],
-                [badges.as_found("", own_page, m) for m in found[-1].skipped],
-            )
-        )
     summary = _run_paint_check(cfg, open_rows, pub_rows, badge, infill=args.infill) if run_check else None
-    form: Json = [
-        "blank",
-        "file" if args.is_file else "chapter",
-        args.chapter,
-        pages.indexes[n],
-        list(box),
-        badges.search_key(badge),
-    ]
-    if points:
-        form.append([[x, y] for x, y in points])
-    if args.infill:
-        form.append("infill")
-    if args.resolves is not None:
-        form.append(["resolves", args.resolves])
+    form = _plan_form(args, pages.indexes[n], box, points, badge)
     value: Json = [form, inp.state, [args.chapter, content_digest]]
     digest = hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()[: cut.DIGEST_HEX]
-    return _Plan(inp, badge, rgb, pages.indexes[n], box, points, found, tiles, digest, summary), pages
+    return _Plan(inp, badge, rgb, pages.indexes[n], box, points, found, digest, summary), pages
 
 
 def _outline(draw: ImageDraw.ImageDraw, m: badges.Match, colour: tuple[int, int, int]) -> None:
@@ -488,7 +510,26 @@ def _sheet(rgb: np.ndarray, box: images.Box, points: Points, finds: badges.Finds
     return im.resize((max(1, round(im.width * scale)), max(1, round(im.height * scale))))
 
 
-def unit_pair(rgb: np.ndarray, m: badges.Found, *, painted: bool = True) -> Image.Image:
+def _paint_preview(
+    rgb: np.ndarray,
+    m: badges.Found,
+    inpainter: images.Inpainter | None,
+) -> np.ndarray:
+    if not m["flat"]:
+        if inpainter is None:
+            msg = "infill preview requires an inpainter"
+            raise ValueError(msg)
+        return images.inpaint_blank(rgb, m["box"], m["mask"], inpainter)
+    return images.paint_blank(rgb, m["box"], m["fill"], m["mask"], flat=True)
+
+
+def unit_pair(
+    rgb: np.ndarray,
+    m: badges.Found,
+    *,
+    painted: bool = True,
+    inpainter: images.Inpainter | None = None,
+) -> Image.Image:
     """Return the match's surroundings before (left) and after (right) it is blanked.
 
     painted False (a skipped match): the right is the left, unchanged.
@@ -498,28 +539,44 @@ def unit_pair(rgb: np.ndarray, m: badges.Found, *, painted: bool = True) -> Imag
     pad = 2 * badges.PAD + 10
     crop = (max(0, x0 - pad), max(0, y0 - pad), min(w, x1 + pad), min(h, y1 + pad))
     before = Image.fromarray(rgb).crop(crop)
-    after = (
-        Image.fromarray(images.paint_blank(rgb, m["box"], m["fill"], m["mask"], flat=m["flat"])).crop(crop)
-        if painted
-        else before
-    )
+    after = Image.fromarray(_paint_preview(rgb, m, inpainter)).crop(crop) if painted else before
     pair = Image.new("RGB", (2 * before.width + 4, before.height), "white")
     pair.paste(before, (0, 0))
     pair.paste(after, (before.width + 4, 0))
     return pair
 
 
+def _infill_preview_ok(rgb: np.ndarray, m: badges.Found, badge: badges.Badge) -> bool:
+    box = (m["box"][0], m["box"][1], m["box"][2], m["box"][3])
+    tight = (m["tight"][0], m["tight"][1], m["tight"][2], m["tight"][3])
+    return (
+        outcome.paint_mask_covers_search(m["mask"], box, badge.mask, tight)
+        and outcome.infill_safety(rgb, box, m["mask"])[0]
+    )
+
+
 def page_tiles(
-    label: str, rgb: np.ndarray, hits: Sequence[badges.Found], skipped: Sequence[badges.Found]
+    label: str,
+    rgb: np.ndarray,
+    hits: Sequence[badges.Found],
+    skipped: Sequence[badges.Found],
+    *,
+    preview: InfillPreview | None = None,
 ) -> list[tuple[str, Image.Image]]:
     """Return a page's matches as labelled before/after tiles (unit_pair): blanked ones, then skipped ones."""
-    return [
-        *((f"{label} {badges.paint_text(m['fill'], shape=m['shape'])}", unit_pair(rgb, m)) for m in hits),
-        *(
-            (f"{label} skipped on art, ring {round(100 * m['ring_frac'])}%", unit_pair(rgb, m, painted=False))
-            for m in skipped
-        ),
+    tiles: list[tuple[str, Image.Image]] = [
+        (f"{label} {badges.paint_text(m['fill'], shape=m['shape'])}", unit_pair(rgb, m)) for m in hits
     ]
+    for m in skipped:
+        pct = round(100 * m["ring_frac"])
+        if preview is not None and _infill_preview_ok(rgb, m, preview.badge):
+            infill_m: badges.Found = {**m, "flat": False}
+            tiles.append(
+                (f"{label} infill preview, ring {pct}%", unit_pair(rgb, infill_m, inpainter=preview.inpainter))
+            )
+        else:
+            tiles.append((f"{label} skipped on art, ring {pct}%", unit_pair(rgb, m, painted=False)))
+    return tiles
 
 
 def matches_sheet(tiles: Sequence[tuple[str, Image.Image]]) -> Image.Image:
@@ -581,14 +638,29 @@ def _lines(args: BlankArgs, plan: _Plan, pages: _Pages) -> list[str]:
 
 
 def _save_sheets(cfg: config.Config, args: BlankArgs, plan: _Plan, pages: _Pages) -> tuple[Path, Path]:
+    label = cut.target_label(args.chapter, is_file=args.is_file)
     n = pages.indexes.index(plan.page)
+    preview = InfillPreview(inpaint.for_config(cfg), plan.badge) if args.infill else None
+    tiles_list: list[tuple[str, Image.Image]] = []
+    for i, r in enumerate(pages.raws):
+        page_rgb = plan.rgb if i == n else _decode(label, r)
+        own_page = pages.indexes[i]
+        tiles_list.extend(
+            page_tiles(
+                f"page {own_page}",
+                page_rgb,
+                [badges.as_found("", own_page, m) for m in plan.found[i].matches],
+                [badges.as_found("", own_page, m) for m in plan.found[i].skipped],
+                preview=preview,
+            )
+        )
     tag = cut.target_tag(args.chapter, is_file=args.is_file)
     with cut.workspace(cfg) as work:
         dest = cut.sheet_folder(work)
         path = dest / f"blank-{tag}-{plan.page}.png"
         _sheet(plan.rgb, plan.box, plan.points, plan.found[n]).save(path)
         tiles = dest / f"blank-{tag}-{plan.page}-matches.png"
-        matches_sheet(plan.tiles).save(tiles)
+        matches_sheet(tiles_list).save(tiles)
     return path, tiles
 
 
@@ -619,15 +691,15 @@ def _check_state(conn: db.Connection, inp: _Inputs, args: BlankArgs, given: str)
 
 
 def _geometry_json(args: BlankArgs) -> str:
-    return json.dumps(
-        {
-            "kind": "paint",
-            "fill": None if args.fill is None else list(args.fill),
-            "shape": bool(args.points),
-            "infill": args.infill,
-        },
-        separators=(",", ":"),
-    )
+    obj: dict[str, Json] = {
+        "kind": "paint",
+        "fill": None if args.fill is None else list(args.fill),
+        "shape": bool(args.points) or args.solid,
+        "infill": args.infill,
+    }
+    if args.solid:
+        obj["solid"] = True
+    return json.dumps(obj, separators=(",", ":"))
 
 
 def _check_write_determiner(conn: db.Connection, args: BlankArgs) -> str:
@@ -654,8 +726,16 @@ def _write_blank(
     inp = plan.inputs
     key = badges.search_key(plan.badge)
     n = pages.indexes.index(plan.page)
-    pool = [*plan.found[n].matches, *plan.found[n].skipped] if args.infill else plan.found[n].matches
-    mine = next(m for m in pool if badges.overlaps(m.tight, plan.box))
+    matched_hit = next((m for m in plan.found[n].matches if badges.overlaps(m.tight, plan.box)), None)
+    if matched_hit is not None:
+        mine = matched_hit
+        as_infill = False
+    elif args.infill:
+        mine = next(m for m in plan.found[n].skipped if badges.overlaps(m.tight, plan.box))
+        as_infill = True
+    else:
+        msg = f"{cut.target_label(args.chapter, is_file=args.is_file)}: own match missing"
+        raise workflow.Refused(msg)
     ch_field, file_field = cut.target_info_fields(args.chapter, is_file=args.is_file)
     info: question_store.DecidedInfo = {
         "series": inp.key,
@@ -670,11 +750,15 @@ def _write_blank(
         info["file"] = file_field
     prefix = "f" if args.is_file else "c"
     name = question_store.decided_folder_name(inp.key, "paint", key, f"{prefix}{args.chapter}-{uuid.uuid4().hex[:8]}")
+    found_preview = badges.as_found("", plan.page, mine)
+    if as_infill:
+        found_preview["flat"] = False
+    preview_inpainter = inpaint.for_config(cfg) if as_infill else None
     with workflow.share_errors():
         written = question_store.write_decided_images(
             cfg,
             name,
-            unit_pair(plan.rgb, badges.as_found("", plan.page, mine)),
+            unit_pair(plan.rgb, found_preview, inpainter=preview_inpainter),
             _sheet(plan.rgb, plan.box, plan.points, plan.found[n]),
             info,
         )

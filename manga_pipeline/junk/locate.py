@@ -48,13 +48,6 @@ class Found(NamedTuple):
     reason: str | None
 
 
-class _Span(NamedTuple):
-    """A box on 1 canvas page (`pos`: its position in `cv.pages`), in the page's own pixels."""
-
-    pos: int
-    box: Box
-
-
 class _File(NamedTuple):
     """1 published file cut into units: its archive's page indexes by content page."""
 
@@ -66,41 +59,23 @@ def _not_found(reason: str) -> Found:
     return Found((), 0, is_strip=False, reason=reason)
 
 
-def _on_pages(cv: canvas.Canvas, box: Box) -> list[_Span]:
-    """Return a canvas box as 1 span per page it lies on, without the slivers it leaves on a neighbour."""
-    x0, y0, x1, y1 = box
-    out: list[_Span] = []
-    for pos, p in enumerate(cv.pages):
-        a, b = max(y0, p["top"]), min(y1, p["top"] + p["th"])
-        if b - a < SLIVER_SHARE * (y1 - y0) or b <= a:
-            continue
-        sx, sy = p["w"] / cv.width, p["h"] / p["th"]
-        native = (
-            max(0, math.floor(x0 * sx)),
-            max(0, math.floor((a - p["top"]) * sy)),
-            min(p["w"], math.ceil(x1 * sx)),
-            min(p["h"], math.ceil((b - p["top"]) * sy)),
-        )
-        out.append(_Span(pos, native))
-    return out
-
-
 def _near(a: Box, b: Box, gap: float) -> bool:
     """Return whether 2 boxes lie at most `gap` px apart, both across and down."""
     return max(b[0] - a[2], a[0] - b[2], b[1] - a[3], a[1] - b[3]) <= gap
 
 
-def join_lines(cv: canvas.Canvas, lines: Sequence[Box]) -> list[_Span]:
+def join_lines(cv: canvas.Canvas, lines: Sequence[Box]) -> list[canvas.PageBox]:
     """Return the canvas boxes `lines` as places, top first: joined when near, never across 2 pages."""
-    out: list[_Span] = []
-    for span in sorted((s for line in lines for s in _on_pages(cv, line)), key=lambda s: (s.pos, s.box[1])):
+    out: list[canvas.PageBox] = []
+    projected = (s for line in lines for s in canvas.box_to_pages(cv, line, min_share=SLIVER_SHARE))
+    for span in sorted(projected, key=lambda s: (s.pos, s.box[1])):
         gap = JOIN_SHARE * cv.pages[span.pos]["w"]
         near = next((i for i, o in enumerate(out) if o.pos == span.pos and _near(o.box, span.box, gap)), None)
         if near is None:
             out.append(span)
             continue
         (ax0, ay0, ax1, ay1), (bx0, by0, bx1, by1) = out[near].box, span.box
-        out[near] = _Span(span.pos, (min(ax0, bx0), min(ay0, by0), max(ax1, bx1), max(ay1, by1)))
+        out[near] = canvas.PageBox(span.pos, span.page, (min(ax0, bx0), min(ay0, by0), max(ax1, bx1), max(ay1, by1)))
     return out
 
 
@@ -191,13 +166,13 @@ def _find(cfg: config.Config, file: _File, item: resolver_store.WorklistItem, st
     if not spans:
         return _not_found("no text line of its unit names a site")
     out: list[Place] = []
-    for n, (pos, box) in enumerate(spans[:MAX_PLACES], 1):
-        p = cv.pages[pos]
+    for n, span in enumerate(spans[:MAX_PLACES], 1):
+        p = cv.pages[span.pos]
         sy = p["th"] / p["h"]
-        rows = (p["top"] + math.floor(box[1] * sy), p["top"] + min(p["th"], math.ceil(box[3] * sy)))
+        rows = (p["top"] + math.floor(span.box[1] * sy), p["top"] + min(p["th"], math.ceil(span.box[3] * sy)))
         picture = stem.with_name(f"{stem.name}-{n}.png")
-        _draw(p["path"], box, picture)
-        out.append(Place(file.indexes[p["page"]], box, rows, picture))
+        _draw(p["path"], span.box, picture)
+        out.append(Place(file.indexes[span.page], span.box, rows, picture))
     return Found(tuple(out), len(spans), cv.layout == "strip", None)
 
 

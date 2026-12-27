@@ -34,6 +34,7 @@ from manga_pipeline import (
     edit,
     errors,
     images,
+    inpaint,
     rebuild_encode,
     rewrite,
     strip,
@@ -300,6 +301,7 @@ def _apply_page_ops(
     has_alpha: bool,
     page_overlays: Sequence[edit.BlankOp | edit.InfillOp],
     page_rows: Sequence[tuple[int, int]],
+    inpainter: images.Inpainter | None = None,
 ) -> Image.Image:
     alpha_band = im.getchannel("A") if has_alpha else None
     cur: Image.Image = im
@@ -314,7 +316,10 @@ def _apply_page_ops(
                     else images.paint_blank(arr, op["box"], op["fill"], mask, flat=True)
                 )
             else:
-                arr = images.paint_blank(arr, op["box"], [0, 0, 0], op["mask"], flat=False)
+                if inpainter is None:
+                    msg = "rework infill requires an inpainter"
+                    raise ValueError(msg)
+                arr = images.inpaint_blank(arr, op["box"], op["mask"], inpainter)
         cur = Image.fromarray(arr)
         if alpha_band is not None:
             cur.putalpha(alpha_band)
@@ -336,6 +341,8 @@ def _apply_page_ops(
 def _build_rebuilt_members(
     members: Sequence[tuple[str, bytes]],
     plan_edits: _PagePlan,
+    *,
+    inpainter: images.Inpainter | None = None,
 ) -> tuple[list[rebuild_encode.RebuiltMember], dict[int, str], str | None]:
     rebuilt: list[rebuild_encode.RebuiltMember] = []
     formats: dict[int, str] = {}
@@ -357,6 +364,7 @@ def _build_rebuilt_members(
             has_alpha=has_alpha,
             page_overlays=plan_edits.overlays.get(idx, ()),
             page_rows=plan_edits.removed_rows.get(idx, ()),
+            inpainter=inpainter,
         )
         rebuilt.append(rebuild_encode.RebuiltMember(idx, name, edited, fmt, raw))
         formats[idx] = fmt
@@ -421,6 +429,8 @@ def _prepare_edit_plan(
     series_id: int,
     ch_edit: edit.Edit,
     members: Sequence[tuple[str, bytes]],
+    *,
+    inpainter: images.Inpainter | None = None,
 ) -> tuple[list[tuple[int, int]], str, _PagePlan, list[rebuild_encode.RebuiltMember], dict[int, str], str | None]:
     page_sizes: list[tuple[int, int]] = []
     for idx, (name, raw) in enumerate(members):
@@ -444,7 +454,7 @@ def _prepare_edit_plan(
         return [], "", _PagePlan(set(), {}, {}, set()), [], {}, plan_err
     if len(plan_edits.dropped) >= len(members):
         return [], "", _PagePlan(set(), {}, {}, set()), [], {}, "rework would leave 0 pages"
-    rebuilt, rebuilt_formats, build_err = _build_rebuilt_members(members, plan_edits)
+    rebuilt, rebuilt_formats, build_err = _build_rebuilt_members(members, plan_edits, inpainter=inpainter)
     return page_sizes, layout, plan_edits, rebuilt, rebuilt_formats, build_err
 
 
@@ -458,8 +468,10 @@ def convert_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
     source, members, old_xml, err = _read_live_cbz(ctx, chapter, file)
     if err is not None:
         return workflow.NeedsHuman(err)
+    needs_inpaint = any(op["op"] == "infill" for op in ch_edit["ops"])
+    inpainter = inpaint.for_config(ctx.cfg) if needs_inpaint else None
     page_sizes, layout, plan_edits, rebuilt, rebuilt_formats, prep_err = _prepare_edit_plan(
-        conn, int(chapter["series_id"]), ch_edit, members
+        conn, int(chapter["series_id"]), ch_edit, members, inpainter=inpainter
     )
     if prep_err is not None:
         return workflow.NeedsHuman(prep_err)

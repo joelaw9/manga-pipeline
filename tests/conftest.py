@@ -8,9 +8,10 @@ import logging
 import socket
 from pathlib import Path
 
+import numpy as np
 import pytest
 
-from manga_pipeline import preflight
+from manga_pipeline import inpaint, preflight
 from manga_pipeline.junk import ocr
 
 from tests import base_cfg, pg, timing
@@ -107,6 +108,7 @@ def pytest_configure(config):
     """Register the gpu marker; a process that runs tests takes its pool databases (tests/pg.py)."""
     config.addinivalue_line("markers", "gpu: needs the real Vship library and a GPU (run with --vship PATH)")
     config.addinivalue_line("markers", "real_ocr: runs real RapidOCR ONNX models on CPU instead of the instant fake")
+    config.addinivalue_line("markers", "real_inpaint: runs real LaMa ONNX model on CPU instead of the instant fake")
     if _runs_tests(config):
         pg.process = pg.Process()  # takes its pool databases here, outside every test's timing
 
@@ -163,6 +165,23 @@ def fake_ocr(request, monkeypatch):
     monkeypatch.setattr(ocr, "_new_line_reader", lambda _device: lambda _arr: [])
     monkeypatch.setattr(ocr, "_engines", {})
     monkeypatch.setattr(ocr, "_line_engines", {})
+
+
+@pytest.fixture(autouse=True)
+def fake_inpaint(request, monkeypatch):
+    """Stub LaMa ONNX loading with a fast deterministic mean-fill inpainter, except in real_inpaint tests."""
+    if request.node.get_closest_marker("real_inpaint"):
+        return
+
+    def _mean_fill(patch_rgb, patch_mask):
+        out = patch_rgb.copy()
+        outside = patch_rgb[~patch_mask]
+        fill = np.round(outside.mean(axis=0)).astype(np.uint8) if outside.size else np.zeros(3, dtype=np.uint8)
+        out[patch_mask] = fill
+        return out
+
+    monkeypatch.setattr(inpaint, "for_config", lambda _cfg: _mean_fill)
+    monkeypatch.setattr(inpaint, "check_model", lambda _cfg: None)
 
 
 REAL_LONG_PATHS_VALUE = preflight.long_paths_value

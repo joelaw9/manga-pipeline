@@ -788,14 +788,19 @@ def test_2_overlapping_blanks_on_1_page_are_painted_in_order(tmp_path):
 
 @budget(load="pool")
 def test_a_masked_blank_is_inpainted_as_paint_blank_paints_it(tmp_path):
+    def fake_inpaint(patch_rgb, patch_mask):
+        out = patch_rgb.copy()
+        out[patch_mask] = np.round(patch_rgb[~patch_mask].mean(axis=0)).astype(np.uint8)
+        return out
+
     ch = Chapter(tmp_path, [("001.jpg", jpeg(colour()))])
     mask = np.zeros((20, 30), bool)
     mask[5:15, 5:25] = True
     text = images.mask_text(mask)
     p = ch.plan(_ed({"op": "infill", "page": 0, "box": BOX, "mask": text, "cause": _U}))
-    blanked = image.paint_pages(p, ch.x, tmp_path / "blank")
+    blanked = image.paint_pages(p, ch.x, tmp_path / "blank", inpainter=fake_inpaint)
     with Image.open(ch.x / "001.jpg") as src, Image.open(blanked["001.jpg"]) as got:
-        want = images.paint_blank(np.asarray(src.convert("RGB")), BOX, [0, 0, 0], text, flat=False)
+        want = images.inpaint_blank(np.asarray(src.convert("RGB")), BOX, text, fake_inpaint)
         assert np.array_equal(np.asarray(got.convert("RGB")), want), "convert inpaints the infill under its mask"
 
 

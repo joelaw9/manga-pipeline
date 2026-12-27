@@ -27,20 +27,21 @@ real_load = config.load
 
 
 def link_ocr_models(ml_models_dir: Path) -> None:
-    """Idempotently link `<ml_models_dir>/ocr` to `<repo>/models` via NTFS junction (Windows) or symlink (POSIX)."""
+    """Idempotently link `<ml_models_dir>/ocr` and `<ml_models_dir>/inpaint` to `<repo>/models`."""
     src = (config.ROOT / "models").resolve()
     if not src.is_dir():
         return
     ml_models_dir.mkdir(parents=True, exist_ok=True)
-    link = ml_models_dir / "ocr"
-    if link.exists() or link.is_symlink():
-        return
-    if sys.platform == "win32":
-        import _winapi  # noqa: PLC0415  # Windows-only stdlib module
+    for subdir in ("ocr", "inpaint"):
+        link = ml_models_dir / subdir
+        if link.exists() or link.is_symlink():
+            continue
+        if sys.platform == "win32":
+            import _winapi  # noqa: PLC0415  # Windows-only stdlib module
 
-        _winapi.CreateJunction(str(src), str(link))
-    else:
-        link.symlink_to(src, target_is_directory=True)
+            _winapi.CreateJunction(str(src), str(link))
+        else:
+            link.symlink_to(src, target_is_directory=True)
 
 
 link_ocr_models(TMP / "ml-models")

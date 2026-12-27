@@ -104,7 +104,7 @@ class BlankOp(TypedDict):
 
 
 class InfillOp(TypedDict):
-    """Inpaint pixels under `mask` inside `box` using Telea infill."""
+    """Inpaint pixels under `mask` inside `box` using LaMa infill."""
 
     op: Literal["infill"]
     page: int

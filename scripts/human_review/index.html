@@ -3031,15 +3031,18 @@ function renderAudit() {
   if (!ADATA) { app.textContent = "Loading infill audits..."; loadAudit(); return; }
   const cards = ADATA.items.map(it => {
     const base = `/api/audit/image/${it.dossier_id}/${it.unit_no}`;
+    const isRule = it.decision_id === null;
+    const source = isRule ? `rule ${esc(it.rule || "?")}` : `decision #${it.decision_id}`;
+    const badLabel = isRule ? "Bad (record)" : "Bad (disable infill)";
     return `<div class="focus-card">
       <div class="card-head">
         <div>
-          <b>${esc(it.series_name || it.series_key)}</b> <span style="color:var(--muted);font-size:12px;">file #${it.published_file_id} · dossier #${it.dossier_id} · unit ${it.unit_no} · decision #${it.decision_id}</span>
+          <b>${esc(it.series_name || it.series_key)}</b> <span style="color:var(--muted);font-size:12px;">file #${it.published_file_id} · dossier #${it.dossier_id} · unit ${it.unit_no} · ${source}</span>
           <div style="color:var(--muted);font-size:11px;">${esc(it.library_path)}</div>
         </div>
         <div style="display:flex;gap:8px;">
-          <button class="btn ok" onclick="auditAnswer(${it.dossier_id}, ${it.unit_no}, 'ok')">OK</button>
-          <button class="btn flip" onclick="auditAnswer(${it.dossier_id}, ${it.unit_no}, 'bad')">Bad (disable infill)</button>
+          <button class="btn ok" onclick="auditAnswer(${it.dossier_id}, ${it.unit_no}, 'ok', ${isRule})">OK</button>
+          <button class="btn flip" onclick="auditAnswer(${it.dossier_id}, ${it.unit_no}, 'bad', ${isRule})">${badLabel}</button>
         </div>
       </div>
       <div class="audit-pair">
@@ -3057,8 +3060,11 @@ function renderAudit() {
   </div>`;
 }
 
-async function auditAnswer(dossierId, unitNo, answer) {
-  if (answer === "bad" && !confirm(`Mark dossier #${dossierId} unit ${unitNo} infill BAD? This disables infill on its decision and queues retained-original files on reach.`)) return;
+async function auditAnswer(dossierId, unitNo, answer, isRule) {
+  const warn = isRule
+    ? `Mark rule infill dossier #${dossierId} unit ${unitNo} BAD? This records the bad audit only; restore the file manually with rewrite restore if needed.`
+    : `Mark dossier #${dossierId} unit ${unitNo} infill BAD? This disables infill on its decision and queues retained-original files on reach.`;
+  if (answer === "bad" && !confirm(warn)) return;
   const bar = document.getElementById("actBar");
   let res, out;
   try {

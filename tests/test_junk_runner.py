@@ -128,10 +128,8 @@ def test_runner_decided_junk_page_removed_and_keeps_other_page(tmp_path: Path):
     assert res.dossier.resolutions.get("removed", 0) >= 1
 
 
-@budget(load="fs")
-def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tmp_path: Path):
-    # Use a controlled `art` paint placement in ScanChapterResult to verify audit lifecycle deterministically.
-    # Keep a plain 240 region around the infill box with a dark mark inside and art elsewhere.
+def _infill_audit_fixture(tmp_path: Path):
+    """Build a 2-page segmented chapter with 1 art-ground infill placement on page 0."""
     p1_arr = np.full((120, 200, 3), 240, dtype=np.uint8)
     p1_arr[0:20, :] = _make_art(20, 200, seed=20)
     p1_arr[42:50, 82:98] = 20
@@ -163,13 +161,8 @@ def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tm
         active=True,
         geometry=json.dumps({"fill": None, "shape": False, "infill": True}),
     )
-    dec = decision_store.Decisions.of_index(
-        decision_store.Index([row], [(30, "template", raw_kv, None)]),
-        "s",
-    )
+    dec = decision_store.Decisions.of_index(decision_store.Index([row], [(30, "template", raw_kv, None)]), "s")
     tpl = next(iter(dec.search_templates().values()))
-    p_box = (78, 38, 102, 54)
-    p_mask = images.mask_text(np.ones((16, 24), dtype=bool))
     placement: propose_lookup.Placement = {
         "id": 1_000_100,
         "kind": "placement",
@@ -178,7 +171,7 @@ def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tm
         "key_value": raw_kv,
         "page": 0,
         "tight": (80, 40, 100, 52),
-        "box": p_box,
+        "box": (78, 38, 102, 54),
         "rows": (40, 52),
         "fill": (240, 240, 240),
         "ring_frac": 0.5,
@@ -187,50 +180,56 @@ def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tm
         "pad_top": 0,
         "pad_bottom": 0,
         "shape": False,
-        "mask": p_mask,
+        "mask": images.mask_text(np.ones((16, 24), dtype=bool)),
         "flat": False,
         "infill": True,
         "parent": None,
     }
-    extras = propose_lookup.PageScanExtras((placement,), (), (), {})
     scan = runner.ScanChapterResult(
         seg=seg,
-        extras=extras,
+        extras=propose_lookup.PageScanExtras((placement,), (), (), {}),
         evidence={},
         sightings=(),
         repeating=propose_lookup.RepeatingResult((), None, frozenset()),
         skipped_ocr_ids=frozenset(),
     )
+    return p1_arr, seg, row, raw_kv, dec, scan
 
-    # write_nothing=True skips audit PNG writes.
+
+@budget(load="fs")
+def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tmp_path: Path):
+    """Audit PNGs render under scratch, require audit_scratch_dir, and skip on write_nothing or removed pages."""
+    p1_arr, seg, row, raw_kv, dec, scan = _infill_audit_fixture(tmp_path)
+
     base_opts = _opts(write_nothing=True)._replace(series_aspects=(0.6,))
     res_wn = runner.run_chapter(seg, dec, base_opts, scan=scan)
     assert res_wn.status == "done"
     assert res_wn.dossier is not None
     assert res_wn.dossier.infill_audits == ()
 
-    # write_nothing=False without scratch dir fails fast.
     with pytest.raises(ValueError, match="audit_scratch_dir"):
         runner.run_chapter(seg, dec, base_opts._replace(write_nothing=False), scan=scan)
 
-    # write_nothing=False with scratch dir writes before.png / after.png and matching unit_no.
+    def _fake_inpainter(patch_rgb, patch_mask):
+        out = patch_rgb.copy()
+        out[patch_mask] = np.round(patch_rgb[~patch_mask].mean(axis=0)).astype(np.uint8)
+        return out
+
     scratch = tmp_path / "audit-scratch"
-    opts_aud = base_opts._replace(write_nothing=False, audit_scratch_dir=scratch, audit_folder_prefix="1-1")
+    opts_aud = base_opts._replace(
+        write_nothing=False, audit_scratch_dir=scratch, audit_folder_prefix="1-1", inpaint_fn=_fake_inpainter
+    )
     res_aud = runner.run_chapter(seg, dec, opts_aud, scan=scan)
     assert res_aud.status == "done"
     assert res_aud.dossier is not None
     assert len(res_aud.dossier.infill_audits) == 1
     audit = res_aud.dossier.infill_audits[0]
     assert res_aud.dossier.judged_units[audit.unit_no].resolution == "infilled"
-    assert (scratch / f"1-1-{audit.unit_no}" / "before.png").is_file()
-    assert (scratch / f"1-1-{audit.unit_no}" / "after.png").is_file()
-    # Verify images.paint_blank output was actually saved (after differs from before inside the mask).
     before_arr = np.asarray(Image.open(scratch / f"1-1-{audit.unit_no}" / "before.png").convert("RGB"))
     after_arr = np.asarray(Image.open(scratch / f"1-1-{audit.unit_no}" / "after.png").convert("RGB"))
     assert before_arr.shape == p1_arr.shape == after_arr.shape, "audit crops include clamped surrounding context"
     assert not np.array_equal(before_arr, after_arr), "infill audit after.png must reflect painted pixels"
 
-    # Removing page 0 suppresses the infill audit completely.
     leaf0 = next(u for u in seg.units if u["kind"] == "leaf" and u["page_index"] == 0)
     rm_row = row._replace(id=31, found_by=None, geometry=None)
     dec_rm = decision_store.Decisions.of_index(
@@ -247,27 +246,33 @@ def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tm
 
 @budget(load="pure")
 def test_render_infill_audit_pair_pads_clamps_and_matches_full_page_inpaint():
+    """Audit crop is byte-identical to full-page paint_blank on tall strips including edge-touching masks."""
     rng = np.random.default_rng(7)
-    arr = rng.integers(30, 230, size=(520, 600, 3), dtype=np.uint8)
+    arr = rng.integers(30, 230, size=(900, 600, 3), dtype=np.uint8)
     page = Image.fromarray(arr, "RGB")
     pad = runner.INFILL_AUDIT_PAD
-    assert pad >= images.INPAINT_CONTEXT
+
+    def _context_sensitive_inpainter(patch_rgb, patch_mask):
+        out = patch_rgb.copy()
+        # Depend on full patch mean + dimensions so any crop mismatch fails byte-equality immediately.
+        avg = np.round(patch_rgb.mean(axis=(0, 1))).astype(np.uint8)
+        out[patch_mask] = avg
+        return out
 
     cases = [
-        # interior box: full pad on all 4 sides
-        ((220, 200, 280, 240), (60 + 2 * pad, 40 + 2 * pad)),
+        # interior box: patch window (512x512) extends beyond INFILL_AUDIT_PAD (160)
+        ((260, 420, 320, 460), (60 + 2 * pad, 40 + 2 * pad)),
         # top-left edge box: clamped at (0, 0)
         ((0, 0, 50, 40), (50 + pad, 40 + pad)),
-        # bottom-right edge box: clamped at (600, 520)
-        ((550, 480, 600, 520), (50 + pad, 40 + pad)),
+        # bottom-right edge box: clamped at (600, 900)
+        ((550, 860, 600, 900), (50 + pad, 40 + pad)),
     ]
     for box, want_size in cases:
         x0, y0, x1, y1 = box
         bw, bh = x1 - x0, y1 - y0
-        # Edge-touching mask so OpenCV Telea actually samples INPAINT_CONTEXT pixels outside `box`.
         m = np.ones((bh, bw), dtype=bool)
         mask = images.mask_text(m)
-        before, after = runner.render_infill_audit_pair(page, box, mask)
+        before, after = runner.render_infill_audit_pair(page, box, mask, inpainter=_context_sensitive_inpainter)
         assert before.size == want_size
         assert after.size == want_size
 
@@ -275,7 +280,7 @@ def test_render_infill_audit_pair_pads_clamps_and_matches_full_page_inpaint():
         cy0 = max(0, y0 - pad)
         cx1 = min(page.width, x1 + pad)
         cy1 = min(page.height, y1 + pad)
-        full_painted = images.paint_blank(arr, list(box), [0, 0, 0], mask, flat=False)
+        full_painted = images.inpaint_blank(arr, list(box), mask, _context_sensitive_inpainter)
         assert np.array_equal(np.asarray(before), arr[cy0:cy1, cx0:cx1])
         assert np.array_equal(np.asarray(after), full_painted[cy0:cy1, cx0:cx1])
 
@@ -1473,3 +1478,274 @@ def test_an_undecided_piece_between_2_removed_mid_chapter_lines_stays(tmp_path: 
     assert _removed(res, (2000, 2020))
     assert _removed(res, (2045, 2065))
     assert not _removed(res, (2030, 2035)), "nobody judged the piece between the 2 lines"
+
+
+def _fake_inpaint_rgb(patch_rgb: np.ndarray, patch_mask: np.ndarray) -> np.ndarray:
+    out = patch_rgb.copy()
+    outside = patch_rgb[~patch_mask]
+    out[patch_mask] = np.round(outside.mean(axis=0)).astype(np.uint8) if outside.size else 0
+    return out
+
+
+def _stamp_words() -> ocr.WordLists:
+    return {
+        "keywords": ["read at", ".com", ".net", ".org", ".gg", ".io", ".me", "*scans"],
+        "weak": [".com", ".net", ".org", ".gg", ".io", ".me", "*scans"],
+        "paired": ["read at"],
+        "suppress": [],
+    }
+
+
+def _stamp_ev(text: str, height: int) -> propose.UnitEvidence:
+    return propose.UnitEvidence(
+        ocr_text=text,
+        wording=None,
+        unit_height=height,
+        text_hits=(".com",),
+        domain_hit=True,
+        qr_urls=(),
+        qr_junk=False,
+        clip_b64=None,
+        semantic_hit=False,
+        semantic_reasons=(),
+        band_metrics=None,
+    )
+
+
+@budget(load="fs", seconds=1.5)
+@pytest.mark.parametrize("drop_ev", [False, True], ids=["with-ev", "body-ev-none"])
+def test_runner_ocr_stamps_reactive_resolves_contains_junk_and_audits(tmp_path: Path, *, drop_ev: bool):
+    """Reactive ocr_stamps resolves kept contains-junk units (even body ev=None) and emits null-decision audit rows."""
+    p1, n1, s1 = _save_page(tmp_path, "001.png", _make_art(1200, 600, seed=55))
+    seg = segment.segment_chapter([p1], [n1], [s1], layout="strip")
+    u = seg.units[0]
+    dec = decision_store.Decisions.of_index(
+        decision_store.index_of([_dec_row(40, "contains junk")], [(40, "signature", u["signature"], None)]), "s"
+    )
+    ev_map = {} if drop_ev else {u["id"]: _stamp_ev("asurascans.com", 1200)}
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence=ev_map,
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    scratch = tmp_path / "audit-scratch"
+    opts = _opts(write_nothing=False)._replace(
+        words=_stamp_words(),
+        audit_scratch_dir=scratch,
+        audit_folder_prefix="s1-1",
+        inpaint_fn=_fake_inpaint_rgb,
+        ocr_boxes_fn=lambda _im: [((350, 200, 520, 232), "asurascans.com")],
+    )
+    if drop_ev:
+        # Leave evidence_cache truly empty (no placeholder OCR) to mimic body-zone skip.
+        u["zone"] = "body"
+        res = runner.run_chapter(seg, dec, opts, scan=scan)
+    else:
+        res = runner.run_chapter(seg, dec, opts, scan=scan)
+    assert res.status == "done", res.reason
+    assert res.dossier is not None
+    assert res.edit is not None
+    assert any(op["op"] == "infill" for op in res.edit["ops"])
+    parents = [j for j in res.dossier.judged_units if j.nature == "contains junk"]
+    assert len(parents) == 1
+    assert parents[0].resolution is None
+    rules = [j for j in res.dossier.judged_units if j.determiner == "rule" and j.rule == "ocr_stamp:asura"]
+    assert len(rules) == 1
+    assert rules[0].decision_id is None
+    assert rules[0].resolution == "infilled"
+    assert len(res.dossier.infill_audits) == 1
+    assert res.dossier.infill_audits[0].decision_id is None
+
+
+@budget(load="fs", seconds=1.5)
+def test_runner_ocr_stamps_reactive_skips_qr_and_empty_ev(tmp_path: Path):
+    """Reactive ocr_stamps skips units with qr_junk or empty cached ocr_text."""
+    p1, n1, s1 = _save_page(tmp_path, "001.png", _make_art(1200, 600, seed=56))
+    seg = segment.segment_chapter([p1], [n1], [s1], layout="strip")
+    u = seg.units[0]
+    dec = decision_store.Decisions.of_index(
+        decision_store.index_of([_dec_row(41, "contains junk")], [(41, "signature", u["signature"], None)]), "s"
+    )
+    base_opts = _opts(write_nothing=True)._replace(
+        words=_stamp_words(),
+        ocr_boxes_fn=lambda _im: [((350, 200, 520, 232), "asurascans.com")],
+    )
+    qr_ev = _stamp_ev("asurascans.com", 1200)._replace(qr_junk=True)
+    empty_ev = _stamp_ev("", 1200)
+    for ev_obj in (qr_ev, empty_ev):
+        scan = runner.ScanChapterResult(
+            seg=seg,
+            extras=propose_lookup.PageScanExtras((), (), (), {}),
+            evidence={u["id"]: ev_obj},
+            sightings=(),
+            repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+            skipped_ocr_ids=frozenset(),
+        )
+        res = runner.run_chapter(seg, dec, base_opts, scan=scan)
+        assert res.edit is not None
+        assert not any(op["op"] == "infill" for op in res.edit["ops"])
+        assert res.dossier is not None
+        assert any(j.nature == "contains junk" and j.resolution == "kept" for j in res.dossier.judged_units)
+
+
+@budget(load="fs", seconds=4.0)
+def test_runner_ocr_stamps_proactive_blocks_short_recurring_offered_and_protects_rows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Proactive ocr_stamps skips <800 px, recurring, and offered units; stamp_rows protects resolved rows."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    empty_dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s")
+    p_short, n_short, s_short = _save_page(tmp_path, "short.png", _make_art(600, 600, seed=71))
+    seg_short = segment.segment_chapter([p_short], [n_short], [s_short], layout="pages")
+    u_short = seg_short.units[0]
+    opts = _opts(write_nothing=True)._replace(
+        words=_stamp_words(),
+        ml_score_fn=lambda _inp: ml_scorer.Score(0.05, "keep"),
+        ocr_boxes_fn=lambda _im: [((350, 200, 520, 232), "asurascans.com")],
+    )
+    scan_short = runner.ScanChapterResult(
+        seg=seg_short,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={u_short["id"]: _stamp_ev("asurascans.com", 600)},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    assert runner.run_chapter(seg_short, empty_dec, opts, scan=scan_short).status == "waiting"
+
+    p_leaf, n_leaf, s_leaf = _save_page(tmp_path, "leaf2.png", _make_art(1000, 600, seed=72))
+    seg_leaf = segment.segment_chapter([p_leaf], [n_leaf], [s_leaf], layout="pages")
+    u_leaf = seg_leaf.units[0]
+    scan_leaf = runner.ScanChapterResult(
+        seg=seg_leaf,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={u_leaf["id"]: _stamp_ev("asurascans.com", 1000)},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    rec_opts = opts._replace(
+        sightings=scan_store.SightingIndex([(f"ch-{i}", "signature", u_leaf["signature"]) for i in range(4)]),
+        current_identity="ch-cur",
+    )
+    assert runner.run_chapter(seg_leaf, empty_dec, rec_opts, scan=scan_leaf).status == "waiting"
+
+    off_opts = opts._replace(
+        offers=[offer.OfferRow(1, 1, None, opts.content_digest, 0, offer.WHOLE_PAGE, "2026-01-01T00:00:00Z")]
+    )
+    assert runner.run_chapter(seg_leaf, empty_dec, off_opts, scan=scan_leaf).status == "waiting"
+
+    # Strip with [junk_top 0:200, stamped_short 230:245, junk_bot 275:475, story 600:2200]:
+    # inter-taken gap is 75 px (< wedge 78 px at width 600), so cleanup._step_inter_taken deletes 230:245
+    # once reactive contains-junk clears its parent resolution=None unless state.stamp_rows protects it.
+    arr = np.full((2200, 600, 3), 255, dtype=np.uint8)
+    arr[0:200] = _make_art(200, 600, seed=81)
+    arr[230:245] = _make_art(15, 600, seed=82)
+    arr[275:475] = _make_art(200, 600, seed=83)
+    arr[600:2200] = _make_art(1600, 600, seed=84)
+    p_st, n_st, s_st = _save_page(tmp_path, "strip_guard.png", arr)
+    seg_st = segment.segment_chapter([p_st], [n_st], [s_st], layout="strip")
+    u_top = next(u for u in seg_st.units if u["rows"] == (0, 200))
+    u_mid = next(u for u in seg_st.units if u["rows"] == (230, 245))
+    u_bot = next(u for u in seg_st.units if u["rows"] == (275, 475))
+    dec_st = decision_store.Decisions.of_index(
+        decision_store.index_of(
+            [_dec_row(50, "junk"), _dec_row(51, "junk"), _dec_row(52, "contains junk")],
+            [
+                (50, "signature", u_top["signature"], None),
+                (51, "signature", u_bot["signature"], None),
+                (52, "signature", u_mid["signature"], None),
+            ],
+        ),
+        "s",
+    )
+    scan_st = runner.ScanChapterResult(
+        seg=seg_st,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={u_mid["id"]: _stamp_ev("asurascans.com", 15)},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    guard_opts = opts._replace(ocr_boxes_fn=lambda _im: [((350, 4, 520, 11), "asurascans.com")])
+    res_st = runner.run_chapter(seg_st, dec_st, guard_opts, scan=scan_st)
+    assert res_st.status == "done", res_st.reason
+    assert res_st.edit is not None
+    assert any(op["op"] == "infill" for op in res_st.edit["ops"])
+    assert not _removed(res_st, (230, 245)), "stamp_rows must shield short stamped unit from cleanup.inter_taken"
+
+
+@budget(load="fs", seconds=1.5)
+def test_runner_ocr_stamps_proactive_respects_ml_and_proposal_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Proactive ocr_stamps resolves tall unscored blocks and low-prob leaves, and skips gated proposals."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    # Tall strip block (>1600 px) — ML does not score it, proactive still resolves it cleanly.
+    p_tall, n_tall, s_tall = _save_page(tmp_path, "tall.png", _make_art(2400, 600, seed=61))
+    seg_tall = segment.segment_chapter([p_tall], [n_tall], [s_tall], layout="strip")
+    u_tall = seg_tall.units[0]
+    ev_tall = {u_tall["id"]: _stamp_ev("asurascans.com", 2400)}
+    scan_tall = runner.ScanChapterResult(
+        seg=seg_tall,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence=ev_tall,
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    empty_dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s")
+    base_opts = _opts(write_nothing=True)._replace(
+        words=_stamp_words(),
+        ml_score_fn=lambda _inp: ml_scorer.Score(0.05, "keep"),
+        ocr_boxes_fn=lambda _im: [((350, 200, 520, 232), "asurascans.com")],
+    )
+    res_tall = runner.run_chapter(seg_tall, empty_dec, base_opts, scan=scan_tall)
+    assert res_tall.status == "done", res_tall.reason
+    assert res_tall.edit is not None
+    assert any(op["op"] == "infill" for op in res_tall.edit["ops"])
+
+    # When ocr_boxes_fn is None (junk sweep invariant), unit stays waiting with 0 ops.
+    res_none = runner.run_chapter(seg_tall, empty_dec, base_opts._replace(ocr_boxes_fn=None), scan=scan_tall)
+    assert res_none.status == "waiting"
+
+    # Scored leaf with prob >= 0.20 must NOT be resolved proactively.
+    res_hi = runner.run_chapter(
+        seg_tall,
+        empty_dec,
+        base_opts._replace(ml_score_fn=lambda _inp: ml_scorer.Score(0.95, "keep")),
+        scan=scan_tall,
+    )
+    # Note: tall non-page_end block (>1600) is unscored so test high prob on a <=1600 leaf.
+    assert res_hi.status == "done"
+    p_leaf, n_leaf, s_leaf = _save_page(tmp_path, "leaf.png", _make_art(1000, 600, seed=62))
+    seg_leaf = segment.segment_chapter([p_leaf], [n_leaf], [s_leaf], layout="pages")
+    u_leaf = seg_leaf.units[0]
+    scan_leaf = runner.ScanChapterResult(
+        seg=seg_leaf,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={u_leaf["id"]: _stamp_ev("asurascans.com", 1000)},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    assert runner.run_chapter(seg_leaf, empty_dec, base_opts, scan=scan_leaf).status == "done"
+    assert (
+        runner.run_chapter(
+            seg_leaf,
+            empty_dec,
+            base_opts._replace(ml_score_fn=lambda _inp: ml_scorer.Score(0.50, "keep")),
+            scan=scan_leaf,
+        ).status
+        == "waiting"
+    )
+    assert (
+        runner.run_chapter(
+            seg_leaf,
+            empty_dec,
+            base_opts._replace(has_open_question_fn=lambda _sig: True),
+            scan=scan_leaf,
+        ).status
+        == "waiting"
+    )

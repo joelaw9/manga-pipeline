@@ -10,7 +10,7 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import images
-from manga_pipeline.junk import badges, marks, propose_lookup
+from manga_pipeline.junk import badges, marks, outcome, propose_lookup
 
 from tests import pages as fx
 from tests.timing import budget
@@ -498,3 +498,21 @@ def test_cut_template_rejects_noisy_high_delta_or_simple_false_match():
     unrelated = np.full((300, 300, 3), 20, np.uint8)
     unrelated[100:120, 50:250] = 80
     assert badges.find(unrelated, [simple_tpl], 300, cut_indices={0}).matches == []
+
+
+@budget(seconds=2.0, load="pure")
+def test_solid_shape_paints_full_grown_polygon_and_survives_scaling():
+    """Solid shape badge paints every pixel in its grown polygon across luma shifts and keeps solid when scaled."""
+    page = with_mascot((400, 500))
+    solid_badge = badges.make_shape(with_mascot((100, 100)), octagon(100, 100), 800, None, solid=True)
+    assert solid_badge.solid is True
+    scaled_badge = badges.scaled(solid_badge, 400)
+    assert scaled_badge.solid is True
+
+    # Shift a patch inside the octagon far past AGREE_TOL (same setup where non-solid skips it).
+    page[570:600, 470:500] += 128
+    (m_solid,) = badges.find(page, [solid_badge], 800).matches
+    mask = images.mask_of(m_solid.mask, m_solid.box)
+    px0, py0, _, _ = m_solid.box
+    assert bool(mask[585 - py0, 485 - px0])
+    assert outcome.paint_mask_covers_search(m_solid.mask, m_solid.box, solid_badge.mask, m_solid.tight)

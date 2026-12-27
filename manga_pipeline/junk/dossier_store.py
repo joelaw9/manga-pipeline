@@ -62,7 +62,7 @@ class InfillAuditDraft(NamedTuple):
     """1 row to insert into `infill_audit`."""
 
     unit_no: int
-    decision_id: int
+    decision_id: int | None
     images: str
 
 
@@ -109,7 +109,7 @@ class InfillAuditRow(NamedTuple):
 
     dossier_id: int
     unit_no: int
-    decision_id: int
+    decision_id: int | None
     images: str
     answer: str | None
 
@@ -350,7 +350,7 @@ def load_infill_audits(conn: db.Connection, dossier_id: int) -> list[InfillAudit
         InfillAuditRow(
             dossier_id=int(r[0]),
             unit_no=int(r[1]),
-            decision_id=int(r[2]),
+            decision_id=None if r[2] is None else int(r[2]),
             images=str(r[3]),
             answer=None if r[4] is None else str(r[4]),
         )
@@ -402,7 +402,7 @@ def answer_infill_audit(
     return InfillAuditRow(
         dossier_id=int(row[0]),
         unit_no=int(row[1]),
-        decision_id=int(row[2]),
+        decision_id=None if row[2] is None else int(row[2]),
         images=str(row[3]),
         answer=answer,
     )

@@ -1,7 +1,7 @@
 """Exact-pixel render and plan tests for every edit operation, old and new (Phase 4 PR 4.5a).
 
 Uses lossless PNG sources with hand-made solid colour row bands so every surviving pixel, stack order, crop, merge,
-stitched/resliced divide, blank, and Telea infill is verified exactly on both the rendered-AVIF input PNGs and the
+stitched/resliced divide, blank, and LaMa infill is verified exactly on both the rendered-AVIF input PNGs and the
 rendered-lossless output PNGs (A7, Decision 4.4).
 """
 
@@ -370,7 +370,7 @@ def test_blank_box_and_masked_flat_match_hand_made_pixels_on_avif_and_lossless(t
 
 
 @budget(load="pool")
-def test_infill_applies_telea_and_preserves_outside_mask_on_avif_and_lossless(tmp_path, monkeypatch):
+def test_infill_applies_lama_and_preserves_outside_mask_on_avif_and_lossless(tmp_path, monkeypatch):
     monkeypatch.setattr(image, "MAX_SIZE_RATIO", 100.0)
     rng = np.random.default_rng(7)
     base_arr = np.repeat(np.linspace(40, 200, 24, dtype=np.uint8)[:, None], 24, axis=1)
@@ -382,7 +382,13 @@ def test_infill_applies_telea_and_preserves_outside_mask_on_avif_and_lossless(tm
     full_mask[8:16, 8:16] = mask
     mask_txt = images.mask_text(mask)
     e = _make_edit({"op": "infill", "page": 0, "box": [8, 8, 16, 16], "mask": mask_txt, "cause": _unit_cause(1)})
-    expected = images.paint_blank(base_rgb, [8, 8, 16, 16], [0, 0, 0], mask_txt, flat=False)
+
+    def fake_inpaint(patch_rgb, patch_mask):
+        out = patch_rgb.copy()
+        out[patch_mask] = np.round(patch_rgb[~patch_mask].mean(axis=0)).astype(np.uint8)
+        return out
+
+    expected = images.inpaint_blank(base_rgb, [8, 8, 16, 16], mask_txt, fake_inpaint)
     assert not np.array_equal(expected[full_mask], base_rgb[full_mask]), "mask pixels changed"
     assert not np.array_equal(expected[full_mask], np.zeros((16, 3), dtype=np.uint8)), "not flat filled with 0"
     assert np.array_equal(expected[~full_mask], base_rgb[~full_mask]), "pixels outside mask strictly unchanged"
@@ -391,13 +397,13 @@ def test_infill_applies_telea_and_preserves_outside_mask_on_avif_and_lossless(tm
     p_avif = ch_avif.plan(e, layout="pages")
     assert plan.edit_renders(p_avif.edits)
     assert p_avif.edits["blank"][0]["flat"] is False
-    rec_avif = ch_avif.run(p_avif)
+    rec_avif = ch_avif.run(p_avif, inpainter=fake_inpaint)
     assert rec_avif["outcome"] == "avif"
     assert np.array_equal(_arr(ch_avif.rendered_dir / "001.png"), expected)
 
     fake.SCORE[0] = lambda _ref, _dec: 50.0
     ch_ll = Chapter(tmp_path / "lossless", [("001.png", png(Image.fromarray(base_rgb, "RGB")))])
-    rec_ll = ch_ll.run(ch_ll.plan(e, layout="pages"))
+    rec_ll = ch_ll.run(ch_ll.plan(e, layout="pages"), inpainter=fake_inpaint)
     assert rec_ll["outcome"] == "lossless"
     assert np.array_equal(_arr(ch_ll.out / "001.png"), expected)
 

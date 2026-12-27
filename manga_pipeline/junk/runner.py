@@ -27,8 +27,10 @@ from manga_pipeline.junk import (
     determine,
     dossier_store,
     junk_domains,
+    ml_features,
     ml_scorer,
     ocr,
+    ocr_stamps,
     offer,
     outcome,
     propose,
@@ -43,7 +45,9 @@ from manga_pipeline.replies import Json
 MAX_ROUNDS = 10  # D21: settled in Phase 6 test batch (max observed 3 across 428 chapters).
 MAX_SUBSPLITS = 12  # caps proposal-time edge sub-splits per chapter so cascading splits stay bounded
 _MIN_SPLIT_CHILDREN = 2  # a sub-split must yield at least 2 signable child blocks
-INFILL_AUDIT_PAD = 160  # px surrounding page context around infill box (>= images.INPAINT_CONTEXT)
+INFILL_AUDIT_PAD = 160  # px surrounding page context around infill box (matches images.INPAINT_PATCH_PAD)
+PROACTIVE_MIN_NORM_HEIGHT = 800  # matches ocr.MAX_WEAK_PX; shorter strips stay on normal decisioning
+PROACTIVE_MAX_ML_PROB = 0.20  # rejects >98% of pure junk cards while passing 86% of contains-junk panels
 _OVERLAY_ID_GAP = 1_000_000  # keeps resegment_range unit IDs strictly disjoint from overlay IDs.
 
 
@@ -89,6 +93,8 @@ class RunOptions(NamedTuple):
     rework: bool = False
     ocr_lines_fn: subsplit.OcrLinesFn | None = None
     staff_credits_fn: subsplit.StaffCreditsFn | None = None
+    inpaint_fn: images.Inpainter | None = None
+    ocr_boxes_fn: Callable[[Image.Image], list[ocr.TextBox]] | None = None
 
 
 class MlDecisionDraft(NamedTuple):
@@ -227,6 +233,7 @@ class _LoopState:
     extra_splits: list[int] = field(default_factory=list)
     subsplit_attempted: set[tuple[int, int]] = field(default_factory=set)
     subsplits_done: int = 0
+    stamp_rows: dict[int, tuple[int, int]] = field(default_factory=dict)
 
 
 def overlay_start_id(seg: segment.SegmentResult) -> int:
@@ -838,21 +845,36 @@ def _clean_state(state: _LoopState) -> cleanup.CleanupResult:
     )
 
 
-def render_infill_audit_pair(im: Image.Image, box: images.Box, mask: str) -> tuple[Image.Image, Image.Image]:
+def render_infill_audit_pair(
+    im: Image.Image,
+    box: images.Box,
+    mask: str,
+    *,
+    inpainter: images.Inpainter,
+) -> tuple[Image.Image, Image.Image]:
     """Return `(before, after)` RGB crops padded by `INFILL_AUDIT_PAD` px (clamped to page bounds).
 
-    Cropping before painting is byte-identical to full-page `images.paint_blank` because
-    `INFILL_AUDIT_PAD >= images.INPAINT_CONTEXT`, while avoiding a full-page RGB copy on tall strips.
+    Crops the per-axis union of `images.inpaint_patch_bounds` and the audit crop, then invokes `images.inpaint_blank`
+    on the exact `inpaint_patch_bounds` slice so `after` is byte-identical to full-page inpainting without copying a
+    full tall strip.
     """
     x0, y0, x1, y1 = box
-    cx0 = max(0, x0 - INFILL_AUDIT_PAD)
-    cy0 = max(0, y0 - INFILL_AUDIT_PAD)
-    cx1 = min(im.width, x1 + INFILL_AUDIT_PAD)
-    cy1 = min(im.height, y1 + INFILL_AUDIT_PAD)
-    before = im.crop((cx0, cy0, cx1, cy1)).convert("RGB")
-    local_box = [x0 - cx0, y0 - cy0, x1 - cx0, y1 - cy0]
-    painted = images.paint_blank(np.asarray(before), local_box, [0, 0, 0], mask, flat=False)
-    return before, Image.fromarray(painted, "RGB")
+    ax0 = max(0, x0 - INFILL_AUDIT_PAD)
+    ay0 = max(0, y0 - INFILL_AUDIT_PAD)
+    ax1 = min(im.width, x1 + INFILL_AUDIT_PAD)
+    ay1 = min(im.height, y1 + INFILL_AUDIT_PAD)
+    px0, py0, px1, py1 = images.inpaint_patch_bounds(im.width, im.height, box)
+    ux0, uy0 = min(px0, ax0), min(py0, ay0)
+    ux1, uy1 = max(px1, ax1), max(py1, ay1)
+    union_im = im.crop((ux0, uy0, ux1, uy1)).convert("RGB")
+    union_arr = np.asarray(union_im).copy()
+    local_box = [x0 - px0, y0 - py0, x1 - px0, y1 - py0]
+    patch = union_arr[py0 - uy0 : py1 - uy0, px0 - ux0 : px1 - ux0]
+    painted_patch = images.inpaint_blank(patch, local_box, mask, inpainter)
+    union_arr[py0 - uy0 : py1 - uy0, px0 - ux0 : px1 - ux0] = painted_patch
+    before = union_im.crop((ax0 - ux0, ay0 - uy0, ax1 - ux0, ay1 - uy0))
+    after = Image.fromarray(union_arr[ay0 - uy0 : ay1 - uy0, ax0 - ux0 : ax1 - ux0], "RGB")
+    return before, after
 
 
 def _render_infill_audits(
@@ -873,6 +895,9 @@ def _render_infill_audits(
     if opts.audit_scratch_dir is None or opts.audit_folder_prefix is None:
         msg = "audit_scratch_dir and audit_folder_prefix are required when infill ops survive and write_nothing=False"
         raise ValueError(msg)
+    if opts.inpaint_fn is None:
+        msg = "RunOptions.inpaint_fn is required when infill ops survive and write_nothing=False"
+        raise ValueError(msg)
     drafts: list[dossier_store.InfillAuditDraft] = []
     files: list[tuple[Path, str]] = []
     for uid, cand in sorted(state.infill_candidates.items()):
@@ -887,7 +912,7 @@ def _render_infill_audits(
         if im is None:
             im = strip.open_page(lp["path"])
             state.native_cache[lp["path"]] = im
-        before, after = render_infill_audit_pair(im, cand.box, cand.mask)
+        before, after = render_infill_audit_pair(im, cand.box, cand.mask, inpainter=opts.inpaint_fn)
         rel = f"infill-audit/{opts.audit_folder_prefix}-{unit_no}"
         folder = opts.audit_scratch_dir / f"{opts.audit_folder_prefix}-{unit_no}"
         folder.mkdir(parents=True, exist_ok=True)
@@ -930,7 +955,11 @@ def _build_dossier(
 
     audit_drafts, audit_files = _render_infill_audits(state, ed["ops"], unit_no_by_id)
     units_count = (
-        len(state.active_units) + len(state.retired_ids) + len(state.extras.placements) + len(state.all_spots_by_id)
+        len(state.active_units)
+        + len(state.retired_ids)
+        + len(state.extras.placements)
+        + len(state.all_spots_by_id)
+        + len(state.stamp_rows)
     )
     opts = state.opts
     doc: dict[str, Json] = {"edit": _edit_to_json(ed), "rounds": rounds_run}
@@ -958,6 +987,7 @@ def _protected_ranges(state: _LoopState) -> list[tuple[int, int]]:
     rows_by_id: dict[int, tuple[int, int]] = {uid: u["rows"] for uid, u in state.all_units_by_id.items()}
     rows_by_id.update({p["id"]: p["rows"] for p in state.extras.placements})
     rows_by_id.update({sid: s["rows"] for sid, s in state.all_spots_by_id.items()})
+    rows_by_id.update(state.stamp_rows)
     kept = [
         rows_by_id[uid]
         for uid, res in state.all_resolutions.items()
@@ -1463,6 +1493,136 @@ def _waiting_result(state: _LoopState, rounds_run: int) -> RunResult:
     )
 
 
+def _next_stamp_overlay_id(state: _LoopState) -> int:
+    highest = max(
+        (
+            overlay_start_id(state.seg) - 1,
+            *state.all_units_by_id,
+            *(p["id"] for p in state.extras.placements),
+            *state.all_spots_by_id,
+            *state.all_resolutions,
+            *state.stamp_rows,
+        ),
+    )
+    return highest + 1
+
+
+def _existing_overlay_boxes(state: _LoopState) -> dict[int, list[images.Box]]:
+    out: dict[int, list[images.Box]] = {}
+    for op in state.all_ops:
+        if op["op"] == "blank" or op["op"] == "infill":
+            x0, y0, x1, y1 = op["box"]
+            out.setdefault(op["page"], []).append((x0, y0, x1, y1))
+    return out
+
+
+def _proactive_stamp_allowed(
+    state: _LoopState,
+    u: segment.Unit,
+    prop: propose.Proposal,
+    removed_spans: tuple[tuple[int, int], ...],
+) -> bool:
+    uid = u["id"]
+    if (
+        u["kind"] not in ("block", "leaf")
+        or uid in state.offered_by_id
+        or propose.REASON_OFFERED in prop.reasons
+        or propose.REASON_RECURRING in prop.reasons
+        or (state.opts.has_open_question_fn is not None and state.opts.has_open_question_fn(u["signature"]))
+    ):
+        return False
+    ev = state.evidence_cache.get(uid)
+    norm_h = determine.unit_norm_height(state.seg.cv, u, ev) if ev is not None else 0
+    if ev is None or not ocr_stamps.might_contain_stamp(ev.ocr_text) or norm_h < PROACTIVE_MIN_NORM_HEIGHT:
+        return False
+    if state.opts.ml_score_fn is None:
+        return True
+    v3_kind = determine.ml_eligible(
+        state.seg.cv,
+        u,
+        ev,
+        offered_ids=frozenset(state.offered_by_id),
+        has_open_question=state.opts.has_open_question_fn,
+    )
+    if v3_kind is not None:
+        cached = state.ml_score_cache.get((uid, removed_spans))
+        return cached is not None and cached.prob < PROACTIVE_MAX_ML_PROB
+    return u["kind"] == "block" and u["page_end"] is None and norm_h > ml_features.MAX_BLOCK_PX
+
+
+def _record_stamp_matches(
+    state: _LoopState,
+    u: segment.Unit,
+    matches: Sequence[ocr_stamps.StampMatch],
+    existing_boxes: dict[int, list[images.Box]],
+) -> None:
+    next_id = _next_stamp_overlay_id(state)
+    for m in matches:
+        oid = next_id
+        next_id += 1
+        rule = f"ocr_stamp:{m.profile}"
+        op: edit_mod.InfillOp = {
+            "op": "infill",
+            "page": m.page,
+            "box": list(m.box),
+            "mask": m.mask,
+            "cause": {"kind": "unit", "unit": oid, "decision": None, "rule": rule},
+        }
+        state.all_ops.append(op)
+        state.all_resolutions[oid] = outcome.UnitResolution(
+            oid, "signature", u["signature"], "junk", "rule", None, rule, "infilled", None, (op,)
+        )
+        state.infill_candidates[oid] = outcome.InfillCandidate(oid, None, m.page, m.box, m.mask, m.rows)
+        state.stamp_rows[oid] = u["rows"]
+        existing_boxes.setdefault(m.page, []).append(m.box)
+
+
+def _maybe_resolve_ocr_stamps(state: _LoopState) -> None:
+    """Resolve profiled compact site stamps reactively (`contains junk` `kept`) and proactively on proposals."""
+    boxes_fn = state.opts.ocr_boxes_fn
+    if boxes_fn is None:
+        return
+    merged_taken = _merge_taken(state.all_taken)
+    existing_boxes = _existing_overlay_boxes(state)
+    removed_spans = tuple((r["start"], r["end"]) for r in _removed_ranges_for_context(state))
+    stamp_ctx = ocr_stamps.StampContext(
+        words=state.opts.words,
+        domains=state.opts.domains,
+        taken_ranges=merged_taken,
+        existing_overlays=existing_boxes,
+    )
+    by_id = {u["id"]: u for u in state.active_units}
+
+    reactive_ids = [
+        uid
+        for uid, res in sorted(state.all_resolutions.items())
+        if res.nature == "contains junk" and res.resolution == "kept" and uid in by_id
+    ]
+    for uid in reactive_ids:
+        u = by_id[uid]
+        ev = state.evidence_cache.get(uid)
+        if ev is not None and (ev.qr_junk or not ocr_stamps.might_contain_stamp(ev.ocr_text)):
+            continue
+        im = canvas.render_rows(state.seg.cv, u["rows"][0], u["rows"][1], state.render_cache)
+        res = ocr_stamps.find_stamps(state.seg.cv, u, boxes_fn(im), stamp_ctx)
+        if not res.matches:
+            continue
+        _record_stamp_matches(state, u, res.matches, existing_boxes)
+        old = state.all_resolutions[uid]
+        state.all_resolutions[uid] = old._replace(resolution=None, note=None)
+
+    for uid in sorted(state.final_proposals):
+        u = by_id.get(uid)
+        if u is None or not _proactive_stamp_allowed(state, u, state.final_proposals[uid], removed_spans):
+            continue
+        im = canvas.render_rows(state.seg.cv, u["rows"][0], u["rows"][1], state.render_cache)
+        res = ocr_stamps.find_stamps(state.seg.cv, u, boxes_fn(im), stamp_ctx)
+        if not res.matches:
+            continue
+        _record_stamp_matches(state, u, res.matches, existing_boxes)
+        state.final_proposals.pop(uid, None)
+
+
 def _run_to_result(state: _LoopState, rounds_run: int) -> RunResult:
     if state.refused_offers:
         return _d18_result(state, rounds_run)
@@ -1703,4 +1863,5 @@ def run_chapter(
             status="needs_human", rounds=rounds_run, reason=f"junk loop exceeded MAX_ROUNDS ({opts.max_rounds})"
         )
 
+    _maybe_resolve_ocr_stamps(state)
     return _run_to_result(state, rounds_run)

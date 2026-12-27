@@ -84,6 +84,7 @@ class Badge:
     width: int
     fill: tuple[int, int, int] | None
     shape: bool
+    solid: bool = False
 
     def key_text(self) -> str:
         """Return the badge as a decision key: its luma + mask PNG (base64) | its width | its fill override or ring.
@@ -180,12 +181,17 @@ def make(rgb: NDArray[np.uint8], box: Sequence[int], width: int, fill: tuple[int
 
 
 def make_shape(
-    rgb: NDArray[np.uint8], points: Sequence[tuple[int, int]], width: int, fill: tuple[int, int, int] | None
+    rgb: NDArray[np.uint8],
+    points: Sequence[tuple[int, int]],
+    width: int,
+    fill: tuple[int, int, int] | None,
+    *,
+    solid: bool = False,
 ) -> Badge:
     """Return the shape badge a person's polygon on a page (RGB) names.
 
     Its mask is the filled polygon, its template the polygon's tight box; width: its chapter's width; fill: the
-    override or None.
+    override or None; solid: paint the entire grown polygon without AGREE_TOL pixel subtraction.
 
     ValueError for fewer than MIN_POINTS points, a point outside the page or a polygon of fewer than MIN_PX pixels.
     """
@@ -205,7 +211,7 @@ def make_shape(
         raise ValueError(msg)
     rows, cols = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
     y0, y1, x0, x1 = int(rows[0]), int(rows[-1]) + 1, int(cols[0]), int(cols[-1]) + 1
-    return Badge(luma(rgb)[y0:y1, x0:x1].copy(), mask[y0:y1, x0:x1].copy(), width, fill, shape=True)
+    return Badge(luma(rgb)[y0:y1, x0:x1].copy(), mask[y0:y1, x0:x1].copy(), width, fill, shape=True, solid=solid)
 
 
 def search_key(badge: Badge) -> str:
@@ -267,7 +273,9 @@ def scaled(badge: Badge, width: int) -> Badge:
     h, w = badge.luma.shape
     size = (max(1, round(w * s)), max(1, round(h * s)))
     lu = cv2.resize(badge.luma, size, interpolation=cv2.INTER_AREA)
-    return Badge(np.asarray(lu, dtype=np.uint8), _resized(badge.mask, size), width, badge.fill, badge.shape)
+    return Badge(
+        np.asarray(lu, dtype=np.uint8), _resized(badge.mask, size), width, badge.fill, badge.shape, solid=badge.solid
+    )
 
 
 def _resized(mask: NDArray[np.bool_], size: tuple[int, int]) -> NDArray[np.bool_]:
@@ -590,13 +598,16 @@ def _shape_paint(page: NDArray[np.uint8], b: Badge, tight: images.Box) -> tuple[
     """
     bx, by, ex, ey = tight
     (rx0, ry0, _, _), grown = _polygon(b, tight, page.shape)
-    area = page[by:ey, bx:ex].astype(np.int16)
-    agree = (b.mask & (np.abs(area - b.luma.astype(np.int16)) <= AGREE_TOL)).astype(np.uint8)
-    full = np.zeros(grown.shape, np.uint8)
-    full[by - ry0 : ey - ry0, bx - rx0 : ex - rx0] = cv2.morphologyEx(
-        agree, cv2.MORPH_CLOSE, np.ones((SHAPE_CLOSE, SHAPE_CLOSE), np.uint8)
-    )
-    paint = (cv2.dilate(full, np.ones((2 * SHAPE_PAD + 1, 2 * SHAPE_PAD + 1), np.uint8)) > 0) & grown
+    if b.solid:
+        paint = grown
+    else:
+        area = page[by:ey, bx:ex].astype(np.int16)
+        agree = (b.mask & (np.abs(area - b.luma.astype(np.int16)) <= AGREE_TOL)).astype(np.uint8)
+        full = np.zeros(grown.shape, np.uint8)
+        full[by - ry0 : ey - ry0, bx - rx0 : ex - rx0] = cv2.morphologyEx(
+            agree, cv2.MORPH_CLOSE, np.ones((SHAPE_CLOSE, SHAPE_CLOSE), np.uint8)
+        )
+        paint = (cv2.dilate(full, np.ones((2 * SHAPE_PAD + 1, 2 * SHAPE_PAD + 1), np.uint8)) > 0) & grown
     if not paint.any():
         return None
     ys, xs = np.nonzero(paint)

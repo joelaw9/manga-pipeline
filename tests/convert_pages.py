@@ -91,10 +91,12 @@ class Chapter:
         p.quality = dict(quality)
         return plan.routes(p)
 
-    def run(self, chapter_plan):
+    def run(self, chapter_plan, *, inpainter=None):
         """Execute `chapter_plan` on the extracted pages, without a cover; return image.process_chapter's record."""
         avif_first = chapter_plan.outcomes.avif is not None
-        painted = image.paint_pages(chapter_plan, self.x, self.root / "painted") if avif_first else {}
+        painted = (
+            image.paint_pages(chapter_plan, self.x, self.root / "painted", inpainter=inpainter) if avif_first else {}
+        )
         src = image.sources(chapter_plan, self.x, painted, self.root / "sources")
         rendered = image.render(chapter_plan, src, self.rendered_dir) if chapter_plan.render else []
         with ThreadPoolExecutor(2) as pool:

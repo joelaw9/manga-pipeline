@@ -420,9 +420,9 @@ def answer_infill_audit(
         msg = f"infill audit for dossier {dossier_id} unit {unit_no} is already answered ({row[2]})"
         raise errors.Refused(msg)
 
-    decision_id = int(row[0])
+    decision_id = None if row[0] is None else int(row[0])
     retained_ids: list[int] = []
-    if answer == "bad":
+    if answer == "bad" and decision_id is not None:
         dec = decision_store.get(conn, decision_id)
         if dec is not None and dec.active and decision_store.infill_enabled(dec):
             retained_ids = _retained_on_disk(cfg, _candidate_original_files(conn, dossier_id, dec))
@@ -433,7 +433,7 @@ def answer_infill_audit(
     with db.transaction(conn):
         at = db.now(conn)
         audit_row = dossier_store.answer_infill_audit(conn, dossier_id, unit_no, answer, at)
-        if answer == "bad":
+        if answer == "bad" and audit_row.decision_id is not None:
             dec = decision_store.get(conn, audit_row.decision_id)
             if dec is not None and dec.active and decision_store.infill_enabled(dec):
                 act_id = decision_store.new_act(conn, f"junk audit --answer {dossier_id} {unit_no} bad", at)

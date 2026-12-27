@@ -69,6 +69,7 @@ def test_shipped_checks():
         "scorer": (HARD, preflight.scorer),
         "scratch space": (HARD, preflight.scratch_space),
         "OCR device": (HARD, preflight.ocr_device),
+        "inpaint model": (HARD, preflight.inpaint_model),
         "junk word lists": (HARD, preflight.junk_word_lists),
         "Claude settings": (HARD, preflight.claude_settings),
         "naming overrides": (HARD, preflight.naming_overrides),

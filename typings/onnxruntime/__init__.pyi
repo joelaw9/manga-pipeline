@@ -20,6 +20,8 @@ class SessionOptions:
     intra_op_num_threads: int
     inter_op_num_threads: int
 
+def get_available_providers() -> list[str]: ...
+
 class InferenceSession:
     def __init__(
         self,

@@ -100,6 +100,7 @@ PART_CHECKS = (
 PROCESS_CHECKS = (
     *PART_CHECKS,
     preflight.OCR_DEVICE,
+    preflight.INPAINT_MODEL,
     preflight.ML_MODEL,
     preflight.JUNK_WORD_LISTS,
     preflight.IMAGE_TOOLS,
@@ -132,6 +133,7 @@ RESOLVE_CHECKS = (
     preflight.CLAUDE_SETTINGS,
     preflight.SCRATCH_SPACE,
     preflight.OCR_DEVICE,
+    preflight.INPAINT_MODEL,
     preflight.JUNK_WORD_LISTS,
 )
 # junk cut reads downloads and retention originals on the share, extracts them into the scratch folder, and scans a
@@ -659,6 +661,10 @@ def junk_reach(cfg: config.Config, args: argparse.Namespace) -> None:
         )
 
 
+def _blank_extra_checks(args: argparse.Namespace) -> tuple[preflight.Check, ...]:
+    return (preflight.INPAINT_MODEL,) if args.infill else ()
+
+
 def _audit_extra_checks(args: argparse.Namespace) -> tuple[preflight.Check, ...]:
     return (preflight.SHARE_FOLDERS_PRESENT,) if args.answer is not None else ()
 
@@ -674,8 +680,9 @@ def junk_audit(cfg: config.Config, args: argparse.Namespace) -> None:
             return
         for pf_id, row in items:
             folder = cand_root / row.images
+            source = "rule" if row.decision_id is None else f"decision {row.decision_id}"
             print(
-                f"{row.dossier_id}\t{row.unit_no}\tfile {pf_id}\tdecision {row.decision_id}"
+                f"{row.dossier_id}\t{row.unit_no}\tfile {pf_id}\t{source}"
                 f"\t{folder / 'before.png'}\t{folder / 'after.png'}"
             )
         return
@@ -987,7 +994,7 @@ def junk_blank(cfg: config.Config, args: argparse.Namespace, conn: db.Connection
     if args.record is not None and args.apply_if_clean:
         msg = "--record and --apply-if-clean go apart"
         raise workflow.Refused(msg)
-    opts = blank.BlankOptions(infill=args.infill, resolves=args.resolves, is_file=args.file)
+    opts = blank.BlankOptions(infill=args.infill, solid=args.solid, resolves=args.resolves, is_file=args.file)
     request = blank.parse(args.where, args.box, args.shape, args.fill, opts)
     if args.apply_if_clean:
         act, lines = blank.apply_if_clean(cfg, locked_connection(conn), request)
@@ -1165,7 +1172,7 @@ COMMANDS = {
     "junk undo": Command((), None, None, (), _unlocked(junk_undo)),
     "junk backup": Command((), None, None, (), _unlocked(junk_backup)),
     "junk cut": Command((), S, None, CUT_CHECKS, junk_cut),
-    "junk blank": Command((), S, None, BLANK_CHECKS, junk_blank),
+    "junk blank": Command((), S, None, BLANK_CHECKS, junk_blank, extra_checks=_blank_extra_checks),
     "junk inspect": Command((), None, None, INSPECT_CHECKS, _unlocked(junk_inspect)),
     "junk offer": Command((), None, None, (), _unlocked(junk_offer), extra_checks=_offer_extra_checks),
     "junk check": Command((), None, None, CHECK_CHECKS, _unlocked(junk_check)),
@@ -1528,6 +1535,11 @@ def _junk_blank_command(blank_: argparse.ArgumentParser) -> None:
     )
     blank_.add_argument("--fill", metavar="R,G,B", help="the blank's colour (default: the ring around each match)")
     blank_.add_argument("--infill", action="store_true", help="allow infill on art ground (gated by infill_safety)")
+    blank_.add_argument(
+        "--solid",
+        action="store_true",
+        help="paint the full grown box/polygon mask without luma-agreement holes (requires --infill or --fill)",
+    )
     blank_.add_argument("--resolves", type=int, metavar="ID", help="active same-series decision this paint resolves")
     blank_.add_argument("--file", action="store_true", help="target ID is a confirmed published file id")
     blank_.add_argument("--record", metavar="DIGEST", help="record the proposal its digest names")
