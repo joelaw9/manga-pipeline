@@ -5,8 +5,8 @@ The canvas model: a chapter's non-cover pages stacked into 1 column at their mos
 821 slice-merged edits), halved when 6 or fewer with the extra page in the last zone; `strip`: pixel-bounded
 `STRIP_END_ZONE_PX` normalized to 1,000 px width from each end, capped at chapter midpoint),
 proportional mapping between canvas rows and native page coordinates (matching `strip.strip_layout` exactly, including
-`th == 0` extreme slivers), and the single canonical `Split` / `split_of` check for stitched or re-sliced page
-chapters.
+`th == 0` extreme slivers), and the single canonical `Split` / `split_of` check for stitched, re-sliced, or restitched
+page chapters.
 """
 
 import math
@@ -24,12 +24,14 @@ END_ZONE_PAGES = 3  # pages layout: first and last N content pages forming the e
 STRIP_END_ZONE_PX = 8000  # strip layout: end zone depth from each end, normalized to 1,000 px width
 type Layout = Literal["strip", "pages"]
 type Zone = Literal["first", "last", "body"]
+type SplitKind = Literal["stitched", "resliced", "restitched"]
 
 
 class Split(NamedTuple):
-    """How a page chapter is split (split_of): pages, a re-sliced chapter's page count, or None when it is stitched."""
+    """How a page chapter is split (split_of): kind ('stitched', 'resliced', or 'restitched') and optional pages."""
 
-    pages: int | None
+    kind: SplitKind
+    pages: int | None = None
 
 
 def split_of(
@@ -38,15 +40,17 @@ def split_of(
     """Return how a page chapter is split, or None when it is not (SPEC "Junk decisions", Units).
 
     image(k), sizes: its content pages (not cover-named), in order; aspects: the series' page aspect candidates.
-    Stitched (strip.is_stitched): cut per image. Re-sliced (strip.reslice_pages by its sizes, then
-    strip.cuts_on_boundaries by its pixels): its stack cut into the recorded page count. The 1 owner of the split
-    decision: junk's scan, Segment's canvas, and the calibration spread call it.
+    Check order: re-sliced (strip.reslice_pages by its sizes, then strip.cuts_on_boundaries by its pixels),
+    restitched (strip.is_restitched: mid-art-sliced periodic manga pages), then stitched (strip.is_stitched).
+    The 1 owner of the split decision: junk's scan, Segment's canvas, and the calibration spread call it.
     """
-    if strip.is_stitched(sizes, aspects):
-        return Split(None)
     n = strip.reslice_pages(sizes, aspects)
     if n is not None and strip.cuts_on_boundaries(image, sizes, n):
-        return Split(n)
+        return Split("resliced", n)
+    if strip.is_restitched(image, sizes, aspects):
+        return Split("restitched")
+    if strip.is_stitched(sizes, aspects):
+        return Split("stitched")
     return None
 
 
@@ -155,27 +159,54 @@ class CanvasSpec(NamedTuple):
     split: Split | _Unset | None = _UNSET
 
 
-def build_canvas_spec(
+def _validate_canvas_inputs(
     paths: Sequence[str | Path],
     names: Sequence[str],
     sizes: Sequence[strip.Size],
-    spec: CanvasSpec,
-) -> Canvas:
-    """Build a stacked Canvas over a chapter's non-cover pages from a `CanvasSpec`.
-
-    When `spec.split` is provided (including `None`) on `pages` layout, skips `split_of` pixel decodes.
-    """
+    layout: Layout,
+) -> None:
     if not (len(paths) == len(names) == len(sizes)):
         msg = f"paths ({len(paths)}), names ({len(names)}), and sizes ({len(sizes)}) must have equal length"
         raise ValueError(msg)
-    if spec.layout not in ("strip", "pages"):
-        msg = f"layout must be 'strip' or 'pages', got {spec.layout!r}"
+    if layout not in ("strip", "pages"):
+        msg = f"layout must be 'strip' or 'pages', got {layout!r}"
         raise ValueError(msg)
     for idx, (w, h) in enumerate(sizes):
         if w <= 0 or h <= 0:
             msg = f"page {idx} has non-positive size {(w, h)}"
             raise ValueError(msg)
 
+
+def _caching_loader(cpaths: Sequence[str], page_cache: dict[str, Image.Image] | None) -> Callable[[int], Image.Image]:
+    def _load(k: int) -> Image.Image:
+        path = cpaths[k]
+        if page_cache is not None:
+            cached = page_cache.get(path)
+            if cached is not None:
+                return cached
+        im = strip.open_page(path)
+        if page_cache is not None and len(page_cache) < strip.SAMPLE_PAGES:
+            page_cache[path] = im
+        return im
+
+    return _load
+
+
+def build_canvas_spec(
+    paths: Sequence[str | Path],
+    names: Sequence[str],
+    sizes: Sequence[strip.Size],
+    spec: CanvasSpec,
+    *,
+    page_cache: dict[str, Image.Image] | None = None,
+) -> Canvas:
+    """Build a stacked Canvas over a chapter's non-cover pages from a `CanvasSpec`.
+
+    When `spec.split` is provided (including `None`) on `pages` layout, skips `split_of` pixel decodes. When
+    `page_cache` is supplied, reuses cached RGB images across `cuts_on_boundaries` / `is_restitched` and caches up to
+    `strip.SAMPLE_PAGES` decoded pages for `seams.find_seams` to consume.
+    """
+    _validate_canvas_inputs(paths, names, sizes, spec.layout)
     content = strip.content_indexes(names)
     cpaths = [str(paths[i]) for i in content]
     csizes = [sizes[i] for i in content]
@@ -184,17 +215,15 @@ def build_canvas_spec(
         {"page": page_idx, "w": lp["w"], "h": lp["h"], "top": lp["top"], "th": lp["th"], "path": path}
         for page_idx, path, lp in zip(content, cpaths, laid, strict=True)
     ]
-
     if spec.layout == "pages":
         if isinstance(spec.split, _Unset):
-            split = split_of(lambda k: strip.open_page(cpaths[k]), csizes, spec.aspects) if csizes else None
+            split = split_of(_caching_loader(cpaths, page_cache), csizes, spec.aspects) if csizes else None
         else:
             split = spec.split
         page_shape: float | None = strip.series_shape(spec.aspects)
     else:
         split = None
         page_shape = None
-
     return Canvas(
         width=width,
         height=height,
@@ -217,7 +246,8 @@ def build_canvas(
     """Build a stacked Canvas over a chapter's non-cover pages.
 
     Validates matching sequence lengths, known layout, and strictly positive page sizes. For `pages` layout, checks
-    whether the chapter is stitched or re-sliced (lazy decode via `strip.open_page`) and records `series_shape`.
+    whether the chapter is stitched, re-sliced, or restitched (lazy decode via `strip.open_page`) and records
+    `series_shape`.
     """
     return build_canvas_spec(paths, names, sizes, CanvasSpec(layout=layout, aspects=aspects))
 

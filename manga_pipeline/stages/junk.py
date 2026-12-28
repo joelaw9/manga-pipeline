@@ -735,14 +735,15 @@ def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _Sca
             modal_width=opts.modal_width,
             gray_mark_pages=gray_mark_pages,
         )
-        cv = canvas.build_canvas(
+        page_cache: dict[str, Image.Image] = {}
+        cv = canvas.build_canvas_spec(
             paths,
             names,
             sizes,
-            layout="strip" if layout == "strip" else "pages",
-            aspects=aspects,
+            canvas.CanvasSpec(layout="strip" if layout == "strip" else "pages", aspects=aspects),
+            page_cache=page_cache,
         )
-        seg = segment.segment_canvas(cv, on_page=collector.on_page)
+        seg = segment.segment_canvas(cv, on_page=collector.on_page, page_cache=page_cache)
         extras = collector.finish(seg.cv, seg.units, next_id=runner.overlay_start_id(seg))
         try:
             scan_res = runner.scan_chapter(seg, decisions, opts, extras=extras)

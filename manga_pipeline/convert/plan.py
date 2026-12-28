@@ -9,7 +9,7 @@ import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
-from typing import Literal, NamedTuple, TypedDict, final
+from typing import Literal, NamedTuple, NotRequired, TypedDict, final
 
 from manga_pipeline import archive, db, edit, images, strip
 from manga_pipeline.convert import pages as page_reads
@@ -87,12 +87,14 @@ class StripSpec(strip.RenderStrip):
     """A strip or split spec: the render strip, its cuts and a split's irregular images.
 
     cuts: where its output pages are cut (kept coordinates); irregular: the split images not within the snap window of
-    a whole number of pages (a strip has none); resliced: a re-sliced chapter's page count, else None.
+    a whole number of pages (a strip has none); resliced: a re-sliced chapter's page count, else None; restitched: True
+    for a mid-art-sliced pages restitch, omitted otherwise.
     """
 
     cuts: list[int]
     irregular: list[str]
     resliced: int | None
+    restitched: NotRequired[bool]
 
 
 class PlannedEdits(TypedDict):
@@ -482,16 +484,51 @@ def _stitched_spec_from_ops(
     }
 
 
+def restitched_spec(
+    content: Sequence[EditPage],
+    dropped: set[int],
+    rows_by_page: Mapping[int, Sequence[tuple[int, int]]],
+    cuts: Sequence[int],
+) -> StripSpec:
+    """Build a restitched chapter's `StripSpec` from kept pages, removed rows, and DP `cuts` (0 disk reads)."""
+    kept_pages = [q for q in content if q["index"] not in dropped]
+    if not kept_pages:
+        raise NeedsHuman(DROPS_EVERY_PAGE)
+    width, entries, kept_height = strip.kept_stack_layout(
+        [q["size"] for q in kept_pages],
+        [rows_by_page.get(q["index"], ()) for q in kept_pages],
+    )
+    if kept_height <= 0:
+        raise NeedsHuman(DROPS_EVERY_PAGE)
+    if not cuts or cuts[0] != 0 or cuts[-1] != kept_height:
+        msg = f"restitched divide cuts end {cuts[-1] if cuts else None} != kept stack height {kept_height}"
+        raise EditError(msg)
+    kept_global = [(e["top"] + a, e["top"] + b) for e in entries for a, b in e["kept"] if a < b]
+    return {
+        "width": width,
+        "pages": [
+            {"name": q["name"], "top": e["top"], "th": e["th"]} for q, e in zip(kept_pages, entries, strict=True)
+        ],
+        "kept": kept_global,
+        "cuts": list(cuts),
+        "irregular": [],
+        "resliced": None,
+        "restitched": True,
+    }
+
+
 def _split_spec_from_ops(
     content: list[EditPage],
     dropped: set[int],
     rows_by_page: Mapping[int, Sequence[tuple[int, int]]],
-    pages_n: int | None,
+    divide_op: edit.DivideOp,
     page_aspect: list[float] | None,
 ) -> StripSpec:
     """Build a divided `pages` chapter's `StripSpec` from `remove_page`, `remove_rows`, and `divide` ops."""
-    if pages_n is not None:
-        return _resliced_spec_from_ops(content, dropped, rows_by_page, pages_n)
+    if divide_op["cause"]["reason"] == "restitched":
+        return restitched_spec(content, dropped, rows_by_page, divide_op.get("cuts", ()))
+    if divide_op["pages"] is not None:
+        return _resliced_spec_from_ops(content, dropped, rows_by_page, divide_op["pages"])
     return _stitched_spec_from_ops(content, dropped, rows_by_page, page_aspect)
 
 
@@ -561,7 +598,7 @@ def _edits_from_ops(
         return out
     out["join"] = [{"page": by_index[op["page"]]["name"], "sliver": by_index[op["sliver"]]["name"]} for op in merges]
     if divide_op is not None:
-        out["split"] = _split_spec_from_ops(content, dropped, rows_by_page, divide_op["pages"], layout.page_aspect)
+        out["split"] = _split_spec_from_ops(content, dropped, rows_by_page, divide_op, layout.page_aspect)
         return out
     for q in content:
         idx = q["index"]

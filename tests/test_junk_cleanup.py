@@ -169,7 +169,7 @@ def test_cleanup_blank_surviving_page_promotion_and_divide_ops(tmp_path: Path):
         height=cv.height,
         pages=cv.pages,
         end_zones=cv.end_zones,
-        split=canvas.Split(None),
+        split=canvas.Split("stitched"),
         layout="pages",
         page_shape=cv.page_shape,
     )
@@ -184,7 +184,7 @@ def test_cleanup_blank_surviving_page_promotion_and_divide_ops(tmp_path: Path):
         height=cv.height,
         pages=cv.pages,
         end_zones=cv.end_zones,
-        split=canvas.Split(3),
+        split=canvas.Split("resliced", 3),
         layout="pages",
         page_shape=cv.page_shape,
     )
@@ -257,7 +257,7 @@ def test_cleanup_rework_skips_merge_and_divide(tmp_path: Path, monkeypatch):
         height=cv0.height,
         pages=cv0.pages,
         end_zones=cv0.end_zones,
-        split=canvas.Split(pages=2),
+        split=canvas.Split("resliced", 2),
         layout="pages",
         page_shape=1.5,
     )

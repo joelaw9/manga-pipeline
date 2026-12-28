@@ -6,7 +6,8 @@ Runs once after the multi-round loop converges, in strict order:
 3. Inter-taken flats and slivers (`cleanup/inter_taken`; never overlaps the caller's `protected_ranges`).
 4. Canvas-to-page projection, `edit.normalize_ops(..., layout=cv.layout)`, and blank-surviving-page promotion.
 5. `pages`-only `merge` (`cleanup/halved` taking precedence over `cleanup/slice`).
-6. `pages`-only `divide` (`cleanup/stitched` or `cleanup/resliced`).
+6. `pages`-only `divide` (`cleanup/stitched`, `cleanup/resliced`, or `cleanup/restitched`; `rework=True` runs only
+   `restitched`).
 7. `kept_problem` refusal on the final post-promotion edit.
 """
 
@@ -375,39 +376,68 @@ def _step_merge_ops(
     return [*halved_ops, *slice_ops]
 
 
-def _step_divide_op(cv: canvas.Canvas) -> list[edit.EditOp]:
+def _step_divide_op(cv: canvas.Canvas, ed: edit.Edit, opt: CleanupOptions) -> list[edit.EditOp]:
     if cv.layout != "pages" or cv.split is None:
         return []
-    reason: edit.DivideReason = "stitched" if cv.split.pages is None else "resliced"
+    if cv.split.kind == "restitched":
+        removed_pages = {op["page"] for op in ed["ops"] if op["op"] == "remove_page"}
+        rows_by_page: dict[int, list[strip.Rows]] = {}
+        for op in ed["ops"]:
+            if op["op"] == "remove_rows":
+                rows_by_page.setdefault(op["page"], []).append((op["rows"][0], op["rows"][1]))
+        kept = [lp for lp in cv.pages if lp["page"] not in removed_pages]
+        cuts = strip.restitch_cuts(
+            [lp["path"] for lp in kept],
+            [(lp["w"], lp["h"]) for lp in kept],
+            [rows_by_page.get(lp["page"], []) for lp in kept],
+        )
+        if cuts is None:
+            return []
+        r_op: edit.DivideOp = {
+            "op": "divide",
+            "pages": len(cuts) - 1,
+            "cuts": cuts,
+            "cause": {"kind": "cleanup", "reason": "restitched"},
+        }
+        return [r_op]
+    if opt.rework:
+        return []
+    reason: edit.DivideReason = "resliced" if cv.split.kind == "resliced" else "stitched"
     d_op: edit.DivideOp = {"op": "divide", "pages": cv.split.pages, "cause": {"kind": "cleanup", "reason": reason}}
     return [d_op]
 
 
 def _kept_problem(cv: canvas.Canvas, ed: edit.Edit, blank: NDArray[np.bool_]) -> str | None:
-    if not any(op["op"] in ("remove_page", "remove_rows") for op in ed["ops"]):
-        return None
-    removed_pages = {op["page"] for op in ed["ops"] if op["op"] == "remove_page"}
-    surviving_pages = [lp for lp in cv.pages if lp["page"] not in removed_pages]
-    if not surviving_pages:
-        return f"junk removal would leave 0 of {len(cv.pages)} pages"
-    kept_canvas = [
-        canvas.from_page_span(cv, lp["page"], y0, y1)
-        for lp in surviving_pages
-        if lp["th"] > 0
-        for y0, y1 in _page_surviving_spans(ed, lp["page"], lp["h"])
-    ]
-    kept_merged = _merge_intervals(kept_canvas)
-    length = sum(b - a for a, b in kept_merged)
-    if length <= 0:
-        return f"junk removal would leave 0 rows of {cv.height} px"
-    all_blank = all(bool(blank[a:b].all()) for a, b in kept_merged)
-    if cv.layout == "strip" and ((length < MIN_PAGE <= cv.height) or all_blank):
-        return (
-            f"junk removal would leave {length} px of the {cv.height} px strip"
-            f"{' (only blank rows)' if all_blank else ''} (minimum {MIN_PAGE})"
-        )
-    if cv.layout == "pages" and all_blank:
-        return f"junk removal would leave only blank rows across {len(surviving_pages)} page(s)"
+    if any(op["op"] in ("remove_page", "remove_rows") for op in ed["ops"]):
+        removed_pages = {op["page"] for op in ed["ops"] if op["op"] == "remove_page"}
+        surviving_pages = [lp for lp in cv.pages if lp["page"] not in removed_pages]
+        if not surviving_pages:
+            return f"junk removal would leave 0 of {len(cv.pages)} pages"
+        kept_canvas = [
+            canvas.from_page_span(cv, lp["page"], y0, y1)
+            for lp in surviving_pages
+            if lp["th"] > 0
+            for y0, y1 in _page_surviving_spans(ed, lp["page"], lp["h"])
+        ]
+        kept_merged = _merge_intervals(kept_canvas)
+        length = sum(b - a for a, b in kept_merged)
+        if length <= 0:
+            return f"junk removal would leave 0 rows of {cv.height} px"
+        all_blank = all(bool(blank[a:b].all()) for a, b in kept_merged)
+        if cv.layout == "strip" and ((length < MIN_PAGE <= cv.height) or all_blank):
+            return (
+                f"junk removal would leave {length} px of the {cv.height} px strip"
+                f"{' (only blank rows)' if all_blank else ''} (minimum {MIN_PAGE})"
+            )
+        if cv.layout == "pages" and all_blank:
+            return f"junk removal would leave only blank rows across {len(surviving_pages)} page(s)"
+    if (
+        cv.layout == "pages"
+        and cv.split is not None
+        and cv.split.kind == "restitched"
+        and not any(op["op"] == "divide" and op["cause"]["reason"] == "restitched" for op in ed["ops"])
+    ):
+        return "restitched chapter lost page periodicity after junk removal"
     return None
 
 
@@ -445,7 +475,7 @@ def clean(
     ed = _promote_blank_surviving_pages(cv, ed, blank, page_heights)
 
     merge_ops = [] if opt.rework else _step_merge_ops(cv, ed, n_cache)
-    divide_ops = [] if opt.rework else _step_divide_op(cv)
+    divide_ops = _step_divide_op(cv, ed, opt)
     if merge_ops or divide_ops:
         ed = edit.normalize_ops([*ed["ops"], *merge_ops, *divide_ops], page_heights, layout=cv.layout)
 

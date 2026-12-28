@@ -28,7 +28,7 @@ PAGE_FORMATS: frozenset[str] = frozenset(
     {images.AVIF, images.PNG, images.JPEG, images.WEBP_LOSSY, images.WEBP_LOSSLESS}
 )
 _TOOL_FORMATS: frozenset[str] = frozenset({images.AVIF, images.PNG})
-_FORMAT_ORDER = (images.AVIF, images.PNG, images.JPEG, images.WEBP_LOSSY, images.WEBP_LOSSLESS)
+FORMAT_ORDER = (images.AVIF, images.PNG, images.JPEG, images.WEBP_LOSSY, images.WEBP_LOSSLESS)
 _VP8X_HEADER_MIN = 21  # RIFF(4) + size(4) + WEBP(4) + VP8X(4) + size(4) + flags(1)
 _VP8X_ANIM_BIT = 0x02  # VP8X feature-flag bit 1: animation
 
@@ -90,7 +90,7 @@ def check_format(
     """Raise `errors.CommandError` when `fmt` is not in `allowed`, naming the unit, index, member, and format."""
     if fmt in allowed:
         return
-    ordered = [f for f in _FORMAT_ORDER if f in allowed] + sorted(f for f in allowed if f not in _FORMAT_ORDER)
+    ordered = [f for f in FORMAT_ORDER if f in allowed] + sorted(f for f in allowed if f not in FORMAT_ORDER)
     allowed_text = ", ".join(ordered)
     msg = f"{unit_label} {archive_index} ({name}) has format {fmt}: only {allowed_text} can be re-encoded"
     raise errors.CommandError(msg)
