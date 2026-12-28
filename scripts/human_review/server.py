@@ -25,13 +25,15 @@ chosen files in chunks through `rewrite rebuild` (dashboard.Controls). A batch l
 names decision ids; POST /api/units resolves them, any state, to units, read only.
 
 Stale code or settings: at start it records the schema steps it was loaded with, the fleet version the database stores
-(the start is refused when that version is not this program's: fleet.problem, or a shared setting changed meanwhile) and a digest of the shared settings;
-before each refresh and each act it reads them again and ends the process on any difference, the act not run: exit 1,
-so systemd (Restart=on-failure) starts the code now on disk with the settings now stored.
+(the start is refused when that version is not this program's: fleet.problem) and a digest of the shared settings (the
+start is refused when one changed since they were loaded); before each refresh and each act it reads them again and
+ends the process on any difference, the act not run: exit 1, so systemd (Restart=on-failure) starts the code now on
+disk with the settings now stored.
 
 Exit 2: refused (a bind beyond loopback with no token or a short one; a token with other than URL-safe characters; an
 --allow-host value that is no host:port; paths.review under a folder the program empties or scans; the database's
-fleet version not this program's; a marks.json, ml_scores.json or translations.json that is no such file).
+fleet version not this program's; a shared setting changed during the start; a marks.json, ml_scores.json or
+translations.json that is no such file).
 """
 
 import argparse
