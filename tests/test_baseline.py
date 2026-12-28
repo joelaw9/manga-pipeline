@@ -36,7 +36,7 @@ from manga_pipeline.convert import record_reader
 from manga_pipeline.metadata import naming, step
 from manga_pipeline.stages import validate
 
-from tests import builders
+from tests import base_cfg, builders
 from tests.builders import WinFileNotFoundError, add_chapter, db_row, one
 from tests.fakes.suwayomi import page as fake_page
 from tests.pages import solid_png
@@ -170,7 +170,7 @@ def test_a_dropped_share_is_no_missing_record(monkeypatch):
 
     monkeypatch.setattr(baseline, "_load", dropped)
     with pytest.raises(FileNotFoundError):
-        baseline.record_problem(config.load(), db_row(folder="library/Solo Leveling"))
+        baseline.record_problem(base_cfg(), db_row(folder="library/Solo Leveling"))
 
 
 # --- adoption: a library series with no record takes its baseline from its own files (SPEC "State")

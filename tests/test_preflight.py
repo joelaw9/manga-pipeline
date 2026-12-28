@@ -15,7 +15,7 @@ from manga_pipeline.convert import vship
 from manga_pipeline.junk import ocr
 from manga_pipeline.preflight import HARD, SOFT, Check
 
-from tests import base_cfg, pg, real_load
+from tests import base_cfg, pg, real_load_machine
 from tests.builders import loaded_cfg, problem_text, share_paths, site_cfg
 from tests.conftest import REAL_LONG_PATHS_VALUE
 from tests.fakes import convert as fake_convert
@@ -213,7 +213,7 @@ def test_owner_file_without_a_database_is_a_problem_and_creates_none(tmp_path):
     preflight.owner_file(cfg).parent.mkdir(parents=True)
     preflight.owner_file(cfg).write_text("abc", encoding="utf-8")
     assert "there is no database" in problem_text(preflight.share_ownership(cfg))
-    assert not db.built(cfg), "a check never creates the database"
+    assert not pg.built(cfg), "a check never creates the database"
 
 
 def layout(tmp_path, **paths) -> config.Config:
@@ -244,7 +244,7 @@ def test_folders_state_reset_empties_hold_nothing_kept(tmp_path, case, paths, pr
 
 @budget(load="pure")
 def test_example_folder_layout_passes():
-    assert preflight.folder_layout(real_load(config.EXAMPLE)) is None
+    assert preflight.folder_layout(real_load_machine(config.EXAMPLE)) is None
 
 
 def dir_link(link, target):

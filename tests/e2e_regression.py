@@ -47,6 +47,7 @@ from manga_pipeline import (
     lock,
     names,
     process,
+    settings,
     state,
     workflow,
 )
@@ -69,8 +70,9 @@ from manga_pipeline.metadata import ids as metadata_ids
 from scripts import archive_regression_packs as archiver
 from scripts import convert_decisions, junk_journal
 
-from tests import real_load
+from tests import real_load_machine
 from tests.builders import settle as settle_mtime
+from tests.builders import shared_values
 from tests.conftest import block_network
 from tests.fakes import convert as fake_convert
 from tests.fakes.discord import FakeDiscord
@@ -125,6 +127,7 @@ class RunOptions:
     ml_auto_junk: bool = True
     fast_convert: bool = False
     use_claude: bool = False
+    claude_model: str = ""
     claude_token: str | None = None
     record_oracle_path: Path | None = None
     keep_scratch: bool = False
@@ -260,14 +263,17 @@ def select_series(
 
 
 def e2e_scratch_config(
-    machine_cfg: config.Config,
+    machine_cfg: config.MachineConfig,
     scratch_dir: Path,
     *,
     db_name: str,
     ml_model: str,
     ml_auto_junk: bool = True,
 ) -> tuple[config.Config, Path]:
-    """Write a complete isolated scratch config.yaml under `scratch_dir`; return `(cfg, cfg_path)`."""
+    """Write an isolated scratch config.yaml under `scratch_dir`; return `(cfg, cfg_path)`.
+
+    The scratch database takes cfg's shared settings once it exists (`_init_scratch_db`).
+    """
     share = scratch_dir / "share"
     paths_map = {
         "downloads": share / "downloads",
@@ -293,26 +299,28 @@ def e2e_scratch_config(
     raw["paths"]["ml_models"] = Path(ml_models_path).as_posix()
     raw["paths"]["kavita_path_map"] = {"/kavita": share.as_posix()}
     raw["logging"]["dir"] = (scratch_dir / "logs").as_posix()
-    raw["kavita"]["library_id"] = LIBRARY_ID
     raw["preflight"]["min_free_mb"] = 0
-    raw["preflight"]["min_share_free_mb"] = 0
     raw["convert"]["min_scratch_free_mb"] = 0
-    raw["junk"]["ml_model"] = ml_model
-    raw["junk"]["ml_auto_junk"] = ml_auto_junk
     raw["junk"]["ocr_device"] = machine_cfg["junk"]["ocr_device"]
     raw["junk"]["ocr_workers"] = machine_cfg["junk"]["ocr_workers"]
     raw["junk"]["claude_path"] = machine_cfg["junk"]["claude_path"]
-    raw["junk"]["claude_model"] = machine_cfg["junk"]["claude_model"]
     tools_cfg = machine_cfg["tools"]
     for name in TOOLS:
         raw["tools"][name] = Path(config.abs_path(tools_cfg[name])).as_posix()
 
     cfg_path = scratch_dir / "config.yaml"
     cfg_path.write_text(yaml.safe_dump(raw, sort_keys=False), encoding="utf-8")
-    return real_load(cfg_path, env={}), cfg_path
+    shared = {
+        **config.shared_schema(),
+        "kavita.library_id": LIBRARY_ID,
+        "preflight.min_share_free_mb": 0,
+        "junk.ml_model": ml_model,
+        "junk.ml_auto_junk": ml_auto_junk,
+    }
+    return config.with_shared(real_load_machine(cfg_path, env={}), shared), cfg_path
 
 
-def drop_database(cfg: config.Config) -> None:
+def drop_database(cfg: config.MachineConfig) -> None:
     """Drop an isolated `mp_test_*` scratch database; refuses any non-test database name."""
     db_name = cfg["database"]["name"]
     if not db_name.startswith("mp_test_"):
@@ -2286,7 +2294,7 @@ def _run_export_phase(cfg: config.Config, fakes: _Fakes, timings: StageTimings) 
 def resolve_decided_read_root(
     regression_dir: Path,
     manifest: Mapping[str, Any],
-    machine_cfg: config.Config,
+    machine_cfg: config.MachineConfig,
     opts: RunOptions,
 ) -> Path:
     """Resolve the `decided/` directory to read from (explicit option, archived pack, or machine config)."""
@@ -2313,6 +2321,7 @@ def _init_scratch_db(
     decided_dst.mkdir(parents=True, exist_ok=True)
     drop_database(cfg)
     with closing(db.connect(cfg)) as conn:
+        settings.change(conn, cfg, shared_values(cfg))
         state.adopt(cfg, conn)
         with db.transaction(conn):
             fleet.store(conn, cfg)  # before any fast-convert patch so real FLEET_VERSION is stored
@@ -2621,7 +2630,7 @@ def _make_rinputs(meta: _RunMeta, cfg: config.Config | None, clip_sha: str, proc
 
 def _setup_e2e_env(
     meta: _RunMeta,
-    machine_cfg: config.Config,
+    machine_cfg: config.MachineConfig,
     scratch_dir: Path,
     regression_dir: Path,
     saved: dict[str, Any] | None,
@@ -2629,7 +2638,11 @@ def _setup_e2e_env(
     prep = meta.prep
     if saved is not None:
         cfg_path = scratch_dir / "config.yaml"
-        cfg = real_load(cfg_path, env={})
+        machine = real_load_machine(cfg_path, env={})
+        if meta.opts.use_claude:
+            with closing(db.connect(machine)) as conn:
+                settings.change(conn, machine, {"junk.claude_model": meta.opts.claude_model})
+        cfg = settings.load(machine)
         clip_sha = verify_clip_sha(cfg, prep.manifest, prep.eff_ml_model)
         fakes = populate_fakes(cfg, prep.selected, regression_dir, stage_overrides=False)
         s2p = {str(k): int(v) for k, v in saved["scratch_to_prod"].items()}
@@ -2643,6 +2656,7 @@ def _setup_e2e_env(
         ml_model=prep.eff_ml_model,
         ml_auto_junk=meta.opts.ml_auto_junk,
     )
+    cfg["junk"]["claude_model"] = meta.opts.claude_model
     clip_sha = verify_clip_sha(cfg, prep.manifest, prep.eff_ml_model)
     _init_scratch_db(cfg, regression_dir / "knowledge", decided_read_root, meta)
     fakes = populate_fakes(cfg, prep.selected, regression_dir)
@@ -2703,7 +2717,7 @@ def _validate_run_opts(opts: RunOptions) -> None:
 
 def run_e2e(
     regression_dir: Path,
-    machine_cfg: config.Config,
+    machine_cfg: config.MachineConfig,
     opts: RunOptions | None = None,
 ) -> dict[str, Any]:
     """Run the full isolated E2E pipeline (or `--resume` a paused scratch dir); return structured report."""
@@ -2790,6 +2804,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--fast-convert", action="store_true", help="use fake image tools instead of real binaries")
     parser.add_argument("--claude", action="store_true", help="run real `junk review` instead of oracle.json")
+    parser.add_argument("--model", default="", help="the Claude model reviewing (required with --claude)")
     parser.add_argument(
         "--claude-token-env",
         default="CLAUDE_REVIEW_OAUTH_TOKEN",
@@ -2832,8 +2847,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if args.max_process_rounds < 1:
         parser.error("--max-process-rounds must be >= 1")
+    if args.claude != bool(args.model):
+        parser.error("--claude and --model MODEL go together")
 
-    machine_cfg = real_load(args.config, env={})
+    machine_cfg = real_load_machine(args.config, env={})
     token = machine_cfg["junk"]["claude_token"] or os.environ.get(args.claude_token_env)
     opts = RunOptions(
         pack=None if args.series else args.pack,
@@ -2842,6 +2859,7 @@ def main(argv: list[str] | None = None) -> int:
         ml_auto_junk=args.ml_auto_junk,
         fast_convert=args.fast_convert,
         use_claude=args.claude,
+        claude_model=args.model,
         claude_token=token,
         record_oracle_path=args.record_oracle,
         keep_scratch=args.keep_scratch or args.stop_for_human,

@@ -18,7 +18,7 @@ from contextlib import closing
 from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple, TypeIs
 
-from manga_pipeline import config, db, lock, pause, preflight, workflow
+from manga_pipeline import config, db, lock, pause, preflight, settings, workflow
 from manga_pipeline.convert import plan
 from manga_pipeline.junk import ml_embeddings, question_store
 from scripts import convert_decisions, junk_journal
@@ -630,7 +630,7 @@ def main(argv: list[str] | None = None) -> int:
 
     args = parser.parse_args(argv)
     try:
-        cfg = config.load(args.config, sets=args.sets)
+        cfg = settings.load(config.load_machine(args.config, sets=args.sets), args.sets)
     except config.ConfigError as e:
         sys.stderr.write(f"{e}\n")
         return 2

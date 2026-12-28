@@ -23,7 +23,7 @@ from typing import Literal, NamedTuple, NotRequired, TypedDict, TypeIs
 
 import yaml
 
-from manga_pipeline import archive, config, db, names
+from manga_pipeline import archive, config, db, names, settings
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.db import sql
 from manga_pipeline.junk import ml_scorer
@@ -1070,7 +1070,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stdout.write(f"OK: verified regression archive at {args.out}\n")
         return 0
 
-    cfg = config.load(args.config)
+    cfg = settings.load(config.load_machine(args.config))
     specs = SERIES_SPECS if args.chapters is None else load_chapter_specs(args.chapters)
     manifest = archive_packs(cfg, args.out, ml_model=args.ml_model, specs=specs, copy_decided=args.copy_decided)
     n_series = len(manifest["series"])

@@ -45,7 +45,7 @@ _cache_lock = threading.Lock()
 _sessions: dict[Path, _CachedSession] = {}
 
 
-def model_path(cfg: config.Config) -> Path:
+def model_path(cfg: config.MachineConfig) -> Path:
     """Return the configured path to the LaMa ONNX model (`<paths.ml_models>/inpaint/inpainting_lama_2025jan.onnx`)."""
     return config.abs_path(cfg["paths"]["ml_models"]) / MODEL_SUBDIR / MODEL_NAME
 

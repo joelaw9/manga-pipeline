@@ -53,7 +53,7 @@ from pathlib import Path
 from typing import TypeIs, cast, override
 from urllib.parse import parse_qs, urlparse, urlsplit
 
-from manga_pipeline import config, db, errors, fleet, logs
+from manga_pipeline import config, db, errors, fleet, logs, settings
 from manga_pipeline.clients import http, kavita
 from manga_pipeline.junk import (
     decision_store,
@@ -165,7 +165,7 @@ def check_access(
     Refused: a bind beyond loopback with no token or one under TOKEN_MIN characters, a token with other than URL-safe
     characters (it is the cookie's value), an --allow-host value that is no host:port.
     """
-    token = cast("object", cfg["review"]["token"])  # config.load lets a secret's value be any type
+    token = cast("object", cfg["review"]["token"])  # the loader lets a secret's value be any type
     if token is not None and not isinstance(token, str):
         msg = "review.token is no text"
         raise RefusedError(msg)
@@ -1317,7 +1317,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-host", action="append", default=[], help="a Host value served, host:port")
     parser.add_argument("--config", help="config file (default: config.yaml)")
     args = parser.parse_args(argv)
-    cfg = config.load(args.config)
+    cfg = settings.load(config.load_machine(args.config))
     logs.setup(cfg, "human-review")
     try:
         return serve(cfg, args.config, args.port, args.bind, args.allow_host)

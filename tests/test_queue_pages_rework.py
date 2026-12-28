@@ -7,14 +7,13 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-import yaml
 from PIL import Image
 
 from manga_pipeline import archive, config, conversions, db, rework
 from manga_pipeline.junk import decision_store, ocr
 from scripts import queue_pages_rework, verify_pages_rework_batch
 
-from tests.builders import add_series
+from tests.builders import add_series, config_file
 from tests.builders import site_cfg as make_site_cfg
 from tests.timing import budget
 
@@ -342,8 +341,7 @@ def test_verify_main_exits_nonzero_on_digest_mismatch_and_check_b_handles_edges(
         assert len(cb_errs) == 1
         assert f"file {f_missing}" in cb_errs[0]
 
-    cfg_path = tmp_path / "cfg.yaml"
-    cfg_path.write_text(yaml.safe_dump(site_cfg), encoding="utf-8")
+    cfg_path = config_file(tmp_path, site_cfg)
     out_dir = tmp_path / "out"
     exit_code = verify_pages_rework_batch.main(
         ["--config", str(cfg_path), "--since", "2026-12-27T14:00:00Z", "--series", str(sid), "--out", str(out_dir)]

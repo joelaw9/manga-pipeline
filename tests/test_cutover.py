@@ -7,7 +7,6 @@ from typing import NamedTuple
 
 import numpy as np
 import pytest
-import yaml
 from PIL import Image
 
 from manga_pipeline import config, db, pause, workflow
@@ -15,7 +14,7 @@ from manga_pipeline.convert import plan
 from manga_pipeline.junk import decision_store, ml_embeddings, ml_scorer
 from scripts import cutover, junk_journal, rollback, sample_published
 
-from tests.builders import AT, adopted, one, running, series_of
+from tests.builders import AT, adopted, config_file, one, running, series_of
 from tests.timing import budget
 
 SIG_1 = "0f0f0f0f0f0f0f0f|0.7"
@@ -163,9 +162,7 @@ def _insert_pf(
 
 
 def _write_cfg_yaml(tmp_path: Path, cfg: config.Config) -> Path:
-    p = tmp_path / "cfg.yaml"
-    p.write_text(yaml.safe_dump(cfg), encoding="utf-8")
-    return p
+    return config_file(tmp_path, cfg)
 
 
 @budget(load="db")

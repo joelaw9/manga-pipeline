@@ -1144,7 +1144,7 @@ def test_e2e_stop_for_human_resume_and_journal_replay(tmp_path):
         )
         assert paused_rep["paused"] is True
         scratch_dir = Path(paused_rep["scratch_dir"])
-        sc_cfg = e2e_regression.real_load(scratch_dir / "config.yaml", env={})
+        sc_cfg = e2e_regression.real_load_machine(scratch_dir / "config.yaml", env={})
         with closing(db.connect(sc_cfg)) as conn:
             open_qs = e2e_regression.question_store.open_rows(conn)
             assert len(open_qs) == 1
@@ -1167,7 +1167,7 @@ def test_e2e_stop_for_human_resume_and_journal_replay(tmp_path):
     finally:
         if scratch_dir is not None and scratch_dir.is_dir():
             try:
-                e2e_regression.drop_database(e2e_regression.real_load(scratch_dir / "config.yaml", env={}))
+                e2e_regression.drop_database(e2e_regression.real_load_machine(scratch_dir / "config.yaml", env={}))
             finally:
                 shutil.rmtree(scratch_dir, ignore_errors=True)
 

@@ -8,7 +8,7 @@ import sys
 import time
 from contextlib import closing
 
-from manga_pipeline import config, db, preflight, workflow
+from manga_pipeline import config, db, preflight, settings, workflow
 from manga_pipeline.junk import ml_embeddings, ml_scorer
 
 PROGRESS_EVERY = 1024
@@ -43,7 +43,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"{bad}\n")
         return 2
     try:
-        cfg = config.load(args.config, sets=args.sets)
+        cfg = settings.load(config.load_machine(args.config, sets=args.sets), args.sets)
     except config.ConfigError as e:
         sys.stderr.write(f"{e}\n")
         return 2

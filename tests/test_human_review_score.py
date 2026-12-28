@@ -13,6 +13,7 @@ from manga_pipeline import config, db
 from manga_pipeline.junk import decision_store, ml_features, ml_scorer, question_store
 from scripts.human_review import refresh, score, server
 
+from tests import base_cfg
 from tests.builders import AT, add_series, adopted
 from tests.test_junk_ml import _FakeClipSession, _FakeHeadSession, _make_bundle
 from tests.timing import budget
@@ -81,7 +82,7 @@ def test_ml_of_reports_v3_statuses_for_signature_and_non_signature():
 
 @budget(load="fs")
 def test_scorer_is_disabled_noop_when_ml_model_empty(tmp_path):
-    cfg = config.load()
+    cfg = base_cfg()
     scorer = score.Scorer(cfg, tmp_path / "review", dict)
     assert scorer.state() == score.State(None, off=True, done=False, error="")
     assert scorer.scores() == {}

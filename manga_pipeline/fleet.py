@@ -1,12 +1,11 @@
 """The fleet's version (SPEC "State", "Config", "Preflight").
 
-Every machine that works runs the same program with the same shared settings, Python packages and image tools. `state
-version --yes` stores this machine's digest of the 4 as the fleet's; a part or junk review whose digest differs, or
-that finds none stored, does not run.
+Every machine that works runs the same program with the same Python packages and image tools. `state version --yes`
+stores this machine's digest of the 3 as the fleet's; a part or junk review whose digest differs, or that finds none
+stored, does not run.
 
-Shared settings are every config key but the machine-local ones (MACHINE_LOCAL_*) and the secrets. Packages are the
-runtime dependency group of pyproject.toml at their installed versions (onnxruntime is per machine: SPEC "Config",
-junk.ocr_device). Tools are the version lines of the 3 image tools and the scorer library's version.
+Packages are the runtime dependency group of pyproject.toml at their installed versions (onnxruntime is per machine:
+SPEC "Config", junk.ocr_device). Tools are the version lines of the 3 image tools and the scorer library's version.
 """
 
 import ctypes
@@ -15,53 +14,26 @@ import json
 import tomllib
 from collections.abc import Iterator, Mapping
 from importlib import metadata
-from typing import Literal, TypeIs
+from typing import Literal
 
 from manga_pipeline import config, db
 from manga_pipeline.convert import tools
 
 META_KEY = "fleet.version"
-# Whole sections, then single keys, that may differ between machines (SPEC "Config"); the secrets are left out too
-# (config.secret_keys).
-MACHINE_LOCAL_SECTIONS = ("logging", "preflight", "database", "paths", "tools")
-MACHINE_LOCAL_KEYS = (
-    ("intake", "settle_minutes"),
-    ("metadata", "checks_per_run"),
-    ("metadata", "recent_months"),
-    ("metadata", "complete_months"),
-    ("metadata", "recent_days"),
-    ("metadata", "quiet_days"),
-    ("metadata", "complete_days"),
-    ("sources", "ranking"),
-    ("sources", "download_timeout_hours"),
-    ("export", "rewrites_open"),
-    ("convert", "workers"),
-    ("convert", "min_scratch_free_mb"),
-    ("junk", "ocr_device"),
-    ("junk", "ocr_workers"),
-    ("junk", "claude_path"),
-    ("junk", "claude_model"),
-    ("junk", "review_batch"),
-    ("junk", "review_min"),
-    ("junk", "review_max_wait_minutes"),
-    ("suwayomi", "url"),
-    ("kavita", "url"),
-    ("kavita", "rescan_after_minutes"),
-)
 COMPILED = (".pyc", ".pyo", ".meta")  # left out of the program digest: compiled bytecode and mutmut metadata
-PART_NAMES = ("program", "shared settings", "runtime packages", "tools")
+PART_NAMES = ("program", "runtime packages", "tools")
 
 
 class _VshipVersion(ctypes.Structure):
     _fields_ = [("major", ctypes.c_int), ("minor", ctypes.c_int), ("patch", ctypes.c_int), ("backend", ctypes.c_int)]
 
 
-def digest(cfg: config.Config) -> dict[str, str]:
+def digest(cfg: config.MachineConfig) -> dict[str, str]:
     """{part: sha256 hex} for PART_NAMES, of this machine."""
     return {name: hashlib.sha256(json.dumps(value, sort_keys=True).encode()).hexdigest() for name, value in _parts(cfg)}
 
 
-def store(conn: db.Connection, cfg: config.Config, built: Mapping[str, str] | None = None) -> None:
+def store(conn: db.Connection, cfg: config.MachineConfig, built: Mapping[str, str] | None = None) -> None:
     """Make this machine's digest the fleet's; inside the caller's transaction."""
     conn.execute(
         "INSERT INTO meta (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
@@ -69,7 +41,7 @@ def store(conn: db.Connection, cfg: config.Config, built: Mapping[str, str] | No
     )
 
 
-def problem(conn: db.Connection, cfg: config.Config) -> str | None:
+def problem(conn: db.Connection, cfg: config.MachineConfig) -> str | None:
     """Why this machine may not work (no fleet digest stored, or which parts differ), or None."""
     row = conn.execute("SELECT value FROM meta WHERE key = %s", (META_KEY,)).fetchone()
     if row is None:
@@ -79,7 +51,7 @@ def problem(conn: db.Connection, cfg: config.Config) -> str | None:
     if differ:
         return (
             f"this machine's {', '.join(differ)} differ from the fleet's (state version --yes on the machine that"
-            " set it, after a deploy or a change of a shared setting)"
+            " set it, after a deploy)"
         )
     return None
 
@@ -89,30 +61,10 @@ def _read_digest(text: str) -> dict[str, str]:
     return json.loads(text)
 
 
-def _parts(cfg: config.Config) -> Iterator[tuple[str, object]]:
+def _parts(cfg: config.MachineConfig) -> Iterator[tuple[str, object]]:
     yield "program", _program()
-    yield "shared settings", shared_settings(cfg)
     yield "runtime packages", _packages()
     yield "tools", tool_versions(cfg)
-
-
-def _is_mapping(value: object) -> TypeIs[Mapping[object, object]]:
-    return isinstance(value, Mapping)
-
-
-def shared_settings(cfg: config.Config) -> dict[str, dict[str, object]]:
-    """Return the config's shared keys and values: {section: {key: value}}."""
-    left_out = set(MACHINE_LOCAL_KEYS) | set(config.secret_keys())
-    out: dict[str, dict[str, object]] = {}
-    for section, values in cfg.items():
-        if section in MACHINE_LOCAL_SECTIONS or not _is_mapping(values):
-            continue
-        kept: dict[str, object] = {
-            k: v for k, v in values.items() if isinstance(k, str) and (section, k) not in left_out
-        }
-        if kept:
-            out[section] = kept
-    return out
 
 
 def _program() -> dict[str, str]:
@@ -140,7 +92,7 @@ def package_name(spec: str) -> str:
 VERSION_TIMEOUT_S = 10  # seconds for a tool's --version probe
 
 
-def tool_versions(cfg: config.Config) -> dict[str, str]:
+def tool_versions(cfg: config.MachineConfig) -> dict[str, str]:
     """Return {tool: its version}.
 
     The first line each executable prints (jpegtran's build date left out) and the scorer library's major.minor.patch

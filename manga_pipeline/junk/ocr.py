@@ -95,7 +95,7 @@ _line_engines: dict[str, _Engines[LineReader]] = {}  # Korean engines (`lines` a
 _making = threading.Lock()  # guards both pools and makes 1 engine at a time
 
 
-def models_dir(cfg: config.Config) -> Path:
+def models_dir(cfg: config.MachineConfig) -> Path:
     """Return the configured primary OCR models folder (`<paths.ml_models>/ocr`)."""
     return config.abs_path(cfg["paths"]["ml_models"]) / OCR_SUBDIR
 

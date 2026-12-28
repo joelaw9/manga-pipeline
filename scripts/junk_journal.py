@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple, TypeIs
 
-from manga_pipeline import config, db
+from manga_pipeline import config, db, settings
 from manga_pipeline.junk import decision_store
 
 JOURNAL_VERSION = 1
@@ -849,7 +849,7 @@ def main(argv: list[str] | None = None) -> int:
             sys.stderr.write(f"Note: excluded {non_decide} non-decide journal entry/entries from delta\n")
         return 0
 
-    cfg = config.load(args.config)
+    cfg = settings.load(config.load_machine(args.config))
     if args.cmd == "export":
         with db.read_only_snapshot(cfg) as conn:
             data = export_journal(

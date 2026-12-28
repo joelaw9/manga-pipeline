@@ -13,6 +13,7 @@ from manga_pipeline import config, db
 from manga_pipeline.junk import decision_store, ml_features, ml_scorer, ocr, question_store
 from scripts import train_junk_ml as tr
 
+from tests import base_cfg
 from tests.builders import config_file, site_cfg
 from tests.timing import budget
 
@@ -357,7 +358,7 @@ def test_cached_rows_rebuild_reloads_updated_info_json(tmp_path, monkeypatch):
 
 @budget(load="fs", seconds=2.0)
 def test_main_passes_rebuild_cache_flag_to_cached_rows(tmp_path, monkeypatch):
-    cfg = site_cfg(tmp_path, built=False)
+    cfg = site_cfg(tmp_path)
     cfg_path = config_file(tmp_path, cfg)
     clip_path = tmp_path / "clip.onnx"
     clip_path.write_bytes(b"fake")
@@ -446,7 +447,7 @@ def _cached(ids, emb, *, text=None, span=100, unit_kind="block"):
 def test_tabular_reads_the_index_and_the_current_words():
     rows = [_row(1, "s1", "content", images="u1")]
     cp = tr.corpus(_cached([1], np.zeros((1, DIM)), text=["join our discord"]), rows, NO_WORDS)
-    words = ocr.word_lists(config.load()["junk"])
+    words = ocr.word_lists(base_cfg()["junk"])
     idx_own = decision_store.index_of([_drow(1, "s1", "content", images="u1")], [(1, "signature", KEY, None)])
     idx_with_junk = decision_store.index_of(
         [_drow(1, "s1", "content", images="u1"), _drow(2, "s2", "junk")],
@@ -664,7 +665,7 @@ def trained(tmp_path, monkeypatch):
     _tiny_clip(clip)
     monkeypatch.setattr(tr, "hf_hub_download", lambda **_: str(clip))
     monkeypatch.setattr(tr, "load_rows", lambda _cfg, **_kw: loaded)
-    cfg = site_cfg(tmp_path, built=False)
+    cfg = site_cfg(tmp_path)
     cfg_path = config_file(tmp_path, cfg)
     decided = config.abs_path(cfg["paths"]["candidates"]) / question_store.DECIDED
     cache = tmp_path / "cache"
@@ -676,7 +677,7 @@ def trained(tmp_path, monkeypatch):
 @budget(seconds=30.0, load="pool")
 def test_main_writes_v3_bundle_and_reports_d61_and_a2(trained, capsys):
     tmp_path, cache, loaded, cfg_path = trained
-    decided = config.abs_path(site_cfg(tmp_path, built=False)["paths"]["candidates"]) / question_store.DECIDED
+    decided = config.abs_path(site_cfg(tmp_path)["paths"]["candidates"]) / question_store.DECIDED
     tr.save_cache(
         cache / tr.cache_name(loaded.train_rows, (decided, tmp_path)), tr.load_cache(next(cache.glob("*.npz")))
     )

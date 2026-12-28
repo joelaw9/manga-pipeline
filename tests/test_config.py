@@ -1,4 +1,4 @@
-"""config.load merges the config file, env and --set (in rising priority) and checks the result.
+"""config.load_machine merges the config file, env and --set (in rising priority) and checks the result.
 
 It refuses a result whose keys or value types differ from the example (SPEC "Config"); tests never read the live
 config.yaml (SPEC "Tests").
@@ -11,7 +11,7 @@ import pytest
 
 from manga_pipeline import config
 
-from tests import TMP, LiveConfigReadError, builders, real_load
+from tests import TMP, LiveConfigReadError, builders, real_load_machine
 from tests.timing import budget
 
 EXAMPLE = """\
@@ -32,7 +32,11 @@ def write(tmp_path, name, text):
 
 
 def check(tmp_path, text, env=None, sets=(), example=EXAMPLE):
-    return real_load(write(tmp_path, "config.yaml", text), write(tmp_path, "example.yaml", example), env or {}, sets)
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(config, "EXAMPLE", write(tmp_path, "example.yaml", example))
+        return typing.cast(
+            "dict[str, typing.Any]", real_load_machine(write(tmp_path, "config.yaml", text), env or {}, sets)
+        )
 
 
 def env_name(key):
@@ -41,7 +45,7 @@ def env_name(key):
 
 @budget(load="fs")
 def test_shipped_example_passes_itself():
-    assert real_load(config.EXAMPLE), "config.yaml.example must validate against itself"
+    assert real_load_machine(config.EXAMPLE), "config.yaml.example must validate against itself"
 
 
 @budget(load="fs")
@@ -59,14 +63,14 @@ def test_a_file_that_is_not_yaml_is_named_by_line_and_column_without_its_content
     path = tmp_path / "config.yaml"
     path.write_text(f"kavita:\n{line}\n", encoding="utf-8")
     with pytest.raises(config.ConfigError) as e:
-        real_load(path)
+        real_load_machine(path)
     assert f"not valid YAML at line 2, column {column}" in str(e.value), "SPEC 'Config': line and column"
     assert "hunter2" not in str(e.value), "SPEC 'Config': no error shows the file's content"
 
 
 @budget(load="fs")
 def test_default_config_is_the_test_copy():
-    cfg = config.load()
+    cfg = config.load_machine()
     folders = {k: v for k, v in cfg["paths"].items() if k != "kavita_path_map"}
     local_prefixes = cfg["paths"]["kavita_path_map"].values()
     paths = [cfg["logging"]["dir"], *folders.values(), *local_prefixes]
@@ -77,13 +81,13 @@ def test_default_config_is_the_test_copy():
 @budget(load="fs")
 def test_live_config_is_refused():
     with pytest.raises(LiveConfigReadError):
-        config.load(config.ROOT / "config.yaml")
+        config.load_machine(config.ROOT / "config.yaml")
 
 
 @budget(load="fs")
 def test_missing_file_is_refused(tmp_path):
     with pytest.raises(config.ConfigError, match="not found"):
-        real_load(tmp_path / "absent.yaml", write(tmp_path, "example.yaml", EXAMPLE))
+        real_load_machine(tmp_path / "absent.yaml")
 
 
 @budget(load="fs")
@@ -99,9 +103,10 @@ def test_the_secrets_are_the_null_keys_of_the_example_s_sections():
 
 @budget(load="fs")
 @pytest.mark.parametrize("text", ["token:\n", "a:\n  b:\n    token:\n"], ids=["top-level", "nested"])
-def test_a_secret_that_is_not_a_sections_key_is_refused(tmp_path, text):
+def test_a_secret_that_is_not_a_sections_key_is_refused(tmp_path, monkeypatch, text):
+    monkeypatch.setattr(config, "EXAMPLE", write(tmp_path, "example.yaml", text))
     with pytest.raises(config.ConfigError, match="is not a section's key"):
-        config.secret_keys(write(tmp_path, "example.yaml", text))
+        config.secret_keys()
 
 
 @budget(load="fs")
@@ -275,10 +280,14 @@ def _typed_leaves(shape, parts=()):
 
 
 @budget(load="fs")
-def test_the_config_types_name_every_key_of_the_example_with_its_type():
-    example = _example_leaves(real_load(config.EXAMPLE))
+def test_the_config_types_name_every_key_of_the_schemas_with_its_type():
+    example = _example_leaves(real_load_machine(config.EXAMPLE))
+    shared = {tuple(key.split(".")): value for key, value in config.shared_schema().items()}
+    assert not example.keys() & shared.keys(), "each setting is in 1 schema: per machine or shared"
+    assert example.keys() == _typed_leaves(config.MachineConfig).keys(), "MachineConfig holds the example's keys"
+    example |= shared
     typed = _typed_leaves(config.Config)
-    assert sorted(example) == sorted(typed), "config.Config and its sections hold exactly the example's keys"
+    assert sorted(example) == sorted(typed), "config.Config holds exactly the keys of both schemas"
     for parts, value in example.items():
         hint = typed[parts]
         if value is None:
@@ -297,7 +306,7 @@ def test_the_sections_a_test_may_replace_are_config_sections():
 @pytest.mark.parametrize("value", ["2.5", "two"])
 def test_ocr_workers_must_be_an_integer(value):
     with pytest.raises(config.ConfigError, match=r"junk\.ocr_workers: must be int"):
-        config.load(sets=[f"junk.ocr_workers={value}"])
+        config.load_machine(sets=[f"junk.ocr_workers={value}"])
 
 
 @budget(load="fs")
@@ -306,7 +315,7 @@ def test_config_read_rejects_invalid_utf8_with_byte_offset_only(tmp_path):
     bad = tmp_path / "bad.yaml"
     bad.write_bytes(b"secret: \xff\xfe\n")
     with pytest.raises(config.ConfigError, match="not valid UTF-8 at byte 8") as exc:
-        config.load(bad)
+        config.load_machine(bad)
     assert "secret" not in str(exc.value)
     with pytest.raises(config.ConfigError, match="cannot be read"):
-        config.load(tmp_path)
+        config.load_machine(tmp_path)

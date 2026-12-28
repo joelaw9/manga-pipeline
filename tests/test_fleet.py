@@ -11,7 +11,6 @@ from datetime import datetime as real_datetime
 from pathlib import Path
 
 import pytest
-import yaml
 
 from manga_pipeline import cli, config, db, handled, images, lock, notices, page_store, state, workflow
 from manga_pipeline import fleet as fleet_mod
@@ -19,7 +18,8 @@ from manga_pipeline.convert import calibrate
 from manga_pipeline.db import sql
 from manga_pipeline.workflow import Failed, Waiting
 
-from tests.builders import add_chapter, add_series, chapter, db_row, one, present, site_cfg
+from tests import pg
+from tests.builders import add_chapter, add_series, chapter, config_file, db_row, one, present, site_cfg
 from tests.timing import budget
 from tests.world import cbz
 
@@ -333,10 +333,7 @@ def test_2_claims_of_1_chapter_never_share_a_scratch_folder_or_staged_file():
 
 
 def argv(cfg, tmp_path, *command):
-    path = tmp_path / "config.yaml"
-
-    path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
-    return ["--config", str(path), *command]
+    return ["--config", str(config_file(tmp_path, cfg)), *command]
 
 
 @budget(load="db", seconds=2)
@@ -361,7 +358,7 @@ def test_a_command_with_locks_on_no_database_exits_4_and_creates_none(tmp_path, 
     cfg: config.Config = {**cfg, "database": {**cfg["database"], "name": name}}
     assert cli.main(argv(cfg, tmp_path, *command)) == 4
     assert f"no database {name}" in capsys.readouterr().err
-    assert not db.built(cfg), "nothing creates it"
+    assert not pg.built(cfg), "nothing creates it"
 
 
 @budget(load="db")

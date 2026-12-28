@@ -24,7 +24,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import TypedDict
 
-from manga_pipeline import archive, config, db, errors, images, pause
+from manga_pipeline import archive, config, db, errors, images, pause, settings
 
 THREADS = 8  # share reads at once (0.045 s per file from Celestia over SMB)
 HEAD = 64  # a page's first bytes: enough for images.detect but a VP8X WebP with a large chunk first
@@ -245,7 +245,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--series", type=int, nargs="+", help="only these series (ids)")
     parser.add_argument("--config", help="config file (default: config.yaml)")
     args = parser.parse_args(argv)
-    cfg = config.load(args.config)
+    cfg = settings.load(config.load_machine(args.config))
     try:
         with closing(db.open_connection(cfg)) as conn:
             conn.execute("SET SESSION CHARACTERISTICS AS TRANSACTION READ ONLY")

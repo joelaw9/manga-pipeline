@@ -22,7 +22,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import closing
 from pathlib import Path
 
-from manga_pipeline import calibration_spread, config, conversions, db, lock, preflight, workflow
+from manga_pipeline import calibration_spread, config, conversions, db, lock, preflight, settings, workflow
 from manga_pipeline.convert import calibrate, image, plan, tools, vship
 from manga_pipeline.db import sql
 from manga_pipeline.stages import convert
@@ -133,7 +133,7 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(encoding="utf-8")
     args = parse(argv)
-    cfg = config.load(args.config)
+    cfg = settings.load(config.load_machine(args.config))
     try:
         preflight.run(cfg, CHECKS)
     except preflight.PreflightError as e:

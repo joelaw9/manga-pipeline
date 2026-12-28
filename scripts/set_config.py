@@ -1,11 +1,12 @@
 """Set and remove keys of a machine's config.yaml from the command line, at deploys (SPEC "Config"; deploy/README.md).
 
-Each KEY=VALUE names a key of config.yaml.example by its dotted path (export.rewrites_open) and gives its value as YAML
+Each KEY=VALUE names a key of config.yaml.example by its dotted path (convert.workers) and gives its value as YAML
 text for 1 value, written into the file as given. Only that value's text changes: comments, order and formatting stay.
 A block list's text, from the key's `:` to its last item, is replaced whole, so the new value sits on the key's line
 (a comment on that line stays, after the value; comments between the items go with them).
 A key missing from the file is added as a new line at the end of its section, which must exist as a block mapping;
-no section is ever created, and a key whose value in the file is a mapping or a block scalar is refused.
+no section is ever created, and a key whose value in the file is a mapping or a block scalar is refused. So is a shared
+setting: `settings set` changes those, in the database.
 
 --remove KEY removes a dotted key config.yaml.example does not have, a key the program no longer reads: its text from
 the start of its line to the line break after its value's last line, that break included (a block list's items and a
@@ -20,8 +21,8 @@ not start its line. Removals apply before the sets.
 
 2 checks prove the edited text before it replaces the file, all keys or none. The edit check: the edited file loads as
 the original does with only the removed keys gone and the given keys set to their values, so a duplicate key, an
-alias or a value that breaks its surroundings is refused. The program's own check: config.load of the edited file
-with this process's environment, as the program loads it; on the LXC, run it like the other hand commands, with
+alias or a value that breaks its surroundings is refused. The program's own check: config.load_machine of the edited
+file with this process's environment, as the program loads it; on the LXC, run it like the other hand commands, with
 pipeline.env loaded in a subshell, since secrets may live only there:
     ( cd /opt/manga-pipeline && set -a && . /etc/manga-pipeline/pipeline.env && set +a &&
       .venv/bin/python -m scripts.set_config KEY=VALUE )
@@ -268,8 +269,12 @@ def remove(text: str, key: str, parts: list[str]) -> tuple[str, str]:
 
 
 def check_keys(example: yaml.Node, items: list[tuple[str, list[str], str]]) -> None:
-    """RefusedError for a key that config.yaml.example lacks or holds as a section."""
+    """RefusedError for a shared setting, or a key that config.yaml.example lacks or holds as a section."""
+    shared = config.shared_schema()
     for key, parts, _ in items:
+        if key in shared:
+            msg = f"{key}: a shared setting, kept in the database: settings set KEY=VALUE changes it"
+            raise RefusedError(msg)
         node = _walk(example, parts)
         if node is None or isinstance(node, yaml.MappingNode):
             msg = f"{key}: names no value key of config.yaml.example"
@@ -315,7 +320,7 @@ def check_edit(
 
 
 def write(path: Path, text: str) -> None:
-    """Replace the file with the text through <file>.part, checked by config.load first; CheckError on any failure."""
+    """Replace the file with the text through <file>.part, once config.load_machine takes it; else CheckError."""
     part = path.with_name(f"{path.name}.part")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if sys.platform == "win32":
@@ -329,7 +334,7 @@ def write(path: Path, text: str) -> None:
         if sys.platform != "win32":
             st = path.stat()
             os.chown(part, st.st_uid, st.st_gid)
-        config.load(part)
+        config.load_machine(part)
         part.replace(path)
     except config.ConfigError as e:
         error = f"the config check fails: {str(e).replace(str(part), str(path))}"

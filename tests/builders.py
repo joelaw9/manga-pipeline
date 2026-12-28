@@ -221,20 +221,34 @@ def share_paths(cfg: config.Config, share) -> config.Config:
     return {**cfg, "paths": paths}
 
 
+def shared_values(cfg) -> dict[str, config.Yaml]:
+    """Return cfg's shared settings as the database holds them: {dotted key: value}."""
+    return {key: cfg[key.partition(".")[0]][key.partition(".")[2]] for key in config.shared_schema()}
+
+
 def config_file(tmp_path, cfg):
-    """Write cfg as tmp_path/config.yaml, for --config and subprocesses."""
+    """Write cfg for --config and subprocesses: a machine's own settings as tmp_path/config.yaml, the rest stored.
+
+    The shared settings go into cfg's database when it is one this test took built (tests/pg.py), as they are: a
+    program refuses the ones it cannot use.
+    """
     path = tmp_path / "config.yaml"
-    path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+    path.write_text(yaml.safe_dump(config.only_machine(cfg)), encoding="utf-8")
+    name = cfg["database"]["name"]
+    if pg.current().took_built(name):
+        pg.store_settings(name, shared_values(cfg))
     return path
 
 
 def loaded_cfg(tmp_path, data) -> config.Config:
-    """Return data (a whole config as plain mappings) written as a config file and loaded as config.load loads one.
+    """Return data (a whole config as plain mappings) as the program loads it, the shared settings from memory.
 
-    For values the example's check leaves open, which config.Config does not describe: a secret's of any type, a
+    For values the schemas' check leaves open, which config.Config does not describe: a secret's of any type, a
     mapping's contents, a list's elements (an unquoted number in series.only, say).
     """
-    return config.load(config_file(tmp_path, data))
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.safe_dump(config.only_machine(data)), encoding="utf-8")
+    return config.with_shared(config.load_machine(path), shared_values(data))
 
 
 def adopted(tmp_path, **changes):

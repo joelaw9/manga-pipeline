@@ -148,7 +148,7 @@ def _target_dir(args: argparse.Namespace) -> Path:
     if dir_arg is not None:
         return dir_arg
     cfg_arg: Path | None = args.config
-    return ocr.models_dir(config.load(cfg_arg))
+    return ocr.models_dir(config.load_machine(cfg_arg))
 
 
 def _sync_medium(

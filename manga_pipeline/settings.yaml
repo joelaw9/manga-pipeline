@@ -1,0 +1,50 @@
+# The shared settings (SPEC "Config"): the same for every machine, kept in the database's setting table (settings list,
+# settings set). This file gives each one's type and the value a new pipeline starts with.
+
+preflight:
+  min_share_free_mb: 47684   # warn when paths.library's drive has less free space (MiB; 47684 = 50e9 bytes); 0 skips the check
+
+workflow:
+  attempt_limit: 3   # failed attempts after which a chapter is needs_human
+
+intake:
+  settle_minutes: 5   # a download is taken once its modified time is this old (a file still being written is skipped)
+
+series:
+  only: []   # names of the only series to work; empty = all
+
+kavita:
+  library_id: 1                  # the Kavita library the pipeline works; other libraries' series are out of scope
+  rescan_after_minutes: 60       # a library scan is requested again when chapters are not indexed after this
+
+metadata:
+  checks_per_run: 25    # metadata checks per intake run beyond those a new chapter made due and first checks
+  recent_months: 6      # a series updated within this many months is checked every recent_days
+  complete_months: 12   # a complete series not updated for this many months is checked every complete_days
+  recent_days: 7
+  quiet_days: 30        # every other series
+  complete_days: 365
+
+export:
+  retention_days: 7   # days a removed download (or a rewritten library file) stays in paths.retention; 0 deletes it at once
+  rewrites_open: 50   # at most this many file rewrites open at a time, and apart this many conversions of adopted files and rebuilds; 0 queues neither (SPEC "Retroactive updates", "State")
+
+sources:
+  ranking: ["Weeb Central (EN)", "MangaDot (EN)", "Kagane (EN)", "Manga Ball (EN)", "Atsumaru (EN)", "MangaK (EN)"]   # re-download sources, best first (display names)
+  download_timeout_hours: 24   # a queued re-download older than this is dropped for the next source
+
+validate:
+  non_chapter_names: ["Notice", "Break Notice", "Hiatus Notice", "Announcement", "Hiatus", "Author's Note"]   # dropped at discover when unnumbered, judged at junk when numbered; [] = none
+
+junk:
+  claude_model: ""     # Claude model passed to claude -p --model; empty = CLI default
+  review_limit: 2      # reviews listing a candidate before it is stuck (needs_human)
+  review_batch: 20     # candidates junk list gives Claude per review
+  review_min: 0        # fewest reviewable candidates that start a review; 0 = no minimum
+  review_max_wait_minutes: 60   # the oldest reviewable candidate this old starts a review under review_min
+  ml_model: ""         # versioned ML bundle name under paths.ml_models; empty = local ML disabled
+  ml_auto_junk: false  # true enables ML Auto-JUNK (decider='ml'); false runs Auto-JUNK in shadow mode (log only)
+  keywords: [repost*, artlapsa*, discord, "*scans", scanlat*, translat*, typeset*, proofread*, clean*, redraw*, read on, support us, support the team, patreon, ko-fi, paypal, gg/, join us, join our, raw provider, recruit*, official domain, "*fastest", upload*, protected by copyright, protected under copyright, copyright law, unauthorized reproduction, unauthorized distribution, faster release*, latest updates, early access, raws, been detected, staffs, support tus, mangadex, asura, videos shopping, secure dns, all positions are paid, check out our other amazing, please read at, please read this series, your best library, best place to find, always follow us, for the latest chapters, visit our website, support our work, we are hiring, 저작권, 무단, 금합니다, 복제, .com, .net, .org, .io, .ink, .top, .me, .xyz]   # OCR keyword hits: case-insensitive boundary-aware matches
+  weak: [.com, .net, .org, .io, .ink, .top, .me, .xyz, "*scans"]   # keywords that count only on a unit at most 800 px tall
+  paired: [join us, join our, support us]   # keywords that count only beside another keyword
+  suppress: [linguist, all rights reserved, published under license, kidaristudio, d&c media, head of localization, localization produced by, tapas media, crisis text line, localization manager, primary qc, secondary qc, yen press, kodansha, viz media, seven seas, 다음 화에 계속]   # official credits: a text holding one has no hit

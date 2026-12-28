@@ -233,7 +233,7 @@ def test_pause_and_resume_apply_no_step_and_work_beside_a_newer_database(site, t
 @pytest.mark.parametrize("action", ["pause", "resume"])
 def test_pause_and_resume_need_a_built_database(tmp_path, action):
     sets = [f"database.name={pg.current().database(tmp_path.resolve(), built=False)}"]
-    assert main(sets, "state", action) == 2, "no database built: refused"
+    assert main(sets, "state", action) == 4, "no database built"
 
 
 @budget(load="db")

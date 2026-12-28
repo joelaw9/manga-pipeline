@@ -17,7 +17,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import NamedTuple
 
-from manga_pipeline import config, conversions, db, lock, pause, state, workflow
+from manga_pipeline import config, conversions, db, lock, pause, settings, state, workflow
 from manga_pipeline.db import sql
 from scripts import cutover
 
@@ -261,7 +261,7 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
 
     try:
-        cfg = config.load(args.config, sets=args.sets)
+        cfg = settings.load(config.load_machine(args.config, sets=args.sets), args.sets)
     except config.ConfigError as e:
         sys.stderr.write(f"{e}\n")
         return 2

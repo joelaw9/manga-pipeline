@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 import yaml
 
-from manga_pipeline import cli, config, db, errors, fleet, intake, logs, preflight, process
+from manga_pipeline import cli, config, db, errors, intake, logs, preflight, process
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.junk import groups, ml_embeddings, question_store, review, review_run, show
@@ -388,9 +388,9 @@ def test_the_review_child_sees_the_reviews_set_values(world: World, tmp_path):
     exe = fake_claude(tmp_path / "claude", world.cfg, ["list"])
     cfg: Any = {**world.cfg, "junk": {**world.cfg["junk"], "claude_path": str(exe)}}
     path = config_file(tmp_path, cfg)
-    assert cli.main(["--config", str(path), "--set", "junk.review_batch=7", "junk", "review"]) == 0
+    assert cli.main(["--config", str(path), "--set", "junk.ocr_workers=3", "junk", "review"]) == 0
     (child,) = [yaml.safe_load(p.read_bytes()) for p in sorted((tmp_path / "claude" / "dump").glob("config-*.yaml"))]
-    assert child["junk"]["review_batch"] == 7, "Claude's junk commands run with the review's --set values"
+    assert child["junk"]["ocr_workers"] == 3, "Claude's junk commands run with the review's --set values"
     for section, key in config.secret_keys():
         assert child[section][key] is None, f"the config file Claude can read holds no secret: {section}.{key}"
 
@@ -440,11 +440,11 @@ def test_the_prompt_is_version_23_determiner_only():
 
 @budget(load="pure")
 def test_claude_model_is_passed_when_set_and_omitted_when_empty(tmp_path):
-    """junk.claude_model passes --model only when non-empty, is machine-local, and is no secret."""
+    """junk.claude_model passes --model only when non-empty, and the child's config leaves it to the database."""
     exe = tmp_path / ("claude.cmd" if os.name == "nt" else "claude")
     exe.write_text("", encoding="utf-8")
     exe.chmod(0o755)
-    base = config.load()
+    base = base_cfg()
     base["junk"]["claude_path"] = str(exe)
     base["junk"]["claude_model"] = ""
     argv_default = review_run.command(base, "p")
@@ -452,8 +452,7 @@ def test_claude_model_is_passed_when_set_and_omitted_when_empty(tmp_path):
     base["junk"]["claude_model"] = "claude-sonnet-4-6"
     argv_model = review_run.command(base, "p")
     assert argv_model[-2:] == ["--model", "claude-sonnet-4-6"], argv_model
-    assert "claude_model" not in fleet.shared_settings(base).get("junk", {}), "claude_model is machine-local"
-    assert review_run.child_config(base)["junk"]["claude_model"] == "claude-sonnet-4-6", "not treated as a secret"
+    assert "claude_model" not in review_run.child_config(base)["junk"], "a shared setting is in no config file"
 
 
 @budget(load="pure")
@@ -461,7 +460,7 @@ def test_claude_saves_no_session_of_its_own(tmp_path):
     exe = tmp_path / ("claude.cmd" if os.name == "nt" else "claude")
     exe.write_text("", encoding="utf-8")
     exe.chmod(0o755)
-    cfg = config.load()
+    cfg = base_cfg()
     cfg["junk"]["claude_path"] = str(exe)
     argv = review_run.command(cfg, "p")
     assert "--no-session-persistence" in argv, argv
@@ -777,7 +776,7 @@ def test_claude_command_isolates_mcp_config_and_setting_sources(tmp_path):
     exe = tmp_path / ("claude.cmd" if os.name == "nt" else "claude")
     exe.write_text("", encoding="utf-8")
     exe.chmod(0o755)
-    cfg = config.load()
+    cfg = base_cfg()
     cfg["junk"]["claude_path"] = str(exe)
     argv = review_run.command(cfg, "p")
     assert "--strict-mcp-config" in argv

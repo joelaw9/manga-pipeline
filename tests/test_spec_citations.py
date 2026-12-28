@@ -24,9 +24,11 @@ MARKDOWN = ("AGENTS.md", "SPEC.md", "README.md", "deploy/README.md")
 # Files whose citations stand in comment lines (glob, comment marker): consecutive comment lines read as 1 text.
 COMMENTED = (
     ("config.yaml.example", "#"),
+    ("manga_pipeline/settings.yaml", "#"),
     ("pyproject.toml", "#"),
     (".github/workflows/tests.yml", "#"),
     ("tests/test_config.yaml", "#"),
+    ("tests/test_settings.yaml", "#"),
     ("manga_pipeline/schema/*.sql", "--"),
 )
 # A name in double quotes, or in single quotes (a citation inside a double-quoted string: `"SPEC 'Parts': ..."`).

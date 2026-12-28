@@ -23,7 +23,7 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
-from manga_pipeline import config, db
+from manga_pipeline import config, db, settings
 from manga_pipeline.junk import keys, ocr
 
 WORKERS = 16
@@ -444,7 +444,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         _check_positive("--limit", args.limit)
         _check_positive("--limit-bad-text", args.limit_bad_text)
         cfg_arg: Path | None = args.config
-        cfg = config.load(cfg_arg)
+        cfg = settings.load(config.load_machine(cfg_arg))
         base_dir, candidate = resolve_model_paths(args, cfg)
     except (FileNotFoundError, ValueError) as e:
         sys.stderr.write(f"{e}\n")

@@ -1,7 +1,6 @@
 """The fleet's version (SPEC "State", "Config", "Preflight").
 
-A part or junk review runs only when its program, shared settings, packages and tools are the fleet's; machine-local
-keys may differ.
+A part or junk review runs only when its program, packages and tools are the fleet's; no setting is part of it.
 """
 
 import subprocess
@@ -10,13 +9,12 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import yaml
 
 from manga_pipeline import config, db, fleet, preflight, workflow
 from manga_pipeline.convert import tools
 
 from tests import base_cfg
-from tests.builders import WinOSError, add_chapter, add_series, adopted, loaded_cfg, present, problem_text
+from tests.builders import WinOSError, add_chapter, add_series, adopted, present, problem_text
 from tests.fakes import convert as fake_convert
 from tests.timing import budget
 
@@ -52,67 +50,6 @@ def test_a_machine_local_key_may_differ(cfg, section, key, value):
     assert problem({**cfg, section: {**cfg[section], key: value}}) is None, f"{section}.{key} is machine-local"
 
 
-@budget(load="fs")
-def test_a_secret_in_a_shared_section_is_left_out(tmp_path, monkeypatch):
-    example = yaml.safe_load(config.EXAMPLE.read_text(encoding="utf-8"))
-    example["workflow"]["token"] = None  # a later secret: its example value is null
-    path = tmp_path / "config.yaml.example"
-    path.write_text(yaml.safe_dump(example), encoding="utf-8")
-    monkeypatch.setattr(config, "EXAMPLE", path)
-    workflow = base_cfg()["workflow"]
-    shared = [
-        fleet.shared_settings(loaded_cfg(tmp_path, {**base_cfg(), "workflow": {**workflow, "token": token}}))
-        for token in ("a", "b")
-    ]
-    assert "workflow" in shared[0], "the secret's section is compared: the test reaches the secret's exclusion"
-    assert shared[0] == shared[1], "a secret differs between machines and never enters the fleet digest"
-
-
-# The settings every machine must agree on (SPEC "Config"): each is read by process or on both sides of a hand-off.
-SHARED = {
-    ("workflow", "attempt_limit"),
-    ("series", "only"),
-    ("kavita", "library_id"),
-    ("export", "retention_days"),
-    ("validate", "non_chapter_names"),
-    ("junk", "review_limit"),
-    ("junk", "ml_model"),
-    ("junk", "ml_auto_junk"),
-    ("junk", "keywords"),
-    ("junk", "weak"),
-    ("junk", "paired"),
-    ("junk", "suppress"),
-}
-
-
-@budget(load="pure")
-def test_the_shared_settings_are_exactly_those_every_machine_must_agree_on():
-    shared = {(s, k) for s, values in fleet.shared_settings(base_cfg()).items() for k in values}
-    assert shared == SHARED, "only settings read by process or on both sides of a hand-off are compared"
-
-
-@budget(load="pure")
-@pytest.mark.parametrize(
-    ("section", "key"),
-    [
-        ("intake", "settle_minutes"),
-        *(("metadata", k) for k in ("checks_per_run", "recent_months", "complete_months")),
-        *(("metadata", k) for k in ("recent_days", "quiet_days", "complete_days")),
-        ("sources", "ranking"),
-        ("sources", "download_timeout_hours"),
-        ("kavita", "rescan_after_minutes"),
-        ("export", "rewrites_open"),
-        ("junk", "review_batch"),
-        ("junk", "review_min"),
-        ("junk", "review_max_wait_minutes"),
-    ],
-)
-def test_a_setting_only_1_machine_reads_is_machine_local(section, key):
-    assert (section, key) in fleet.MACHINE_LOCAL_KEYS, f"{section}.{key} is read only by commands on 1 machine"
-    assert key in base_cfg()[section], f"{section}.{key} is a config key"
-    assert key not in fleet.shared_settings(base_cfg()).get(section, {}), f"{section}.{key} is not compared"
-
-
 @budget(load="db")
 @pytest.mark.parametrize(
     ("section", "key", "value"),
@@ -123,8 +60,9 @@ def test_a_setting_only_1_machine_reads_is_machine_local(section, key):
         ("junk", "keywords", ["x"]),
     ],
 )
-def test_a_changed_shared_setting_stops_the_machine(cfg, section, key, value):
-    assert "shared settings" in problem_text(problem({**cfg, section: {**cfg[section], key: value}}))
+def test_a_changed_shared_setting_stops_no_machine(cfg, section, key, value):
+    assert problem({**cfg, section: {**cfg[section], key: value}}) is None, "every machine reads the same rows"
+    assert sorted(fleet.digest(cfg)) == ["program", "runtime packages", "tools"], "no setting is in the digest"
 
 
 @budget(load="db")

@@ -24,7 +24,7 @@ from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.errors import Unreachable
 from manga_pipeline.metadata import sources
 
-from tests import base_cfg, pg
+from tests import TEST_SETTINGS, base_cfg, pg
 from tests.builders import add_chapter, add_series, config_file, one, running
 from tests.fakes.kavita import FakeKavita
 from tests.fakes.sources import fake_sources
@@ -94,6 +94,8 @@ ARGV = {
     "state reset": ["state", "reset", "--yes"],
     "state adopt": ["state", "adopt", "--yes"],
     "state version": ["state", "version", "--yes"],
+    "settings list": ["settings", "list"],
+    "settings set": ["settings", "set", "export.rewrites_open=1"],
     "state pause": ["state", "pause"],
     "state resume": ["state", "resume"],
     "state retire-owner": ["state", "retire-owner", "process@old", "--yes"],
@@ -226,6 +228,8 @@ SPEC = {
         None,
         ["runtime version", "free disk space", "image tools", "scorer"],
     ),
+    "settings list": (set(), None, []),
+    "settings set": (set(), None, []),
     "state pause": (set(), None, []),
     "state resume": (set(), None, []),
     "state retire-owner": (set(), None, ["runtime version"]),
@@ -279,7 +283,7 @@ def run(site, command, *extra):
 
 
 def site_cfg(site):
-    return config.load(sets=site)
+    return config.with_shared(config.load_machine(sets=site), config.read_shared(TEST_SETTINGS), site)
 
 
 def log_files(site):
@@ -349,8 +353,7 @@ def test_part_logs_that_it_ran(site, tmp_path, monkeypatch):
 def test_module_run_writes_the_log(site, tmp_path):
     # python -m runs cli.py as __main__, which the in-process tests above never do.
     adopt(site)
-    path = tmp_path / "config.yaml"
-    path.write_text(yaml.safe_dump(site_cfg(site)), encoding="utf-8")
+    path = config_file(tmp_path, site_cfg(site))
     # The fake tools' versions, as in this process (the fleet digest reads them), then cli.py run as __main__.
     main = (
         "import runpy, sys; from tests.fakes import convert; convert.install(setattr); "
@@ -544,7 +547,7 @@ def test_metadata_is_no_command(capsys):
 @budget(load="fs")
 def test_bad_config_is_a_usage_error(tmp_path, capsys):
     bad = tmp_path / "config.yaml"
-    bad.write_text(yaml.safe_dump({**base_cfg(), "logging": 1}), encoding="utf-8")
+    bad.write_text(yaml.safe_dump({**config.only_machine(base_cfg()), "logging": 1}), encoding="utf-8")
     with pytest.raises(SystemExit) as exit_:
         cli.main(["--config", str(bad), "status"])
     assert exit_.value.code == 2
@@ -584,11 +587,11 @@ def test_sigterm_handler_exits_143_and_restores_previous_handler(monkeypatch):
 
     monkeypatch.setitem(
         cli.COMMANDS,
-        "status",
-        dataclasses.replace(cli.COMMANDS["status"], handler=fake_handler),
+        "state pause",
+        dataclasses.replace(cli.COMMANDS["state pause"], handler=fake_handler),
     )
     with pytest.raises(SystemExit) as exit_:
-        cli.main(["status"])
+        cli.main(["state", "pause"])
     assert exit_.value.code == 143
     assert installed
     assert installed[0] is not prior
@@ -668,7 +671,7 @@ def test_state_doctor_reports_drift_ignores_purged_originals_and_skips_unreachab
 
 
 @budget(load="db", seconds=5)
-def test_state_doctor_exits_0_when_clean_and_2_when_no_database(tmp_path, monkeypatch, capsys):
+def test_state_doctor_exits_0_when_clean_and_4_when_no_database(tmp_path, monkeypatch, capsys):
     site = Site(tmp_path, monkeypatch)
     cfg = site.cfg
     suw = FakeSuwayomi(config.abs_path(cfg["paths"]["downloads"]) / "mangas")
@@ -690,8 +693,11 @@ def test_state_doctor_exits_0_when_clean_and_2_when_no_database(tmp_path, monkey
     assert "doctor: ok" in capsys.readouterr().out
     empty_dir = tmp_path / "empty"
     empty_dir.mkdir()
-    unbuilt = {**cfg, "database": {**cfg["database"], "name": pg.current().database(empty_dir, built=False)}}
-    assert cli.main(["--config", str(config_file(empty_dir, unbuilt)), "state", "doctor"]) == 2
+    unbuilt: config.Config = {
+        **cfg,
+        "database": {**cfg["database"], "name": pg.current().database(empty_dir, built=False)},
+    }
+    assert cli.main(["--config", str(config_file(empty_dir, unbuilt)), "state", "doctor"]) == 4
 
 
 @budget(load="db", seconds=5)
@@ -874,14 +880,14 @@ def test_state_doctor_checks_colon_paths_on_posix(tmp_path, monkeypatch, capsys)
         ["source", "candidates", "1"],
     ],
 )
-def test_unlocked_read_only_commands_exit_2_without_database(tmp_path, monkeypatch, capsys, argv):
-    """All 6 unlocked read-only commands exit 2 (Refused) when no database is built."""
+def test_unlocked_read_only_commands_exit_4_without_database(tmp_path, monkeypatch, capsys, argv):
+    """All 6 unlocked read-only commands exit 4 when no database is built."""
     site = Site(tmp_path, monkeypatch)
     cfg = site.cfg
     cfg["database"]["name"] = f"{cfg['database']['name']}_missing"
     cfg_path = str(config_file(tmp_path, cfg))
-    assert cli.main(["--config", cfg_path, *argv]) == 2
-    assert "built yet" in capsys.readouterr().err
+    assert cli.main(["--config", cfg_path, *argv]) == 4
+    assert "no database" in capsys.readouterr().err
 
 
 @budget(load="db", seconds=5)

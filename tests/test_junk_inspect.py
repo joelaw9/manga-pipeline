@@ -168,8 +168,8 @@ def test_inspect_under_review_writes_to_review_folder_enforces_scope_and_cleans_
     assert not expected_dir.exists(), "groups.remove_all sweeps review-<id>-inspect/"
 
 
-def _assert_refused(cfg_path: str, capsys, *args: str, needle: str, not_in: str | None = None) -> None:
-    assert cli.main(["--config", cfg_path, "junk", "inspect", *args]) == 2
+def _assert_refused(cfg_path: str, capsys, *args: str, needle: str, not_in: str | None = None, code: int = 2) -> None:
+    assert cli.main(["--config", cfg_path, "junk", "inspect", *args]) == code
     err = capsys.readouterr().err
     assert needle in err.lower(), err
     if not_in is not None:
@@ -222,7 +222,7 @@ def test_inspect_refuses_no_db_unknown_chapter_empty_cover_only_out_of_range_pag
     unbuilt = {**site.cfg, "database": {**site.cfg["database"], "name": "mp_test_unbuilt_inspect"}}
     unbuilt_dir = tmp_path / "unbuilt"
     unbuilt_dir.mkdir()
-    _assert_refused(str(config_file(unbuilt_dir, unbuilt)), capsys, str(ch_id), needle="no database")
+    _assert_refused(str(config_file(unbuilt_dir, unbuilt)), capsys, str(ch_id), needle="no database", code=4)
 
 
 @budget(load="pool", seconds=30)

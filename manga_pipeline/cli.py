@@ -1,9 +1,10 @@
 """Command-line entry point, `python -m manga_pipeline.cli` (SPEC "CLI", "Run lock", "Logging", "Preflight").
 
 COMMANDS is the command table: each command's locks, log file, preflight checks and handler. Every command runs in
-the same order: config, its connection and locks (a command with locks), logging, its checks, the schema steps (a
-command with locks), its handler. A run the timers or tasks start (--scheduled, an automated command only) first
-holds lock.AUTOMATION and reads the automation's pause: paused, it ends there (SPEC "Parts").
+the same order: the machine's settings, its connection (a command with locks), the shared settings (all but a
+MachineCommand), its locks, logging, its checks, the schema steps (a command with locks), its handler. A run the
+timers or tasks start (--scheduled, an automated command only) holds lock.AUTOMATION and reads the automation's pause
+before the shared settings: paused, it ends there (SPEC "Parts").
 """
 
 import argparse
@@ -47,6 +48,7 @@ from manga_pipeline import (
     retention,
     rework,
     rewrite,
+    settings,
     smoke,
     source_review,
     source_sample,
@@ -148,7 +150,7 @@ INSPECT_CHECKS = (*LOCKED_CHECKS, preflight.SCRATCH_SPACE)
 SHARE_READ_CHECKS = (preflight.WORKFLOW_SETTINGS, preflight.SHARE_FOLDERS_PRESENT, preflight.SCRATCH_SPACE)
 # junk check also selects candidates (the word lists) and reads the series' override files.
 CHECK_CHECKS = (*SHARE_READ_CHECKS, preflight.JUNK_WORD_LISTS, preflight.NAMING_OVERRIDES)
-# state version digests the program, the shared settings, the packages and the tools of this machine.
+# state version digests the program, the packages and the tools of this machine.
 VERSION_CHECKS = (preflight.PYTHON_VERSION, preflight.FREE_SPACE, preflight.IMAGE_TOOLS, preflight.SCORER)
 # watch takes no lock and touches no folder: it needs only the database and a webhook, so it still runs when every
 # part stops at its preflight.
@@ -202,10 +204,22 @@ class Command:
         """Return whether the command takes any run lock: its own locks or lock.IDLE."""
         return bool(self.locks or self.idle)
 
+    def all_checks(self, args: argparse.Namespace) -> tuple[preflight.Check, ...]:
+        """Return the preflight checks of a run with these arguments."""
+        return (*self.checks, *(self.extra_checks(args) if self.extra_checks else ()))
+
+
+@dataclass(frozen=True)
+class MachineCommand(Command):
+    """A command that needs the machine's own settings alone, so it runs while the database holds no shared ones."""
+
+    checks: tuple[preflight.MachineCheck, ...]
+    handler: Callable[[config.MachineConfig, argparse.Namespace, db.Connection | None], None]
+
 
 def retry(cfg: config.Config, args: argparse.Namespace) -> None:
     """Make a needs_human chapter, or a series and its needs_human chapters, ready again (`retry`)."""
-    with _database(cfg, "retry") as conn:
+    with closing(db.connect(cfg)) as conn:
         if args.series is None:
             workflow.retry_chapter(cfg, conn, args.chapter)
             log.info("chapter %s is ready again", args.chapter)
@@ -214,43 +228,30 @@ def retry(cfg: config.Config, args: argparse.Namespace) -> None:
             log.info("series %s and its needs_human chapters are ready again", args.series)
 
 
-def _database(cfg: config.Config, what: str) -> closing[db.Connection]:
-    """Return a connection to the built database, for a command that never builds one (SPEC "State")."""
-    if not db.built(cfg):
-        raise _no_database(cfg, what)
-    return closing(db.connect(cfg))
-
-
-def _no_database(cfg: config.Config, what: str) -> workflow.Refused:
-    """Return the refusal of a command that finds no database built (exit 2)."""
-    return workflow.Refused(f"no database {cfg['database']['name']} built yet: nothing to {what}")
-
-
-def _read_only(cfg: config.Config, what: str) -> closing[db.Connection]:
-    """Return a read-only connection to the built database; Refused (exit 2) when none is built."""
-    if not db.built(cfg):
-        raise _no_database(cfg, what)
-    return closing(db.read_only(cfg))
-
-
 PAUSE_POLL = 10  # seconds between state pause's looks at the scheduled runs still running
 PAUSE_REPORT = 6  # looks between 2 of its progress lines (1 a minute)
 
 
-def _unbuilt_refused(cfg: config.Config, what: str) -> db.Connection:
-    """Open the built database and apply no schema step (any program version may); Refused when none is built."""
-    try:
-        return db.open_database(cfg, builds=False)
-    except db.NoDatabaseError:
-        raise _no_database(cfg, what) from None
+def settings_list(cfg: config.MachineConfig, _args: argparse.Namespace) -> None:
+    """Print the stored shared settings as YAML (`settings list`)."""
+    with closing(db.open_database(cfg, builds=False)) as conn:
+        _lines(settings.lines(settings.read(conn)))
 
 
-def state_pause(cfg: config.Config, args: argparse.Namespace) -> None:
+def settings_set(cfg: config.MachineConfig, args: argparse.Namespace) -> None:
+    """Store shared settings, all or none, and print each with its old and new value (`settings set`)."""
+    changes = config.parse_shared(args.items) if args.file is None else config.read_shared(Path(args.file))
+    with closing(db.open_database(cfg, builds=False)) as conn:
+        _lines(settings.change(conn, cfg, changes))
+    print("running commands keep the old values; each command reads the new ones at its next start")
+
+
+def state_pause(cfg: config.MachineConfig, args: argparse.Namespace) -> None:
     """Pause the automation, then return once no scheduled run is left (`state pause`, SPEC "Run lock").
 
     With `--stop-runs`, ends sessions holding a part's run lock and records each as stopped first.
     """
-    with closing(_unbuilt_refused(cfg, "pause")) as conn:
+    with closing(db.open_database(cfg, builds=False)) as conn:
         print(f"automation paused since {pause.set_pause(conn)}")
         signalled: set[str] = set()
         if args.stop_runs:
@@ -274,36 +275,34 @@ def state_pause(cfg: config.Config, args: argparse.Namespace) -> None:
     print("no scheduled run is running")
 
 
-def state_resume(cfg: config.Config, _args: argparse.Namespace) -> None:
+def state_resume(cfg: config.MachineConfig, _args: argparse.Namespace) -> None:
     """End the automation's pause (`state resume`); Refused when it is not paused."""
-    with closing(_unbuilt_refused(cfg, "resume")) as conn:
+    with closing(db.open_database(cfg, builds=False)) as conn:
         pause.resume(conn)
     print("automation resumed")
 
 
 def state_retire_owner(cfg: config.Config, args: argparse.Namespace) -> None:
     """Remove a retired machine/part owner's run records from `meta` (`state retire-owner`)."""
-    with _database(cfg, "retire an owner") as conn:
+    with closing(db.connect(cfg)) as conn:
         deleted = state.retire_owner(conn, args.owner)
     print(f"retired {args.owner}: {deleted} key(s) removed")
 
 
 def state_doctor(cfg: config.Config, _args: argparse.Namespace) -> None:
     """Run read-only drift and health checks (`state doctor`)."""
-    if not db.built(cfg):
-        raise _no_database(cfg, "check")
     _lines(doctor.run(cfg))
 
 
 def watch(cfg: config.Config, _args: argparse.Namespace) -> None:
     """Queue the incidents found and send what is queued (`watch`, SPEC "Needs human")."""
-    with _database(cfg, "watch") as conn:
+    with closing(db.connect(cfg)) as conn:
         incidents.watch(cfg, conn)
 
 
 def chapter_use(cfg: config.Config, args: argparse.Namespace) -> None:
     """Have a needs_human chapter re-downloaded at validate from the given Suwayomi chapter (`chapter use`)."""
-    with _database(cfg, "use") as conn:
+    with closing(db.connect(cfg)) as conn:
         workflow.use_chapter(conn, args.chapter, args.suwayomi_chapter)
     log.info("chapter %s will be re-downloaded from Suwayomi chapter %s", args.chapter, args.suwayomi_chapter)
 
@@ -332,7 +331,7 @@ def remove_files(cfg: config.Config, args: argparse.Namespace, conn: db.Connecti
 
 def chapter_take(cfg: config.Config, args: argparse.Namespace) -> None:
     """Have a chapter held as not the same chapter replace its published file at its next junk (`chapter take`)."""
-    with _database(cfg, "take") as conn:
+    with closing(db.connect(cfg)) as conn:
         file = library_copy.take(cfg, conn, args.chapter)
     log.info("chapter %s will replace %s (file %s)", args.chapter, file["library_path"], file["id"])
 
@@ -369,7 +368,7 @@ def chapter_drop(cfg: config.Config, args: argparse.Namespace) -> None:
     Pre-checks outside the write lock (and hashes an undigested discover download there so the lock is not held over a
     full CBZ read), then re-checks every droppable rule inside drop_chapter's transaction before moving files.
     """
-    with _database(cfg, "drop") as conn:
+    with closing(db.connect(cfg)) as conn:
         pre = workflow.droppable(conn, args.chapter)
         pre_digest = pre["content_digest"]
         pre_download = pre["download_path"]
@@ -385,7 +384,7 @@ def chapter_drop(cfg: config.Config, args: argparse.Namespace) -> None:
 
 def series_link(cfg: config.Config, args: argparse.Namespace) -> None:
     """Link a Suwayomi manga or a hand-placed download folder to a Kavita series (`series link`)."""
-    with _database(cfg, "link") as conn:
+    with closing(db.connect(cfg)) as conn:
         kavita_client = kavita.from_config(cfg)
         suwayomi_client = suwayomi.from_config(cfg)
         if args.folder is not None:
@@ -397,14 +396,14 @@ def series_link(cfg: config.Config, args: argparse.Namespace) -> None:
 
 def series_set_id(cfg: config.Config, args: argparse.Namespace) -> None:
     """Set a series' id for a metadata source by hand, or none (`series set-id`); it wins over the rest."""
-    with _database(cfg, "set an id in") as conn:
+    with closing(db.connect(cfg)) as conn:
         found = human.set_id(conn, args.series_id, args.source, args.id)
     log.info("series %s: %s id set to %s by hand", args.series_id, args.source, found)
 
 
 def series_refetch_covers(cfg: config.Config, args: argparse.Namespace) -> None:
     """Make a series' check due now, so the next intake refreshes its volume covers (`series refetch-covers`)."""
-    with _database(cfg, "refetch covers in") as conn:
+    with closing(db.connect(cfg)) as conn:
         human.refetch_covers(conn, args.series_id)
         incidents.clear_sent(conn, args.series_id, incidents.FAILED_COVER)
     log.info("series %s: its check is due now: the next intake refreshes its volume covers", args.series_id)
@@ -412,7 +411,7 @@ def series_refetch_covers(cfg: config.Config, args: argparse.Namespace) -> None:
 
 def series_new(cfg: config.Config, args: argparse.Namespace) -> None:
     """Have a held series admitted as a new series, under --name when given (`series new`)."""
-    with _database(cfg, "admit a series in") as conn:
+    with closing(db.connect(cfg)) as conn:
         human.new_series(conn, args.series_id, args.name)
     log.info("series %s: to be admitted as a new series%s", args.series_id, f" as {args.name!r}" if args.name else "")
 
@@ -420,7 +419,7 @@ def series_new(cfg: config.Config, args: argparse.Namespace) -> None:
 def series_edit(cfg: config.Config, args: argparse.Namespace) -> None:
     """Apply a hand-edit file of chapter titles and volumes and print the lines it reports (`series edit`)."""
     data = hand_edits.load(args.file)
-    with _database(cfg, "edit") as conn:
+    with closing(db.connect(cfg)) as conn:
         lines = hand_edits.apply(workflow.context(cfg, conn, "export"), data, args.series_id)
     for line in lines:
         print(line)
@@ -431,7 +430,7 @@ def series_names(cfg: config.Config, args: argparse.Namespace) -> None:
 
     The database is read in 1 snapshot, ended before Kavita and the files are read.
     """
-    with _read_only(cfg, "list") as conn:
+    with closing(db.read_only(cfg)) as conn:
         with conn.transaction():
             run = rename.read_db(cfg, conn, args.series_ids or None)
         planned = rename.check(workflow.context(cfg, conn, "export"), run)
@@ -475,7 +474,7 @@ def naming_diff(cfg: config.Config, args: argparse.Namespace) -> None:
 
     Read-only.
     """
-    with _read_only(cfg, "diff") as conn:
+    with closing(db.read_only(cfg)) as conn:
         ctx = workflow.context(cfg, conn, "export")
         where = sql.SQL("s.id = %(series)s") if args.series_id else sql.SQL("s.kavita_series_id IS NOT NULL")
         series_rows = conn.execute(
@@ -508,7 +507,7 @@ def naming_diff(cfg: config.Config, args: argparse.Namespace) -> None:
 
 def rewrite_drop(cfg: config.Config, args: argparse.Namespace) -> None:
     """Give up a stuck rewrite before its rename and delete its staged file (`rewrite drop`)."""
-    with _database(cfg, "drop a rewrite in") as conn:
+    with closing(db.connect(cfg)) as conn:
         row = rewrite.drop(conn, args.file_id, cfg["workflow"]["attempt_limit"])
         incidents.clear_sent(conn, args.file_id, incidents.STUCK_REWRITE)
     if row["pending_staged"]:
@@ -527,7 +526,7 @@ def rewrite_rebuild(cfg: config.Config, args: argparse.Namespace) -> None:
     if any(p < 0 for p in offers) or len(set(offers)) != len(offers):
         msg = f"--offer pages must be distinct and count from 0: {offers}"
         raise workflow.Refused(msg)
-    with _database(cfg, "rebuild files in") as conn:
+    with closing(db.connect(cfg)) as conn:
         queued, listed = conversions.rebuild(cfg, conn, args.file_ids, offers)
     print(f"rebuilds queued {len(queued)}, listed {len(listed)}")
     for line in [*queued, *listed]:
@@ -542,7 +541,7 @@ def rewrite_restore(cfg: config.Config, args: argparse.Namespace) -> None:
 
     errors.CommandError (exit 1) when a file is listed.
     """
-    with _database(cfg, "restore files in") as conn:
+    with closing(db.connect(cfg)) as conn:
         queued, listed = restore.run(workflow.context(cfg, conn, "export"), args.file_ids)
     print(f"restores queued {queued}, listed {len(listed)}")
     for line in listed:
@@ -554,7 +553,7 @@ def rewrite_restore(cfg: config.Config, args: argparse.Namespace) -> None:
 
 def rewrite_retry(cfg: config.Config, args: argparse.Namespace) -> None:
     """Have the next export try a failed rewrite again from its next step (`rewrite retry`)."""
-    with _database(cfg, "retry a rewrite in") as conn:
+    with closing(db.connect(cfg)) as conn:
         rewrite.retry(conn, args.file_id)
         incidents.clear_sent(conn, args.file_id, incidents.STUCK_REWRITE)
     log.info("published file %s: rewrite tried again by the next export", args.file_id)
@@ -567,25 +566,25 @@ def _lines(lines: Iterable[str]) -> None:
 
 def source_survey(cfg: config.Config, _args: argparse.Namespace) -> None:
     """Print every series in scope with its combined measures and the triggers it crosses (`source survey`)."""
-    with _read_only(cfg, "survey") as conn:
+    with closing(db.read_only(cfg)) as conn:
         _lines(source_review.survey(workflow.context(cfg, conn, "source")))
 
 
 def source_measure(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print a series' published files' measures and its linked manga (`source measure`)."""
-    with _read_only(cfg, "measure") as conn:
+    with closing(db.read_only(cfg)) as conn:
         _lines(source_review.measure(workflow.context(cfg, conn, "source"), args.series_id))
 
 
 def source_search(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print what each source's search finds for a series (`source search`)."""
-    with _read_only(cfg, "search") as conn:
+    with closing(db.read_only(cfg)) as conn:
         _lines(source_review.search(workflow.context(cfg, conn, "source"), args.series_id, args.source))
 
 
 def source_candidates(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print the Suwayomi manga that may be a series, best first (`source candidates`)."""
-    with _read_only(cfg, "candidates") as conn:
+    with closing(db.read_only(cfg)) as conn:
         _lines(source_review.candidates(workflow.context(cfg, conn, "source"), args.series_id, args.source))
 
 
@@ -626,7 +625,7 @@ def source_migrate(cfg: config.Config, args: argparse.Namespace, conn: db.Connec
 
 
 def _junk_db(cfg: config.Config) -> closing[db.Connection]:
-    return _database(cfg, "list, show, decide or re-decide")
+    return closing(db.connect(cfg))
 
 
 def junk_check(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -634,19 +633,19 @@ def junk_check(cfg: config.Config, args: argparse.Namespace) -> None:
 
     errors.CommandError (exit 1) for a stored scan the decide cannot read.
     """
-    with _read_only(cfg, "check") as conn:
+    with closing(db.read_only(cfg)) as conn:
         _lines(check.run(cfg, conn, args.chapters))
 
 
 def junk_sweep(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print a series' published files whose units today's junk decisions remove (`junk sweep`, read only)."""
-    with _read_only(cfg, "sweep") as conn:
+    with closing(db.read_only(cfg)) as conn:
         _lines(sweep.run(cfg, conn, args.series_id, args.file or None))
 
 
 def junk_reach(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print published files waiting on `reach` (`junk reach`, read only)."""
-    with _read_only(cfg, "read reach in") as conn:
+    with closing(db.read_only(cfg)) as conn:
         entries = reach.list_open(conn, series_id=args.series)
     if not entries:
         print("reach is empty")
@@ -672,7 +671,7 @@ def junk_audit(cfg: config.Config, args: argparse.Namespace) -> None:
     """List open `infill_audit` rows, or record an answer (`junk audit --answer DOSSIER UNIT ok|bad`)."""
     if args.answer is None:
         cand_root = config.abs_path(cfg["paths"]["candidates"])
-        with _read_only(cfg, "read infill audits in") as conn:
+        with closing(db.read_only(cfg)) as conn:
             items = dossier_store.open_infill_audits(conn)
         if not items:
             print("no open infill audits")
@@ -712,8 +711,6 @@ def junk_inspect(cfg: config.Config, args: argparse.Namespace) -> None:
         raise workflow.Refused(msg)
     rows = cut.parse_row_range(args.rows, label="junk inspect --rows") if args.rows is not None else None
     opts = inspect_pages.InspectOptions(rulers=bool(args.rulers), rows=rows)
-    if not db.built(cfg):
-        raise _no_database(cfg, "inspect")
     review_id = os.environ.get(review.REVIEW_ID_VARIABLE) or None
     if args.file:
         _lines(inspect_pages.inspect_file(cfg, args.chapter, args.page, review_id, opts=opts))
@@ -729,7 +726,7 @@ def _offer_extra_checks(args: argparse.Namespace) -> tuple[preflight.Check, ...]
 def junk_offer(cfg: config.Config, args: argparse.Namespace) -> None:
     """Offer a page or row range of a chapter (or published file with --file) as a question, or withdraw it."""
     region = offer.parse_range(args.range) if args.range is not None else None
-    with (_read_only if args.dry_run else _database)(cfg, "offer") as conn:
+    with closing((db.read_only if args.dry_run else db.connect)(cfg)) as conn:
         if args.file:
             _lines(
                 rework.offer_file(
@@ -1065,7 +1062,7 @@ def junk_resolve_record(cfg: config.Config, args: argparse.Namespace) -> None:
 
 def junk_worklist(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print `kept` judged units waiting on the resolver (`junk worklist`, read only)."""
-    with _read_only(cfg, "read worklist in") as conn:
+    with closing(db.read_only(cfg)) as conn:
         skey: str | None = None
         if args.series is not None:
             row = conn.execute("SELECT id, rules_key FROM series WHERE id = %s", (args.series,)).fetchone()
@@ -1099,15 +1096,15 @@ def locked_connection(conn: db.Connection | None) -> db.Connection:
     return conn
 
 
-def _unlocked(
-    handler: Callable[[config.Config, argparse.Namespace], None],
-) -> Callable[[config.Config, argparse.Namespace, db.Connection | None], None]:
+def _unlocked[C](
+    handler: Callable[[C, argparse.Namespace], None],
+) -> Callable[[C, argparse.Namespace, db.Connection | None], None]:
     """Return the command-table handler of a command without locks: its handler opens what it needs itself."""
     return lambda cfg, args, _conn: handler(cfg, args)
 
 
 S, X = lock.SHARED, lock.EXCLUSIVE
-COMMANDS = {
+COMMANDS: dict[str, Command] = {
     "intake": Command(
         ("intake",),
         S,
@@ -1186,7 +1183,7 @@ COMMANDS = {
     "junk sweep": Command((), None, None, SHARE_READ_CHECKS, _unlocked(junk_sweep)),
     "junk reach": Command((), None, None, (), _unlocked(junk_reach)),
     "junk audit": Command((), None, None, (), _unlocked(junk_audit), extra_checks=_audit_extra_checks),
-    "junk restore": Command(
+    "junk restore": MachineCommand(
         (), X, None, (), lambda _cfg, args, conn: junk_restore(args, locked_connection(conn)), builds=True
     ),
     "junk review": Command(
@@ -1220,16 +1217,18 @@ COMMANDS = {
     "state reset": Command(
         (), X, None, RESET_CHECKS, lambda cfg, _args, conn: state.reset(cfg, locked_connection(conn))
     ),
-    "state adopt": Command(
+    "state adopt": MachineCommand(
         (), X, None, ADOPT_CHECKS, lambda cfg, _args, conn: state.adopt(cfg, locked_connection(conn)), builds=True
     ),
-    "state version": Command(
+    "state version": MachineCommand(
         (), X, None, VERSION_CHECKS, lambda cfg, _args, conn: state.version(cfg, locked_connection(conn))
     ),
-    "state pause": Command((), None, None, (), _unlocked(state_pause)),
-    "state resume": Command((), None, None, (), _unlocked(state_resume)),
+    "state pause": MachineCommand((), None, None, (), _unlocked(state_pause)),
+    "state resume": MachineCommand((), None, None, (), _unlocked(state_resume)),
     "state retire-owner": Command((), None, None, (preflight.PYTHON_VERSION,), _unlocked(state_retire_owner)),
     "state doctor": Command((), None, None, DOCTOR_CHECKS, _unlocked(state_doctor)),
+    "settings list": MachineCommand((), None, None, (), _unlocked(settings_list)),
+    "settings set": MachineCommand((), None, None, (), _unlocked(settings_set)),
 }
 
 
@@ -1272,6 +1271,7 @@ def parser() -> argparse.ArgumentParser:
     _file_commands(commands.add_parser("file", help="published files"))
     _source_commands(commands.add_parser("source", help="review a series' source, step by step"))
     _state_commands(commands.add_parser("state", help="workflow state and share ownership"))
+    _settings_commands(commands.add_parser("settings", help="the settings every machine shares"))
     return p
 
 
@@ -1646,7 +1646,7 @@ def _state_commands(command: argparse.ArgumentParser) -> None:
     state = command.add_subparsers(dest="state_command", required=True, metavar="ACTION")
     reset = state.add_parser("reset", help="clear the workflow state and the staging and scratch folders")
     adopt_ = state.add_parser("adopt", help="make this database the owner of the share")
-    version = state.add_parser("version", help="make this machine's program, settings, packages and tools the fleet's")
+    version = state.add_parser("version", help="make this machine's program, packages and tools the fleet's")
     for sub, name in ((reset, "state reset"), (adopt_, "state adopt"), (version, "state version")):
         sub.add_argument("--yes", action="store_true", required=True, help="confirm")
         sub.set_defaults(command=name)
@@ -1665,6 +1665,17 @@ def _state_commands(command: argparse.ArgumentParser) -> None:
     state.add_parser("doctor", help="read-only drift and health check across DB, share, and services").set_defaults(
         command="state doctor"
     )
+
+
+def _settings_commands(command: argparse.ArgumentParser) -> None:
+    """Add the settings command's actions to its parser."""
+    actions = command.add_subparsers(dest="settings_command", required=True, metavar="ACTION")
+    actions.add_parser("list", help="print the shared settings as YAML").set_defaults(command="settings list")
+    change = actions.add_parser("set", help="change shared settings; each command reads them at its next start")
+    given = change.add_mutually_exclusive_group(required=True)
+    given.add_argument("items", nargs="*", default=[], metavar="KEY=VALUE", help="a shared setting's new value")
+    given.add_argument("--file", help="a YAML file of sections, as settings list prints them")
+    change.set_defaults(command="settings set")
 
 
 def _handle_sigterm(_signum: int, _frame: object) -> None:
@@ -1690,8 +1701,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     Exit code: 0 done, 1 an unexpected error (logged with its traceback), a failed smoke/doctor check or a failed junk
     review, 2 usage or config error or a refused command, 3 another run holds a lock the command takes, 4 a hard
-    preflight check failed, the database server cannot be used, a command with locks finds no database, or the database
-    is not one this version can use, 143 terminated by SIGTERM.
+    preflight check failed, the database server cannot be used, there is no database, it is not one this version can
+    use, or it lacks a shared setting, 143 terminated by SIGTERM.
     """
     for stream in (sys.stdout, sys.stderr):  # stored text (CJK OCR) prints on any console, redirected or not
         if isinstance(stream, io.TextIOWrapper):
@@ -1701,10 +1712,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     command = COMMANDS[args.command]
     if args.scheduled and not command.automated:
         p.error(f"--scheduled is only for the commands the timers and tasks start, not {args.command}")
-    try:
-        cfg = config.load(args.config, sets=args.set)
-    except config.ConfigError as e:
-        p.error(str(e))
+    cfg = _machine_settings(p, command, args)
     conns: list[db.Connection] = []
     with _sigterm_guard():
         try:
@@ -1723,16 +1731,38 @@ def main(argv: Sequence[str] | None = None) -> int:
             except config.ConfigError as e:
                 p.error(str(e))
             if pause_conn is None:
-                return _under_locks(p, cfg, command, args, conn)
+                return _with_settings(p, cfg, command, args, conn)
             return _scheduled(p, cfg, command, args, (conn, pause_conn))
         finally:
             for opened in dict.fromkeys(conns):
                 opened.close()
 
 
+def _machine_settings(p: argparse.ArgumentParser, command: Command, args: argparse.Namespace) -> config.MachineConfig:
+    """Return the machine's own settings; exit 2 for a config error, or --set of a shared setting refused here.
+
+    Refused where the command reads none, or checks the fleet's version: such a run takes what every machine shares.
+    """
+    try:
+        cfg = config.load_machine(args.config, sets=args.set)
+    except config.ConfigError as e:
+        p.error(str(e))
+    shared = config.shared_sets(args.set)
+    if not shared:
+        return cfg
+    if isinstance(command, MachineCommand):
+        p.error(f"--set {', '.join(shared)}: {args.command} reads no shared setting")
+    if preflight.FLEET_VERSION in command.all_checks(args):
+        p.error(
+            f"--set {', '.join(shared)}: {args.command} runs with the settings every machine shares (settings set"
+            " KEY=VALUE changes one)"
+        )
+    return cfg
+
+
 def _scheduled(
     p: argparse.ArgumentParser,
-    cfg: config.Config,
+    cfg: config.MachineConfig,
     command: Command,
     args: argparse.Namespace,
     conns: tuple[db.Connection | None, db.Connection],
@@ -1750,20 +1780,61 @@ def _scheduled(
             if args.command == "watch":
                 incidents.watch_paused(cfg, pause_conn)
             return 0
-        return _under_locks(p, cfg, command, args, conn)
+        return _with_settings(p, cfg, command, args, conn)
+
+
+@dataclass(frozen=True)
+class Work:
+    """A command's run with its settings read: its preflight checks and its handler."""
+
+    check: Callable[[], object]
+    handle: Callable[[], None]
+
+
+def _with_settings(
+    p: argparse.ArgumentParser,
+    machine: config.MachineConfig,
+    command: Command,
+    args: argparse.Namespace,
+    conn: db.Connection | None,
+) -> int:
+    """Read the shared settings, unless the command needs none, and run it under its locks; return its exit code.
+
+    4 when they cannot be read, or lack one the program reads (SPEC "Config").
+    """
+    if isinstance(command, MachineCommand):
+        work = Work(
+            lambda: preflight.run(machine, command.checks),
+            lambda: command.handler(machine, args, conn),
+        )
+        return _under_locks(p, machine, args, conn, work)
+    try:
+        cfg = settings.load(machine, args.set) if conn is None else settings.load_on(conn, machine, args.set)
+    except (db.SchemaError, db.NoDatabaseError, db.CannotConnectError) as e:
+        # Not logged: the log file is opened only under the run's locks.
+        print(f"error: {e}", file=sys.stderr)
+        return 4
+    except config.ConfigError as e:
+        p.error(str(e))
+    work = Work(
+        lambda: preflight.run(cfg, command.all_checks(args)),
+        lambda: command.handler(cfg, args, conn),
+    )
+    return _under_locks(p, machine, args, conn, work)
 
 
 def _under_locks(
     p: argparse.ArgumentParser,
-    cfg: config.Config,
-    command: Command,
+    cfg: config.MachineConfig,
     args: argparse.Namespace,
     conn: db.Connection | None,
+    work: Work,
 ) -> int:
     """Run the command under its locks (SPEC "Run lock"), its log set up there; return its exit code.
 
     3 when another run holds a lock it takes.
     """
+    command = COMMANDS[args.command]
     names = tuple(workflow.owner(name) for name in command.locks)
     try:
         with lock.held(locked_connection(conn), names, command.idle) if command.locked else nullcontext():
@@ -1771,33 +1842,27 @@ def _under_locks(
                 logs.setup(cfg, command.log)
             except config.ConfigError as e:
                 p.error(str(e))
-            return _run(p, cfg, command, args, conn)
+            return _run(p, args, conn, work)
     except lock.LockHeld as e:
         # Not logged: a refused run must not open the log file while the holder writes it.
         print(f"error: {e}", file=sys.stderr)
         return 3
 
 
-def _run(
-    p: argparse.ArgumentParser,
-    cfg: config.Config,
-    command: Command,
-    args: argparse.Namespace,
-    conn: db.Connection | None,
-) -> int:
+def _run(p: argparse.ArgumentParser, args: argparse.Namespace, conn: db.Connection | None, work: Work) -> int:
     """Run the command's preflight checks, schema steps and handler; return its exit code (main's docstring)."""
     try:
-        preflight.run(cfg, (*command.checks, *(command.extra_checks(args) if command.extra_checks else ())))
+        work.check()
         if conn is not None:
             db.apply_steps(conn)
-        command.handler(cfg, args, conn)
+        work.handle()
     except preflight.PreflightError as e:
         print(f"error: {e}", file=sys.stderr)
         return 4
     except workflow.Refused as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
-    except (db.SchemaError, db.CannotConnectError) as e:
+    except (db.SchemaError, db.CannotConnectError, db.NoDatabaseError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 4
     except config.ConfigError as e:  # a database setting, checked where the database is opened
