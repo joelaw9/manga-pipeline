@@ -338,7 +338,8 @@ def op_text(op: edit.EditOp) -> str:
     cause = op["cause"]
     if cause["kind"] == "cleanup":
         return f"{what}  (cleanup: {cause['reason']})"
-    return f"{what}  (unit {cause['unit']}, {cause['rule'] or runner.cause_label(cause)})"
+    decided = cause["rule"] or ("agreement of other series" if cause["decision"] is None else runner.cause_label(cause))
+    return f"{what}  (unit {cause['unit']}, {decided})"
 
 
 def _read_text(text: str) -> str:
