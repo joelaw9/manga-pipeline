@@ -24,10 +24,10 @@ pause, stop and resume the automation in-process as `state pause [--stop-runs]` 
 chosen files in chunks through `rewrite rebuild` (dashboard.Controls). A batch link
 names decision ids; POST /api/units resolves them, any state, to units, read only.
 
-Stale code: at start it records the schema steps it was loaded with and the fleet version the database stores (the
-start is refused when that version is not this program's: fleet.problem); before each refresh and each act it reads
-both again and ends the process on any difference, the act not run: exit 1, so systemd (Restart=on-failure) starts the
-code now on disk.
+Stale code or settings: at start it records the schema steps it was loaded with, the fleet version the database stores
+(the start is refused when that version is not this program's: fleet.problem) and a digest of the shared settings;
+before each refresh and each act it reads them again and ends the process on any difference, the act not run: exit 1,
+so systemd (Restart=on-failure) starts the code now on disk with the settings now stored.
 
 Exit 2: refused (a bind beyond loopback with no token or a short one; a token with other than URL-safe characters; an
 --allow-host value that is no host:port; paths.review under a folder the program empties or scans; the database's
@@ -132,11 +132,14 @@ CHAPTER_FILE = """SELECT s.name, s.kavita_library_id, s.kavita_series_id, pf.lib
 WATCH = """SELECT (SELECT count(*) FROM sighting),
     (SELECT value FROM meta WHERE key = %s),
     (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step),
+    (SELECT md5(json_object_agg(key, value ORDER BY key)::text) FROM setting),
     (SELECT max(id) FROM decision), (SELECT max(id) FROM act),
     (SELECT count(*) FROM published_file WHERE state = 'confirmed' AND junk_dossier IS NOT NULL),
     (SELECT coalesce(sum(junk_dossier), 0) FROM published_file WHERE state = 'confirmed'),
     (SELECT coalesce(max(junk_dossier), 0) FROM published_file WHERE state = 'confirmed')"""
-CODE = "SELECT (SELECT value FROM meta WHERE key = %s), (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step)"
+CODE = """SELECT (SELECT value FROM meta WHERE key = %s),
+    (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step),
+    (SELECT md5(json_object_agg(key, value ORDER BY key)::text) FROM setting)"""
 UNITS_MAX = 20000
 
 type Json = bool | int | float | str | list["Json"] | dict[str, "Json"] | None
@@ -270,7 +273,7 @@ class Refresher:
     """The refresh thread: the map, its stats and the stale-code guard."""
 
     def __init__(self, cfg: config.Config, stop: Callable[[], object]) -> None:
-        """Record the code it was loaded with; RefusedError when the database's fleet version is not this program's."""
+        """Record its code and settings; RefusedError when the database's fleet version is not this program's."""
         self.cfg = cfg
         self._stop = stop
         self.stale = False
@@ -280,32 +283,32 @@ class Refresher:
             problem = fleet.problem(conn, cfg)
             if problem:
                 raise RefusedError(problem)
-            _, self.fleet, _, _, _, _, _, _ = db.one_row(conn, WATCH, (fleet.META_KEY,))
+            self.fleet, _, self.settings = db.one_row(conn, CODE, (fleet.META_KEY,))
         self.result = Result()
         self._state: refresh.State | None = None
         self._watch: tuple[object, ...] = ()
         self._twins: dict[int, str] = {}
 
-    def _guard(self, fleet_version: object, steps: object) -> bool:
-        if fleet_version == self.fleet and steps == self.steps:
+    def _guard(self, fleet_version: object, steps: object, stored: object) -> bool:
+        if (fleet_version, steps, stored) == (self.fleet, self.steps, self.settings):
             return False
-        log.error("the database's fleet version or schema steps changed since start: stopping for the new code")
+        log.error("the fleet version, schema steps or shared settings changed since start: stopping for the new ones")
         self.stale = True
         self._stop()
         return True
 
     def current(self, conn: db.Connection) -> bool:
-        """Return whether the database still holds the fleet version and schema steps recorded at start."""
-        fleet_version, steps = db.one_row(conn, CODE, (fleet.META_KEY,))
-        return not self._guard(fleet_version, steps)
+        """Return whether the database still holds the fleet version, schema steps and settings recorded at start."""
+        fleet_version, steps, stored = db.one_row(conn, CODE, (fleet.META_KEY,))
+        return not self._guard(fleet_version, steps, stored)
 
     def once(self) -> None:
         """Refresh: a full pass with no map or a stale one, else a tick; skipped when nothing moved since."""
         with db.read_only_snapshot(self.cfg) as conn:
-            seen, fleet_version, steps, max_dec, max_act, pf_cnt, pf_sum, pf_max = db.one_row(
+            seen, fleet_version, steps, stored, max_dec, max_act, pf_cnt, pf_sum, pf_max = db.one_row(
                 conn, WATCH, (fleet.META_KEY,)
             )
-            if self._guard(fleet_version, steps):
+            if self._guard(fleet_version, steps, stored):
                 return
             watch = (max_dec, max_act, seen, pf_cnt, pf_sum, pf_max)
             if self._state is not None and watch == self._watch:

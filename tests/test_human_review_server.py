@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import config, db, fleet
+from manga_pipeline import config, db, fleet, settings
 from manga_pipeline.junk import badges, decision_store, ocr, question_store, redecide
 from scripts.human_review import batch_apply, marks, recover, reviewed, score, server, translate
 
@@ -292,6 +292,20 @@ def test_cross_site_access_and_stale_fleet_guard(site):
         fleet.store(conn, cfg, built={"program": "newer"})
     app.refresher.once()
     assert (app.refresher.stale, stopped) == (True, [True])
+
+
+@budget(load="db", seconds=10)
+@pytest.mark.parametrize("by", ["refresh", "act"])
+def test_a_changed_shared_setting_stops_the_tool(site, by):
+    cfg, conn, app, stopped = site
+    app.refresher.once()
+    assert app.refresher.current(conn), "nothing changed"
+    settings.change(conn, cfg, {"export.rewrites_open": 1})
+    if by == "refresh":
+        app.refresher.once()
+    else:
+        assert not app.refresher.current(conn), "an act is not run"
+    assert (app.refresher.stale, stopped) == (True, [True]), "systemd starts it again with the new settings"
 
 
 @budget(load="db", seconds=10)
