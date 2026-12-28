@@ -40,6 +40,7 @@ from manga_pipeline.junk import (
     cut,
     decision_store,
     determine,
+    ocr,
     ocr_stamps,
     outcome,
     propose,
@@ -67,11 +68,12 @@ TEXT_SHOWN = 300  # characters of a unit's read text in the report
 PAGE_W = 400  # a page's width on its picture
 RED, BLUE, ORANGE, PURPLE = sheet_draw.RED, (0, 90, 200), (220, 120, 0), (150, 0, 180)
 LATER_CHAPTERS_NOTE = (
-    "note: in the pipeline a later chapter of a series also sees what ML removed from the earlier ones and the "
-    "questions they opened; here it does not."
+    "note: in the pipeline a chapter also sees what ML removed from its series' earlier chapters, the questions they "
+    "opened and what their decide pass found; here it sees only what the scans, and the decide passes of this run, "
+    "found. So ML may answer here what waits on a question there."
 )
-# What a chapter can fail with that says nothing of the others: its file, its pages, its data or the share.
-CHAPTER_ERRORS = (*images.DECODE_ERRORS, errors.Unreachable, propose.NonConvergenceError, propose.NeedsHumanError)
+# What a chapter can fail with that says nothing of the others: its file, its pages or its data.
+CHAPTER_ERRORS = (*images.DECODE_ERRORS, propose.NonConvergenceError, propose.NeedsHumanError)
 
 
 # ---------------------------------------------------------------- the chapters
@@ -161,29 +163,35 @@ def live_chapter(cfg: config.Config, conn: db.Connection, target_id: int, *, is_
     label = cut.target_label(target_id, is_file=is_file)
     row, series, stored_layout, published = cut.load_target(conn, target_id, is_file=is_file, verb="run")
     if not is_file and workflow.is_rework(row):
-        library = db.one_row(conn, "SELECT library_path FROM published_file WHERE id = %s", (row["published_file_id"],))
-        cbz: Path | None = config.to_local(cfg, library["library_path"])
+        published = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (row["published_file_id"],))
+        cbz: Path | None = config.to_local(cfg, published["library_path"])
     else:
         cbz = cut.resolve_target_cbz(cfg, row, published, is_file=is_file)
     if cbz is None:
         msg = f"{label}: no file of it can be read here"
         raise errors.Refused(msg)
     from_library = cbz.is_relative_to(config.abs_path(cfg["paths"]["library"]))
+    # An adopted file's conversion reads it as a download, uncut; any other library file is read by a rework.
+    adopted = published is not None and published["origin"] == "library"
     if is_file or from_library:
         digest = archive.digest_or_none(cbz)
         if digest is None:
             msg = f"{label}: {cbz} cannot be read"
             raise errors.Refused(msg)
         # An offer belongs to a chapter's own row, and to the pages it was made on.
-        stand_in = _stand_in(series["id"], row["identity"], digest, rework=from_library)
+        stand_in = _stand_in(series["id"], row["identity"], digest, rework=from_library and not adopted)
         row = stand_in if is_file else db.row(**{**dict(zip(stand_in.keys(), stand_in, strict=True)), "id": target_id})
+    if from_library:
+        source = "the adopted library file, not converted" if adopted else "the library file, which is already cut"
+    else:
+        source = "the file's original" if is_file else "the chapter's own download"
     return Chapter(
         label=label.replace(" ", "-"),
         cbz=cbz,
         row=row,
         key=decision_store.series_key(series),
         layout=junk_stage.wanted_override_layout(cfg, series["rules_key"]) or stored_layout,
-        source="the library file, which is already cut" if from_library else "the download as it was served",
+        source=source,
     )
 
 
@@ -351,6 +359,10 @@ def _judged_by(j: propose_lookup.Judgement) -> str:
     return ", ".join([by, *(e for e in extra if e)])
 
 
+def _within(rows: tuple[int, int], span: tuple[int, int]) -> bool:
+    return span[0] <= rows[0] and rows[1] <= span[1]
+
+
 class Report:
     """Turns a chapter's recorded stage calls into the report's lines, for the picked stages and page."""
 
@@ -365,11 +377,12 @@ class Report:
         self.where: dict[int, tuple[str, set[int]]] = {}  # id -> its text and pages: units, placements and spots
         self.resolutions: dict[int, outcome.UnitResolution] = {}
         self.ml_kept: set[int] = set()
+        self.stamped: set[int] = set()  # the units a site's stamp was painted out of
         self._judged: set[int] = set()
         self._reasons: dict[int, tuple[str, ...]] = {}
         self._unproposed: set[int] = set()
         self._cuts: list[subsplit.SubsplitCandidate] = []
-        self._ml_junk_asked = False
+        self._ml_held: dict[str, str] = {}  # what `apply_ml_junk` did with each junk answer it did not act on
         self._reported: set[str] = set()
         self._round = 0
 
@@ -402,17 +415,20 @@ class Report:
         gone = sorted(self.last_ids - ids)
         new = sorted(ids - self.last_ids)
         self.add_units(units)
+        shown = [uid for uid in new if self._shows(uid)]
         cuts = [
             f"cut at strip row {c.split_row}: {c.side} banner {c.banner_rows[0]}:{c.banner_rows[1]} ({c.reason})"
             for c in self._cuts
-            if any(c.split_row in self.units[uid]["rows"] for uid in new)
+            if any(
+                _within(self.units[uid]["rows"], part) for uid in shown for part in (c.banner_rows, c.remainder_rows)
+            )
         ]
         self._cuts = []
         self.last_ids = ids
         lines = [
             *cuts,
             *(f"gone: {self._name(uid)}" for uid in gone if self._shows(uid)),
-            *(f"{'new: ' if self._round > 1 else ''}{self._name(uid)}" for uid in new if self._shows(uid)),
+            *(f"{'new: ' if self._round > 1 else ''}{self._name(uid)}" for uid in shown),
         ]
         if lines or self._round <= 1:
             self._section("segment", f"{len(units)} units", lines)
@@ -441,9 +457,17 @@ class Report:
             self._reasons[uid] = prop.reasons
         silent = [u["id"] for u in ev.args[1] if u["id"] not in res.proposals and u["id"] not in self._unproposed]
         self._unproposed.update(silent)
+        asked_as = {block: leaf for leaf, block in res.lookup.margined_leaves.items() if leaf in res.proposals}
         for uid in (u for u in sorted(silent) if self._shows(u)):
             j = res.lookup.judgements.get(uid)
-            why = f"decided already: {j.nature}" if j is not None else "NOT proposed"
+            if j is not None:
+                why = f"decided already: {j.nature}"
+            elif uid in asked_as:
+                why = f"asked as [{asked_as[uid]}]:"
+            elif uid in res.suppressed_parents:
+                why = "asked through a part of it:"
+            else:
+                why = "NOT proposed"
             lines += [f"{why} {self._name(uid)}", f"  {self._evidence(res.evidence.get(uid))}"]
         self._section("propose", f"{len(res.proposals)} proposed of {len(ev.args[1])} units", lines)
 
@@ -459,31 +483,34 @@ class Report:
         self._section("determine", f"{len(new)} newly decided, {len(det.remaining_proposals)} undecided", lines)
 
     def _ml(self, ev: Event) -> None:
-        """Report ML's answers: its junk answers with `apply_ml_junk`, the rest with `apply_ml_keep`."""
+        """Report ML's answers of a pass: with `apply_ml_junk` when it removes something, else with `apply_ml_keep`."""
         junk_call = ev.name == "apply_ml_junk"
         scored: Sequence[determine.MlScoreCandidate] = ev.args[1]
-        predictions = ev.result.predictions if junk_call else ev.result[0]
-        outcomes = {p.key_value: p.outcome for p in predictions}
+        if junk_call:
+            self._ml_held = {p.key_value: p.outcome for p in ev.result.predictions}
+            if not ev.result.judgements:
+                return
+        acted = set(ev.result.judgements) if junk_call else set(ev.result[1])
+        if not junk_call:
+            self.ml_kept |= acted
         lines: list[str] = []
         for cand in scored:
-            uid, prob, verdict = cand.unit["id"], cand.score.prob, cand.score.verdict
-            if junk_call != (verdict == "junk") and not (verdict == "junk" and not self._ml_junk_asked):
-                continue
-            if junk_call and uid in ev.result.judgements:
-                text = "junk"
-                self._judged.add(uid)
-            elif not junk_call and uid in ev.result[1]:
-                text = "kept: no longer proposed"
-                self.ml_kept.add(uid)
+            uid, verdict = cand.unit["id"], cand.score.verdict
+            if uid in acted:
+                text = "junk" if junk_call else "kept: no longer proposed"
             elif verdict is None:
                 text = "no answer: still undecided"
+            elif junk_call and verdict == "keep":
+                text = "says keep, asked again once the junk is out"
             else:
-                text = f"says {verdict}, not acted on ({outcomes.get(cand.unit['signature'], 'held')}): still undecided"
+                why = self._ml_held.get(cand.unit["signature"], "held") if verdict == "junk" else "not kept by ML"
+                text = f"says {verdict}, not acted on ({why}): still undecided"
             if self._shows(uid):
-                lines.append(f"ml {text}, junk probability {prob:.3f}: {self._name(uid)}")
-        self._ml_junk_asked = junk_call
-        if lines:
-            self._section("determine", f"ml, {len(scored)} scored", lines)
+                lines.append(f"ml {text}, junk probability {cand.score.prob:.3f}: {self._name(uid)}")
+        if junk_call:
+            self._judged |= acted
+        self._ml_held = {}
+        self._section("determine", f"ml, {len(scored)} scored", lines)
 
     def _outcome(self, res: outcome.OutcomeResult) -> None:
         """Report the resolutions the runner takes: a unit's first, or one that clears a `contains junk` unit."""
@@ -505,6 +532,8 @@ class Report:
     def _stamps(self, ev: Event) -> None:
         unit: segment.Unit = ev.args[1]
         res: ocr_stamps.StampResult = ev.result
+        if res.matches:
+            self.stamped.add(unit["id"])
         if not self._shows(unit["id"]):
             return
         lines = [f"infill page {m.page} box {list(m.box)}, profile {m.profile}" for m in res.matches]
@@ -542,8 +571,34 @@ class Report:
                 self._stamps(ev)
             else:
                 self._cleanup(ev, waiting=waiting)
-        idle = [stage for stage in self.stages if stage not in self._reported]
+        idle = [] if self._round == 0 else [stage for stage in self.stages if stage not in self._reported]
         self.lines += [f"  {stage}: nothing to do" for stage in idle]
+
+    def _open_contains_junk(self, res: runner.RunResult) -> list[str]:
+        """Return a line per `contains junk` unit reported as kept that ends otherwise, or may yet.
+
+        The runner clears one once its junk is cut off or painted out, after the last outcome call.
+        """
+        cleared: set[tuple[str, str]] = set()
+        if res.dossier is not None:
+            judged = res.dossier.judged_units
+            cleared = {
+                (u.key_kind, u.key_value) for u in judged if u.nature == "contains junk" and u.resolution is None
+            }
+        lines: list[str] = []
+        for uid, r in sorted(self.resolutions.items()):
+            if r.nature != "contains junk" or r.resolution != "kept":
+                continue
+            if uid in self.stamped or (r.key_kind, r.key_value) in cleared:
+                self.resolutions[uid] = r._replace(resolution=None, note=None)
+                text = "contains junk, cleared: its junk is out"
+            elif res.status == "waiting":
+                text = "contains junk, kept so far: settled once the questions are answered"
+            else:
+                continue
+            if self._shows(uid):
+                lines.append(f"  {text}: {self._name(uid)}")
+        return lines
 
     def result(self, res: runner.RunResult) -> None:
         """Report how the chapter ends: its status, questions, final operations and notes."""
@@ -558,6 +613,7 @@ class Report:
         for q in res.questions:
             if self._shows(q.unit_id):
                 self.lines.append(f"  asks about {self._name(q.unit_id)}: {', '.join(q.reasons)}")
+        self.lines += self._open_contains_junk(res)
         ops = [] if res.edit is None else res.edit["ops"]
         shown = [op for op in ops if self.page is None or _op_page(op, self.page)]
         self.lines.append(f"  {len(ops)} operations{'' if res.status == 'done' else ' so far'}")
@@ -580,6 +636,8 @@ def _unit_mark(rep: Report, uid: int, asked: Mapping[int, runner.WaitingQuestion
         return "question", ORANGE
     if res is not None and res.resolution == "removed":
         return "removed", RED
+    if uid in rep.stamped:
+        return "site stamp painted out", BLUE
     if res is not None:
         return " ".join(filter(None, (res.nature, res.resolution))), BLUE
     if uid in rep.ml_kept:
@@ -660,7 +718,9 @@ class Output:
             out.write(text)
 
     def fail(self, ch: Chapter, exc: Exception) -> None:
-        """Report a chapter's error; the run ends with exit code 1."""
+        """Report a chapter's error; the run ends with exit code 1. An OCR failure is the machine's: raised again."""
+        if isinstance(exc.__cause__, ocr.OcrError):
+            raise exc
         self.failed = True
         self.write([f"\n=== {ch.label}: FAILED: {type(exc).__name__}: {exc}"])
 
@@ -715,8 +775,7 @@ def show_stages(chapters: Sequence[Chapter], session: Session, out: Output) -> N
             out.chapter(ch, rep, res)
         except CHAPTER_ERRORS as e:
             out.fail(ch, e)
-    keys = [ch.key for ch, _ in decided]
-    if len(set(keys)) < len(keys):
+    if any(ch.asked and ch.key in {c.key for c in chapters[:i]} for i, ch in enumerate(chapters)):
         out.write(["", LATER_CHAPTERS_NOTE])
 
 

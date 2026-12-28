@@ -11,14 +11,13 @@ import pytest
 from manga_pipeline import archive, db, intake, process
 from manga_pipeline.db import sql
 from manga_pipeline.junk import (
-    canvas,
     decision_store,
     dossier_store,
     ml_scorer,
     ocr,
     propose,
-    propose_lookup,
     question_store,
+    runner,
     scan_store,
     segment,
     subsplit,
@@ -29,6 +28,14 @@ from tests import e2e_regression, junk_stages, link_ocr_models
 from tests.builders import config_file, run_part
 from tests.test_e2e_regression import _archive_synthetic_credit_pack
 from tests.test_junk_ml import _FakeClipSession, _FakeHeadSession, _make_bundle
+from tests.test_junk_runner import (
+    _dec_row,
+    _make_art,
+    _opts,
+    _pattern_art,
+    _save_page,
+    _subsplit_strip_seg,
+)
 from tests.test_junk_stage import KEYWORD_TEXT, Site, banner_cbz, panels_cbz, strip_cbz
 from tests.timing import budget
 from tests.world import cbz, decide_junk
@@ -157,12 +164,14 @@ def test_waiting_chapters_ask_what_the_stage_asks(site, tmp_path, monkeypatch):
 
 
 @budget(load="pool", seconds=20)
-def test_a_report_shows_the_picked_stages_and_stores_nothing(site, tmp_path):
+def test_a_report_shows_the_picked_stages_and_stores_nothing(site, tmp_path, monkeypatch):
     site.download("Alpha", 2, cbz(seed="a2", credit=True))
     run_part(site.cfg, intake)
     (chapter_id,) = junk_ids(site)
     before = table_rows(site)
-    code, whole = run_main(site, tmp_path, "--chapter", str(chapter_id), out="whole")
+    with monkeypatch.context() as patch:
+        patch.setattr(db, "connect", None)  # the only opener of a session that can write
+        code, whole = run_main(site, tmp_path, "--chapter", str(chapter_id), out="whole")
     assert code == 0, whole
     for stage in junk_stages.STAGES:
         assert f"  {stage}: " in whole, f"{stage} is shown by default"
@@ -255,6 +264,36 @@ def test_a_published_file_with_no_original_runs_as_a_rework(site, tmp_path):
 
 
 @budget(load="pool", seconds=20)
+def test_an_adopted_file_runs_as_its_conversion_does(site):
+    site.download("Alpha", 2, cbz(seed="a2"))
+    run_part(site.cfg, intake)
+    with closing(db.connect(site.cfg)) as conn:
+        conn.execute("UPDATE published_file SET origin = 'library'")
+    ((file_id,),) = site.rows("SELECT id FROM published_file WHERE state = 'confirmed'")
+    with closing(db.read_only(site.cfg)) as conn:
+        ch = junk_stages.live_chapter(site.cfg, conn, file_id, is_file=True)
+    assert ch.row["kind"] == "download"
+    assert ch.source == "the adopted library file, not converted"
+
+
+@budget(load="pool", seconds=20)
+def test_an_ocr_failure_ends_the_run(site, tmp_path, monkeypatch, capsys):
+    def broken(*_args):
+        raise ocr.OcrError(0, OSError("no model"))
+
+    for n in (2, 3):
+        site.download("Alpha", n, cbz(seed=f"a{n}", credit=True))
+    run_part(site.cfg, intake)
+    monkeypatch.setattr(ocr, "texts", broken)
+    path = config_file(tmp_path, site.cfg)
+    ids = [str(i) for i in junk_ids(site)]
+    assert junk_stages.main(["--chapter", *ids, "--config", str(path), "--out", str(tmp_path / "r")]) == 1
+    captured = capsys.readouterr()
+    assert "OCR failed: OSError: no model" in captured.err
+    assert "FAILED" not in captured.out, "not a fault of 1 chapter"
+
+
+@budget(load="pool", seconds=20)
 def test_a_card_its_series_repeats_is_recurring_though_1_chapter_is_asked_for(site, tmp_path):
     for n in (2, 3, 4):
         site.download("Three", n, banner_cbz(f"h{n}"))
@@ -265,10 +304,15 @@ def test_a_card_its_series_repeats_is_recurring_though_1_chapter_is_asked_for(si
         assert scan_store.load_sightings(conn, "Three") == [], "the database has seen the card nowhere"
         asked = [dataclasses.replace(ch, asked=i == 0) for i, ch in enumerate(chapters)]
         junk_stages.show_stages(asked, junk_stages.Session(site.cfg, conn, tmp_path / "work"), out)
-    text = (tmp_path / "report.txt").read_text(encoding="utf-8")
-    assert "because: recurring" in text
-    assert text.count("\n=== ") == 1, "only the chapter asked for is reported"
-    assert junk_stages.LATER_CHAPTERS_NOTE not in text
+        text = (tmp_path / "report.txt").read_text(encoding="utf-8")
+        assert "because: recurring" in text
+        assert text.count("\n=== ") == 1, "only the chapter asked for is reported"
+        assert junk_stages.LATER_CHAPTERS_NOTE not in text, "the series' first chapter misses nothing"
+        last = [dataclasses.replace(ch, asked=i == len(chapters) - 1) for i, ch in enumerate(chapters)]
+        (tmp_path / "last").mkdir()
+        out = junk_stages.Output(tmp_path / "last", junk_stages.STAGES, None)
+        junk_stages.show_stages(last, junk_stages.Session(site.cfg, conn, tmp_path / "work2"), out)
+    assert junk_stages.LATER_CHAPTERS_NOTE in (tmp_path / "last" / "report.txt").read_text(encoding="utf-8")
 
 
 @budget(load="pool", seconds=20)
@@ -309,41 +353,94 @@ def test_a_unit_ml_keeps_is_shown_with_its_probability(site, tmp_path, monkeypat
     assert "result: done" in text, "ML's answer settles the chapter"
 
 
-@budget(load="fs")
-def test_only_a_split_the_runner_took_is_shown():
-    cv = canvas.Canvas(1000, 900, (), canvas.EndZones(0, 0, (), ()), None, "strip", None)
-    whole = unit(0, (0, 900))
-    nothing = propose.ProposeResult(
-        propose_lookup.LookupResult(
-            {},
-            {},
-            {},
-            {},
-            propose_lookup.PageScanExtras((), (), (), {}),
-            propose_lookup.RepeatingResult((), None, frozenset()),
-        ),
-        {},
-        frozenset(),
-        {},
-        (),
-        frozenset(),
+def reported(seg, dec, opts, stages=junk_stages.STAGES):
+    """Run the runner on a segmented chapter; return (its result, the script's report of it)."""
+    events: list[junk_stages.Event] = []
+    with junk_stages.recording(events):
+        res = runner.run_chapter(seg, dec, opts)
+    report = junk_stages.Report(seg.cv, stages, None)
+    report.events(events, waiting=res.status == "waiting")
+    report.result(res)
+    return res, "\n".join(report.lines)
+
+
+def discord_opts(split_height, lines) -> runner.RunOptions:
+    """Return run options whose OCR reads a junk word in units under `split_height`, `lines` in a whole one."""
+    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
+    return _opts()._replace(
+        words=words,
+        ocr_fn=lambda ims: ["discord" if im.height < split_height else "discord\nhello" for im in ims],
+        ocr_lines_fn=lambda _im: lines,
     )
-    cut = subsplit.SubsplitCandidate(300, "top", (0, 300), "keyword", "gutter", (300, 900), remainder_clean=True)
 
-    def shown(second_round):
-        report = junk_stages.Report(cv, ("segment",), None)
-        report.events(
-            [
-                junk_stages.Event("run", (cv, [whole]), nothing),
-                junk_stages.Event("find_subsplit", (), cut),
-                junk_stages.Event("run", (cv, second_round), nothing),
-            ],
-            waiting=False,
-        )
-        return "\n".join(report.lines)
 
-    assert "cut at strip row 300" in shown([unit(1, (0, 300)), unit(2, (300, 900))])
-    assert "cut at" not in shown([whole]), "a split tried and dropped leaves the unit whole"
+NO_DECISIONS = decision_store.Decisions.of_index(decision_store.Index([], []), "s")
+
+
+@budget(load="fs")
+def test_only_a_split_the_runner_took_is_shown(tmp_path):
+    seg = _subsplit_strip_seg(tmp_path)
+    opts = discord_opts(350, [(20, 40, "discord"), (200, 220, "hello")])
+    _, taken = reported(seg, NO_DECISIONS, opts)
+    assert "cut at strip row 96: top banner 0:" in taken, "the gutter's middle, which no piece touches"
+    assert "new: [" in taken
+    whole = unit(0, (0, 400))
+    cut = subsplit.SubsplitCandidate(96, "top", (0, 96), "keyword", "gutter", (96, 400), remainder_clean=True)
+    report = junk_stages.Report(seg.cv, ("segment",), None)
+    report.segment([whole])
+    report.events([junk_stages.Event("find_subsplit", (), cut)], waiting=False)
+    report.segment([whole])
+    assert "cut at" not in "\n".join(report.lines), "a split tried and dropped leaves the unit whole"
+
+
+@budget(load="fs")
+def test_a_contains_junk_unit_is_shown_cleared_once_its_banner_is_cut_off(tmp_path):
+    art = _make_art(800, 500, seed=72)
+    art[160:180] = 255
+    path, name, size = _save_page(tmp_path, "001.png", art)
+    seg = segment.segment_chapter([path], [name], [size], layout="pages", aspects=(1.6,))
+    leaf = next(u for u in seg.units if u["kind"] == "leaf")
+    opts = discord_opts(220, [(40, 80, "discord"), (350, 390, "hello")])
+    opts = opts._replace(
+        ocr_fn=lambda ims: [
+            "discord" if im.height < 220 else "hello" if im.height < 700 else "discord\nhello" for im in ims
+        ]
+    )
+    key = (1, "signature", leaf["signature"], None)
+    marked = decision_store.Decisions.of_index(decision_store.Index([_dec_row(1, "contains junk")], [key]), "s")
+    waits, text = reported(seg, marked, opts)
+    assert waits.status == "waiting"
+    assert "contains junk, kept so far: settled once the questions are answered: [" in text
+    banner = next(q for q in waits.questions if q.rows == (0, 160))
+    rows = [_dec_row(1, "contains junk"), _dec_row(2, "junk")]
+    index = decision_store.Index(rows, [key, (2, "signature", banner.key_value, None)])
+    done, text = reported(seg, decision_store.Decisions.of_index(index, "s"), opts)
+    assert done.status == "done"
+    assert done.kept_notes == ()
+    assert "contains junk, cleared: its junk is out: [" in text
+
+
+@budget(load="fs")
+def test_every_ml_answer_is_shown_after_ml_removed_a_unit_too(tmp_path):
+    panels = []
+    for i in range(6):
+        panels += [_pattern_art(200, 500, seed_bias=i * 7), np.full((60, 500, 3), 255, dtype=np.uint8)]
+    path, name, size = _save_page(tmp_path, "001.png", np.concatenate(panels))
+    seg = segment.segment_chapter([path], [name], [size], layout="strip")
+    calls = []
+
+    def score(_unit):
+        calls.append(1)
+        return ml_scorer.Score(0.99, "junk") if len(calls) == 1 or len(calls) > 6 else ml_scorer.Score(0.5, None)
+
+    opts = discord_opts(10_000, [])._replace(ocr_lines_fn=None, ml_score_fn=score, ml_auto_junk=True)
+    res, text = reported(seg, NO_DECISIONS, opts)
+    assert res.status == "waiting"
+    assert text.count("ml junk, junk probability 0.990: [") == 1, text
+    assert text.count("ml no answer: still undecided, junk probability 0.500: [") == 5, "the rest of the 1st pass"
+    held = "ml says junk, not acted on (held): still undecided, junk probability 0.990: ["
+    assert text.count(held) == 5, "ML removes in 1 pass only"
+    assert len(calls) == 11
 
 
 def unit(uid, rows) -> segment.Unit:
