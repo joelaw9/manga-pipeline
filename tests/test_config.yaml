@@ -1,16 +1,12 @@
-# Test copy of config.yaml: same keys as config.yaml.example. "$TMP/..." values land in the test run's temp dir.
+# Test copy of config.yaml: same keys as config.yaml.example (the shared settings: tests/test_settings.yaml). "$TMP/..." values land in the test run's temp dir.
 
 logging:
   dir: "$TMP/logs"
   level: "DEBUG"
   keep_days: 14
 
-lock:
-  enabled: true
-
 preflight:
   min_free_mb: 0
-  min_share_free_mb: 0
 
 database:
   # The test role exists only on the developer's and CI's servers (SPEC "Tests"); its password protects nothing.
@@ -34,35 +30,12 @@ paths:
   review: "$TMP/review"
   kavita_path_map: {"/kavita": "$TMP/share"}
 
-workflow:
-  attempt_limit: 3
-
-intake:
-  settle_minutes: 5
-
-series:
-  only: []
-
 suwayomi:
   url: "http://suwayomi.invalid"
 
 kavita:
   url: "http://kavita.invalid"
   api_key: "test-key"
-  library_id: 4
-  rescan_after_minutes: 60
-
-metadata:
-  checks_per_run: 25    # metadata checks per intake run beyond those a new chapter made due and first checks
-  recent_months: 6      # a series updated within this many months is checked every recent_days
-  complete_months: 12   # a complete series not updated for this many months is checked every complete_days
-  recent_days: 7
-  quiet_days: 30        # every other series
-  complete_days: 365
-
-export:
-  retention_days: 7
-  rewrites_open: 50
 
 review:
   token: null
@@ -80,26 +53,8 @@ convert:
   workers: 2
   min_scratch_free_mb: 0
 
-sources:
-  ranking: []
-  download_timeout_hours: 24
-
-validate:
-  non_chapter_names: []
-
 junk:
   claude_token: "test-token"
   claude_path: "claude"
-  claude_model: ""
-  review_limit: 2
-  review_batch: 20
-  review_min: 0
-  review_max_wait_minutes: 60
   ocr_device: "cpu"
   ocr_workers: 2
-  ml_model: ""
-  ml_auto_junk: false
-  keywords: [repost*, artlapsa*, discord, "*scans", scanlat*, translat*, typeset*, proofread*, clean*, redraw*, read on, support us, support the team, patreon, ko-fi, paypal, gg/, join us, join our, raw provider, recruit*, official domain, "*fastest", upload*, protected by copyright, protected under copyright, copyright law, unauthorized reproduction, unauthorized distribution, faster release*, latest updates, early access, raws, been detected, staffs, support tus, mangadex, asura, videos shopping, secure dns, all positions are paid, check out our other amazing, please read at, please read this series, your best library, best place to find, always follow us, for the latest chapters, visit our website, support our work, we are hiring, 저작권, 무단, 금합니다, 복제, .com, .net, .org, .io, .ink, .top, .me, .xyz]
-  weak: [.com, .net, .org, .io, .ink, .top, .me, .xyz, "*scans"]
-  paired: [join us, join our, support us]
-  suppress: [linguist, all rights reserved, published under license, kidaristudio, d&c media, head of localization, localization produced by, tapas media, crisis text line, localization manager, primary qc, secondary qc, yen press, kodansha, viz media, seven seas, 다음 화에 계속]

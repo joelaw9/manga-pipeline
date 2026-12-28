@@ -11,7 +11,7 @@ from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from manga_pipeline import config, db
+from manga_pipeline import config, db, settings
 from manga_pipeline.junk import auto_rules, decision_store, question_store
 
 # Official platforms and generic social networks are never pure-junk domains (author social links stay).
@@ -63,7 +63,7 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--min-series", type=int, default=3)
     args = ap.parse_args()
-    cfg = config.load()
+    cfg = settings.load(config.load_machine())
     cand_root = config.abs_path(cfg["paths"]["candidates"])
     decided_root = cand_root / question_store.DECIDED
 

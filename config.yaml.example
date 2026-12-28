@@ -1,16 +1,13 @@
-# manga_pipeline configuration: the schema for config.yaml (gitignored). Every key here must be in config.yaml, with the same type.
+# A machine's own settings: the schema for config.yaml (gitignored). Every key here must be in config.yaml, with the same
+# type. The settings every machine shares are in the database (SPEC "Config"): manga_pipeline/settings.yaml, settings set.
 
 logging:
   dir: "state/logs"   # log folder; relative = project root
   level: "INFO"       # lowest level logged: DEBUG, INFO, WARNING, ERROR
   keep_days: 14       # rotated daily log files kept, per command
 
-lock:
-  enabled: true           # each command takes its run locks (database session locks); false lets runs overlap; shared: the same on every machine
-
 preflight:
   min_free_mb: 500   # warn when logging.dir's drive has less free space (MiB); 0 skips the check
-  min_share_free_mb: 47684   # warn when paths.library's drive has less free space (MiB; 47684 = 50e9 bytes); 0 skips the check
 
 database:
   host: "/var/run/postgresql"   # PostgreSQL server: host name or address, or its local socket folder (a path from /)
@@ -32,35 +29,12 @@ paths:
   review: "/mnt/share/review"         # the human review tool's marks, translations and recovered images (scripts/human_review; on the share, outside every folder the program empties or scans)
   kavita_path_map: {}                 # Kavita path prefix -> local path prefix, e.g. {"/manga": "/mnt/share"}; not empty ({} = any keys)
 
-workflow:
-  attempt_limit: 3   # failed attempts after which a chapter is needs_human
-
-intake:
-  settle_minutes: 5   # a download is taken once its modified time is this old (a file still being written is skipped)
-
-series:
-  only: []   # names of the only series to work; empty = all
-
 suwayomi:
   url: "http://localhost:4567"   # Suwayomi's base URL
 
 kavita:
   url: "http://localhost:5000"   # Kavita's base URL
   api_key: null                  # API key of an admin user; secret: set MANGA_PIPELINE_KAVITA_API_KEY
-  library_id: 1                  # the Kavita library the pipeline works; other libraries' series are out of scope
-  rescan_after_minutes: 60       # a library scan is requested again when chapters are not indexed after this
-
-metadata:
-  checks_per_run: 25    # metadata checks per intake run beyond those a new chapter made due and first checks
-  recent_months: 6      # a series updated within this many months is checked every recent_days
-  complete_months: 12   # a complete series not updated for this many months is checked every complete_days
-  recent_days: 7
-  quiet_days: 30        # every other series
-  complete_days: 365
-
-export:
-  retention_days: 7   # days a removed download (or a rewritten library file) stays in paths.retention; 0 deletes it at once
-  rewrites_open: 50   # at most this many file rewrites open at a time, and apart this many conversions of adopted files and rebuilds; 0 queues neither (SPEC "Retroactive updates", "State")
 
 review:
   token: null   # the human review tool's access token when bound beyond loopback (at least 32 characters); secret: set MANGA_PIPELINE_REVIEW_TOKEN
@@ -78,26 +52,8 @@ convert:
   workers: 8                   # processes encoding and decoding one chapter's pages
   min_scratch_free_mb: 2000    # process does not run with less free space (MiB) on paths.scratch's drive
 
-sources:
-  ranking: ["Weeb Central (EN)", "MangaDot (EN)", "Kagane (EN)", "Manga Ball (EN)", "Atsumaru (EN)", "MangaK (EN)"]   # re-download sources, best first (display names)
-  download_timeout_hours: 24   # a queued re-download older than this is dropped for the next source
-
-validate:
-  non_chapter_names: ["Notice", "Break Notice", "Hiatus Notice", "Announcement", "Hiatus", "Author's Note"]   # dropped at discover when unnumbered, judged at junk when numbered; [] = none
-
 junk:
   claude_token: null   # token from `claude setup-token`, handed to claude -p; secret: set MANGA_PIPELINE_JUNK_CLAUDE_TOKEN
   claude_path: "claude"   # the claude executable: a path, or a name on PATH
-  claude_model: ""     # Claude model passed to claude -p --model; empty = CLI default
-  review_limit: 2      # reviews listing a candidate before it is stuck (needs_human)
-  review_batch: 20     # candidates junk list gives Claude per review
-  review_min: 0        # fewest reviewable candidates that start a review; 0 = no minimum
-  review_max_wait_minutes: 60   # the oldest reviewable candidate this old starts a review under review_min
   ocr_device: "cpu"    # cpu | dml (DirectML, Windows) | cuda (NVIDIA, Linux)
   ocr_workers: 4       # OCR engines reading a chapter's units at once; 1 reads serially; 1 on dml
-  ml_model: ""         # versioned ML bundle name under paths.ml_models; empty = local ML disabled; shared
-  ml_auto_junk: false  # true enables ML Auto-JUNK (decider='ml'); false runs Auto-JUNK in shadow mode (log only); shared
-  keywords: [repost*, artlapsa*, discord, "*scans", scanlat*, translat*, typeset*, proofread*, clean*, redraw*, read on, support us, support the team, patreon, ko-fi, paypal, gg/, join us, join our, raw provider, recruit*, official domain, "*fastest", upload*, protected by copyright, protected under copyright, copyright law, unauthorized reproduction, unauthorized distribution, faster release*, latest updates, early access, raws, been detected, staffs, support tus, mangadex, asura, videos shopping, secure dns, all positions are paid, check out our other amazing, please read at, please read this series, your best library, best place to find, always follow us, for the latest chapters, visit our website, support our work, we are hiring, 저작권, 무단, 금합니다, 복제, .com, .net, .org, .io, .ink, .top, .me, .xyz]   # OCR keyword hits: case-insensitive boundary-aware matches
-  weak: [.com, .net, .org, .io, .ink, .top, .me, .xyz, "*scans"]   # keywords that count only on a unit at most 800 px tall
-  paired: [join us, join our, support us]   # keywords that count only beside another keyword
-  suppress: [linguist, all rights reserved, published under license, kidaristudio, d&c media, head of localization, localization produced by, tapas media, crisis text line, localization manager, primary qc, secondary qc, yen press, kodansha, viz media, seven seas, 다음 화에 계속]   # official credits: a text holding one has no hit

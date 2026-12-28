@@ -24,7 +24,7 @@ import sys
 from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
-from manga_pipeline import config, db, names, pause, redownload, source_review, validation
+from manga_pipeline import config, db, names, pause, redownload, settings, source_review, validation
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.replies.suwayomi import Chapter
 
@@ -156,7 +156,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(argv)
     dry_run: bool = args.dry_run
     config_path: str | None = args.config
-    cfg = config.load(config_path)
+    cfg = settings.load(config.load_machine(config_path))
     found = scan(cfg, suwayomi.from_config(cfg))
     if isinstance(found, str):
         sys.stdout.write(f"automation paused since {found}: nothing done\n")

@@ -293,17 +293,17 @@ def test_a_missing_database_is_no_database_and_nothing_creates_it_but_connect():
         db.read_only(cfg)
     with pytest.raises(db.NoDatabaseError):
         db.peek_id(cfg)
-    assert not db.built(cfg), "a database that does not exist is not built"
+    assert not pg.built(cfg), "a database that does not exist is not built"
     with pytest.raises(db.NoDatabaseError):
         db.peek_id(cfg)  # built() created nothing
 
 
 @budget(BUILD, load="db")
-def test_built_is_false_for_an_empty_database_and_true_once_connected(tmp_path):
+def test_an_empty_database_is_built_once_connected(tmp_path):
     cfg = db_cfg(tmp_path, built=False)
-    assert not db.built(cfg), "a database holding no schema record is not built"
+    assert not pg.built(cfg), "a database holding no schema record is not built"
     db.connect(cfg).close()
-    assert db.built(cfg)
+    assert pg.built(cfg)
 
 
 @pytest.mark.parametrize(
@@ -616,7 +616,7 @@ def test_pool_databases_that_cannot_be_made_right_stop_the_run_after_max_failed_
 def _cli_status(tmp_path, cfg):
     path = tmp_path / "config.yaml"
     if cfg is not None:
-        path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
+        path.write_text(yaml.safe_dump(config.only_machine(cfg)), encoding="utf-8")
     return subprocess.run(
         [sys.executable, "-m", "manga_pipeline.cli", "--config", str(path), "status"],
         cwd=config.ROOT,
@@ -651,7 +651,7 @@ def test_a_cli_run_with_a_production_config_fails_to_log_in(tmp_path, login):
 
 @budget(load="db")
 def test_a_bad_database_setting_exits_2_and_a_refused_login_exits_4(tmp_path, capsys):
-    base = base_cfg()
+    base = config.only_machine(base_cfg())
 
     def status(login):
         path = tmp_path / "config.yaml"

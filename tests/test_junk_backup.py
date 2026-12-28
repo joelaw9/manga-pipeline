@@ -192,7 +192,7 @@ def test_backup_refuses_an_existing_folder_and_no_database(source, tmp_path, mon
     assert backup.backup(source, tmp_path / "backups").name == "junk-20261125-000000", "named by the server's clock"
     with pytest.raises(errors.Refused, match="exists already"):
         backup.backup(source, tmp_path / "backups")
-    with pytest.raises(errors.Refused, match="nothing to back up"):
+    with pytest.raises(db.SchemaError):
         backup.backup(site_cfg(tmp_path / "c", built=False), tmp_path / "backups2")
 
 

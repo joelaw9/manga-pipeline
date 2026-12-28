@@ -1022,7 +1022,7 @@ def test_pick_from_hit_reads_stored_chapters_for_in_library_completed_manga(worl
 @budget(load="pure")
 def test_download_volume_accepts_unnumbered_download(tmp_path):
     """chapter_names.download_volume reads volume from an unnumbered download's ComicInfo."""
-    cfg = config.load(None)
+    cfg = base_cfg()
     cfg["paths"]["downloads"] = str(tmp_path)
     p = tmp_path / "Src" / "S" / "Oneshot.cbz"
     p.parent.mkdir(parents=True)

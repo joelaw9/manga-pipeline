@@ -408,7 +408,5 @@ def run(cfg: config.Config, *, before: Path | None = None, after: Path | None = 
     before_snap = None if before is None else load_snapshot(before)
     after_snap = None if after is None else load_snapshot(after)
     lines = snapshot_lines(before_snap, after_snap)
-    if not db.built(cfg):
-        return [*lines, f"no database {cfg['database']['name']}: no run has built it yet"]
     with closing(db.read_only(cfg)) as conn:
         return [*lines, *db_lines(conn)]

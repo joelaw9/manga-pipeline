@@ -16,7 +16,7 @@ LEVELS = ("DEBUG", "INFO", "WARNING", "ERROR")
 TRANSCRIPT = "manga_pipeline.transcript"  # the logger whose INFO records go to <command>.transcript.log only
 
 
-def setup(cfg: config.Config, command: str | None) -> Path | None:
+def setup(cfg: config.MachineConfig, command: str | None) -> Path | None:
     """Configure the package logger and the transcript logger from cfg["logging"], replacing any earlier setup.
 
     The console, plus the log file <command>.log and the transcript file <command>.transcript.log unless command is

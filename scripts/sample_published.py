@@ -14,7 +14,7 @@ from typing import NamedTuple
 
 import numpy as np
 
-from manga_pipeline import config, db
+from manga_pipeline import config, db, settings
 
 
 class SampleRow(NamedTuple):
@@ -115,7 +115,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"--count must be positive, got {args.count}\n")
         return 2
     try:
-        cfg = config.load(args.config, sets=args.sets)
+        cfg = settings.load(config.load_machine(args.config, sets=args.sets), args.sets)
     except config.ConfigError as e:
         sys.stderr.write(f"{e}\n")
         return 2

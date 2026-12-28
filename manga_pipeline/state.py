@@ -46,7 +46,7 @@ def reset(cfg: config.Config, conn: db.Connection) -> None:
     log.info("workflow state reset; staging, scratch and candidates (but decided and infill-audit images) emptied")
 
 
-def adopt(cfg: config.Config, conn: db.Connection) -> None:
+def adopt(cfg: config.MachineConfig, conn: db.Connection) -> None:
     """Write this database's id to the owner file.
 
     The staging folder is never created (preflight requires it), so an unmounted share is never written under its mount
@@ -58,15 +58,15 @@ def adopt(cfg: config.Config, conn: db.Connection) -> None:
     log.info("%s now holds database id %s", path, database_id)
 
 
-def version(cfg: config.Config, conn: db.Connection) -> None:
+def version(cfg: config.MachineConfig, conn: db.Connection) -> None:
     """Store this machine's digest as the fleet's version (SPEC "State").
 
-    Run once per deploy or change of a shared setting, while nothing else runs (the exclusive lock).
+    Run once per deploy, while nothing else runs (the exclusive lock).
     """
     built = fleet.digest(cfg)
     with db.transaction(conn):
         fleet.store(conn, cfg, built)
-    log.info("this machine's program, shared settings, packages and tools are now the fleet's version")
+    log.info("this machine's program, packages and tools are now the fleet's version")
 
 
 def retire_owner(conn: db.Connection, owner: str) -> int:

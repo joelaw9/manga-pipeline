@@ -11,6 +11,7 @@ Only mp_test_* databases are ever created; none is dropped but by the pool's own
 
 import gc
 import hashlib
+import json
 import time
 from contextlib import closing
 
@@ -19,13 +20,14 @@ from psycopg import sql
 
 from manga_pipeline import config, db
 
-from tests import base_cfg
+from tests import TEST_SETTINGS, base_cfg
 
 PREFIX = "mp_test_"
 POOL = f"{PREFIX}pool_"
 LOCK_SPACE = 0x6D70  # the first key of a pool database's advisory lock; the second is its number
 TAKEN_AT_START = 2  # tests with 1 or 2 folders find their databases ready
 MAX_FAILED_TAKES = 3
+TEST_VALUES = config.read_shared(TEST_SETTINGS)
 SHIPPED = db.SCHEMA  # the program's steps; a test may patch db.SCHEMA, and its patch can outlive it into a reset
 SHIPPED_STEPS = {p.stem for p in SHIPPED.glob("*.sql")}
 STEPS_PRINT = hashlib.sha256(
@@ -129,6 +131,26 @@ def set_print(conn, name, value):
     conn.execute(sql.SQL("COMMENT ON DATABASE {} IS {}").format(owned(name), sql.Literal(value)))
 
 
+def store_settings(name, values):
+    """Make values ({dotted key: value}) the shared settings database `name` holds."""
+    with closing(connect(name)) as conn, conn.transaction():
+        _store_settings(conn, values)
+
+
+def _store_settings(conn, values):
+    conn.execute("DELETE FROM setting")
+    conn.execute("INSERT INTO setting SELECT key, value FROM jsonb_each(%s::jsonb)", (json.dumps(values),))
+
+
+def built(cfg):
+    """Whether cfg's database exists and holds a schema."""
+    try:
+        db.open_database(cfg, builds=False).close()
+    except db.NoDatabaseError:
+        return False
+    return True
+
+
 class Process:
     """The pool databases of this test process. slots[n] is the database the (n+1)-th folder of a test gets."""
 
@@ -193,6 +215,10 @@ class Process:
             self.unbuilt.add(name)
         return name
 
+    def took_built(self, name):
+        """Whether the running test took database `name`, and took it built."""
+        return name in {self.slots[n] for n in self.used.values()} - self.unbuilt
+
     def end_test(self):
         """Empty every database the test used.
 
@@ -246,7 +272,7 @@ class Process:
         """Empty database `name`.
 
         Its rows are deleted and ids restarted, or it is rebuilt from the step files when `rebuild` or it is not
-        intact.
+        intact. Either way it then holds the test settings (tests/test_settings.yaml).
         """
         with closing(connect(name)) as conn:
             if rebuild or not self._intact(conn, name):
@@ -261,6 +287,7 @@ class Process:
                     for sequence in sequences:
                         conn.execute("SELECT setval(%s, 1, false)", (sequence,))
                     conn.execute(NEW_ID)
+                    _store_settings(conn, TEST_VALUES)
         if rebuild:
             self._build(name)
 
@@ -278,6 +305,7 @@ class Process:
         finally:
             db.SCHEMA = patched
         with closing(connect(name)) as conn:
+            _store_settings(conn, TEST_VALUES)
             set_print(self.owner, name, f"{STEPS_PRINT}:{relations(conn)}")
 
     def close(self):

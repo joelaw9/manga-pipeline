@@ -166,16 +166,6 @@ def test_a_scheduled_watch_with_no_database_exits_4(tmp_path, capsys):
     assert "error:" in capsys.readouterr().err
 
 
-@budget(load="db")
-def test_with_locks_off_the_pause_still_holds_and_state_pause_is_refused(paused, monkeypatch, capsys):
-    calls = ran(monkeypatch, "process")
-    off = [*paused, "lock.enabled=false"]
-    assert main(off, "--scheduled", "process") == 0
-    assert calls == [], "the pause is read with locks off too"
-    assert main(off, "state", "pause") == 2, "with no locks state pause cannot tell when runs end"
-    assert "lock.enabled is false" in capsys.readouterr().err
-
-
 @budget(load="pure")
 def test_only_the_automated_commands_take_scheduled():
     assert {name for name, c in cli.COMMANDS.items() if c.automated} == AUTOMATED
@@ -194,7 +184,7 @@ def test_state_pause_waits_for_a_scheduled_run_only(site, monkeypatch, capsys):
     sleeps = []
     with ExitStack() as scheduled, running(cfg, "process"):  # a manual process holds IDLE: not waited for
         conn = scheduled.enter_context(closing(db.open_database(cfg, builds=False)))
-        scheduled.enter_context(lock.held(conn, cfg, (), automation=True))
+        scheduled.enter_context(lock.held(conn, (), automation=True))
 
         def sleep(seconds):
             sleeps.append(seconds)
@@ -243,7 +233,7 @@ def test_pause_and_resume_apply_no_step_and_work_beside_a_newer_database(site, t
 @pytest.mark.parametrize("action", ["pause", "resume"])
 def test_pause_and_resume_need_a_built_database(tmp_path, action):
     sets = [f"database.name={pg.current().database(tmp_path.resolve(), built=False)}"]
-    assert main(sets, "state", action) == 2, "no database built: refused"
+    assert main(sets, "state", action) == 4, "no database built"
 
 
 @budget(load="db")
@@ -286,8 +276,8 @@ def test_state_pause_stop_runs_ends_held_part_locks_and_records_stopped(site, ca
     proc_conn = db.open_database(cfg, builds=False)
     try:
         with (
-            lock.held(intake_conn, cfg, ("intake",), lock.SHARED, automation=True),
-            lock.held(proc_conn, cfg, ("process@win.local",), lock.SHARED, automation=True),
+            lock.held(intake_conn, ("intake",), lock.SHARED, automation=True),
+            lock.held(proc_conn, ("process@win.local",), lock.SHARED, automation=True),
         ):
             assert main(site, "state", "pause", "--stop-runs") == 0, "--stop-runs exits 0 after stopping runs"
             out = capsys.readouterr().out
@@ -320,7 +310,7 @@ def test_state_pause_stop_runs_stops_junk_resolve(site):
         workflow.set_meta(setup, "junk-resolve.last_start", "2026-01-01T00:00:00+00:00")
     res_conn = db.open_database(cfg, builds=False)
     try:
-        with lock.held(res_conn, cfg, ("junk-resolve",), lock.SHARED, automation=True):
+        with lock.held(res_conn, ("junk-resolve",), lock.SHARED, automation=True):
             assert main(site, "state", "pause", "--stop-runs") == 0
             with closing(db.connect(cfg)) as check:
                 assert not one(check, db.sql.SQL("SELECT {}").format(lock.held_sql(db.sql.Literal("junk-resolve"))))
@@ -339,7 +329,7 @@ def test_state_pause_stop_runs_does_not_terminate_non_part_commands(site, locks,
     """Non-part locks (source, exclusive IDLE, unknown future locks) are left alone by --stop-runs."""
     adopt(site)
     cfg = site_cfg(site)
-    with closing(db.open_database(cfg, builds=False)) as other, lock.held(other, cfg, locks, idle):
+    with closing(db.open_database(cfg, builds=False)) as other, lock.held(other, locks, idle):
         assert main(site, "state", "pause", "--stop-runs") == 0
         assert one(other, "SELECT 1") == 1, "non-part session stays alive"
 
@@ -351,7 +341,7 @@ def test_state_pause_stop_runs_twice_waits_like_plain_state_pause(site, monkeypa
     cfg = site_cfg(site)
     with (
         closing(db.open_database(cfg, builds=False)) as intake_conn,
-        lock.held(intake_conn, cfg, ("intake",), lock.SHARED, automation=True),
+        lock.held(intake_conn, ("intake",), lock.SHARED, automation=True),
     ):
         assert main(site, "state", "pause", "--stop-runs") == 0
     with closing(db.open_database(cfg, builds=False)) as check:
@@ -359,7 +349,7 @@ def test_state_pause_stop_runs_twice_waits_like_plain_state_pause(site, monkeypa
     sleeps = []
     with ExitStack() as watch_run:
         conn = watch_run.enter_context(closing(db.open_database(cfg, builds=False)))
-        watch_run.enter_context(lock.held(conn, cfg, (), automation=True))
+        watch_run.enter_context(lock.held(conn, (), automation=True))
 
         def sleep(seconds):
             sleeps.append(seconds)
@@ -384,7 +374,7 @@ def test_state_pause_without_stop_runs_leaves_part_session_alive(site, monkeypat
     still_held = []
     with ExitStack() as run:
         conn = run.enter_context(closing(db.open_database(cfg, builds=False)))
-        run.enter_context(lock.held(conn, cfg, ("intake",), lock.SHARED, automation=True))
+        run.enter_context(lock.held(conn, ("intake",), lock.SHARED, automation=True))
 
         def sleep(_seconds):
             with closing(db.connect(cfg)) as check:
@@ -411,7 +401,7 @@ def test_claim_held_by_stopped_run_is_freed_as_dead_claim_on_next_claim(site):
             )
     remote = db.open_database(cfg, builds=False)
     try:
-        with lock.held(remote, cfg, ("process@remote",), lock.SHARED, automation=True):
+        with lock.held(remote, ("process@remote",), lock.SHARED, automation=True):
             assert main(site, "state", "pause", "--stop-runs") == 0
     finally:
         remote.close()
@@ -441,7 +431,7 @@ def test_state_pause_stop_runs_stops_run_acquiring_part_lock_during_wait(site, m
         return result
 
     try:
-        with lock.held(late, cfg, (), automation=True):
+        with lock.held(late, (), automation=True):
             monkeypatch.setattr(pause, "stop_runs", stop_with_late_arrival)
             assert main(site, "state", "pause", "--stop-runs") == 0
         assert calls == 2, "second stop_runs inside the wait loop catches and terminates the late lock holder"
@@ -497,7 +487,7 @@ def test_state_pause_stop_runs_clears_review_open_when_stopping_junk_review(site
         )
     review_conn = db.open_database(cfg, builds=False)
     try:
-        with lock.held(review_conn, cfg, ("junk-review",), lock.SHARED, automation=True):
+        with lock.held(review_conn, ("junk-review",), lock.SHARED, automation=True):
             assert main(site, "state", "pause", "--stop-runs") == 0
     finally:
         review_conn.close()

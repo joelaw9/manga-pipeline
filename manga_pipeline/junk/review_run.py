@@ -4,12 +4,12 @@ It exits at once when none is, or when fewer than `junk.review_min` are and the 
 `junk.review_max_wait_minutes`.
 
 Claude's environment is built from nothing: OS variables, `CLAUDE_CODE_OAUTH_TOKEN`, and `review.REVIEW_ID_VARIABLE`.
-Claude's `junk` commands read a copy of this run's resolved config with every secret set to null and every path
-absolute, written to `<paths.scratch>/junk-review/<id>.yaml`. Claude is a determiner only: it may read the candidates
-folder and run `list`, `show`, `decide`, and `inspect` — nothing else (no `cut`, no `settle`).
+Claude's `junk` commands read a copy of this machine's settings with every secret set to null and every path absolute,
+written to `<paths.scratch>/junk-review/<id>.yaml`, and the shared settings from the database. Claude is a determiner
+only: it may read the candidates folder and run `list`, `show`, `decide`, and `inspect` — nothing else (no `cut`, no
+`settle`).
 """
 
-import copy
 import json
 import logging
 import os
@@ -100,9 +100,9 @@ class ClaudeReply(TypedDict, total=False):
     result: str
 
 
-def child_config(cfg: config.Config) -> config.Config:
-    """Return the resolved config with every secret null and every configured path absolute."""
-    out = copy.deepcopy(cfg)
+def child_config(cfg: config.Config) -> config.MachineConfig:
+    """Return this machine's settings with every secret null and every configured path absolute."""
+    out = config.only_machine(cfg)
     for section, name in config.secret_keys():
         out[section][name] = None
     for section, name in PATH_KEYS:

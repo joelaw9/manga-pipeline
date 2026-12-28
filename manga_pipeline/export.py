@@ -66,7 +66,7 @@ def work(ctx: workflow.Context) -> None:
 
 def _work(ctx: workflow.Context) -> None:
     """Do the run's work; the retroactive rewrites run in it too (SPEC "Retroactive updates")."""
-    workflow.free_dead_claims(ctx.conn, ctx.cfg)
+    workflow.free_dead_claims(ctx.conn)
     with workflow.share_errors():
         retention.purge(ctx.cfg, protected=retention.protected_paths(ctx.cfg, ctx.conn))
     clean_dossiers(ctx)

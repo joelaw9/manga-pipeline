@@ -107,7 +107,7 @@ def _target_dir(args: argparse.Namespace) -> Path:
     if dir_arg is not None:
         return dir_arg
     cfg_arg: Path | None = args.config
-    return inpaint.model_path(config.load(cfg_arg)).parent
+    return inpaint.model_path(config.load_machine(cfg_arg)).parent
 
 
 def main(argv: Sequence[str] | None = None) -> int:

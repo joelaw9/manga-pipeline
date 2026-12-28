@@ -40,9 +40,19 @@ python -m pytest -q --testmon
 
 ## Configuration
 
-`config.yaml` holds this machine's settings and is not committed. It starts as a copy of `config.yaml.example`, which is committed and holds no secrets. Every key in `config.yaml` must also be in the example, with the same type: the program refuses to start otherwise and names the key.
+`config.yaml` holds this machine's own settings and secrets and is not committed. It starts as a copy of `config.yaml.example`, which is committed and holds no secrets. Every key in `config.yaml` must also be in the example, with the same type: the program refuses to start otherwise and names the key.
 
 Any key can also come from an environment variable, `MANGA_PIPELINE_` plus the key in capitals with `.` as `_` (e.g. `MANGA_PIPELINE_LOGGING_LEVEL`), or for one run from `--set logging.level=DEBUG`. A flag beats the variable, which beats the file; a key supplied that way may be left out of `config.yaml`.
+
+The settings that are the same on every machine are kept in the pipeline's database. `manga_pipeline/settings.yaml` lists them, with the value a new pipeline starts with. Print them, and change them for every machine, with:
+
+```bash
+python -m manga_pipeline.cli settings list
+```
+
+```bash
+python -m manga_pipeline.cli settings set export.rewrites_open=20
+```
 
 ## Merging
 

@@ -1144,7 +1144,7 @@ def test_e2e_stop_for_human_resume_and_journal_replay(tmp_path):
         )
         assert paused_rep["paused"] is True
         scratch_dir = Path(paused_rep["scratch_dir"])
-        sc_cfg = e2e_regression.real_load(scratch_dir / "config.yaml", env={})
+        sc_cfg = e2e_regression.real_load_machine(scratch_dir / "config.yaml", env={})
         with closing(db.connect(sc_cfg)) as conn:
             open_qs = e2e_regression.question_store.open_rows(conn)
             assert len(open_qs) == 1
@@ -1167,7 +1167,7 @@ def test_e2e_stop_for_human_resume_and_journal_replay(tmp_path):
     finally:
         if scratch_dir is not None and scratch_dir.is_dir():
             try:
-                e2e_regression.drop_database(e2e_regression.real_load(scratch_dir / "config.yaml", env={}))
+                e2e_regression.drop_database(e2e_regression.real_load_machine(scratch_dir / "config.yaml", env={}))
             finally:
                 shutil.rmtree(scratch_dir, ignore_errors=True)
 
@@ -1768,3 +1768,11 @@ def test_run_intake_phase_runs_third_pass_when_human_ids_replayed(tmp_path, monk
     monkeypatch.setattr(e2e_regression, "replay_human_source_ids", spy_replay_zero)
     e2e_regression.run_intake_phase(cfg, fakes, selected, timings, keep_series_decisions=False)
     assert events == ["intake", "replay", "intake"]
+
+
+@budget(load="pure")
+@pytest.mark.parametrize("args", [["--claude"], ["--model", "a-model"]])
+def test_claude_and_its_model_go_together(capsys, args):
+    with pytest.raises(SystemExit):
+        e2e_regression.main(args)
+    assert "go together" in capsys.readouterr().err

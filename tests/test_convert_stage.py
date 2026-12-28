@@ -731,11 +731,6 @@ def test_a_process_start_removes_chapter_scratch_folders_and_nothing_else(site: 
     root = config.abs_path(site.cfg["paths"]["scratch"])
     for name in ("7-1", "7-2", "junk-review", "notes"):
         (root / name).mkdir(parents=True)
-    cfg: config.Config = {**site.cfg, "lock": {**site.cfg["lock"], "enabled": False}}
-    process.clean_scratch(cfg)
-    assert sorted(p.name for p in root.iterdir()) == ["7-1", "7-2", "junk-review", "notes"], (
-        "with locks off another run may be using them: nothing is removed"
-    )
     process.clean_scratch(site.cfg)
     assert sorted(p.name for p in root.iterdir()) == ["junk-review", "notes"], (
         "chapter folders (<id>-<count>) go; junk review's folder and anything else stay"

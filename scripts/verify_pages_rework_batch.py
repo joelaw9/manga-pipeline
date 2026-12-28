@@ -22,7 +22,7 @@ from typing import NamedTuple
 
 from PIL import Image
 
-from manga_pipeline import archive, config, db, images, workflow
+from manga_pipeline import archive, config, db, images, settings, workflow
 from manga_pipeline.convert import plan
 from manga_pipeline.db import sql
 from manga_pipeline.junk import (
@@ -366,7 +366,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 2
-    cfg = config.load(args.config)
+    cfg = settings.load(config.load_machine(args.config))
     out_dir: Path = args.out
     out_dir.mkdir(parents=True, exist_ok=True)
     with db.read_only_snapshot(cfg) as conn:

@@ -30,7 +30,7 @@ from contextlib import closing
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
-from manga_pipeline import config, conversions, db, errors, names, preflight, rewrite, validation, workflow
+from manga_pipeline import config, conversions, db, errors, names, preflight, rewrite, settings, validation, workflow
 from manga_pipeline.convert import record_reader
 from manga_pipeline.db import sql
 
@@ -282,7 +282,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8")
     request, config_path = parse(argv)
     try:
-        cfg = config.load(config_path)
+        cfg = settings.load(config.load_machine(config_path))
         preflight.run(cfg, CHECKS)
         with closing(db.open_database(cfg, builds=False)) as conn:
             for line in Rebuilder(cfg, conn, request).run():

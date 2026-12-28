@@ -23,7 +23,7 @@ UNMATCHED = timedelta(hours=24)  # a download not taken for longer is reported
 PAUSE_MAX = timedelta(hours=24)  # an automation pause open for longer is reported
 METADATA_OVERDUE = timedelta(hours=48)  # a series whose metadata check is overdue for longer is reported
 ML_RETRAIN_DECISIONS = 10_000  # new non-ML signature image decisions since trained_at before watch alerts
-ML_RETRAIN_FIX = "retrain ML head, deploy new model_id, then state version --yes"
+ML_RETRAIN_FIX = "retrain ML head, deploy its bundle, then settings set junk.ml_model=MODEL_ID"
 METADATA_OVERDUE_FIX = "check intake.log on the LXC"
 SUCCESS = ".last_success"  # meta: <owner>.last_success, written by every run that ended ok
 FIRST_START = ".first_start"  # meta: <owner>.first_start, set on first start and cleared on first success
@@ -66,7 +66,7 @@ def watch(cfg: config.Config, conn: db.Connection) -> None:
     notify.send(conn, discord_client.from_config(cfg))
 
 
-def watch_paused(cfg: config.Config, conn: db.Connection) -> None:
+def watch_paused(cfg: config.MachineConfig, conn: db.Connection) -> None:
     """Check only long-pause incidents while automation is paused (`--scheduled watch`) and send any queued reports."""
     found = queue_long_pause(conn)
     for text in found:

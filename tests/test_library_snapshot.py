@@ -188,7 +188,7 @@ def test_it_refuses_an_existing_out_a_missing_folder_and_while_a_scheduled_run_h
     library.with_name("gone").rename(library)
     with (
         closing(db.connect(world.cfg)) as other,
-        lock.held(other, world.cfg, [], lock.SHARED, automation=True),
+        lock.held(other, [], lock.SHARED, automation=True),
         pytest.raises(library_snapshot.RefusedError, match="not paused"),
     ):
         take(world, tmp_path / "t.json")

@@ -254,8 +254,8 @@ def test_the_command_exits_2_on_a_refusal(world, tmp_path, capsys):
 
 
 @budget(load="db", seconds=5)
-def test_the_command_exits_2_with_no_database(world, tmp_path, capsys):
+def test_the_command_exits_4_with_no_database(world, tmp_path, capsys):
     cfg = copy.deepcopy(world.cfg)
     cfg["database"]["name"] = f"{cfg['database']['name']}_missing"
-    assert cli.main(["--config", str(config_file(tmp_path, cfg)), "chapter", "take", "1"]) == 2
-    assert "built yet" in capsys.readouterr().err
+    assert cli.main(["--config", str(config_file(tmp_path, cfg)), "chapter", "take", "1"]) == 4
+    assert "no database" in capsys.readouterr().err

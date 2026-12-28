@@ -11,11 +11,11 @@ from pathlib import Path
 import pytest
 from PIL import Image
 
-from manga_pipeline import config, db
+from manga_pipeline import config, db, settings
 from manga_pipeline.junk import decision_store, ocr, propose, question_store, segment
 from scripts import review_smoke
 
-from tests import pg
+from tests import base_cfg, pg
 from tests.builders import AT, adopted, config_file
 from tests.timing import budget
 
@@ -109,10 +109,10 @@ def test_the_smoke_passes_on_an_ok_review_that_read_both_and_judged_each_right(t
 @budget()
 def test_a_verdict_miss_runs_it_once_more_and_a_second_miss_fails(monkeypatch):
     answers = iter([(["first"], False, True), (["second"], False, True)])
-    monkeypatch.setattr(review_smoke, "attempt", lambda _machine, _run: next(answers))
-    assert review_smoke.smoke(config.load(), print) == (["first", "a verdict missed: run again", "second"], False)
+    monkeypatch.setattr(review_smoke, "attempt", lambda _machine, _model, _run: next(answers))
+    assert review_smoke.smoke(base_cfg(), "m", print) == (["first", "a verdict missed: run again", "second"], False)
     answers = iter([(["first"], False, False)])
-    assert review_smoke.smoke(config.load(), print) == (["first"], False), "any other failure is not run again"
+    assert review_smoke.smoke(base_cfg(), "m", print) == (["first"], False), "any other failure is not run again"
 
 
 @budget(load="db", seconds=10)
@@ -134,11 +134,9 @@ def test_an_unexpected_candidate_fails_the_smoke(tmp_path):
 def test_the_scratch_config_holds_the_test_login_and_every_path_under_its_folder(tmp_path):
     folder = tmp_path / "smoke"
     folder.mkdir()
-    machine = config.load()
-    machine["junk"]["claude_model"] = "claude-sonnet-4-6"
-    cfg = config.load(review_smoke.scratch_config(machine, folder), env={})
+    machine = base_cfg()
+    cfg = config.load_machine(review_smoke.scratch_config(machine, folder), env={})
     assert dict(cfg["database"]) == {**review_smoke.LOGIN, "name": review_smoke.DATABASE}, "the test server only"
-    assert cfg["junk"]["claude_model"] == "claude-sonnet-4-6", "claude_model is copied into scratch config"
     paths = {k: str(v) for k, v in cfg["paths"].items() if k not in {"kavita_path_map", "ml_models"}}
     assert paths, "it has paths"
     assert all(Path(v).is_relative_to(folder) for v in paths.values()), paths
@@ -151,14 +149,17 @@ def test_a_failed_run_leaves_no_scratch_database_or_folder(tmp_path, monkeypatch
     monkeypatch.setattr(review_smoke, "DATABASE", f"mp_test_smoke_{os.getpid()}")  # not a hand run's
     monkeypatch.setattr(review_smoke.fleet, "store", lambda _conn, _cfg: None)  # the test machine's tools are no tools
     seen = []
+    models = []
 
     def fail(cfg_path, args):
         seen.append(Path(cfg_path).parent)
+        models.append(settings.load(config.load_machine(cfg_path, env={}))["junk"]["claude_model"])
         msg = f"{args} failed"
         raise RuntimeError(msg)
 
     with pytest.raises(RuntimeError, match="process"):
-        review_smoke.attempt(adopted(tmp_path), fail)
+        review_smoke.attempt(adopted(tmp_path), "claude-x", fail)
+    assert models == ["claude-x"], "the commands read the model given, from the scratch database"
     assert not seen[0].exists(), "the scratch folder is removed"
     with closing(pg.connect(db.MAINTENANCE_DATABASE)) as conn:
         left = conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (review_smoke.DATABASE,)).fetchone()
@@ -186,8 +187,8 @@ def test_the_commands_get_the_token_alone_of_the_pipelines_variables(monkeypatch
 @budget()
 def test_a_machine_that_cannot_start_claude_is_refused_before_anything_is_built(tmp_path, capsys, monkeypatch):
     monkeypatch.setattr(review_smoke, "smoke", lambda *_a: pytest.fail("nothing runs"))
-    cfg = {**config.load(), "junk": {**config.load()["junk"], "claude_token": "  "}}
-    assert review_smoke.main(["--config", str(config_file(tmp_path, cfg))]) == 2, (
+    cfg: config.Config = {**base_cfg(), "junk": {**base_cfg()["junk"], "claude_token": "  "}}
+    assert review_smoke.main(["--model", "m", "--config", str(config_file(tmp_path, cfg))]) == 2, (
         "a blank token: preflight's Claude check"
     )
     assert "junk.claude_token" in capsys.readouterr().err

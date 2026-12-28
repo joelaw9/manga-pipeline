@@ -5,6 +5,7 @@ import stat
 import subprocess
 import sys
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -14,19 +15,36 @@ from scripts import set_config
 from tests.timing import budget
 
 SHOWN = "zq-shown-81734"  # a value no message may show
-REWRITES = "  rewrites_open: 50   # at most"  # the start of the example's export.rewrites_open line
+REWRITES = "  rewrites_open: 50   # at most"  # the start of the example's spool.rewrites_open line
+# Sections the tests edit, added to the shipped example: 2 whole numbers with comments, and a list.
+SECTIONS = """
+spool:
+  retention_days: 7   # days
+  rewrites_open: 50   # at most this many
+
+titles:
+  only: []   # none = all
+"""
 
 
 @pytest.fixture
-def cfg_file(tmp_path):
-    """Return a copy of config.yaml.example as config.yaml (it passes the config check)."""
+def cfg_file(tmp_path, monkeypatch):
+    """Return a copy of the example as config.yaml (it passes the config check); the example holds SECTIONS too."""
+    example = tmp_path / "config.yaml.example"
+    example.write_bytes(config.EXAMPLE.read_bytes() + SECTIONS.encode())
+    monkeypatch.setattr(config, "EXAMPLE", example)
     path = tmp_path / "config.yaml"
-    path.write_bytes(config.EXAMPLE.read_bytes())
+    path.write_bytes(example.read_bytes())
     return path
 
 
 def run(path, *items):
     return set_config.main(["--config", str(path), *items])
+
+
+def loaded(path):
+    """Return the file as the program loads it, with SECTIONS, which config.MachineConfig does not name."""
+    return cast("dict[str, dict[str, object]]", config.load_machine(path, env={}))
 
 
 def replace_line(text, start, line):
@@ -41,29 +59,29 @@ def replace_line(text, start, line):
 def test_a_value_is_replaced_and_its_trailing_comment_kept(cfg_file, capsys):
     before = cfg_file.read_text(encoding="utf-8")
     old = next(line for line in before.split("\n") if line.startswith(REWRITES))
-    assert run(cfg_file, "export.rewrites_open=0") == 0
+    assert run(cfg_file, "spool.rewrites_open=0") == 0
     expected = replace_line(before, REWRITES, old.replace("rewrites_open: 50", "rewrites_open: 0"))
     assert cfg_file.read_bytes() == expected.encode(), "only the value's text changes; the comment stays"
-    assert capsys.readouterr().out == "set export.rewrites_open\n"
+    assert capsys.readouterr().out == "set spool.rewrites_open\n"
 
 
 @budget(load="fs")
 def test_a_missing_key_is_added_at_its_sections_end_with_its_indent(cfg_file, capsys):
     full = cfg_file.read_text(encoding="utf-8")
     cfg_file.write_bytes(replace_line(full, REWRITES, None).encode())
-    assert run(cfg_file, "export.rewrites_open=3") == 0
+    assert run(cfg_file, "spool.rewrites_open=3") == 0
     expected = replace_line(full, REWRITES, "  rewrites_open: 3")
     assert cfg_file.read_bytes() == expected.encode(), "1 new line after the section's last entry, nothing else"
-    assert capsys.readouterr().out == "added export.rewrites_open\n"
+    assert capsys.readouterr().out == "added spool.rewrites_open\n"
 
 
 @budget(load="fs")
 def test_several_keys_are_set_in_1_run(cfg_file, capsys):
-    assert run(cfg_file, "preflight.min_share_free_mb=12345", "export.rewrites_open=0") == 0
-    cfg = config.load(cfg_file, env={})
-    assert cfg["preflight"]["min_share_free_mb"] == 12345, "the first key is set"
-    assert cfg["export"]["rewrites_open"] == 0, "the second key is set"
-    assert capsys.readouterr().out == "set preflight.min_share_free_mb\nset export.rewrites_open\n"
+    assert run(cfg_file, "preflight.min_free_mb=12345", "spool.rewrites_open=0") == 0
+    cfg = loaded(cfg_file)
+    assert cfg["preflight"]["min_free_mb"] == 12345, "the first key is set"
+    assert cfg["spool"]["rewrites_open"] == 0, "the second key is set"
+    assert capsys.readouterr().out == "set preflight.min_free_mb\nset spool.rewrites_open\n"
 
 
 @pytest.mark.parametrize("items", ["    - A\n    - B  # b", "  - A\n  - B  # b"], ids=["indented", "indentless"])
@@ -71,17 +89,17 @@ def test_several_keys_are_set_in_1_run(cfg_file, capsys):
 def test_a_block_list_is_replaced_whole_after_its_keys_colon(cfg_file, items):
     full = cfg_file.read_text(encoding="utf-8")
     cfg_file.write_bytes(replace_line(full, "  only: []", f"  only:\n{items}").encode())
-    assert run(cfg_file, "series.only=[C]") == 0
+    assert run(cfg_file, "titles.only=[C]") == 0
     expected = replace_line(full, "  only: []", "  only: [C]  # b")
     assert cfg_file.read_bytes() == expected.encode(), "the value on the key's line, the items gone, the rest kept"
-    assert config.load(cfg_file, env={})["series"]["only"] == ["C"], "the new list loads"
+    assert loaded(cfg_file)["titles"]["only"] == ["C"], "the new list loads"
 
 
 @budget(load="fs")
 def test_a_comment_on_a_block_lists_key_line_is_kept(cfg_file):
     full = cfg_file.read_text(encoding="utf-8")
     cfg_file.write_bytes(replace_line(full, "  only: []", "  only:   # keep\n  - A\n  - B").encode())
-    assert run(cfg_file, "series.only=[C]") == 0
+    assert run(cfg_file, "titles.only=[C]") == 0
     expected = replace_line(full, "  only: []", "  only: [C]   # keep")
     assert cfg_file.read_bytes() == expected.encode(), "the key line's comment stays, after the new value"
 
@@ -89,14 +107,14 @@ def test_a_comment_on_a_block_lists_key_line_is_kept(cfg_file):
 @pytest.mark.parametrize(
     ("items", "code"),
     [
-        (["export.nope=1"], 2),  # a key config.yaml.example lacks
-        (["export=1"], 2),  # a section, not a value
+        (["spool.nope=1"], 2),  # a key config.yaml.example lacks
+        (["spool=1"], 2),  # a section, not a value
         (["paths.kavita_path_map={}"], 2),  # a mapping
-        (["export.rewrites_open"], 2),  # no =
-        (["export..rewrites_open=1"], 2),  # an empty key part
-        (["export.rewrites_open=[1"], 2),  # not YAML
-        (["export.rewrites_open=abc"], 1),  # fails the config check: not an int
-        (["export.retention_days=1", "export.nope=1"], 2),  # all or nothing
+        (["spool.rewrites_open"], 2),  # no =
+        (["spool..rewrites_open=1"], 2),  # an empty key part
+        (["spool.rewrites_open=[1"], 2),  # not YAML
+        (["spool.rewrites_open=abc"], 1),  # fails the config check: not an int
+        (["spool.retention_days=1", "spool.nope=1"], 2),  # all or nothing
     ],
 )
 @budget(load="fs")
@@ -111,25 +129,25 @@ def test_a_refused_edit_leaves_the_file_untouched(cfg_file, items, code, capsys)
 @budget(load="fs")
 def test_a_key_whose_section_is_missing_is_refused(cfg_file, capsys):
     text = cfg_file.read_text(encoding="utf-8")
-    for start in ("export:", "  retention_days:", REWRITES):
+    for start in ("spool:", "  retention_days:", REWRITES):
         text = replace_line(text, start, None)
     cfg_file.write_bytes(text.encode())
-    assert run(cfg_file, "export.rewrites_open=1") == 2, "a section is never created"
+    assert run(cfg_file, "spool.rewrites_open=1") == 2, "a section is never created"
     assert cfg_file.read_bytes() == text.encode(), "the file is untouched"
-    assert "section export is missing" in capsys.readouterr().err, "the refusal names the section"
+    assert "section spool is missing" in capsys.readouterr().err, "the refusal names the section"
 
 
 @budget(load="fs")
 def test_an_equal_value_is_unchanged_and_the_file_not_written(cfg_file, capsys):
     before = cfg_file.stat().st_mtime_ns
-    assert run(cfg_file, "export.rewrites_open=50") == 0
-    assert capsys.readouterr().out == "unchanged export.rewrites_open\n"
+    assert run(cfg_file, "spool.rewrites_open=50") == 0
+    assert capsys.readouterr().out == "unchanged spool.rewrites_open\n"
     assert cfg_file.stat().st_mtime_ns == before, "nothing to write"
 
 
 @budget(load="fs")
 def test_line_endings_stay_lf(cfg_file):
-    assert run(cfg_file, "export.rewrites_open=0", "kavita.api_key=abc") == 0
+    assert run(cfg_file, "spool.rewrites_open=0", "kavita.api_key=abc") == 0
     data = cfg_file.read_bytes()
     assert b"\r" not in data, "written LF, never CRLF"
     assert data.count(b"\n") == config.EXAMPLE.read_bytes().count(b"\n"), "no line added or lost"
@@ -137,7 +155,7 @@ def test_line_endings_stay_lf(cfg_file):
 
 @pytest.mark.parametrize(
     "item",
-    [f"kavita.api_key={SHOWN}", f"export.rewrites_open={SHOWN}", f"export.nope={SHOWN}", SHOWN],
+    [f"kavita.api_key={SHOWN}", f"spool.rewrites_open={SHOWN}", f"spool.nope={SHOWN}", SHOWN],
 )
 @budget(load="fs")
 def test_no_value_or_argument_is_printed(cfg_file, item, capsys):
@@ -161,36 +179,36 @@ def test_a_duplicate_key_is_refused_by_the_edit_check(cfg_file, capsys):
     text = cfg_file.read_text(encoding="utf-8")
     old = next(line for line in text.split("\n") if line.startswith(REWRITES))
     text = replace_line(text, REWRITES, f"{old}\n  rewrites_open: 50")
-    refused_by_the_edit_check(cfg_file, text, "export.rewrites_open=0", capsys)
+    refused_by_the_edit_check(cfg_file, text, "spool.rewrites_open=0", capsys)
 
 
 @budget(load="fs")
 def test_a_repeated_section_is_refused_by_the_edit_check(cfg_file, capsys):
-    text = cfg_file.read_text(encoding="utf-8") + "export:\n  retention_days: 7\n  rewrites_open: 50\n"
-    refused_by_the_edit_check(cfg_file, text, "export.rewrites_open=0", capsys)
+    text = cfg_file.read_text(encoding="utf-8") + "spool:\n  retention_days: 7\n  rewrites_open: 50\n"
+    refused_by_the_edit_check(cfg_file, text, "spool.rewrites_open=0", capsys)
 
 
 @budget(load="fs")
 def test_an_add_through_an_alias_is_refused_by_the_edit_check(cfg_file, capsys):
     text = replace_line(cfg_file.read_text(encoding="utf-8"), "notify:", "notify: &n")
-    for start in ("export:", "  retention_days:", REWRITES):
+    for start in ("spool:", "  retention_days:", REWRITES):
         text = replace_line(text, start, None)
-    refused_by_the_edit_check(cfg_file, text + "export: *n\n", "export.retention_days=7", capsys)
+    refused_by_the_edit_check(cfg_file, text + "spool: *n\n", "spool.retention_days=7", capsys)
 
 
 @budget(load="fs")
 def test_an_edit_through_an_alias_is_refused_by_the_edit_check(cfg_file, capsys):
     text = replace_line(cfg_file.read_text(encoding="utf-8"), "  retention_days:", "  retention_days: &d 7")
     text = replace_line(text, REWRITES, "  rewrites_open: *d")
-    refused_by_the_edit_check(cfg_file, text, "export.rewrites_open=0", capsys)
+    refused_by_the_edit_check(cfg_file, text, "spool.rewrites_open=0", capsys)
 
 
 @budget(load="fs")
 def test_a_value_breaking_its_flow_mapping_is_refused_by_the_edit_check(cfg_file, capsys):
     text = replace_line(cfg_file.read_text(encoding="utf-8"), "  retention_days:", None)
     text = replace_line(text, REWRITES, None)
-    text = replace_line(text, "export:", "export: {retention_days: 7, rewrites_open: 50}")
-    refused_by_the_edit_check(cfg_file, text, "export.rewrites_open=1, 2", capsys)
+    text = replace_line(text, "spool:", "spool: {retention_days: 7, rewrites_open: 50}")
+    refused_by_the_edit_check(cfg_file, text, "spool.rewrites_open=1, 2", capsys)
 
 
 @pytest.mark.parametrize("empty", ["  rewrites_open:", "  rewrites_open:   # c"])
@@ -198,17 +216,17 @@ def test_a_value_breaking_its_flow_mapping_is_refused_by_the_edit_check(cfg_file
 def test_an_empty_value_is_set(cfg_file, empty, capsys):
     text = replace_line(cfg_file.read_text(encoding="utf-8"), REWRITES, empty)
     cfg_file.write_bytes(text.encode())
-    assert run(cfg_file, "export.rewrites_open=5") == 0
+    assert run(cfg_file, "spool.rewrites_open=5") == 0
     expected = replace_line(text, empty, empty.replace("rewrites_open:", "rewrites_open: 5"))
     assert cfg_file.read_bytes() == expected.encode(), "the value written after the colon, the comment kept"
-    assert capsys.readouterr().out == "set export.rewrites_open\n"
+    assert capsys.readouterr().out == "set spool.rewrites_open\n"
 
 
 @budget(load="fs")
 def test_an_added_line_in_a_crlf_file_ends_crlf(cfg_file):
     full = cfg_file.read_text(encoding="utf-8")
     cfg_file.write_bytes(replace_line(full, REWRITES, None).replace("\n", "\r\n").encode())
-    assert run(cfg_file, "export.rewrites_open=3") == 0
+    assert run(cfg_file, "spool.rewrites_open=3") == 0
     expected = replace_line(full, REWRITES, "  rewrites_open: 3").replace("\n", "\r\n")
     assert cfg_file.read_bytes() == expected.encode(), "the file keeps CRLF, the added line too"
 
@@ -216,11 +234,11 @@ def test_an_added_line_in_a_crlf_file_ends_crlf(cfg_file):
 @budget(load="fs")
 def test_a_key_is_added_after_a_block_scalar_ending_its_section(cfg_file):
     text = replace_line(cfg_file.read_text(encoding="utf-8"), '  url: "http://localhost:5000"', None)
-    text = replace_line(text, "  rescan_after_minutes:", "  url: >-\n    http://localhost:5000")
+    text = replace_line(text, "  api_key:", "  url: >-\n    http://localhost:5000")
     cfg_file.write_bytes(text.encode())
-    assert run(cfg_file, "kavita.rescan_after_minutes=60") == 0
+    assert run(cfg_file, "kavita.api_key=abc") == 0
     block = "  url: >-\n    http://localhost:5000\n"
-    expected = text.replace(block, f"{block}  rescan_after_minutes: 60\n")
+    expected = text.replace(block, f"{block}  api_key: abc\n")
     assert cfg_file.read_bytes() == expected.encode(), "the new line right after the block's text, at the indent"
 
 
@@ -228,7 +246,7 @@ def test_a_key_is_added_after_a_block_scalar_ending_its_section(cfg_file):
 def test_a_block_scalar_value_is_refused(cfg_file, capsys):
     text = replace_line(cfg_file.read_text(encoding="utf-8"), REWRITES, "  rewrites_open: |\n    50")
     cfg_file.write_bytes(text.encode())
-    assert run(cfg_file, "export.rewrites_open=0") == 2, "a block scalar is edited by hand"
+    assert run(cfg_file, "spool.rewrites_open=0") == 2, "a block scalar is edited by hand"
     assert cfg_file.read_bytes() == text.encode(), "the file is untouched"
     assert "block scalar" in capsys.readouterr().err, "the refusal says why"
 
@@ -239,7 +257,7 @@ def test_a_refusal_mid_pass_applies_no_key(cfg_file):
     for start in ("notify:", "  discord_webhook:"):
         text = replace_line(text, start, None)
     cfg_file.write_bytes(text.encode())
-    assert run(cfg_file, "export.rewrites_open=0", "notify.discord_webhook=null") == 2, "the 2nd section is missing"
+    assert run(cfg_file, "spool.rewrites_open=0", "notify.discord_webhook=null") == 2, "the 2nd section is missing"
     assert cfg_file.read_bytes() == text.encode(), "the 1st key is not applied either"
 
 
@@ -247,7 +265,7 @@ def test_a_refusal_mid_pass_applies_no_key(cfg_file):
 @budget(load="fs")
 def test_the_files_mode_is_kept(cfg_file):
     cfg_file.chmod(0o600)
-    assert run(cfg_file, "export.rewrites_open=0") == 0
+    assert run(cfg_file, "spool.rewrites_open=0") == 0
     assert cfg_file.stat().st_mode & 0o777 == 0o600, "a private file stays private"
 
 
@@ -259,23 +277,25 @@ def test_a_failed_replace_leaves_the_file_and_no_part(cfg_file, monkeypatch, cap
         raise PermissionError(13, "in use")
 
     monkeypatch.setattr(Path, "replace", in_use)
-    assert run(cfg_file, "export.rewrites_open=0") == 1, "a write failure exits 1"
+    assert run(cfg_file, "spool.rewrites_open=0") == 1, "a write failure exits 1"
     assert cfg_file.read_bytes() == before, "the file is untouched"
     assert not cfg_file.with_name("config.yaml.part").exists(), "no .part left behind"
     assert "cannot write" in capsys.readouterr().err, "the failure says what failed"
 
 
 @budget(load="subprocess")
-def test_the_script_runs_as_a_module(cfg_file):
+def test_the_script_runs_as_a_module(tmp_path):
+    cfg_file = tmp_path / "config.yaml"
+    cfg_file.write_bytes(config.EXAMPLE.read_bytes())
     done = subprocess.run(
-        [sys.executable, "-m", "scripts.set_config", "--config", str(cfg_file), "export.rewrites_open=0"],
+        [sys.executable, "-m", "scripts.set_config", "--config", str(cfg_file), "convert.workers=3"],
         cwd=config.ROOT,
         capture_output=True,
         text=True,
         check=False,
     )
-    assert (done.returncode, done.stdout) == (0, "set export.rewrites_open\n"), done.stderr
-    assert config.load(cfg_file, env={})["export"]["rewrites_open"] == 0, "the file is written"
+    assert (done.returncode, done.stdout) == (0, "set convert.workers\n"), done.stderr
+    assert loaded(cfg_file)["convert"]["workers"] == 3, "the file is written"
 
 
 @budget(load="fs")
@@ -283,13 +303,13 @@ def test_an_unchanged_1st_copy_of_a_duplicate_key_is_refused(cfg_file, capsys):
     text = cfg_file.read_text(encoding="utf-8")
     old = next(line for line in text.split("\n") if line.startswith(REWRITES))
     text = replace_line(text, REWRITES, f"{old}\n  rewrites_open: 7")
-    refused_by_the_edit_check(cfg_file, text, "export.rewrites_open=50", capsys)
+    refused_by_the_edit_check(cfg_file, text, "spool.rewrites_open=50", capsys)
 
 
 @budget(load="fs")
 def test_an_unchanged_key_in_a_repeated_section_is_refused(cfg_file, capsys):
-    text = cfg_file.read_text(encoding="utf-8") + "export:\n  retention_days: 7\n  rewrites_open: 7\n"
-    refused_by_the_edit_check(cfg_file, text, "export.rewrites_open=50", capsys)
+    text = cfg_file.read_text(encoding="utf-8") + "spool:\n  retention_days: 7\n  rewrites_open: 7\n"
+    refused_by_the_edit_check(cfg_file, text, "spool.rewrites_open=50", capsys)
 
 
 @budget(load="fs")
@@ -297,7 +317,7 @@ def test_a_read_only_file_is_refused_up_front(cfg_file, capsys):
     before = cfg_file.read_bytes()
     cfg_file.chmod(stat.S_IREAD)
     try:
-        assert run(cfg_file, "export.rewrites_open=0") == 2, "a read-only file is bad input"
+        assert run(cfg_file, "spool.rewrites_open=0") == 2, "a read-only file is bad input"
     finally:
         cfg_file.chmod(stat.S_IREAD | stat.S_IWRITE)
     assert cfg_file.read_bytes() == before, "the file is untouched"
@@ -318,7 +338,7 @@ def test_the_files_owner_is_kept(cfg_file, monkeypatch):
         real_chown(path, uid, gid)
 
     monkeypatch.setattr(os, "chown", spy_chown)
-    assert run(cfg_file, "export.rewrites_open=0") == 0
+    assert run(cfg_file, "spool.rewrites_open=0") == 0
     assert calls == [(cfg_file.with_name("config.yaml.part"), before.st_uid, before.st_gid)], (
         "chown transfers the original uid/gid onto the staged .part file before replace"
     )
@@ -331,13 +351,13 @@ def test_the_program_check_sees_the_environment(cfg_file, monkeypatch, capsys):
     monkeypatch.setenv("MANGA_PIPELINE_KAVITA_API_KEY", "from-env")
     text = replace_line(cfg_file.read_text(encoding="utf-8"), "  api_key:", None)
     cfg_file.write_bytes(text.encode())
-    assert run(cfg_file, "export.rewrites_open=0") == 0, "a secret only the environment holds passes the check"
-    assert capsys.readouterr().out == "set export.rewrites_open\n"
+    assert run(cfg_file, "spool.rewrites_open=0") == 0, "a secret only the environment holds passes the check"
+    assert capsys.readouterr().out == "set spool.rewrites_open\n"
 
 
 @budget(load="fs")
 def test_the_program_checks_error_names_the_file_not_its_part(cfg_file, capsys):
-    assert run(cfg_file, "export.rewrites_open=abc") == 1
+    assert run(cfg_file, "spool.rewrites_open=abc") == 1
     err = capsys.readouterr().err
     assert ".part" not in err, "the error names the config file"
     assert str(cfg_file) in err, "the error names the config file"
@@ -388,10 +408,10 @@ def test_an_absent_key_is_no_edit(cfg_file, key, capsys):
         (OLD, ["--remove", "tools.avifdec=x"]),  # a KEY=VALUE, not a key
         (OLD, ["--remove", "tools..avifdec"]),  # an empty key part
         (OLD, ["--remove", "tools.avifdec", "--remove", "tools.avifdec"]),  # named twice
-        (OLD, ["--remove", "export.rewrites_open"]),  # the example has it
-        (OLD, ["--remove", "export"]),  # the example has it as a section
+        (OLD, ["--remove", "spool.rewrites_open"]),  # the example has it
+        (OLD, ["--remove", "spool"]),  # the example has it as a section
         (OLD, ["--remove", "paths.kavita_path_map./manga"]),  # under an empty example mapping: a live entry
-        (OLD, ["--remove", "export.rewrites_open.x"]),  # under an example value
+        (OLD, ["--remove", "spool.rewrites_open.x"]),  # under an example value
         ("  oldmap:\n    a: 1", ["--remove", "tools.oldmap"]),  # a mapping in the file
         ("  old: |\n    x", ["--remove", "tools.old"]),  # a block scalar
         ("  old:\n    - a\n    - |\n      x\n  # c", ["--remove", "tools.old"]),  # a block list ending in one
@@ -450,13 +470,13 @@ def test_removing_an_aliased_value_is_refused_by_the_edit_check(cfg_file, capsys
 @budget(load="fs")
 def test_a_removal_and_a_set_make_1_checked_write(cfg_file, capsys):
     _, text = with_lines(cfg_file, OLD)
-    cfg_file.write_bytes(replace_line(text, "  claude_model:", None).encode())
+    cfg_file.write_bytes(replace_line(text, "  claude_path:", None).encode())
     # --remove after the KEY=VALUE: either order is taken
-    assert run(cfg_file, "junk.claude_model=''", "--remove", "tools.avifdec") == 0, "the whole change passes the check"
-    assert capsys.readouterr().out == "removed tools.avifdec\nadded junk.claude_model\n", "removals print first"
-    cfg = config.load(cfg_file, env={})
+    assert run(cfg_file, "junk.claude_path=''", "--remove", "tools.avifdec") == 0, "the whole change passes the check"
+    assert capsys.readouterr().out == "removed tools.avifdec\nadded junk.claude_path\n", "removals print first"
+    cfg = loaded(cfg_file)
     assert "avifdec" not in cfg["tools"], "the dropped key is gone"
-    assert cfg["junk"]["claude_model"] == "", "the new key is added"
+    assert cfg["junk"]["claude_path"] == "", "the new key is added"
 
 
 @budget(load="fs")
@@ -486,10 +506,10 @@ SECTION = "old:   # c\n  a: 1   # x\n  # inner\n  b: [1, 2]\n  c:\n    - x\n    
 
 
 def with_section(cfg_file):
-    """Write the example with the block section `old` placed before its export section; return (example, written)."""
+    """Write the example with the block section `old` placed before its spool section; return (example, written)."""
     full = cfg_file.read_text(encoding="utf-8")
-    text = full.replace("\nexport:", f"\n{SECTION}export:", 1)
-    assert text != full, "the example has an export section to place it before"
+    text = full.replace("\nspool:", f"\n{SECTION}spool:", 1)
+    assert text != full, "the example has a spool section to place it before"
     cfg_file.write_bytes(text.encode())
     return full, text
 
@@ -507,7 +527,7 @@ def test_remove_drops_a_section_the_example_lacks(cfg_file, capsys):
 @budget(load="fs")
 def test_remove_refuses_a_section_the_example_has(cfg_file, capsys):
     before = cfg_file.read_bytes()
-    assert run(cfg_file, "--remove", "export") == 2, "refused as bad input"
+    assert run(cfg_file, "--remove", "spool") == 2, "refused as bad input"
     assert cfg_file.read_bytes() == before, "the file is untouched"
     assert "untouched" in capsys.readouterr().err
 
@@ -522,8 +542,16 @@ def test_remove_section_absent_is_no_edit(cfg_file, capsys):
 
 @budget(load="fs")
 def test_remove_refuses_a_flow_section(cfg_file, capsys):
-    text = cfg_file.read_text(encoding="utf-8").replace("\nexport:", "\nold: {a: 1}\nexport:", 1)
+    text = cfg_file.read_text(encoding="utf-8").replace("\nspool:", "\nold: {a: 1}\nspool:", 1)
     cfg_file.write_bytes(text.encode())
     assert run(cfg_file, "--remove", "old") == 2, "a flow mapping is edited by hand"
     assert cfg_file.read_bytes() == text.encode(), "the file is untouched"
     assert "untouched" in capsys.readouterr().err
+
+
+@budget(load="fs")
+def test_a_shared_setting_is_refused_naming_the_command_that_changes_it(cfg_file, capsys):
+    before = cfg_file.read_bytes()
+    assert run(cfg_file, "export.rewrites_open=0") == 2, "bad input"
+    assert cfg_file.read_bytes() == before, "the file is untouched"
+    assert "settings set KEY=VALUE" in capsys.readouterr().err

@@ -205,7 +205,7 @@ class World:
         if stub_ocr:
             ocr.texts = lambda ims, *_args, **_kwargs: [""] * len(ims)
         try:
-            with closing(db.connect(self.cfg)) as conn, lock.held(conn, self.cfg, [workflow.owner(part)], lock.SHARED):
+            with closing(db.connect(self.cfg)) as conn, lock.held(conn, [workflow.owner(part)], lock.SHARED):
                 workflow.run_part(self.context(conn, part), part_module.work)
         finally:
             if stub_ocr:

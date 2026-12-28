@@ -105,10 +105,8 @@ def wait_pass(ctx: workflow.Context) -> None:
 def clean_scratch(cfg: config.Config) -> None:
     """Remove the chapter folders (<id>-<count>) in this machine's scratch folder and nothing else there.
 
-    Junk review keeps its own folder in it. Not with lock.enabled false: another run may be using them.
+    Junk review keeps its own folder in it.
     """
-    if not cfg["lock"]["enabled"]:
-        return
     root = config.abs_path(cfg["paths"]["scratch"])
     if not root.is_dir():
         return

@@ -22,7 +22,7 @@ from collections.abc import Iterator, Sequence
 from contextlib import closing
 from pathlib import Path
 
-from manga_pipeline import calibration_spread, config, conversions, db, lock, preflight, workflow
+from manga_pipeline import calibration_spread, config, conversions, db, lock, preflight, settings, workflow
 from manga_pipeline.convert import calibrate, image, plan, tools, vship
 from manga_pipeline.db import sql
 from manga_pipeline.stages import convert
@@ -133,7 +133,7 @@ def main(argv: list[str] | None = None) -> int:
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(encoding="utf-8")
     args = parse(argv)
-    cfg = config.load(args.config)
+    cfg = settings.load(config.load_machine(args.config))
     try:
         preflight.run(cfg, CHECKS)
     except preflight.PreflightError as e:
@@ -141,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
         return 4
     with closing(db.open_database(cfg, builds=False)) as conn:
         try:
-            with lock.held(conn, cfg, (), lock.EXCLUSIVE), convert.encoder(cfg) as encoder:
+            with lock.held(conn, (), lock.EXCLUSIVE), convert.encoder(cfg) as encoder:
                 for line in run(cfg, conn, encoder, args.series, dry_run=args.dry_run):
                     sys.stdout.write(f"{line}\n")
                     sys.stdout.flush()

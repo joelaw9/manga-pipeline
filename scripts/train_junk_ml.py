@@ -42,7 +42,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import GroupKFold
 
-from manga_pipeline import config, db, status
+from manga_pipeline import config, db, settings, status
 from manga_pipeline.junk import (
     auto_rules,
     decision_store,
@@ -1270,7 +1270,7 @@ def main(argv: list[str] | None = None) -> int:
     """
     args = _build_arg_parser().parse_args(argv)
     try:
-        cfg = config.load(args.config)
+        cfg = settings.load(config.load_machine(args.config))
     except config.ConfigError as e:
         sys.stderr.write(f"{e}\n")
         return 2

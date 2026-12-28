@@ -166,7 +166,7 @@ def _is_valid_port(port: object) -> bool:
     return not isinstance(port, bool) and isinstance(port, int) and 1 <= port <= PORT_MAX
 
 
-def _login(cfg: config.Config) -> config.DatabaseConfig:
+def _login(cfg: config.MachineConfig) -> config.DatabaseConfig:
     """Return the 5 database settings, checked (SPEC "Config"): a config error names what is wrong."""
     settings = cfg["database"]
     for key in ("host", "name", "user"):
@@ -183,7 +183,7 @@ def _login(cfg: config.Config) -> config.DatabaseConfig:
     return settings  # whether a login needs the password is the server's to say (SPEC "Config")
 
 
-def open_connection(cfg: config.Config, dbname: str | None = None) -> Connection:
+def open_connection(cfg: config.MachineConfig, dbname: str | None = None) -> Connection:
     """Open a connection whose host, port, database, user and password are the database settings.
 
     No password file is read (a PG* variable can set only what these do not, SPEC "Config").
@@ -224,13 +224,13 @@ def open_connection(cfg: config.Config, dbname: str | None = None) -> Connection
     raise CannotConnectError(msg) from None
 
 
-def _exists(cfg: config.Config, dbname: str) -> bool:
+def _exists(cfg: config.MachineConfig, dbname: str) -> bool:
     """Whether the server lists dbname; raises CannotConnectError when the server cannot be used at all."""
     with closing(open_connection(cfg, MAINTENANCE_DATABASE)) as conn:
         return conn.execute("SELECT 1 FROM pg_database WHERE datname = %s", (dbname,)).fetchone() is not None
 
 
-def connect(cfg: config.Config) -> Connection:
+def connect(cfg: config.MachineConfig) -> Connection:
     """Open database.name, creating it if absent, and apply the schema steps it lacks.
 
     The connection is in autocommit mode (every write goes in an explicit transaction()) and returns Row rows. Raises
@@ -245,7 +245,7 @@ def connect(cfg: config.Config) -> Connection:
     return conn
 
 
-def open_database(cfg: config.Config, *, builds: bool) -> Connection:
+def open_database(cfg: config.MachineConfig, *, builds: bool) -> Connection:
     """Open database.name and apply nothing (SPEC "State").
 
     A caller that builds gets the database created when the server has none; for any other caller, a database that is
@@ -269,7 +269,7 @@ def open_database(cfg: config.Config, *, builds: bool) -> Connection:
     return conn
 
 
-def read_only(cfg: config.Config) -> Connection:
+def read_only(cfg: config.MachineConfig) -> Connection:
     """Open the existing database for reading only.
 
     Every transaction is read-only and repeatable-read, so 1 transaction reads 1 snapshot. Raises NoDatabaseError when
@@ -286,7 +286,7 @@ def read_only(cfg: config.Config) -> Connection:
 
 
 @contextmanager
-def read_only_snapshot(cfg: config.Config) -> Generator[Connection]:
+def read_only_snapshot(cfg: config.MachineConfig) -> Generator[Connection]:
     """Yield a read_only connection inside 1 transaction (1 snapshot for every read); closed at the end."""
     with closing(read_only(cfg)) as conn, conn.transaction():
         yield conn
@@ -304,22 +304,12 @@ def _check_exact_steps(conn: Connection) -> None:
         msg = (
             f"database {conn.info.dbname}: schema steps differ from this program's (unknown: "
             f"{', '.join(unknown) or 'none'}; not applied yet: {', '.join(missing) or 'none'}; "
-            "a part's run applies them)"
+            "state version --yes applies them)"
         )
         raise SchemaError(msg)
 
 
-def built(cfg: config.Config) -> bool:
-    """Whether the database exists and holds a schema record; builds nothing (SPEC "State")."""
-    try:
-        conn = open_connection(cfg)
-    except NoDatabaseError:
-        return False
-    with closing(conn):
-        return _has_record(conn)
-
-
-def peek_id(cfg: config.Config) -> str:
+def peek_id(cfg: config.MachineConfig) -> str:
     """Return the id of the existing database, read without creating, applying or checking anything.
 
     Raises NoDatabaseError when there is none, Error when the id cannot be read.
@@ -418,7 +408,7 @@ def database_id(conn: Connection) -> str:
     return one_row(conn, "SELECT value FROM meta WHERE key = 'database_id'")[0]
 
 
-def _create(cfg: config.Config) -> None:
+def _create(cfg: config.MachineConfig) -> None:
     """Create database.name as UTF-8 with bytewise text order; another run creating it at the same time is fine.
 
     CannotConnectError naming the database when the server refuses (a role that may not create one, for one).

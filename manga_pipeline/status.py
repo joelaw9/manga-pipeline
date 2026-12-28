@@ -36,9 +36,7 @@ ROUTINE_NOTES = (validation.BLANK_NOTE, validation.WIDTH_NOTE)  # counted apart 
 
 
 def run(cfg: config.Config) -> list[str]:
-    """Return the status report as lines; with no database built yet, 1 line saying so."""
-    if not db.built(cfg):
-        return [f"no database {cfg['database']['name']}: no run has built it yet"]
+    """Return the status report as lines."""
     meta = ml_scorer.read_meta(cfg)  # manifest is on the share: read outside the snapshot
     with closing(db.read_only(cfg)) as conn:
         with conn.transaction():  # read_only's transactions are repeatable-read: 1 snapshot

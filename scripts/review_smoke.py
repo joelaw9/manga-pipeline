@@ -11,14 +11,15 @@ result is `ok`, it read at least 2 images, the credit is junk and the ornament a
 verdict miss runs it once more from scratch, a second miss fails.
 
 The scratch config is config.yaml.example with the test login, every path under the scratch folder, and from this
-machine's config only the Claude executable and model, the OCR device and workers and the image tools. Its Claude token
+machine's config only the Claude executable, the OCR device and workers and the image tools; the scratch database holds
+settings.yaml's shared settings and the Claude model given by --model (the pipeline's junk.claude_model). The token
 (junk.claude_token, from the file or MANGA_PIPELINE_JUNK_CLAUDE_TOKEN) reaches the commands as that variable, the only
 MANGA_PIPELINE_ variable they are given, and is written nowhere. The scratch database
 and folder are removed at the end, a failed run's too. Costs about 1 review of tokens a run. No lock: it touches
 nothing of the pipeline's.
 
 Usage, from the project root:
-python -m scripts.review_smoke [--config PATH]
+python -m scripts.review_smoke --model MODEL [--config PATH]
 Exit 0 passed; 1 failed; 2 the machine's config cannot start Claude (preflight's check: its path, its token).
 """
 
@@ -39,7 +40,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
-from manga_pipeline import config, db, fleet, images, preflight, state
+from manga_pipeline import config, db, fleet, images, preflight, settings, state
 from manga_pipeline.db import sql
 from manga_pipeline.junk import decision_store, question_store
 from scripts import set_config
@@ -114,7 +115,7 @@ def chapter_cbz(n: int) -> bytes:
     return data.getvalue()
 
 
-def scratch_config(machine: config.Config, folder: Path) -> Path:
+def scratch_config(machine: config.MachineConfig, folder: Path) -> Path:
     """Write the scratch config (config.yaml.example, edited) in folder; return its path."""
     folders = {name: folder / name for name in machine["paths"] if name not in {"kavita_path_map", "ml_models"}}
     values: dict[str, object] = {f"database.{k}": v for k, v in {**LOGIN, "name": DATABASE}.items()}
@@ -123,7 +124,6 @@ def scratch_config(machine: config.Config, folder: Path) -> Path:
     values |= {
         "logging.dir": (folder / "logs").as_posix(),
         "junk.claude_path": machine["junk"]["claude_path"],
-        "junk.claude_model": machine["junk"]["claude_model"],
         "junk.ocr_device": machine["junk"]["ocr_device"],
         "junk.ocr_workers": machine["junk"]["ocr_workers"],
     }
@@ -140,11 +140,15 @@ def scratch_config(machine: config.Config, folder: Path) -> Path:
     return path
 
 
-def setup(cfg: config.Config) -> None:
-    """Build the scratch database, own the share, store the fleet version and add the series' 3 chapters at junk."""
+def setup(cfg: config.MachineConfig, model: str) -> config.Config:
+    """Build the scratch database, own the share, store the settings, the fleet version and 3 chapters at junk.
+
+    Returns every setting of the scratch pipeline, its Claude model being model.
+    """
     downloads = config.abs_path(cfg["paths"]["downloads"]) / "mangas" / "Smoke (EN)" / SERIES
     downloads.mkdir(parents=True)
     with closing(db.connect(cfg)) as conn:
+        settings.change(conn, cfg, {**config.shared_schema(), "junk.claude_model": model})
         state.adopt(cfg, conn)
         with db.transaction(conn):
             fleet.store(conn, cfg)
@@ -185,6 +189,7 @@ def setup(cfg: config.Config) -> None:
                         db.now(conn),
                     ),
                 )
+        return settings.load_on(conn, cfg)
 
 
 def judge(cfg: config.Config) -> tuple[list[str], bool, bool]:
@@ -254,7 +259,7 @@ def command(cfg_path: Path, args: list[str], token: str) -> None:
 
 
 @contextmanager
-def scratch(machine: config.Config) -> Generator[Path]:
+def scratch(machine: config.MachineConfig) -> Generator[Path]:
     """Yield a new scratch folder's config file; drop the scratch database and remove the folder at the end."""
     folder = Path(tempfile.mkdtemp(prefix="review-smoke-"))
     try:
@@ -269,27 +274,26 @@ def scratch(machine: config.Config) -> Generator[Path]:
 
 
 def _drop(cfg_path: Path) -> None:
-    cfg = config.load(cfg_path, env={})
+    cfg = config.load_machine(cfg_path, env={})
     with closing(db.open_connection(cfg, db.MAINTENANCE_DATABASE)) as conn:
         # no FORCE: it would end an autovacuum worker as a backend, which the test role may not; a plain drop stops one
         conn.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(DATABASE)))
 
 
-def attempt(machine: config.Config, run: Run) -> tuple[list[str], bool, bool]:
+def attempt(machine: config.MachineConfig, model: str, run: Run) -> tuple[list[str], bool, bool]:
     """Run the smoke test once in a new scratch folder and database; return judge's answer."""
     with scratch(machine) as cfg_path:
-        cfg = config.load(cfg_path, env={})
-        setup(cfg)
+        cfg = setup(config.load_machine(cfg_path, env={}), model)
         run(cfg_path, ["process"])
         run(cfg_path, ["junk", "review"])
         return judge(cfg)
 
 
-def smoke(machine: config.Config, run: Run) -> tuple[list[str], bool]:
+def smoke(machine: config.MachineConfig, model: str, run: Run) -> tuple[list[str], bool]:
     """Run the smoke test, once more on a verdict miss; return its lines and whether it passed."""
-    lines, passed, verdict_miss = attempt(machine, run)
+    lines, passed, verdict_miss = attempt(machine, model, run)
     if verdict_miss:
-        again, passed, _ = attempt(machine, run)
+        again, passed, _ = attempt(machine, model, run)
         lines = [*lines, "a verdict missed: run again", *again]
     return lines, passed
 
@@ -298,14 +302,17 @@ def main(argv: list[str] | None = None) -> int:
     """Run it with this machine's config; print its lines and whether it passed."""
     parser = argparse.ArgumentParser(description="Run 1 real junk review on fixture chapters, apart from the pipeline.")
     parser.add_argument("--config", help="this machine's config file (default: config.yaml)")
+    parser.add_argument(
+        "--model", required=True, help="the Claude model reviewing (junk.claude_model of settings list)"
+    )
     args = parser.parse_args(argv)
-    machine = config.load(args.config)
+    machine = config.load_machine(args.config)
     problem = preflight.claude_settings(machine)  # the review's own check: its Claude path and token
     token = machine["junk"]["claude_token"]
     if problem is not None or token is None:
         sys.stderr.write(f"error: {problem}\n")
         return 2
-    lines, passed = smoke(machine, functools.partial(command, token=token))
+    lines, passed = smoke(machine, args.model, functools.partial(command, token=token))
     sys.stdout.write("".join(f"{line}\n" for line in [*lines, "passed" if passed else "failed"]))
     return 0 if passed else 1
 

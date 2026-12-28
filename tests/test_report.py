@@ -9,6 +9,7 @@ import pytest
 from manga_pipeline import cli, db, report, workflow
 from manga_pipeline.junk import decision_store, dossier_store
 
+from tests import pg
 from tests.builders import TILES, add_chapter, add_series, config_file, site_cfg
 from tests.timing import budget
 
@@ -275,9 +276,9 @@ def test_snapshot_diff_refuses_mismatched_series_scope_and_handles_negative_and_
 @budget(load="db")
 def test_report_unbuilt_database_does_not_create_db(tmp_path):
     cfg = site_cfg(tmp_path, built=False)
-    lines = report.run(cfg)
-    assert any("no database" in line for line in lines)
-    assert not db.built(cfg), "report must not create or migrate an unbuilt database"
+    with pytest.raises(db.SchemaError):
+        report.run(cfg)
+    assert not pg.built(cfg), "report must not create or migrate an unbuilt database"
 
 
 @budget(load="db")

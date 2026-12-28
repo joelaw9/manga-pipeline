@@ -11,7 +11,7 @@ from contextlib import closing
 
 import pytest
 
-from manga_pipeline import config, db, fleet, intake, process, workflow
+from manga_pipeline import config, db, intake, process, workflow
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.metadata import sources
@@ -69,9 +69,9 @@ def clean_env():
     return {k: v for k, v in os.environ.items() if not k.upper().startswith(f"{config.ENV_PREFIX}_")}
 
 
-def start(args, out):
+def start(args, out, env=None):
     return subprocess.Popen(
-        [sys.executable, *args], cwd=config.ROOT, env=clean_env(), stdout=out, stderr=subprocess.STDOUT
+        [sys.executable, *args], cwd=config.ROOT, env=clean_env() | (env or {}), stdout=out, stderr=subprocess.STDOUT
     )
 
 
@@ -156,20 +156,19 @@ def outcome_lines(text, outcome):
 
 # 2 process runs over 40 chapters: every statement is a round trip to the server (23 s on SQLite, 33-40 s here).
 @budget(load="subprocess", seconds=45)
-def test_2_unlocked_runs_of_a_part_never_work_a_chapter_twice(world: World, tmp_path):
-    # lock.enabled is a shared setting: the fleet's version is set with it
-    cfg: config.Config = {**world.cfg, "lock": {"enabled": False}}
-    with closing(db.connect(cfg)) as conn, db.transaction(conn):
-        fleet.store(conn, cfg)
+def test_2_machines_never_work_a_chapter_twice(world: World, tmp_path):
+    cfg = world.cfg
     downloads(world, 4, 10)
     run_part(cfg, intake)
-    path = config_file(tmp_path, cfg)
     world_file = world.dump(tmp_path / "world.json")
     runs = []
     for n in range(2):
+        machine = tmp_path / f"machine-{n}"  # each has its own scratch folder: a run empties it as it starts
+        machine.mkdir()
+        path = config_file(machine, {**cfg, "paths": {**cfg["paths"], "scratch": str(machine / "scratch")}})
         out = (tmp_path / f"process-{n}.out").open("wb")
         argv = part_argv(world_file, path, "process")
-        runs.append((out, start(argv, out)))
+        runs.append((out, start(argv, out, {"WORLD_HOST": f"machine-{n}"})))
     for out, run in runs:
         assert run.wait(timeout=STEP_TIMEOUT_S) == 0
         out.close()

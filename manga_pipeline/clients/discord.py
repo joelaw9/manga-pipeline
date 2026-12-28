@@ -42,7 +42,7 @@ class Discord:
         )
 
 
-def from_config(cfg: config.Config) -> Discord | None:
+def from_config(cfg: config.MachineConfig) -> Discord | None:
     """Build the Discord client from notify.discord_webhook; None when it is not set (Discord off)."""
     url = cfg["notify"]["discord_webhook"]
     return None if url is None else Discord(url)

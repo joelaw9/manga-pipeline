@@ -67,8 +67,10 @@ def test_an_unreachable_discord_never_shows_the_webhook(transport, caplog):
 @budget(load="pure")
 def test_no_webhook_means_no_client():
     cfg = base_cfg()
-    assert discord.from_config({**cfg, "notify": {"discord_webhook": None}}) is None, "Discord off"
-    assert isinstance(discord.from_config({**cfg, "notify": {"discord_webhook": WEBHOOK}}), discord.Discord)
+    cfg["notify"]["discord_webhook"] = None
+    assert discord.from_config(cfg) is None, "Discord off"
+    cfg["notify"]["discord_webhook"] = WEBHOOK
+    assert isinstance(discord.from_config(cfg), discord.Discord)
 
 
 @budget(load="pure")

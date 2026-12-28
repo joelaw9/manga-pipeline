@@ -1,0 +1,50 @@
+# The shared settings of the tests (SPEC "Tests"): same keys as manga_pipeline/settings.yaml. The test database pool
+# stores them in every built database it hands out.
+
+preflight:
+  min_share_free_mb: 0
+
+workflow:
+  attempt_limit: 3
+
+intake:
+  settle_minutes: 5
+
+series:
+  only: []
+
+kavita:
+  library_id: 4
+  rescan_after_minutes: 60
+
+metadata:
+  checks_per_run: 25    # metadata checks per intake run beyond those a new chapter made due and first checks
+  recent_months: 6      # a series updated within this many months is checked every recent_days
+  complete_months: 12   # a complete series not updated for this many months is checked every complete_days
+  recent_days: 7
+  quiet_days: 30        # every other series
+  complete_days: 365
+
+export:
+  retention_days: 7
+  rewrites_open: 50
+
+sources:
+  ranking: []
+  download_timeout_hours: 24
+
+validate:
+  non_chapter_names: []
+
+junk:
+  claude_model: ""
+  review_limit: 2
+  review_batch: 20
+  review_min: 0
+  review_max_wait_minutes: 60
+  ml_model: ""
+  ml_auto_junk: false
+  keywords: [repost*, artlapsa*, discord, "*scans", scanlat*, translat*, typeset*, proofread*, clean*, redraw*, read on, support us, support the team, patreon, ko-fi, paypal, gg/, join us, join our, raw provider, recruit*, official domain, "*fastest", upload*, protected by copyright, protected under copyright, copyright law, unauthorized reproduction, unauthorized distribution, faster release*, latest updates, early access, raws, been detected, staffs, support tus, mangadex, asura, videos shopping, secure dns, all positions are paid, check out our other amazing, please read at, please read this series, your best library, best place to find, always follow us, for the latest chapters, visit our website, support our work, we are hiring, 저작권, 무단, 금합니다, 복제, .com, .net, .org, .io, .ink, .top, .me, .xyz]
+  weak: [.com, .net, .org, .io, .ink, .top, .me, .xyz, "*scans"]
+  paired: [join us, join our, support us]
+  suppress: [linguist, all rights reserved, published under license, kidaristudio, d&c media, head of localization, localization produced by, tapas media, crisis text line, localization manager, primary qc, secondary qc, yen press, kodansha, viz media, seven seas, 다음 화에 계속]

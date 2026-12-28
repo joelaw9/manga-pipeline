@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import NamedTuple, TypeIs, cast
 
-from manga_pipeline import config, conversions, db, rework, rewrite, workflow
+from manga_pipeline import config, conversions, db, rework, rewrite, settings, workflow
 from manga_pipeline.db import sql
 
 WIDTH_BUCKET = 50
@@ -298,7 +298,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as exc:
         sys.stderr.write(f"error: {exc}\n")
         return 2
-    cfg = config.load(args.config)
+    cfg = settings.load(config.load_machine(args.config))
     cap = int(cfg["export"]["rewrites_open"]) if args.cap is None else int(args.cap)
     if cap <= 0:
         sys.stdout.write("cap <= 0: nothing queued\n")

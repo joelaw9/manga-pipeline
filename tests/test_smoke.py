@@ -10,7 +10,7 @@ from manga_pipeline.clients import kavita, suwayomi
 from manga_pipeline.errors import Unreachable
 from manga_pipeline.metadata import sources as metadata_sources
 
-from tests import base_cfg
+from tests import base_cfg, pg
 from tests.fakes.kavita import FakeKavita
 from tests.fakes.sources import fake_sources
 from tests.fakes.suwayomi import FakeSuwayomi, cbz
@@ -115,28 +115,36 @@ def test_a_series_without_a_usable_folder_is_reported_not_a_failure(services, tm
     assert "no usable folder" in "\n".join(smoke.run(base_cfg()))
 
 
-@budget(load="fs")
-def test_cli_exit_codes(services, capsys, monkeypatch):
-    assert cli.main(["smoke"]) == 0
+@pytest.fixture
+def database(tmp_path):
+    """Return the arguments naming a database that holds the test settings, which the command reads."""
+    return ["--set", f"database.name={pg.current().database(tmp_path.resolve(), built=True)}"]
+
+
+@budget(load="db")
+def test_cli_exit_codes(services, database, capsys, monkeypatch):
+    assert cli.main([*database, "smoke"]) == 0
     out = capsys.readouterr().out
     assert "suwayomi: 1 manga in the library, 1 sources" in out, "the command prints what Suwayomi answers"
     assert "kavita: library 4 holds 1 series" in out, "the command prints what Kavita answers"
     monkeypatch.setattr(services[0], "sources", lambda: 1 / 0)
-    assert cli.main(["smoke"]) == 1, "SPEC 'CLI': a failed smoke check exits 1"
+    assert cli.main([*database, "smoke"]) == 1, "SPEC 'CLI': a failed smoke check exits 1"
     failed = capsys.readouterr()
     assert "error: suwayomi: ZeroDivisionError" in failed.err
     assert "kavita: library 4 holds 1 series" in failed.out, "the report is printed before the error ends the command"
 
 
-@budget(load="fs")
-def test_cli_refuses_smoke_without_an_api_key(capsys):
-    assert cli.main(["--set", "kavita.api_key=", "smoke"]) == 4, "SPEC 'Preflight': service settings are hard"
+@budget(load="db")
+def test_cli_refuses_smoke_without_an_api_key(database, capsys):
+    assert cli.main([*database, "--set", "kavita.api_key=", "smoke"]) == 4, (
+        "SPEC 'Preflight': service settings are hard"
+    )
     assert "kavita.api_key is not set" in capsys.readouterr().err
 
 
-@budget(load="fs")
+@budget(load="db")
 @pytest.mark.usefixtures("services")
-def test_smoke_all_checks_metadata_sources_and_skips_missing_claude(tmp_path, monkeypatch, capsys):
+def test_smoke_all_checks_metadata_sources_and_skips_missing_claude(tmp_path, database, monkeypatch, capsys):
     monkeypatch.setattr(metadata_sources, "new_sources", fake_sources)
     cfg: config.Config = {
         **base_cfg(),
@@ -148,7 +156,7 @@ def test_smoke_all_checks_metadata_sources_and_skips_missing_claude(tmp_path, mo
     assert "mangadex: ok" in out
     assert "anilist: ok" in out
     assert "claude: skipped" in out
-    assert cli.main(["--set", f"junk.claude_path={tmp_path / 'no-claude'}", "smoke", "--all"]) == 0
+    assert cli.main([*database, "--set", f"junk.claude_path={tmp_path / 'no-claude'}", "smoke", "--all"]) == 0
     assert "mangabaka: ok" in capsys.readouterr().out
 
     def broken_sources():
@@ -157,7 +165,7 @@ def test_smoke_all_checks_metadata_sources_and_skips_missing_claude(tmp_path, mo
         return s
 
     monkeypatch.setattr(metadata_sources, "new_sources", broken_sources)
-    assert cli.main(["--set", f"junk.claude_path={tmp_path / 'no-claude'}", "smoke", "--all"]) == 1
+    assert cli.main([*database, "--set", f"junk.claude_path={tmp_path / 'no-claude'}", "smoke", "--all"]) == 1
     assert "mangabaka: FAILED" in capsys.readouterr().out
 
 

@@ -1,15 +1,18 @@
-"""Load config.yaml from the project root, overridden by environment variables and --set (SPEC "Config").
+"""The settings (SPEC "Config"): a machine's own, from config.yaml, joined by the shared ones the database holds.
 
-Checked against config.yaml.example.
+A machine's settings are config.yaml's in the project root, overridden by environment variables and --set and checked
+against config.yaml.example; the shared settings are checked against settings.yaml. This module opens no database:
+manga_pipeline/settings.py reads the stored ones.
 """
 
+import copy
 import os
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from datetime import date
 from pathlib import Path, PurePath
-from typing import Literal, TypedDict, overload
+from typing import Literal, ReadOnly, TypedDict, cast
 
 import yaml
 
@@ -17,7 +20,8 @@ from manga_pipeline import errors
 
 ROOT = Path(__file__).resolve().parent.parent
 DEFAULT = ROOT / "config.yaml"
-EXAMPLE = ROOT / "config.yaml.example"
+EXAMPLE = ROOT / "config.yaml.example"  # the schema of a machine's settings
+SHARED = ROOT / "manga_pipeline" / "settings.yaml"  # the schema and starting values of the shared settings
 ENV_PREFIX = "MANGA_PIPELINE"
 LINK_FOLDER = "adopted"  # under paths.staging: hard links for adopted conversions and rebuilds
 OWNER_FILE = ".pipeline-owner"  # in paths.staging: holds the owning database's id (SPEC "State")
@@ -48,15 +52,20 @@ type KeyPath = tuple[YamlKey, ...]  # a key's place in a mapping: its section ke
 
 
 class ConfigError(ValueError):
-    """The config does not load, does not match config.yaml.example, or holds an invalid value (SPEC "Config")."""
+    """The config does not load, does not match its schema, or holds an invalid value (SPEC "Config")."""
 
 
-# The config's shape: 1 TypedDict per section of config.yaml.example, which stays the source of truth (load checks a
-# config against the example; tests/test_config.py checks these types against it). Where load checks less than a type
-# here states, the type is what the program relies on:
-# - a list's element type: load checks only that the value is a list;
-# - an empty mapping's contents (paths.kavita_path_map): load allows any keys and values;
-# - a null leaf (a secret: database.password, kavita.api_key, junk.claude_token): load allows any type; it is
+class SharedSettingsError(ConfigError):
+    """The shared settings lack a key the program reads, or hold one of another type."""
+
+
+# The config's shape: 1 TypedDict per section of the 2 schemas, which stay the source of truth (the loaders check the
+# values against them; tests/test_config.py checks these types against them). A section both schemas hold keys of has a
+# Machine... type of the machine's own keys, which its whole type extends. Where the loaders check less than a type here
+# states, the type is what the program relies on:
+# - a list's element type: they check only that the value is a list;
+# - an empty mapping's contents (paths.kavita_path_map): they allow any keys and values;
+# - a null leaf (a secret: database.password, kavita.api_key, junk.claude_token): they allow any type; it is
 #   str | None, as the code that uses it checks or expects.
 
 
@@ -68,16 +77,15 @@ class LoggingConfig(TypedDict):
     keep_days: int
 
 
-class LockConfig(TypedDict):
-    """The lock section (SPEC "Run lock")."""
-
-    enabled: bool
-
-
-class PreflightConfig(TypedDict):
-    """The preflight section (SPEC "Preflight")."""
+class MachinePreflightConfig(TypedDict):
+    """The machine's own keys of the preflight section (SPEC "Preflight")."""
 
     min_free_mb: int
+
+
+class PreflightConfig(MachinePreflightConfig):
+    """The preflight section."""
+
     min_share_free_mb: int
 
 
@@ -131,11 +139,16 @@ class SuwayomiConfig(TypedDict):
     url: str
 
 
-class KavitaConfig(TypedDict):
-    """The kavita section; api_key is a secret."""
+class MachineKavitaConfig(TypedDict):
+    """The machine's own keys of the kavita section; api_key is a secret."""
 
     url: str
     api_key: str | None
+
+
+class KavitaConfig(MachineKavitaConfig):
+    """The kavita section."""
+
     library_id: int
     rescan_after_minutes: int
 
@@ -199,18 +212,23 @@ class ValidateConfig(TypedDict):
     non_chapter_names: list[str]
 
 
-class JunkConfig(TypedDict):
-    """The junk section; claude_token is a secret, and the 5 lists hold keyword texts."""
+class MachineJunkConfig(TypedDict):
+    """The machine's own keys of the junk section; claude_token is a secret."""
 
     claude_token: str | None
     claude_path: str
+    ocr_device: str
+    ocr_workers: int
+
+
+class JunkConfig(MachineJunkConfig):
+    """The junk section; its 4 lists hold keyword texts."""
+
     claude_model: str
     review_limit: int
     review_batch: int
     review_min: int
     review_max_wait_minutes: int
-    ocr_device: str
-    ocr_workers: int
     ml_model: str
     ml_auto_junk: bool
     keywords: list[str]
@@ -219,70 +237,164 @@ class JunkConfig(TypedDict):
     suppress: list[str]
 
 
-class Config(TypedDict):
-    """A loaded config: every section of config.yaml.example (see the shape note above the sections)."""
+class MachineConfig(TypedDict):
+    """A machine's own settings: every section of config.yaml.example (see the shape note above the sections).
+
+    A section the shared settings add keys to is read-only here, so that a Config is a MachineConfig.
+    """
 
     logging: LoggingConfig
-    lock: LockConfig
-    preflight: PreflightConfig
+    preflight: ReadOnly[MachinePreflightConfig]
     database: DatabaseConfig
     paths: PathsConfig
-    workflow: WorkflowConfig
-    intake: IntakeConfig
-    series: SeriesConfig
     suwayomi: SuwayomiConfig
-    kavita: KavitaConfig
-    metadata: MetadataConfig
-    export: ExportConfig
+    kavita: ReadOnly[MachineKavitaConfig]
     review: ReviewConfig
     notify: NotifyConfig
     tools: ToolsConfig
     convert: ConvertConfig
+    junk: ReadOnly[MachineJunkConfig]
+
+
+class Config(MachineConfig):
+    """Every setting: a machine's own and the shared ones of settings.yaml."""
+
+    preflight: PreflightConfig
+    workflow: WorkflowConfig
+    intake: IntakeConfig
+    series: SeriesConfig
+    kavita: KavitaConfig
+    metadata: MetadataConfig
+    export: ExportConfig
     sources: SourcesConfig
     validate: ValidateConfig
     junk: JunkConfig
 
 
-@overload
-def load(
-    path: str | Path | None = None, example: None = None, env: Mapping[str, str] | None = None, sets: Iterable[str] = ()
-) -> Config: ...
-@overload
-def load(
-    path: str | Path | None, example: str | Path, env: Mapping[str, str] | None = None, sets: Iterable[str] = ()
-) -> dict[YamlKey, Yaml]: ...
-def load(
-    path: str | Path | None = None,
-    example: str | Path | None = None,
-    env: Mapping[str, str] | None = None,
-    sets: Iterable[str] = (),
-) -> Config | dict[YamlKey, Yaml]:
+def load_machine(
+    path: str | Path | None = None, env: Mapping[str, str] | None = None, sets: Iterable[str] = ()
+) -> MachineConfig:
     """Return the config file overridden by env (None = os.environ) and then by sets ("key=value" strings).
 
-    Refused unless the merged keys and value types match the example's: a null example value allows any type, an empty
-    example mapping allows any keys, an int stands in for a float and a bool for nothing else. Checked against the
-    shipped example, the result is a Config (tests/test_config.py holds Config to the example); against another, the
-    mapping that example describes.
+    Refused unless the merged keys and value types match config.yaml.example's: a null example value allows any type, an
+    empty example mapping allows any keys, an int stands in for a float and a bool for nothing else. A shared setting in
+    the file or env is refused naming `settings set`; one in sets is with_shared's to apply.
     """
     path = Path(path or DEFAULT)
-    schema = _read(Path(example or EXAMPLE))
+    schema, shared = _read(EXAMPLE), _read(SHARED)
     cfg = _read(path, allow_empty=True)
-    leaves = _leaves(schema)
-    names = _env_names(leaves)
+    _refuse_shared(cfg, schema, shared, path)
+    leaves, shared_leaves = _leaves(schema), _leaves(shared)
+    names = _env_names(leaves | shared_leaves)
     _null_sections(cfg, schema)
-    for source, parts, text in [*_from_env(os.environ if env is None else env, names), *_from_sets(sets, leaves)]:
-        _put(cfg, parts, _convert(text, leaves[parts], source), source)
-    _check(cfg, schema, path, (), names)
-    return cfg
+    given = [
+        *_from_env(os.environ if env is None else env, names, shared_leaves),
+        *_from_sets(sets, leaves | shared_leaves),
+    ]
+    for source, parts, text in given:
+        if parts in leaves:
+            _put(cfg, parts, _convert(text, leaves[parts], source), source)
+    _check(cfg, schema, path, (), {parts: names[parts] for parts in leaves})
+    return cast("MachineConfig", cast("object", cfg))  # _check holds it to the schema MachineConfig describes
 
 
-def secret_keys(example: str | Path | None = None) -> list[tuple[str, str]]:
+def with_shared(machine: MachineConfig, stored: Mapping[str, Yaml], sets: Iterable[str] = ()) -> Config:
+    """Return a machine's settings with the shared ones: stored ({dotted key: value}), overridden by sets.
+
+    SharedSettingsError when stored lacks a shared setting or holds one of another type, whatever sets gives. A stored
+    key the program does not know is ignored; a key of the machine in sets is load_machine's to apply.
+    """
+    check_shared(stored)
+    shared = _leaves(_read(SHARED))
+    cfg = cast("dict[YamlKey, Yaml]", cast("object", copy.deepcopy(machine)))
+    for parts in shared:
+        _put(cfg, parts, stored[_dotted(parts)], _dotted(parts))
+    for source, parts, text in _from_sets(sets, _leaves(_read(EXAMPLE)) | shared):
+        if parts in shared:
+            _put(cfg, parts, _convert(text, shared[parts], source), source)
+    return cast("Config", cast("object", cfg))  # its 2 parts were each checked against their schema
+
+
+def only_machine(cfg: MachineConfig) -> MachineConfig:
+    """Return a copy of cfg holding a machine's own settings alone, as config.yaml holds them."""
+    whole = cast("dict[YamlKey, dict[YamlKey, Yaml]]", cast("object", copy.deepcopy(cfg)))
+    out: dict[YamlKey, Yaml] = {}
+    for section, name in _leaves(_read(EXAMPLE)):
+        _put(out, (section, name), whole[section][name], _dotted((section, name)))
+    return cast("MachineConfig", cast("object", out))
+
+
+def shared_schema() -> dict[str, Yaml]:
+    """Return {dotted key: starting value} of every shared setting, in settings.yaml's order."""
+    return {_dotted(parts): value for parts, value in _leaves(_read(SHARED)).items()}
+
+
+def shared_sets(sets: Iterable[str]) -> list[str]:
+    """Return the shared settings' keys that "key=value" strings name."""
+    shared = shared_schema()
+    return [key for key in (item.partition("=")[0] for item in sets) if key in shared]
+
+
+def check_shared(stored: Mapping[str, Yaml]) -> None:
+    """SharedSettingsError unless stored ({dotted key: value}) holds every shared setting with its schema's type."""
+    schema = shared_schema()
+    problems = [f"{key} is not stored" for key in schema if key not in stored]
+    problems += [
+        f"{key} must be {_kind(value)}, got {_kind(stored[key])}"
+        for key, value in schema.items()
+        if key in stored and not _same_type(stored[key], value)
+    ]
+    if problems:
+        msg = f"shared settings: {'; '.join(problems)}"
+        raise SharedSettingsError(msg)
+
+
+def parse_shared(items: Iterable[str]) -> dict[str, Yaml]:
+    """Return {dotted key: value} of "key=value" strings, each converted as --set converts it.
+
+    ConfigError for a key that is no shared setting or a text that does not give its type.
+    """
+    schema = shared_schema()
+    out: dict[str, Yaml] = {}
+    for item in items:
+        key, sep, text = item.partition("=")
+        if not sep:
+            msg = f"{item}: must be KEY=VALUE"
+            raise ConfigError(msg)
+        _require_shared([key], schema)
+        out[key] = _convert(text, schema[key], key)
+    return out
+
+
+def read_shared(path: Path) -> dict[str, Yaml]:
+    """Return {dotted key: value} of a YAML file holding shared settings in their sections, as `settings list` prints.
+
+    ConfigError for a file that is no mapping of sections or names a key that is no shared setting.
+    """
+    out: dict[str, Yaml] = {}
+    for section, values in _read(path, allow_empty=True).items():
+        if not isinstance(values, dict):
+            msg = f"{path}: {section} must be a section of shared settings, got {_kind(values)}"
+            raise ConfigError(msg)
+        out |= {_dotted((section, name)): value for name, value in values.items()}
+    _require_shared(out, shared_schema())
+    return out
+
+
+def _require_shared(keys: Iterable[str], schema: Mapping[str, Yaml]) -> None:
+    """ConfigError naming the keys that are no shared setting."""
+    if strays := [key for key in keys if key not in schema]:
+        msg = f"no shared setting: {', '.join(strays)} (a machine's own settings are in its config.yaml)"
+        raise ConfigError(msg)
+
+
+def secret_keys() -> list[tuple[str, str]]:
     """Return the (section, key) of each secret: each key whose example value is null (SPEC "Config").
 
     ConfigError for a null example value that is not a section's key (a secret is a key of a section).
     """
     out: list[tuple[str, str]] = []
-    for parts, value in _leaves(_read(Path(example or EXAMPLE))).items():
+    for parts, value in _leaves(_read(EXAMPLE)).items():
         if value is not None:
             continue
         match parts:
@@ -308,7 +420,7 @@ class PathError(ValueError):
     """A path that lies under no share root, or a stored path that names no root."""
 
 
-def to_stored(cfg: Config, path: str | Path) -> str:
+def to_stored(cfg: MachineConfig, path: str | Path) -> str:
     """Return the stored form of a path on this machine.
 
     The share root it lies under (paths.<root>, compared as configured: no link, drive letter or UNC name is resolved)
@@ -358,7 +470,7 @@ def confined_below(base: Path, rel: str) -> Path:
     return path
 
 
-def confined_stored(cfg: Config, root: str, stored: str) -> Path:
+def confined_stored(cfg: MachineConfig, root: str, stored: str) -> Path:
     """Return the local path for a stored path under share root `root`, verified inside it after resolving links."""
     head, sep, below = stored.partition("/")
     if root not in SHARE_ROOTS or head != root or not sep or not below:
@@ -367,7 +479,7 @@ def confined_stored(cfg: Config, root: str, stored: str) -> Path:
     return confined_below(abs_path(cfg["paths"][root]), below)
 
 
-def to_local(cfg: Config, stored: str) -> Path:
+def to_local(cfg: MachineConfig, stored: str) -> Path:
     """Return this machine's path for a stored path (to_stored's form).
 
     PathError for a text that names no share root or holds an invalid relative path.
@@ -386,18 +498,18 @@ def to_local(cfg: Config, stored: str) -> Path:
 
 def _read(path: Path, *, allow_empty: bool = False) -> dict[YamlKey, Yaml]:
     try:
-        text = path.read_text(encoding="utf-8")
+        content = path.read_bytes()
     except FileNotFoundError:
         msg = f"{path}: not found"
-        raise ConfigError(msg) from None
-    except UnicodeDecodeError as e:
-        msg = f"{path}: not valid UTF-8 at byte {e.start}"
         raise ConfigError(msg) from None
     except OSError as e:
         msg = f"{path}: cannot be read ({e})"
         raise ConfigError(msg) from None
     try:
-        data: Yaml = yaml.safe_load(text)
+        data: Yaml = yaml.safe_load(content)  # bytes: UTF-8, or UTF-16 by its mark, as Windows PowerShell's > writes
+    except yaml.reader.ReaderError as e:
+        msg = f"{path}: not readable text at position {e.position}"
+        raise ConfigError(msg) from None
     except yaml.YAMLError as e:
         # Never the parser's own message: it quotes the offending line, and the file may hold a secret.
         mark = getattr(e, "problem_mark", None)
@@ -413,6 +525,25 @@ def _read(path: Path, *, allow_empty: bool = False) -> dict[YamlKey, Yaml]:
         msg = f"{path}: must be a YAML mapping, got {type(data).__name__}"
         raise ConfigError(msg)
     return data
+
+
+def _refuse_shared(
+    cfg: dict[YamlKey, Yaml], schema: dict[YamlKey, Yaml], shared: dict[YamlKey, Yaml], path: Path
+) -> None:
+    """ConfigError naming the shared settings, and the whole shared sections, a config file holds."""
+    held: list[str] = []
+    for section, names in shared.items():
+        if section in cfg and section not in schema:
+            held.append(_dotted((section,)))
+        values = cfg.get(section)
+        if section in schema and isinstance(values, dict) and isinstance(names, dict):
+            held += [_dotted((section, name)) for name in names if name in values]
+    if held:
+        msg = (
+            f"{path}: {', '.join(held)}: shared settings are kept in the database, not here (settings set KEY=VALUE"
+            " changes one)"
+        )
+        raise ConfigError(msg)
 
 
 def _leaves(schema: dict[YamlKey, Yaml], parts: KeyPath = ()) -> dict[KeyPath, Yaml]:
@@ -438,7 +569,9 @@ def _env_names(leaves: dict[KeyPath, Yaml]) -> dict[KeyPath, str]:
     return names
 
 
-def _from_env(env: Mapping[str, str], names: dict[KeyPath, str]) -> Iterator[tuple[str, KeyPath, str]]:
+def _from_env(
+    env: Mapping[str, str], names: dict[KeyPath, str], shared: dict[KeyPath, Yaml]
+) -> Iterator[tuple[str, KeyPath, str]]:
     by_name = {n: p for p, n in names.items()}
     for var in sorted(env):
         name = var.upper()
@@ -446,6 +579,10 @@ def _from_env(env: Mapping[str, str], names: dict[KeyPath, str]) -> Iterator[tup
             continue
         if name not in by_name:
             msg = f"env {var}: names no config key"
+            raise ConfigError(msg)
+        if by_name[name] in shared:
+            key = _dotted(by_name[name])
+            msg = f"env {var}: {key} is a shared setting, kept in the database (settings set {key}=VALUE changes it)"
             raise ConfigError(msg)
         yield f"env {var}", by_name[name], env[var]
 
@@ -559,12 +696,12 @@ def _dotted(parts: KeyPath) -> str:
     return ".".join(str(k) for k in parts)
 
 
-def owner_file(cfg: Config) -> Path:
+def owner_file(cfg: MachineConfig) -> Path:
     """Return the share's owner file: it holds the id of the database that owns the share (SPEC "State")."""
     return abs_path(cfg["paths"]["staging"]) / OWNER_FILE
 
 
-def missing_folders(cfg: Config, keys: Iterable[FolderKey | tuple[FolderKey, str]]) -> str | None:
+def missing_folders(cfg: MachineConfig, keys: Iterable[FolderKey | tuple[FolderKey, str]]) -> str | None:
     """Return the problem text when any configured folder (or subfolder) does not exist, else None."""
     problems: list[str] = []
     for entry in keys:
@@ -582,7 +719,7 @@ def missing_folders(cfg: Config, keys: Iterable[FolderKey | tuple[FolderKey, str
     return None
 
 
-def share_folders(cfg: Config, mangas_folder: str) -> str | None:
+def share_folders(cfg: MachineConfig, mangas_folder: str) -> str | None:
     """Check share folders exist and paths.retention shares a filesystem with downloads, library and staging."""
     missing = missing_folders(
         cfg, ("downloads", ("downloads", mangas_folder), "library", "staging", "retention", "candidates", "covers")
@@ -601,6 +738,6 @@ def share_folders(cfg: Config, mangas_folder: str) -> str | None:
     return None
 
 
-def share_present(cfg: Config, mangas_folder: str) -> bool:
+def share_present(cfg: MachineConfig, mangas_folder: str) -> bool:
     """Return whether the share is mounted: its folders there and its owner file present (SPEC "Parts")."""
     return share_folders(cfg, mangas_folder) is None and errors.exists(owner_file(cfg))

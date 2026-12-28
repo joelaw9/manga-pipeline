@@ -32,8 +32,9 @@ from manga_pipeline.stages import junk as junk_stage
 from scripts import backfill_junk_embeddings
 from scripts import train_junk_ml as tr
 
+from tests import base_cfg, pg
 from tests import pages as fx
-from tests.builders import add_chapter, add_series, chapter, present, site_cfg
+from tests.builders import add_chapter, add_series, chapter, config_file, present, site_cfg
 from tests.test_junk_stage import KEYWORD_TEXT, Site, noise, panels_cbz
 from tests.test_train_junk_ml import quant_clip, ranged_images
 from tests.timing import budget
@@ -300,9 +301,9 @@ def test_the_text_model_file_is_checked_on_load(tmp_path, monkeypatch):
 @budget(load="fs")
 def test_ml_scorer_check_bundle_hash_mismatch_and_scoring(tmp_path, monkeypatch):
     cfg: config.Config = {
-        **config.load(),
-        "paths": {**config.load()["paths"], "ml_models": str(tmp_path)},
-        "junk": {**config.load()["junk"], "ml_model": ""},
+        **base_cfg(),
+        "paths": {**base_cfg()["paths"], "ml_models": str(tmp_path)},
+        "junk": {**base_cfg()["junk"], "ml_model": ""},
     }
     assert ml_scorer.check_bundle(cfg) is None, "empty ml_model disables check"
 
@@ -351,9 +352,9 @@ def test_ml_scorer_check_bundle_hash_mismatch_and_scoring(tmp_path, monkeypatch)
 @budget(load="fs")
 def test_score_reuses_precomputed_emb_without_running_clip(tmp_path, monkeypatch):
     cfg: config.Config = {
-        **config.load(),
-        "paths": {**config.load()["paths"], "ml_models": str(tmp_path)},
-        "junk": {**config.load()["junk"], "ml_model": "clip_precomp"},
+        **base_cfg(),
+        "paths": {**base_cfg()["paths"], "ml_models": str(tmp_path)},
+        "junk": {**base_cfg()["junk"], "ml_model": "clip_precomp"},
     }
     _make_bundle(tmp_path, model_id="clip_precomp")
     clip_calls = 0
@@ -401,9 +402,9 @@ def test_score_reuses_precomputed_emb_without_running_clip(tmp_path, monkeypatch
 @budget(load="fs")
 def test_embed_rgbs_independent_of_batch(tmp_path, monkeypatch):
     cfg: config.Config = {
-        **config.load(),
-        "paths": {**config.load()["paths"], "ml_models": str(tmp_path)},
-        "junk": {**config.load()["junk"], "ml_model": "clip_quant"},
+        **base_cfg(),
+        "paths": {**base_cfg()["paths"], "ml_models": str(tmp_path)},
+        "junk": {**base_cfg()["junk"], "ml_model": "clip_quant"},
     }
     _make_bundle(tmp_path, model_id="clip_quant")
     quant_clip(tmp_path / "quant.onnx", 4)
@@ -717,7 +718,7 @@ def test_ml_manifest_rejects_nan_and_inverted_thresholds(tmp_path):
 
 @budget(load="fs")
 def test_ml_head_prob_rejects_malformed_outputs(tmp_path, monkeypatch):
-    base = config.load()
+    base = base_cfg()
 
     class _BadHead(_FakeHeadSession):
         def __init__(self, out: list[object]) -> None:
@@ -751,7 +752,7 @@ def test_ml_head_prob_rejects_malformed_outputs(tmp_path, monkeypatch):
 
 @budget(load="fs")
 def test_bad_head_shape_is_unreachable(tmp_path, monkeypatch):
-    base = config.load()
+    base = base_cfg()
 
     class _WideHead(_FakeHeadSession):
         def get_inputs(self) -> list[_FakeArg]:
@@ -798,7 +799,7 @@ def test_bad_head_shape_is_unreachable(tmp_path, monkeypatch):
 
 @budget(load="fs")
 def test_small_bank_is_unreachable(tmp_path, monkeypatch):
-    base = config.load()
+    base = base_cfg()
     _make_bundle(tmp_path, model_id="clip_small")
     cfg: config.Config = {
         **base,
@@ -900,6 +901,14 @@ def test_backfill_script_rejects_invalid_flags(capsys):
     assert ">= 0" in capsys.readouterr().err
     assert backfill_junk_embeddings.main(["--workers", "0"]) == 2
     assert "positive" in capsys.readouterr().err
+
+
+@budget(load="db")
+def test_backfill_script_reports_a_database_without_settings(tmp_path, capsys):
+    path = config_file(tmp_path, site_cfg(tmp_path))
+    pg.store_settings(config.load_machine(path)["database"]["name"], {})
+    assert backfill_junk_embeddings.main(["--config", str(path)]) == 1
+    assert "junk.ml_model" in capsys.readouterr().err
 
 
 @budget(load="db")
@@ -1245,7 +1254,7 @@ def test_ml_score_ort_session_error_is_unreachable_and_costs_no_attempt(tmp_path
 @pytest.mark.parametrize("empty", ["clip_outputs", "clip_inputs", "head_inputs"])
 def test_ml_load_catches_index_error_on_empty_model_io(tmp_path, monkeypatch, empty):
     """_load turns IndexError from a model with empty inputs or outputs into Unreachable('ml_model')."""
-    base = config.load()
+    base = base_cfg()
     model_id = f"clip_empty_{empty}"
     _make_bundle(tmp_path, model_id=model_id)
     cfg: config.Config = {

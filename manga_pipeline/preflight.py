@@ -1,8 +1,8 @@
 """Preflight (SPEC "Preflight"): the run's hard and soft requirements, checked before its work.
 
 A check is a function of the config returning the problem text, or None when the requirement holds; it turns its own
-errors into problem text. A new check is a function and its Check here, plus its place in the command table's check
-lists (cli.py).
+errors into problem text. A new check is a function and its Check here (a MachineCheck when it reads the machine's own
+settings alone), plus its place in the command table's check lists (cli.py).
 """
 
 import logging
@@ -13,6 +13,7 @@ from collections.abc import Callable, Sequence
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 from PIL import features as pil_features
 
@@ -40,16 +41,42 @@ class Check:
     run: Callable[[config.Config], str | None]
 
 
+@dataclass(frozen=True)
+class MachineCheck(Check):
+    """A check that reads no shared setting, so a command that has none can run it (SPEC "Config")."""
+
+    run: Callable[[config.MachineConfig], str | None]
+
+
+class CheckOf[C](Protocol):
+    """A check whose function takes a C: what run needs of it."""
+
+    @property
+    def name(self) -> str:
+        """The check's name."""
+        ...
+
+    @property
+    def level(self) -> str:
+        """Its level, HARD or SOFT."""
+        ...
+
+    @property
+    def run(self) -> Callable[[C], str | None]:
+        """Its function."""
+        ...
+
+
 class PreflightError(RuntimeError):
     """A hard check failed; the message names every failed hard check (exit 4)."""
 
 
-def owner_file(cfg: config.Config) -> Path:
+def owner_file(cfg: config.MachineConfig) -> Path:
     """Return the share's owner file: it holds the id of the database that owns the share (SPEC "State")."""
     return config.owner_file(cfg)
 
 
-def share_present(cfg: config.Config) -> bool:
+def share_present(cfg: config.MachineConfig) -> bool:
     """Return whether the share is mounted: its folders there (the share folders check) and its owner file.
 
     paths.library can be the mount point itself, which is there while the share is not mounted; the owner file is not.
@@ -57,14 +84,14 @@ def share_present(cfg: config.Config) -> bool:
     return config.share_present(cfg, suwayomi.MANGAS_FOLDER)
 
 
-def python_version(_cfg: config.Config, version: tuple[int | str, ...] = sys.version_info) -> str | None:
+def python_version(_cfg: config.MachineConfig, version: tuple[int | str, ...] = sys.version_info) -> str | None:
     """Check that Python is 3.13 or later."""
     if version < (3, 13):
         return f"Python 3.13 or later is required, this is {version[0]}.{version[1]}"
     return None
 
 
-def free_space(cfg: config.Config) -> str | None:
+def free_space(cfg: config.MachineConfig) -> str | None:
     """Check that logging.dir's drive has preflight.min_free_mb MiB free; 0 skips the check, below 0 is a problem."""
     # The drive is what counts; logging.dir itself may not exist yet (console-only commands never create it).
     return _floor(config.abs_path(cfg["logging"]["dir"]), cfg["preflight"]["min_free_mb"], "preflight.min_free_mb")
@@ -99,7 +126,7 @@ def _below(wanted: Path, want: int, key: str) -> str | None:
     return None
 
 
-def folder_layout(cfg: config.Config) -> str | None:
+def folder_layout(cfg: config.MachineConfig) -> str | None:
     """Check that the folders `state reset` empties hold nothing else the pipeline keeps.
 
     Those folders are paths.staging, paths.scratch and paths.candidates.
@@ -153,12 +180,12 @@ def folder_layout(cfg: config.Config) -> str | None:
     return "; ".join(problems) or None
 
 
-def staging_folder(cfg: config.Config) -> str | None:
+def staging_folder(cfg: config.MachineConfig) -> str | None:
     """Check that paths.staging is an existing folder."""
     return config.missing_folders(cfg, ("staging",))
 
 
-def share_folders(cfg: config.Config) -> str | None:
+def share_folders(cfg: config.MachineConfig) -> str | None:
     """Check that the share folders exist and paths.retention shares a filesystem with downloads, library and staging.
 
     The folders: paths.downloads and its Suwayomi mangas folder, paths.library, paths.staging, paths.retention,
@@ -168,16 +195,25 @@ def share_folders(cfg: config.Config) -> str | None:
 
 
 def workflow_settings(cfg: config.Config) -> str | None:
-    """Check the workflow settings' minimums, complete_months above recent_months, and list element types."""
+    """Check convert.workers' minimum and the shared settings (shared_settings)."""
+    workers = cfg["convert"]["workers"]
+    problems = [f"convert.workers must be at least 1, got {workers}"] if workers < 1 else []
+    if shared := shared_settings(cfg):
+        problems.append(shared)
+    return "; ".join(problems) or None
+
+
+def shared_settings(cfg: config.Config) -> str | None:
+    """Check the shared settings' minimums, complete_months above recent_months, and list element types."""
     problems: list[str] = []
     for key, low in (
+        ("preflight.min_share_free_mb", 0),
         ("workflow.attempt_limit", 1),
         ("intake.settle_minutes", 1),
         ("kavita.library_id", 1),
         ("kavita.rescan_after_minutes", 1),
         ("export.retention_days", 0),
         ("export.rewrites_open", 0),
-        ("convert.workers", 1),
         ("sources.download_timeout_hours", 1),
         ("junk.review_limit", 1),
         ("junk.review_batch", 1),
@@ -229,7 +265,7 @@ def service_settings(cfg: config.Config) -> str | None:
     return "; ".join(problems) or None
 
 
-def discord_settings(cfg: config.Config) -> str | None:
+def discord_settings(cfg: config.MachineConfig) -> str | None:
     """Check notify.discord_webhook: unset (Discord off), or an https URL with a host (SPEC "Needs human").
 
     The value is never shown: it is a secret whole.
@@ -279,7 +315,7 @@ def share_ownership(cfg: config.Config) -> str | None:
     return None
 
 
-def image_tools(cfg: config.Config) -> str | None:
+def image_tools(cfg: config.MachineConfig) -> str | None:
     """Check that every image tool and vship is an existing file, and that Pillow decodes AVIF."""
     problems: list[str] = []
     missing = [
@@ -299,7 +335,7 @@ def _pillow_avif() -> str | None:
     return None if pil_features.check("avif") else "Pillow lacks AVIF support"
 
 
-def scorer(cfg: config.Config) -> str | None:
+def scorer(cfg: config.MachineConfig) -> str | None:
     """Check that the vship scorer loads from tools.vship."""
     try:
         vship.Scorer(config.abs_path(cfg["tools"]["vship"]))
@@ -316,7 +352,7 @@ def scratch_space(cfg: config.Config) -> str | None:
     return _below(config.abs_path(cfg["paths"]["scratch"]), want, "convert.min_scratch_free_mb")
 
 
-def claude_settings(cfg: config.Config) -> str | None:
+def claude_settings(cfg: config.MachineConfig) -> str | None:
     """Check that junk review can start Claude: junk.claude_path resolves to an executable, junk.claude_token is set."""
     problems: list[str] = []
     if shutil.which(cfg["junk"]["claude_path"]) is None:
@@ -398,12 +434,12 @@ def inpaint_model(cfg: config.Config) -> str | None:
     return inpaint.check_model(cfg)
 
 
-PYTHON_VERSION = Check("runtime version", HARD, python_version)
-FREE_SPACE = Check("free disk space", SOFT, free_space)
+PYTHON_VERSION = MachineCheck("runtime version", HARD, python_version)
+FREE_SPACE = MachineCheck("free disk space", SOFT, free_space)
 SHARE_SPACE = Check("share free space", SOFT, share_space)
-STAGING_FOLDER = Check("staging folder", HARD, staging_folder)
-FOLDER_LAYOUT = Check("folder layout", HARD, folder_layout)
-SHARE_FOLDERS_PRESENT = Check("share folders", HARD, share_folders)
+STAGING_FOLDER = MachineCheck("staging folder", HARD, staging_folder)
+FOLDER_LAYOUT = MachineCheck("folder layout", HARD, folder_layout)
+SHARE_FOLDERS_PRESENT = MachineCheck("share folders", HARD, share_folders)
 WORKFLOW_SETTINGS = Check("workflow settings", HARD, workflow_settings)
 SERVICE_SETTINGS = Check("service settings", HARD, service_settings)
 DISCORD_SETTINGS = Check("discord settings", HARD, discord_settings)
@@ -414,16 +450,16 @@ INPAINT_MODEL = Check("inpaint model", HARD, inpaint_model)
 ML_MODEL = Check("ML model", HARD, ml_model)
 ML_MODEL_SOFT = Check("ML model (review)", SOFT, ml_model)  # junk review only syncs embeddings with it
 JUNK_WORD_LISTS = Check("junk word lists", HARD, junk_word_lists)
-IMAGE_TOOLS = Check("image tools", HARD, image_tools)
-SCORER = Check("scorer", HARD, scorer)
+IMAGE_TOOLS = MachineCheck("image tools", HARD, image_tools)
+SCORER = MachineCheck("scorer", HARD, scorer)
 SCRATCH_SPACE = Check("scratch space", HARD, scratch_space)
-CLAUDE_SETTINGS = Check("Claude settings", HARD, claude_settings)
+CLAUDE_SETTINGS = MachineCheck("Claude settings", HARD, claude_settings)
 NAMING_OVERRIDES = Check("naming overrides", HARD, naming_overrides)
 FLEET_VERSION = Check("fleet version", HARD, fleet_version)
 LONG_PATHS = Check("long paths", HARD, long_paths)
 
 
-def run(cfg: config.Config, checks: Sequence[Check]) -> list[str]:
+def run[C](cfg: C, checks: Sequence[CheckOf[C]]) -> list[str]:
     """Run every check; log each soft problem as a warning and return them.
 
     When any check is hard and failed, logs each and raises PreflightError naming all of them.

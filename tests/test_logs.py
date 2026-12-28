@@ -78,7 +78,8 @@ def test_transcript_records_reach_the_transcript_file_only(tmp_path):
 @pytest.mark.usefixtures("logger")
 def test_transcript_is_kept_whatever_logging_level(tmp_path):
     cfg = in_dir(tmp_path)
-    logs.setup({**cfg, "logging": {**cfg["logging"], "level": "ERROR"}}, "junk-review")
+    cfg["logging"]["level"] = "ERROR"
+    logs.setup(cfg, "junk-review")
     logging.getLogger(logs.TRANSCRIPT).info("kept")
     assert present(tmp_path / "junk-review.transcript.log").read_text(encoding="utf-8") == "kept\n", (
         "logging.level never drops a transcript record"
@@ -108,6 +109,6 @@ def test_no_command_has_no_transcript_file(tmp_path):
 @budget(load="fs")
 @pytest.mark.parametrize(("key", "value"), [("level", "LOUD"), ("keep_days", 0)])
 def test_bad_values_are_refused(key, value):
-    cfg = config.load(sets=[f"logging.{key}={value}"])
+    cfg = config.load_machine(sets=[f"logging.{key}={value}"])
     with pytest.raises(config.ConfigError, match=f"logging.{key}"):
         logs.setup(cfg, None)

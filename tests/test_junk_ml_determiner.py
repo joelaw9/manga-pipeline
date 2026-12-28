@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import chapter_checks, config, db, edit, errors, images, library_copy, workflow
+from manga_pipeline import chapter_checks, db, edit, errors, images, library_copy, workflow
 from manga_pipeline.junk import (
     canvas,
     decision_store,
@@ -27,7 +27,7 @@ from manga_pipeline.junk import (
 )
 from manga_pipeline.stages import junk as junk_stage
 
-from tests import e2e_regression
+from tests import base_cfg, e2e_regression
 from tests.builders import AT, add_chapter, add_series, site_cfg
 from tests.timing import budget
 
@@ -345,7 +345,7 @@ def test_a_page_never_read_is_asked_when_its_only_block_names_a_site(
 
 @budget(load="fs")
 def test_e2e_scratch_config_respects_ml_auto_junk_flag(tmp_path: Path):
-    base = config.load()
+    base = base_cfg()
     default_cfg, _ = e2e_regression.e2e_scratch_config(
         base, tmp_path / "active", db_name="mp_test_cfg_a", ml_model="m1"
     )
