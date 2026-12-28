@@ -846,15 +846,6 @@ class Decisions:
         return best_hit
 
 
-def subject_disagrees(nature: str, subject: str | None) -> bool:
-    """Return True when `subject` conflicts with `nature` (`junk`/`contains junk` + content subject, or inverse)."""
-    if subject is None:
-        return False
-    if nature in ("junk", "contains junk"):
-        return subject in CONTENT_SUBJECTS
-    return nature == "content" and subject in JUNK_SUBJECTS
-
-
 def _validate_write_labels(w: DecisionWrite) -> None:
     if w.subject is not None and w.subject not in SUBJECTS:
         msg = f"invalid decision subject: {w.subject!r}"
@@ -1301,20 +1292,6 @@ def set_tags(conn: db.Connection, decision_id: int, tags: Iterable[str]) -> None
         msg = "set_tags cannot change no-train; use set_no_train"
         raise ValueError(msg)
     conn.execute("UPDATE decision SET tags = %s WHERE id = %s", (list(new_tuple), decision_id))
-    _cached.clear()
-
-
-def set_reviewed(conn: db.Connection, decision_id: int, *, on: bool) -> None:
-    """Toggle the `reviewed` tag in place without an act.
-
-    Clears this process's cached index; other long-lived processes observe the change on the next act or decision.
-    """
-    db.require_transaction(conn, "set_reviewed")
-    old = get(conn, decision_id)
-    if old is None or not old.active:
-        msg = f"decision {decision_id} is not active"
-        raise ValueError(msg)
-    conn.execute("UPDATE decision SET tags = %s WHERE id = %s", (list(tagged(old.tags, REVIEWED, on=on)), decision_id))
     _cached.clear()
 
 

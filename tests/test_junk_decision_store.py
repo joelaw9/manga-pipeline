@@ -263,7 +263,7 @@ def test_active_on_rejects_wording_set_no_train_and_template_validation(tmp_path
         with pytest.raises(ValueError, match="no-train"):
             decision_store.set_tags(conn, new_id, ("reviewed",))
 
-        decision_store.set_reviewed(conn, new_id, on=False)
+        decision_store.set_tags(conn, new_id, (decision_store.NO_TRAIN,))
         after = decision_store.get(conn, new_id)
         assert after is not None
         assert after.tags == (decision_store.NO_TRAIN,)
@@ -698,9 +698,9 @@ def test_agreement_boundaries_and_short_content_dissenter(tmp_path):
         dec2 = decision_store.Decisions(conn, "s1")
         assert dec2.decide_unit("block", wording=w_query, unit_height=400) is None
 
-        # set_reviewed clears in-process index cache.
+        # set_tags clears in-process index cache.
         with db.transaction(conn):
-            decision_store.set_reviewed(conn, own_id, on=True)
+            decision_store.set_tags(conn, own_id, (decision_store.REVIEWED,))
         assert "reviewed" in decision_store.index(conn).by_id[own_id].tags
 
 

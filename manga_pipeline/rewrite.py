@@ -78,9 +78,22 @@ STEP_DATED, STEP_RETAINED, STEP_RENAMED, STEP_OLD_REMOVED, STEP_PARTS_REMOVED = 
 # The columns of a file version (previous_values' "before"): what a restore writes back.
 # junk_chapter is no column of publish.ROW_VALUES: stored previous versions may hold it, and a restore writes it back.
 VERSION = tuple(
-    dict.fromkeys((*publish.ROW_VALUES, "junk_chapter", "library_path", "size", "comicinfo_volume", "volume_source",
-                   "comicinfo_title", "cover_state", "unedited", "original", "joined_parts"))
-)  # fmt: skip
+    dict.fromkeys(
+        (
+            *publish.ROW_VALUES,
+            "junk_chapter",
+            "library_path",
+            "size",
+            "comicinfo_volume",
+            "volume_source",
+            "comicinfo_title",
+            "cover_state",
+            "unedited",
+            "original",
+            "joined_parts",
+        )
+    )
+)
 # What a replace by a download chapter leaves that a rewrite, a join or a series rename changes (previous_values'
 # "after"): a restore is refused once one differs. cover_volume: rewrite_covers.cover_volume of cover_state.
 COMPARED = ("comicinfo_series", "comicinfo_title", "comicinfo_volume", "cover_volume", "joined_parts")

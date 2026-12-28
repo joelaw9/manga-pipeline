@@ -187,9 +187,10 @@ def place_lines(found: locate.Found) -> list[str]:
     return out
 
 
-def _build_manifest(
+def build_manifest(
     cfg: config.Config, items: Sequence[resolver_store.WorklistItem], places: Sequence[locate.Found]
 ) -> str:
+    """Return the manifest Claude reads: each worklist item with the places its mark was found."""
     lines = ["## Worklist items to resolve", ""]
     with workflow.share_errors():
         for idx, (it, found) in enumerate(zip(items, places, strict=True), 1):
@@ -264,7 +265,7 @@ def _run_session(cfg: config.Config, conn: db.Connection, session: _SessionCtx) 
             len(items),
             time.perf_counter() - t0,
         )
-        manifest = _build_manifest(cfg, items, places)
+        manifest = build_manifest(cfg, items, places)
     except workflow.Unreachable as e:
         log.warning("junk resolve: unreachable (%s), session ended", e)
         return f"unreachable: {e.service}", False, True

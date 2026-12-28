@@ -271,6 +271,15 @@ def read_texts(root: Path, folders: Iterable[str], known: Mapping[str, str]) -> 
     return out, len(missing)
 
 
+def _subject_disagrees(nature: str, subject: str | None) -> bool:
+    """Return True when `subject` conflicts with `nature` (`junk`/`contains junk` + content subject, or inverse)."""
+    if subject is None:
+        return False
+    if nature in ("junk", "contains junk"):
+        return subject in decision_store.CONTENT_SUBJECTS
+    return nature == "content" and subject in decision_store.JUNK_SUBJECTS
+
+
 class Refresher:
     """The refresh thread: the map, its stats and the stale-code guard."""
 
@@ -570,7 +579,7 @@ class App:
                 "d": str(r["determiner"]),
                 "sb": subject,
                 "or": None if r["origin"] is None else str(r["origin"]),
-                "sd": decision_store.subject_disagrees(nature, subject),
+                "sd": _subject_disagrees(nature, subject),
                 "fb": None if r["found_by"] is None else str(r["found_by"]),
                 "at": str(r["decided_at"]),
                 "src": None if r["command"] is None else str(r["command"]),

@@ -2,5 +2,6 @@
 useDefault = true
 
 [[allowlists]]
+targetRules = ["generic-api-key"]
 description = "Recorded public platform HTML fixtures contain public client-side analytics keys"
 paths = ['''^tests/fixtures_api/platforms/.*\.html$''']
