@@ -1,7 +1,7 @@
 #!/bin/sh
-# Every commit scans staged changes for secrets with gitleaks, and the staged files' comments with comment_check.py.
-# A commit that concludes a merge (after conflicts, or after pre-merge-commit refused it) or a squash also runs the static
-# checks first: git runs this hook then, not pre-merge-commit.
+# Every commit scans staged changes for secrets with gitleaks and the staged files' comments with comment_check.py, then
+# runs quick-checks. A commit that concludes a merge (after conflicts, or after pre-merge-commit refused it) or a squash
+# runs static-checks instead, which holds them: git runs this hook then, not pre-merge-commit.
 if ! command -v gitleaks >/dev/null 2>&1; then
   echo "pre-commit: gitleaks not found on PATH (install it: winget install Gitleaks.Gitleaks)" >&2
   exit 1
@@ -18,3 +18,4 @@ if [ -f "$squash" ]; then
     "(delete the file if you abandoned that squash)" >&2
   exec "$(dirname "$0")/static-checks"
 fi
+exec "$(dirname "$0")/quick-checks"

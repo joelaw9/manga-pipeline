@@ -1,0 +1,21 @@
+#!/bin/sh
+# The checks of every commit, on its own (pre-commit) or as the first part of static-checks: no ignored file is staged,
+# then side by side, to stay quick, lint, format, SPEC citations and the Layout table. These 4 read the working tree,
+# not the index.
+ignored="$(git ls-files -ci --exclude-standard)" || exit 1
+if [ -n "$ignored" ]; then
+  echo "quick-checks: .gitignore covers these staged files; unstage each with: git rm --cached FILE" >&2
+  echo "$ignored" >&2
+  exit 1
+fi
+python scripts/citation_check.py &
+citations=$!
+python scripts/layout_check.py &
+layout=$!
+python -m ruff check . && python -m ruff format --check .
+lint=$?
+wait "$citations"
+citations=$?
+wait "$layout"
+layout=$?
+[ "$lint$citations$layout" = 000 ]
