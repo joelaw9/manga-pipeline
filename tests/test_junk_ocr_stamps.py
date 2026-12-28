@@ -95,6 +95,9 @@ def _ctx(
         ("lua", [((400, 110, 580, 140), "LUACOMIC.ORG")], True),
         ("mangastic", [((300, 100, 520, 132), "mangastic9.com"), ((320, 72, 410, 94), "READ AT")], False),
         ("mangastic", [((300, 100, 520, 132), "Read at MANGASTIC9COM")], True),
+        ("mangastic", [((300, 100, 520, 132), "mangastic9,com")], True),
+        ("mangastic", [((300, 100, 520, 132), "MangaStic.me")], True),
+        ("mangastic", [((300, 100, 520, 132), "MangaStic.cc")], True),
     ],
     ids=[
         "asura-flush-left",
@@ -111,6 +114,9 @@ def _ctx(
         "lua-org",
         "mangastic-lines",
         "mangastic-lost-dot",
+        "mangastic-misread-dot",
+        "mangastic-me",
+        "mangastic-cc",
     ],
 )
 def test_every_profile_matches_and_builds_expected_mask(
