@@ -8,9 +8,9 @@ A conversion's download is a hard link to its library file, <paths.staging>/adop
 `link` makes it for the discover stage, before the download is read; `clean_links` removes the link folders no open
 chapter's download is in. Only `intake` runs them, on the LXC, where staging and the library are 1 filesystem.
 
-`rebuild` gives a pipeline file (or a converted adopted one) a rebuild, or an adopted file whose every chapter ended
-"dropped by a person" another conversion: a download chapter whose download is a hard link to the file's original in
-retention named as that download was (<source name><suffix>), or (for an adopted file) to its library file under its
+`rebuild` gives a pipeline or bulk file (or a converted adopted one) a rebuild, or an adopted file whose every chapter
+ended "dropped by a person" another conversion: a download chapter whose download is a hard link to the file's original
+in retention named as that download was (<source name><suffix>), or (for an adopted file) to its library file under its
 own name. `download_chapters` finds a file's download chapters by name.
 """
 
@@ -212,7 +212,7 @@ def rebuild_link_path(cfg: config.Config, file: db.Row) -> Path:
 
 
 # A file f of series s a rebuild may take now but for its original (workflow.SCOPE's parameters).
-REBUILD_TAKES = sql.SQL("""f.origin = 'pipeline' AND f.state = 'confirmed' AND f.joined_parts IS NULL
+REBUILD_TAKES = sql.SQL("""f.origin IN ('pipeline', 'bulk') AND f.state = 'confirmed' AND f.joined_parts IS NULL
     AND NOT {busy} AND s.status = 'ok' AND {scope}""").format(
     busy=rewrite.BUSY.format(p=sql.Identifier("f")), scope=workflow.SCOPE
 )
@@ -378,7 +378,7 @@ def _rebuild_chapter(
     file: db.Row,
     chapters_cache: dict[int, dict[str, list[db.Row]]],
 ) -> workflow.NewChapter:
-    """Build the chapter to queue for a pipeline rebuild or a dropped adopted file's conversion."""
+    """Build the chapter to queue for a rebuild from an original or a dropped adopted file's conversion."""
     if file["origin"] == "library":
         return _conversion_chapter(cfg, file)
     sid = file["series_id"]
@@ -428,10 +428,7 @@ def _read_original(original: Path, file: db.Row, offers: Sequence[int]) -> tuple
     with workflow.share_errors():
         if not errors.exists(original):
             return digest, f"its original {file['original']} is no longer in retention"
-        number = comicinfo.download_number(original)
-        parsed = names.identity(names.parse(file["source_name"], number))
-        if parsed != file["identity"]:
-            why = f"its identity {file['identity']} would be parsed as {parsed} (first published from a re-download)"
+        if (why := identity_problem(original, file)) is not None:
             return digest, why
         if offers:
             try:
@@ -441,6 +438,14 @@ def _read_original(original: Path, file: db.Row, offers: Sequence[int]) -> tuple
             if bad:
                 return digest, bad
     return digest, None
+
+
+def identity_problem(original: Path, file: db.Row) -> str | None:
+    """Return why discover would parse another identity than the file's from its original, else None."""
+    parsed = names.identity(names.parse(file["source_name"], comicinfo.download_number(original)))
+    if parsed == file["identity"]:
+        return None
+    return f"its identity {file['identity']} would be parsed as {parsed} (first published from a re-download)"
 
 
 def _offered_pages(source: Path, offers: Sequence[int], what: str = "its original") -> tuple[str, str | None]:
@@ -467,13 +472,11 @@ def _offered_pages(source: Path, offers: Sequence[int], what: str = "its origina
 
 def _lasting_status(file: db.Row) -> tuple[str | None, RebuildStatus]:
     """Return (reason, status) for why a file can never be rebuilt (or temporarily skipped); (None, 'queued') if ok."""
-    if file["origin"] not in ("pipeline", "library"):
-        return f"origin {file['origin']}: only a pipeline or dropped adopted file is rebuilt", "unrebuildable"
     if file["state"] != "confirmed":
         return "not confirmed yet", "skip"
     if file["joined_parts"] is not None:
         return "a joined file: no single original", "unrebuildable"
-    if file["origin"] == "pipeline":
+    if file["origin"] != "library":
         if file["original"] is None:
             return "no original recorded", "unrebuildable"
         if file["source_name"] is None:
