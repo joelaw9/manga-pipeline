@@ -10,7 +10,9 @@ Allowed tools are strictly:
 (No `junk decide`, no `junk show`, no `junk list`.)
 
 A resolver failure records `resolver_attempt` (on clean session exit for unrecorded items) and NEVER sends a chapter
-to `needs_human`. Idle runs write `meta["junk-resolve.last_success"]` so `incidents.queue_stalls` never false-alarms.
+to `needs_human`. Items whose `locate.locate` result reports `covered_by` are recorded `resolved` (with `reach`
+safeguarded for unapplied files in the cluster) without invoking Claude when none remain. Idle runs write
+`meta["junk-resolve.last_success"]` so `incidents.queue_stalls` never false-alarms.
 """
 
 import logging
@@ -26,7 +28,7 @@ from typing import NamedTuple
 import yaml
 
 from manga_pipeline import config, db, errors, workflow
-from manga_pipeline.junk import locate, question_store, resolver_store, review_run
+from manga_pipeline.junk import locate, question_store, reach, resolver_store, review_run
 
 log = logging.getLogger(__name__)
 
@@ -238,42 +240,142 @@ class _SessionCtx(NamedTuple):
     folder: Path
     resolve_id: str
     resolve_dir: Path
-    scope_items: Sequence[resolver_store.ScopeItem]
 
 
-def _run_session(cfg: config.Config, conn: db.Connection, session: _SessionCtx) -> tuple[str, bool, bool]:
-    items, folder, resolve_id, resolve_dir, scope_items = session
+class _SessionResult(NamedTuple):
+    status: str
+    unreachable: bool
+    scope_items: tuple[resolver_store.ScopeItem, ...]
+
+
+def _record_covered(
+    conn: db.Connection,
+    resolve_id: str,
+    covered: Sequence[tuple[resolver_store.WorklistItem, locate.Found]],
+) -> int:
+    """Record `resolved` (and `reach` safeguard) for covered items whose covering decisions remain active."""
+    all_cov_ids = sorted({dec_id for _, f in covered for dec_id in f.covered_by})
+    all_file_ids = sorted({fid for it, _ in covered for fid in it.file_ids})
+    recorded = 0
+    reach_added = 0
+    skipped_stale = 0
+    with db.transaction(conn):
+        active_ids = {
+            int(r[0])
+            for r in conn.execute(
+                """SELECT id FROM decision
+                   WHERE id = ANY(%s) AND superseded_by IS NULL AND retired_by IS NULL""",
+                (all_cov_ids,),
+            ).fetchall()
+        }
+        applied_pairs: set[tuple[int, int]] = {
+            (int(r[0]), int(r[1]))
+            for r in conn.execute(
+                """SELECT pf.id, ju.decision_id
+                   FROM published_file pf
+                   JOIN judged_unit ju ON ju.dossier_id = pf.junk_dossier
+                   WHERE pf.id = ANY(%s) AND pf.state = 'confirmed'
+                     AND ju.decision_id = ANY(%s)
+                     AND ju.resolution IN ('removed', 'blanked', 'infilled')""",
+                (all_file_ids, all_cov_ids),
+            ).fetchall()
+        }
+        for it, found in covered:
+            inactive = [dec_id for dec_id in found.covered_by if dec_id not in active_ids]
+            if inactive:
+                skipped_stale += 1
+                log.warning(
+                    "junk resolve %s: skipping covered item %s/%s (%s): covering decision(s) %s no longer active",
+                    resolve_id,
+                    it.series_key,
+                    it.sample_file_id,
+                    it.key_kind,
+                    inactive,
+                )
+                continue
+            resolver_store.record_attempt(conn, it.series_key, it.key_kind, it.key_value, "resolved")
+            added_here = 0
+            for dec_id in found.covered_by:
+                targets = [
+                    fid
+                    for fid in it.file_ids
+                    if (fid, dec_id) not in applied_pairs or (fid == it.sample_file_id and not found.from_original)
+                ]
+                if targets:
+                    added_here += reach.record_for_files(conn, targets, dec_id)
+            reach_added += added_here
+            recorded += 1
+            log.info(
+                "junk resolve %s: auto-resolved %s file=%s units=%d files=%s covered_by=%s"
+                " from_original=%s reach_added=%d",
+                resolve_id,
+                it.series_key,
+                it.sample_file_id,
+                it.unit_count,
+                list(it.file_ids),
+                list(found.covered_by),
+                found.from_original,
+                added_here,
+            )
+    log.info(
+        "junk resolve %s: recorded %d covered item(s) (%d stale skipped, %d reach row(s) added)",
+        resolve_id,
+        recorded,
+        skipped_stale,
+        reach_added,
+    )
+    return recorded
+
+
+def _run_session(cfg: config.Config, conn: db.Connection, session: _SessionCtx) -> _SessionResult:
+    items, folder, resolve_id, resolve_dir = session
     folder.mkdir(parents=True, exist_ok=True)
     resolve_dir.mkdir(parents=True, exist_ok=True)
     # Keep redacted child YAML in parent `folder` so Read(<resolve_dir>/**) sees only sheets, pictures & scope.json.
     child = folder / f"{resolve_id}.yaml"
     child.write_bytes(yaml.safe_dump(review_run.child_config(cfg), sort_keys=False).encode("utf-8"))
-    resolver_store.write_scope(resolve_dir, resolve_id, [it.series_key for it in items], scope_items)
     prefix = review_run.join_command([sys.executable, "-m", "manga_pipeline.cli", "--config", str(child), "junk"])
     try:
         cmd = command(cfg, prefix, resolve_dir)
         env = child_env(cfg["junk"]["claude_token"], resolve_id, resolve_dir)
     except review_run.ReviewError as e:
-        return f"error: {e}", False, False
+        return _SessionResult(f"error: {e}", unreachable=False, scope_items=())
     try:
         t0 = time.perf_counter()
         places = locate.locate(cfg, conn, items, folder, resolve_dir)
-        log.info(
-            "junk resolve %s: located %d of %d item(s) in %.0f s",
-            resolve_id,
-            sum(bool(f.places) for f in places),
-            len(items),
-            time.perf_counter() - t0,
-        )
-        manifest = build_manifest(cfg, items, places)
     except workflow.Unreachable as e:
         log.warning("junk resolve: unreachable (%s), session ended", e)
-        return f"unreachable: {e.service}", False, True
+        return _SessionResult(f"unreachable: {e.service}", unreachable=True, scope_items=())
+    covered = [(it, f) for it, f in zip(items, places, strict=True) if f.covered_by]
+    remaining = [(it, f) for it, f in zip(items, places, strict=True) if not f.covered_by]
+    log.info(
+        "junk resolve %s: located %d of %d item(s) (%d covered) in %.0f s",
+        resolve_id,
+        sum(bool(f.places) for f in places),
+        len(items),
+        len(covered),
+        time.perf_counter() - t0,
+    )
+    recorded = _record_covered(conn, resolve_id, covered) if covered else 0
+    if not remaining:
+        stale = len(covered) - recorded
+        status = f"ok: {recorded} already covered" + (f" ({stale} stale skipped)" if stale else "")
+        return _SessionResult(status, unreachable=False, scope_items=())
+    scope_items = tuple(
+        resolver_store.ScopeItem(idx, it.series_key, it.key_kind, it.key_value, it.decision_id)
+        for idx, (it, _) in enumerate(remaining, 1)
+    )
+    resolver_store.write_scope(resolve_dir, resolve_id, [it.series_key for it, _ in remaining], scope_items)
+    try:
+        manifest = build_manifest(cfg, [it for it, _ in remaining], [f for _, f in remaining])
+    except workflow.Unreachable as e:
+        log.warning("junk resolve: unreachable (%s), session ended", e)
+        return _SessionResult(f"unreachable: {e.service}", unreachable=True, scope_items=())
     call = review_run.Call(
         cmd, env, PROMPT, prefix, resolve_id, manifest, folder, resolve_dir, timeout_s=RESOLVE_TIMEOUT_S
     )
     outcome = review_run.launch(call)
-    return outcome.status, outcome.ran, False
+    return _SessionResult(outcome.status, unreachable=False, scope_items=scope_items)
 
 
 def run(cfg: config.Config, conn: db.Connection) -> None:
@@ -294,15 +396,10 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
         return
     resolve_id = uuid.uuid4().hex
     resolve_dir = folder / resolve_id
-    scope_items = [
-        resolver_store.ScopeItem(idx, it.series_key, it.key_kind, it.key_value, it.decision_id)
-        for idx, it in enumerate(items, 1)
-    ]
+    scope_items: tuple[resolver_store.ScopeItem, ...] = ()
     result, unreachable, terminated, ok = "error: not run", False, False, False
     try:
-        result, _ran, unreachable = _run_session(
-            cfg, conn, _SessionCtx(items, folder, resolve_id, resolve_dir, scope_items)
-        )
+        result, unreachable, scope_items = _run_session(cfg, conn, _SessionCtx(items, folder, resolve_id, resolve_dir))
     except SystemExit:
         terminated = True
         raise
