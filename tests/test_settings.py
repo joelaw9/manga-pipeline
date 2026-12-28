@@ -166,16 +166,20 @@ def test_the_commands_that_need_no_shared_setting_run_without_one(tmp_path, empt
 @budget(load="db", seconds=8)
 def test_the_commands_older_than_the_table_run_without_it(tmp_path, emptied):
     cfg, argv = emptied
-    with closing(db.connect(cfg)) as conn, db.transaction(conn):
-        conn.execute("DROP TABLE setting")
-        conn.execute("DELETE FROM schema_step WHERE name = '0115_setting'")
+    drop_table(cfg)
     for name in ("state pause", "state resume"):
         assert main(tmp_path, cfg, *argv[name]) == 0, name
     assert not has_table(cfg), "neither applies a step"
     for name in ("state version", "state adopt", "junk restore"):
         assert main(tmp_path, cfg, *argv[name]) == 0, name
-    assert has_table(cfg)
-    assert stored(cfg) == {}, "no step stores a setting"
+        assert stored(cfg) == {}, f"{name} makes the table and stores no setting"
+        drop_table(cfg)
+
+
+def drop_table(cfg):
+    with closing(db.open_connection(cfg)) as conn, db.transaction(conn):
+        conn.execute("DROP TABLE setting")
+        conn.execute("DELETE FROM schema_step WHERE name = '0115_setting'")
 
 
 def has_table(cfg):
@@ -186,9 +190,7 @@ def has_table(cfg):
 @budget(load="db")
 @pytest.mark.parametrize("argv", [["settings", "list"], ["settings", "set", "export.rewrites_open=1"], ["status"]])
 def test_a_database_without_the_table_exits_4_naming_the_command_that_makes_it(tmp_path, cfg, capsys, argv):
-    with closing(db.connect(cfg)) as conn, db.transaction(conn):
-        conn.execute("DROP TABLE setting")
-        conn.execute("DELETE FROM schema_step WHERE name = '0115_setting'")
+    drop_table(cfg)
     assert main(tmp_path, cfg, *argv) == 4
     assert "state version --yes" in capsys.readouterr().err
 
@@ -196,8 +198,7 @@ def test_a_database_without_the_table_exits_4_naming_the_command_that_makes_it(t
 @budget(load="db")
 @pytest.mark.parametrize("name", ["state pause", "state resume", "settings list", "settings set"])
 def test_a_missing_database_exits_4_and_is_not_created(tmp_path, capsys, name):
-    cfg = site_cfg(tmp_path, built=False)
-    cfg["database"]["name"] += "_never"
+    cfg = site_cfg(tmp_path, database={**base_cfg()["database"], "name": f"{pg.PREFIX}never_built"})
     assert main(tmp_path, cfg, *MACHINE_COMMANDS[name]) == 4
     assert "no database" in capsys.readouterr().err
     assert not pg.built(cfg)
@@ -238,14 +239,15 @@ def test_set_prints_the_old_and_new_value(tmp_path, cfg, capsys):
 
 
 @budget(load="db")
-def test_the_list_is_ascii_and_reads_back_unchanged(tmp_path, cfg, capsys):
+@pytest.mark.parametrize("encoding", ["utf-8", "utf-16"], ids=["utf-8", "windows-powershell"])
+def test_the_list_is_ascii_and_reads_back_unchanged(tmp_path, cfg, capsys, encoding):
     before = {**shared_values(cfg), "junk.keywords": ["번역", "discord"], "junk.weak": [], "junk.paired": []}
     rows(cfg, before)
     assert main(tmp_path, cfg, "settings", "list") == 0
     out = capsys.readouterr().out
     assert out.isascii(), "any shell's redirect keeps it"
     file = tmp_path / "saved.yaml"
-    file.write_text(out, encoding="utf-8")
+    file.write_text(out, encoding=encoding)
     assert main(tmp_path, cfg, "settings", "set", "--file", str(file)) == 0
     assert stored(cfg) == before
 
@@ -285,6 +287,39 @@ def test_a_refused_change_stores_nothing(tmp_path, cfg, capsys, items, message):
     assert message in err
     assert "zq-secret" not in err
     assert stored(cfg) == before, "all or none"
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        (None, "not found"),
+        ("export: 3", "export must be a section"),
+        ("convert: {workers: 2}", "no shared setting: convert.workers"),
+        ("export: {rewrites_open: x}", "must be int"),
+    ],
+    ids=["missing", "section", "stray", "type"],
+)
+def test_a_bad_file_is_refused(tmp_path, cfg, capsys, text, message):
+    before = stored(cfg)
+    file = tmp_path / "changes.yaml"
+    if text is not None:
+        file.write_text(text, encoding="utf-8")
+    with pytest.raises(SystemExit) as exit_:
+        main(tmp_path, cfg, "settings", "set", "--file", str(file))
+    assert exit_.value.code == 2
+    assert message in capsys.readouterr().err
+    assert stored(cfg) == before
+
+
+@budget(load="db")
+def test_a_change_that_leaves_a_setting_unset_is_refused(tmp_path, cfg, capsys):
+    rows(cfg, {})
+    with pytest.raises(SystemExit) as exit_:
+        main(tmp_path, cfg, "settings", "set", "export.rewrites_open=1")
+    assert exit_.value.code == 2
+    assert "workflow.attempt_limit" in capsys.readouterr().err
+    assert stored(cfg) == {}
 
 
 @budget(load="db")

@@ -166,7 +166,9 @@ Proxmox backs up the database's LXC daily. Restoring the LXC rolls back the data
 ( cd /opt/manga-pipeline && set -a && . /etc/manga-pipeline/pipeline.env && set +a && .venv/bin/python -m manga_pipeline.cli junk restore /backups/junk-20261125-120000 )
 ```
 
-If `junk.ml_model` is set, run `scripts/backfill_junk_embeddings.py` right after `junk restore` (before resuming `process`): with fewer than 1,000 rows in `embedding`, `process` treats the ML model as `Unreachable` and skips the `junk` stage (for chapters with an ML-eligible pick to score) until backfill (recommended first) or the next `junk review` fills `embedding`:
+Then give it its settings ("Change a shared setting"): `settings set --file settings-backup.yaml`.
+
+If `junk.ml_model` is set, run `scripts/backfill_junk_embeddings.py` next (before resuming `process`): with fewer than 1,000 rows in `embedding`, `process` treats the ML model as `Unreachable` and skips the `junk` stage (for chapters with an ML-eligible pick to score) until backfill (recommended first) or the next `junk review` fills `embedding`:
 
 ```bash
 ( cd /opt/manga-pipeline && set -a && . /etc/manga-pipeline/pipeline.env && set +a && .venv/bin/python -m scripts.backfill_junk_embeddings )

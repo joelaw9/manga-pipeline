@@ -273,7 +273,7 @@ class Refresher:
     """The refresh thread: the map, its stats and the stale-code guard."""
 
     def __init__(self, cfg: config.Config, stop: Callable[[], object]) -> None:
-        """Record its code and settings; RefusedError when the database's fleet version is not this program's."""
+        """Record its code and settings; RefusedError when the stored fleet version or settings are not its own."""
         self.cfg = cfg
         self._stop = stop
         self.stale = False
@@ -283,6 +283,9 @@ class Refresher:
             problem = fleet.problem(conn, cfg)
             if problem:
                 raise RefusedError(problem)
+            if settings.load_on(conn, cfg) != cfg:
+                msg = "a shared setting changed while it started"
+                raise RefusedError(msg)
             self.fleet, _, self.settings = db.one_row(conn, CODE, (fleet.META_KEY,))
         self.result = Result()
         self._state: refresh.State | None = None

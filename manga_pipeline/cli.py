@@ -215,6 +215,7 @@ class MachineCommand(Command):
 
     checks: tuple[preflight.MachineCheck, ...]
     handler: Callable[[config.MachineConfig, argparse.Namespace, db.Connection | None], None]
+    extra_checks: None = None
 
 
 def retry(cfg: config.Config, args: argparse.Namespace) -> None:

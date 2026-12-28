@@ -70,6 +70,7 @@ def test_store_splits_the_file_and_stores_the_settings(path, cfg, capsys):
     assert "# where it is" in path.read_text(encoding="utf-8"), "a kept key keeps its comment"
     assert stored(cfg) == shared_values(cfg)
     assert kept(path).read_bytes() == before
+    assert [p.name for p in kept(path).parent.iterdir()] == [split_config.BACKUP.name], "no other copy of the secrets"
     if os.name != "nt":
         assert kept(path).stat().st_mode & 0o777 == 0o600, "it holds secrets"
     out = "".join(capsys.readouterr())
@@ -77,6 +78,7 @@ def test_store_splits_the_file_and_stores_the_settings(path, cfg, capsys):
     assert "removed lock" in out
     assert HIDDEN not in out
     assert MODEL not in out
+    refused(path, capsys, "split already", "--store")
 
 
 @budget(load="db")
@@ -154,7 +156,7 @@ def test_store_refuses_a_database_holding_another_value(path, cfg, capsys):
 @budget(load="db")
 def test_store_refuses_while_a_command_runs(path, cfg, capsys):
     with closing(db.connect(cfg)) as conn, lock.held(conn, ["intake"], idle=lock.SHARED):
-        refused(path, capsys, "", "--store")
+        refused(path, capsys, lock.IDLE, "--store")
     assert stored(cfg) == {}
 
 

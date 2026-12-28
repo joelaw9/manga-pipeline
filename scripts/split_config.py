@@ -10,7 +10,8 @@ Without it every shared setting must be stored already, and the names of those w
 those local values are dropped.
 
 Then the file is copied to state/config.before-split.yaml in its own folder and rewritten without the shared settings
-and the `lock` section, its comments and other text kept (scripts/set_config.py). Settings are named, never shown.
+and the `lock` section, its comments and other text kept (scripts/set_config.py). Settings are named, never
+shown, but for a shared one out of its range, whose value the refusal gives.
 
 Exit 1 when it is refused or fails: the config file is untouched, and a second run completes one that stopped.
 """
@@ -33,7 +34,7 @@ LOCK_KEY = "lock.enabled"  # the lock section's 1 key
 
 
 class RefusedError(Exception):
-    """The split is not done; the message names settings, never a value."""
+    """The split is not done; the message names settings."""
 
 
 def shared_values(text: str, env: Mapping[str, str]) -> tuple[dict[str, config.Yaml], dict[str, str]]:
@@ -121,28 +122,31 @@ def back_up(path: Path, data: bytes) -> None:
     """Copy the config file's bytes to BACKUP beside it, readable by its owner alone where the system has modes."""
     kept = path.parent / BACKUP
     if kept.exists():
-        return  # identical: main checked it
+        return  # identical: split checked it
     kept.parent.mkdir(exist_ok=True)
     part = kept.with_name(f"{kept.name}.part")
-    with (
-        part.open("wb")
-        if sys.platform == "win32"
-        else os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f
-    ):
-        f.write(data)
-    part.replace(kept)
+    try:
+        with (
+            part.open("wb")
+            if sys.platform == "win32"
+            else os.fdopen(os.open(part, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "wb") as f
+        ):
+            f.write(data)
+        part.replace(kept)
+    finally:
+        part.unlink(missing_ok=True)  # it holds secrets
 
 
 def split(path: Path, env: Mapping[str, str], *, storing: bool) -> None:
     """Split the config file at path, printing what is done (see the module docstring)."""
     data = path.read_bytes()
+    set_config.writable(path)
+    text = data.decode("utf-8")
+    values, rest = shared_values(text, env)
     kept = path.parent / BACKUP
     if kept.exists() and kept.read_bytes() != data:
         msg = f"{kept} is no copy of {path}"
         raise RefusedError(msg)
-    set_config.writable(path)
-    text = data.decode("utf-8")
-    values, rest = shared_values(text, env)
     edited, removed = without_shared(text)
     machine = machine_config(edited, rest)
     login = machine["database"]

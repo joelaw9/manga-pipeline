@@ -43,19 +43,25 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"{bad}\n")
         return 2
     try:
-        cfg = settings.load(config.load_machine(args.config, sets=args.sets), args.sets)
+        return _backfill(args)
     except config.ConfigError as e:
         sys.stderr.write(f"{e}\n")
         return 2
+    except preflight.PreflightError as e:
+        sys.stderr.write(f"{e}\n")
+        return 4
+    except (db.SchemaError, db.NoDatabaseError, db.CannotConnectError, workflow.Unreachable, ValueError) as e:
+        sys.stderr.write(f"{e}\n")
+        return 1
+
+
+def _backfill(args: argparse.Namespace) -> int:
+    cfg = settings.load(config.load_machine(args.config, sets=args.sets), args.sets)
     model_id = cfg["junk"]["ml_model"].strip()
     if not model_id:
         sys.stderr.write("junk.ml_model is empty: set it to the target model_id (or pass --set junk.ml_model=ID)\n")
         return 2
-    try:
-        preflight.run(cfg, (preflight.SHARE_FOLDERS_PRESENT, preflight.ML_MODEL))
-    except preflight.PreflightError as e:
-        sys.stderr.write(f"{e}\n")
-        return 4
+    preflight.run(cfg, (preflight.SHARE_FOLDERS_PRESENT, preflight.ML_MODEL))
     t0 = time.perf_counter()
     last_printed = 0
 
@@ -76,16 +82,12 @@ def main(argv: list[str] | None = None) -> int:
         io_workers=args.workers,
         on_progress=_progress,
     )
-    try:
-        with closing(db.open_database(cfg, builds=False)) as conn:
-            todo = len(ml_embeddings.missing_images(conn, ml_scorer.clip_sha256(cfg)))
-            sys.stdout.write(f"missing embeddings for {model_id}: {todo}\n")
-            sys.stdout.flush()
-            with workflow.share_errors():
-                inserted = ml_embeddings.sync_missing(cfg, conn, opts)
-    except (db.NoDatabaseError, db.CannotConnectError, workflow.Unreachable, ValueError) as e:
-        sys.stderr.write(f"{e}\n")
-        return 1
+    with closing(db.open_database(cfg, builds=False)) as conn:
+        todo = len(ml_embeddings.missing_images(conn, ml_scorer.clip_sha256(cfg)))
+        sys.stdout.write(f"missing embeddings for {model_id}: {todo}\n")
+        sys.stdout.flush()
+        with workflow.share_errors():
+            inserted = ml_embeddings.sync_missing(cfg, conn, opts)
     sys.stdout.write(f"inserted {inserted} embedding(s) in {time.perf_counter() - t0:.1f}s\n")
     return 0
 

@@ -32,9 +32,9 @@ from manga_pipeline.stages import junk as junk_stage
 from scripts import backfill_junk_embeddings
 from scripts import train_junk_ml as tr
 
-from tests import base_cfg
+from tests import base_cfg, pg
 from tests import pages as fx
-from tests.builders import add_chapter, add_series, chapter, present, site_cfg
+from tests.builders import add_chapter, add_series, chapter, config_file, present, site_cfg
 from tests.test_junk_stage import KEYWORD_TEXT, Site, noise, panels_cbz
 from tests.test_train_junk_ml import quant_clip, ranged_images
 from tests.timing import budget
@@ -901,6 +901,14 @@ def test_backfill_script_rejects_invalid_flags(capsys):
     assert ">= 0" in capsys.readouterr().err
     assert backfill_junk_embeddings.main(["--workers", "0"]) == 2
     assert "positive" in capsys.readouterr().err
+
+
+@budget(load="db")
+def test_backfill_script_reports_a_database_without_settings(tmp_path, capsys):
+    path = config_file(tmp_path, site_cfg(tmp_path))
+    pg.store_settings(config.load_machine(path)["database"]["name"], {})
+    assert backfill_junk_embeddings.main(["--config", str(path)]) == 1
+    assert "junk.ml_model" in capsys.readouterr().err
 
 
 @budget(load="db")

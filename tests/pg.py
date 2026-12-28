@@ -27,6 +27,7 @@ POOL = f"{PREFIX}pool_"
 LOCK_SPACE = 0x6D70  # the first key of a pool database's advisory lock; the second is its number
 TAKEN_AT_START = 2  # tests with 1 or 2 folders find their databases ready
 MAX_FAILED_TAKES = 3
+TEST_VALUES = config.read_shared(TEST_SETTINGS)
 SHIPPED = db.SCHEMA  # the program's steps; a test may patch db.SCHEMA, and its patch can outlive it into a reset
 SHIPPED_STEPS = {p.stem for p in SHIPPED.glob("*.sql")}
 STEPS_PRINT = hashlib.sha256(
@@ -286,7 +287,7 @@ class Process:
                     for sequence in sequences:
                         conn.execute("SELECT setval(%s, 1, false)", (sequence,))
                     conn.execute(NEW_ID)
-                    _store_settings(conn, config.read_shared(TEST_SETTINGS))
+                    _store_settings(conn, TEST_VALUES)
         if rebuild:
             self._build(name)
 
@@ -304,7 +305,7 @@ class Process:
         finally:
             db.SCHEMA = patched
         with closing(connect(name)) as conn:
-            _store_settings(conn, config.read_shared(TEST_SETTINGS))
+            _store_settings(conn, TEST_VALUES)
             set_print(self.owner, name, f"{STEPS_PRINT}:{relations(conn)}")
 
     def close(self):

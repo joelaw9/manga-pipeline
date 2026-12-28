@@ -35,9 +35,7 @@ class LockHeld(RuntimeError):  # noqa: N818  # a signal, not an error (PEP 8: th
 def held(
     conn: db.Connection, names: Iterable[str], idle: str | None = None, *, automation: bool = False
 ) -> Generator[None]:
-    """Hold the named locks for the block, with IDLE in mode idle (SHARED, EXCLUSIVE or None).
-
-    And AUTOMATION shared when automation.
+    """Hold the named locks for the block: IDLE too in mode idle (SHARED, EXCLUSIVE or None), AUTOMATION if automation.
 
     All or nothing: when another session holds one, the ones already taken are freed and LockHeld names the held
     one, at once.

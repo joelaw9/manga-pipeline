@@ -498,18 +498,18 @@ def to_local(cfg: MachineConfig, stored: str) -> Path:
 
 def _read(path: Path, *, allow_empty: bool = False) -> dict[YamlKey, Yaml]:
     try:
-        text = path.read_text(encoding="utf-8")
+        content = path.read_bytes()
     except FileNotFoundError:
         msg = f"{path}: not found"
-        raise ConfigError(msg) from None
-    except UnicodeDecodeError as e:
-        msg = f"{path}: not valid UTF-8 at byte {e.start}"
         raise ConfigError(msg) from None
     except OSError as e:
         msg = f"{path}: cannot be read ({e})"
         raise ConfigError(msg) from None
     try:
-        data: Yaml = yaml.safe_load(text)
+        data: Yaml = yaml.safe_load(content)  # bytes: UTF-8, or UTF-16 by its mark, as Windows PowerShell's > writes
+    except yaml.reader.ReaderError as e:
+        msg = f"{path}: not valid UTF-8 text at position {e.position}"
+        raise ConfigError(msg) from None
     except yaml.YAMLError as e:
         # Never the parser's own message: it quotes the offending line, and the file may hold a secret.
         mark = getattr(e, "problem_mark", None)

@@ -295,6 +295,14 @@ def test_cross_site_access_and_stale_fleet_guard(site):
 
 
 @budget(load="db", seconds=10)
+def test_a_setting_changed_during_the_start_refuses_it(site):
+    cfg, conn, _, _ = site
+    settings.change(conn, cfg, {"export.rewrites_open": 1})
+    with pytest.raises(server.RefusedError, match="setting changed"):
+        server.Refresher(cfg, lambda: None)
+
+
+@budget(load="db", seconds=10)
 @pytest.mark.parametrize("by", ["refresh", "act"])
 def test_a_changed_shared_setting_stops_the_tool(site, by):
     cfg, conn, app, stopped = site

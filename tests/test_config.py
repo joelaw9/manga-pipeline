@@ -314,7 +314,7 @@ def test_config_read_rejects_invalid_utf8_with_byte_offset_only(tmp_path):
     """Invalid UTF-8 in config raises ConfigError with byte offset only (never leaking file bytes)."""
     bad = tmp_path / "bad.yaml"
     bad.write_bytes(b"secret: \xff\xfe\n")
-    with pytest.raises(config.ConfigError, match="not valid UTF-8 at byte 8") as exc:
+    with pytest.raises(config.ConfigError, match="not valid UTF-8 text at position 8") as exc:
         config.load_machine(bad)
     assert "secret" not in str(exc.value)
     with pytest.raises(config.ConfigError, match="cannot be read"):

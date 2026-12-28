@@ -1768,3 +1768,11 @@ def test_run_intake_phase_runs_third_pass_when_human_ids_replayed(tmp_path, monk
     monkeypatch.setattr(e2e_regression, "replay_human_source_ids", spy_replay_zero)
     e2e_regression.run_intake_phase(cfg, fakes, selected, timings, keep_series_decisions=False)
     assert events == ["intake", "replay", "intake"]
+
+
+@budget(load="pure")
+@pytest.mark.parametrize("args", [["--claude"], ["--model", "a-model"]])
+def test_claude_and_its_model_go_together(capsys, args):
+    with pytest.raises(SystemExit):
+        e2e_regression.main(args)
+    assert "go together" in capsys.readouterr().err
