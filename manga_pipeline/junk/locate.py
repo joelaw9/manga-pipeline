@@ -1,28 +1,44 @@
 """Where the mark of a resolver worklist item lies (SPEC "Junk decisions", The resolver: Place).
 
-A worklist item holds a key and a published file, not a position. Each item's sample file is cut into units again, the
-unit matching the item is read with the primary OCR, and the lines naming a site become places: a page, a box in that
-page's own pixels and a picture. A place is a hint for Claude; it changes no decision.
+A worklist item holds a key and a published file, not a position. Each item's sample file is cut into units again,
+every unit matching the item is read with the primary OCR, and the lines naming a site are checked against the series'
+active search templates (filtering out lines already covered); remaining lines become places: a page, a box in that
+page's own pixels and a picture. When every matching unit has site lines and all are covered, no pictures are drawn and
+`covered_by` lists the covering decision IDs. `locate.py` changes no decision.
 """
 
 import logging
 import math
 import shutil
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
+import cv2
 import numpy as np
+from numpy.typing import NDArray
 from PIL import Image, ImageDraw
 
 from manga_pipeline import config, db, errors, images, strip, workflow
 from manga_pipeline.convert import plan
-from manga_pipeline.junk import auto_rules, canvas, cut, ocr, resolver_store, segment, sheet_draw
+from manga_pipeline.junk import (
+    auto_rules,
+    canvas,
+    cut,
+    decision_store,
+    ocr,
+    outcome,
+    propose_lookup,
+    resolver_store,
+    segment,
+    sheet_draw,
+)
 
 log = logging.getLogger(__name__)
 
 JOIN_SHARE = 0.3  # lines at most this share of the page's width apart, across and down, are 1 place
 SLIVER_SHARE = 0.2  # a line's part on a page is dropped when it is under this share of the line's height
+COVER_SHARE = 0.85  # share of a projected line's area covered by active template masks/bands to skip it
 MAX_PLACES = 3  # places given per item, top first
 MARGIN = 300  # px of the page shown around a place
 
@@ -39,19 +55,37 @@ class Place(NamedTuple):
 
 
 class Found(NamedTuple):
-    """An item's places (at most MAX_PLACES of `total`); with none, why."""
+    """An item's places (at most MAX_PLACES of `total`); with none, why or which active decisions covered all lines."""
 
     places: tuple[Place, ...]
     total: int
     is_strip: bool
     reason: str | None
+    covered_by: tuple[int, ...] = ()
+    from_original: bool = False
 
 
 class _File(NamedTuple):
-    """1 published file cut into units: its archive's page indexes by content page."""
+    """1 published file cut into units: its archive's page indexes by content page, and whether original was read."""
 
     seg: segment.SegmentResult
     indexes: Sequence[int]
+    from_original: bool
+
+
+class _Region(NamedTuple):
+    """1 applicable search-template region on a native page (`mask=None` covers the full `box`)."""
+
+    decision_id: int
+    box: Box
+    mask: NDArray[np.bool_] | None
+
+
+class _CoverageCtx(NamedTuple):
+    """Active search templates per series and per-file cache of applicable page regions."""
+
+    templates_by_key: Mapping[str, tuple[decision_store.SearchTemplate, ...]]
+    cache: dict[tuple[str, int], tuple[_Region, ...]]
 
 
 def _not_found(reason: str) -> Found:
@@ -63,11 +97,10 @@ def _near(a: Box, b: Box, gap: float) -> bool:
     return max(b[0] - a[2], a[0] - b[2], b[1] - a[3], a[1] - b[3]) <= gap
 
 
-def join_lines(cv: canvas.Canvas, lines: Sequence[Box]) -> list[canvas.PageBox]:
-    """Return the canvas boxes `lines` as places, top first: joined when near, never across 2 pages."""
+def join_spans(cv: canvas.Canvas, spans: Sequence[canvas.PageBox]) -> list[canvas.PageBox]:
+    """Join projected page boxes top first when near, never across 2 pages."""
     out: list[canvas.PageBox] = []
-    projected = (s for line in lines for s in canvas.box_to_pages(cv, line, min_share=SLIVER_SHARE))
-    for span in sorted(projected, key=lambda s: (s.pos, s.box[1])):
+    for span in sorted(spans, key=lambda s: (s.pos, s.box[1])):
         gap = JOIN_SHARE * cv.pages[span.pos]["w"]
         near = next((i for i, o in enumerate(out) if o.pos == span.pos and _near(o.box, span.box, gap)), None)
         if near is None:
@@ -78,18 +111,76 @@ def join_lines(cv: canvas.Canvas, lines: Sequence[Box]) -> list[canvas.PageBox]:
     return out
 
 
+def _page_regions(cv: canvas.Canvas, pos: int, series_key: str, cov_ctx: _CoverageCtx) -> tuple[_Region, ...]:
+    """Return cached applicable search-template regions on `cv.pages[pos]` for `series_key`."""
+    key = (series_key, pos)
+    if key in cov_ctx.cache:
+        return cov_ctx.cache[key]
+    templates = cov_ctx.templates_by_key.get(series_key, ())
+    if not templates:
+        cov_ctx.cache[key] = ()
+        return ()
+    lp = cv.pages[pos]
+    im = strip.open_page(lp["path"])
+    rgb = np.asarray(im)
+    try:
+        collector = propose_lookup.PageExtrasCollector(templates, collect_logos=False, collect_text_features=False)
+        collector.on_page(cv, pos, lp, im)
+        extras = collector.finish(cv, (), cached_logos=(), cached_text_features={})
+    except (ValueError, cv2.error) as e:
+        log.warning("junk resolve: skipping template coverage on page %s (%s): %s", lp["page"], series_key, e)
+        cov_ctx.cache[key] = ()
+        return ()
+    by_id = {t.decision.id: t for t in templates}
+    regions: list[_Region] = []
+    for p in extras.placements:
+        tpl = by_id.get(p["decision_id"])
+        if tpl is None:
+            continue
+        hit = outcome.placement_coverage(rgb, p, tpl)
+        if hit is not None:
+            regions.append(_Region(p["decision_id"], hit[0], hit[1]))
+    result = tuple(regions)
+    cov_ctx.cache[key] = result
+    return result
+
+
+def _covering_ids(box: Box, regions: Sequence[_Region]) -> tuple[int, ...]:
+    """Return sorted decision IDs whose masks/bands cover >= `COVER_SHARE` of `box`, else `()`."""
+    x0, y0, x1, y1 = box
+    if x1 <= x0 or y1 <= y0 or not regions:
+        return ()
+    cov = np.zeros((y1 - y0, x1 - x0), dtype=bool)
+    contributing: set[int] = set()
+    for reg in regions:
+        rx0, ry0, rx1, ry1 = reg.box
+        ix0, iy0 = max(x0, rx0), max(y0, ry0)
+        ix1, iy1 = min(x1, rx1), min(y1, ry1)
+        if ix0 >= ix1 or iy0 >= iy1:
+            continue
+        if reg.mask is None:
+            cov[iy0 - y0 : iy1 - y0, ix0 - x0 : ix1 - x0] = True
+            contributing.add(reg.decision_id)
+            continue
+        slice_mask = reg.mask[iy0 - ry0 : iy1 - ry0, ix0 - rx0 : ix1 - rx0]
+        if bool(slice_mask.any()):
+            cov[iy0 - y0 : iy1 - y0, ix0 - x0 : ix1 - x0] |= slice_mask
+            contributing.add(reg.decision_id)
+    if float(cov.mean()) >= COVER_SHARE:
+        return tuple(sorted(contributing))
+    return ()
+
+
 def _names_site(line: str, words: ocr.WordLists) -> bool:
     """Return whether 1 text line names a site: a junk word (a weak one at any unit height) or a pure-junk domain."""
     return bool(ocr.text_hits(line, 0, words)) or auto_rules.domain_or_qr_junk(line, (), words) is not None
 
 
-def _match(seg: segment.SegmentResult, item: resolver_store.WorklistItem) -> segment.Unit | None:
-    """Return the unit with the item's own key, else near it, else the same for another key of its group."""
-    for key in (item.key_value, *(k for k in item.member_keys if k != item.key_value)):
-        near = [u for u in seg.units if resolver_store.keys_match("signature", u["signature"], key)]
-        if near:
-            return next((u for u in near if u["signature"] == key), near[0])
-    return None
+def _matches(seg: segment.SegmentResult, item: resolver_store.WorklistItem) -> list[segment.Unit]:
+    """Return every unit matching the item's own key or another key of its group, exact own-key matches first."""
+    keys = (item.key_value, *(k for k in item.member_keys if k != item.key_value))
+    matched = [u for u in seg.units if any(resolver_store.keys_match("signature", u["signature"], k) for k in keys)]
+    return sorted(matched, key=lambda u: 0 if u["signature"] == item.key_value else 1)
 
 
 def _draw(path: str, box: Box, dest: Path) -> None:
@@ -118,6 +209,13 @@ def _open(cfg: config.Config, conn: db.Connection, file_id: int, work: Path) -> 
     with workflow.share_errors():
         try:
             cbz = cut.published_cbz(cfg, row)
+            orig = row["original"]
+            from_original = (
+                cbz is not None
+                and bool(orig)
+                and not workflow.unusable_here(orig)
+                and cbz == config.to_local(cfg, orig)
+            )
         except config.PathError as e:
             return f"its file's path is not usable: {e}"
         if cbz is None:
@@ -134,20 +232,66 @@ def _open(cfg: config.Config, conn: db.Connection, file_id: int, work: Path) -> 
         if errors.is_share_error(e):
             raise
         return f"a page cannot be decoded: {type(e).__name__}"
-    return _File(seg, pages.indexes)
+    return _File(seg, pages.indexes, from_original)
 
 
-def _find(cfg: config.Config, file: _File, item: resolver_store.WorklistItem, stem: Path) -> Found:
-    """Return an item's places on its opened file, their pictures written to `<stem>-<n>.png`."""
-    unit = _match(file.seg, item)
-    if unit is None:
+def _projected_site_lines(
+    cfg: config.Config,
+    cv: canvas.Canvas,
+    units: Sequence[segment.Unit],
+) -> tuple[list[canvas.PageBox], bool]:
+    """Read OCR site lines across `units`, returning projected page boxes and whether any unit had none."""
+    projected: list[canvas.PageBox] = []
+    missing_site = False
+    for unit in units:
+        top, end = unit["rows"]
+        read = ocr.boxes(canvas.render_rows(cv, top, end), cfg["junk"]["ocr_device"], ocr.models_dir(cfg))
+        hits = [(x0, y0 + top, x1, y1 + top) for (x0, y0, x1, y1), line in read if _names_site(line, cfg["junk"])]
+        unit_proj = [s for line in hits for s in canvas.box_to_pages(cv, line, min_share=SLIVER_SHARE)]
+        if not unit_proj:
+            missing_site = True
+            continue
+        projected.extend(unit_proj)
+    return projected, missing_site
+
+
+def _find(
+    cfg: config.Config,
+    file: _File,
+    item: resolver_store.WorklistItem,
+    stem: Path,
+    cov_ctx: _CoverageCtx,
+) -> Found:
+    """Return an item's uncovered places on its opened file, or `covered_by` when all matching units are covered."""
+    units = _matches(file.seg, item)
+    if not units:
         return _not_found("no unit of its file matches its key")
-    cv, (top, end) = file.seg.cv, unit["rows"]
-    read = ocr.boxes(canvas.render_rows(cv, top, end), cfg["junk"]["ocr_device"], ocr.models_dir(cfg))
-    hits = [(x0, y0 + top, x1, y1 + top) for (x0, y0, x1, y1), line in read if _names_site(line, cfg["junk"])]
-    spans = join_lines(cv, hits)
-    if not spans:
+    cv = file.seg.cv
+    projected, missing_site = _projected_site_lines(cfg, cv, units)
+    if not projected:
         return _not_found("no text line of its unit names a site")
+    uncovered: list[canvas.PageBox] = projected
+    if cov_ctx.templates_by_key.get(item.series_key):
+        uncovered = []
+        covering_ids: set[int] = set()
+        for s in projected:
+            ids = _covering_ids(s.box, _page_regions(cv, s.pos, item.series_key, cov_ctx))
+            if ids:
+                covering_ids.update(ids)
+            else:
+                uncovered.append(s)
+        if not uncovered:
+            if missing_site:
+                return _not_found("no text line of another matching unit names a site")
+            return Found(
+                (),
+                0,
+                is_strip=cv.layout == "strip",
+                reason=None,
+                covered_by=tuple(sorted(covering_ids)),
+                from_original=file.from_original,
+            )
+    spans = join_spans(cv, uncovered)
     out: list[Place] = []
     for n, span in enumerate(spans[:MAX_PLACES], 1):
         p = cv.pages[span.pos]
@@ -156,7 +300,7 @@ def _find(cfg: config.Config, file: _File, item: resolver_store.WorklistItem, st
         picture = stem.with_name(f"{stem.name}-{n}.png")
         _draw(p["path"], span.box, picture)
         out.append(Place(file.indexes[span.page], span.box, rows, picture))
-    return Found(tuple(out), len(spans), cv.layout == "strip", None)
+    return Found(tuple(out), len(spans), cv.layout == "strip", None, from_original=file.from_original)
 
 
 def locate(
@@ -166,7 +310,7 @@ def locate(
     work: Path,
     dest: Path,
 ) -> list[Found]:
-    """Return each item's places, in the items' order. Each file is opened once.
+    """Return each item's uncovered places (or `covered_by`), in the items' order. Each file is opened once.
 
     work: where a file's pages are extracted (removed after it). dest: where the pictures go.
     """
@@ -175,12 +319,20 @@ def locate(
     for i, it in enumerate(items):
         if it.key_kind == "signature":
             by_file.setdefault(it.sample_file_id, []).append(i)
+    templates_by_key: dict[str, tuple[decision_store.SearchTemplate, ...]] = {}
+    if by_file:
+        idx = decision_store.index(conn)
+        for sk in {items[i].series_key for positions in by_file.values() for i in positions}:
+            templates_by_key[sk] = tuple(idx.search_templates(sk).values())
     for file_id, positions in by_file.items():
+        cov_ctx = _CoverageCtx(templates_by_key, {})
         try:
             file = _open(cfg, conn, file_id, work)
             for i in positions:
                 out[i] = (
-                    _not_found(file) if isinstance(file, str) else _find(cfg, file, items[i], dest / f"place-{i + 1}")
+                    _not_found(file)
+                    if isinstance(file, str)
+                    else _find(cfg, file, items[i], dest / f"place-{i + 1}", cov_ctx)
                 )
         finally:
             shutil.rmtree(work / "x", ignore_errors=True)

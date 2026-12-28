@@ -18,6 +18,7 @@ from PIL import Image
 
 from manga_pipeline import cli, config, db, edit, images, workflow
 from manga_pipeline.junk import (
+    badges,
     blank,
     cut,
     decision_store,
@@ -30,6 +31,7 @@ from manga_pipeline.junk import (
     resolve_run,
     resolver_store,
     review_run,
+    segment,
 )
 
 from tests.builders import config_file
@@ -974,3 +976,326 @@ def test_resolve_prompt_contract():
         assert required in text, f"resolve_prompt.md missing {required!r}"
     assert "--fill" not in text
     assert "--solid" not in text
+
+
+def _seed_two_kept(conn, cfg, series_key="Alpha"):
+    base_sig = images.signature(Image.fromarray(_banner_page()))
+    sig1 = images.sig_to_str(base_sig)
+    sig2 = _sig_with_flip(base_sig, bits=8)
+    sid, pf1, _ = _seed_series_and_file(conn, cfg, series_key=series_key)
+    pf2 = int(
+        db.one_row(
+            conn,
+            """INSERT INTO published_file (series_id, identity, library_path, state, origin)
+               VALUES (%s, %s, %s, 'confirmed', 'pipeline') RETURNING id""",
+            (sid, json.dumps(["", None, None, "2", ""]), f"library/{series_key}/ch002.cbz"),
+        )[0]
+    )
+    dec1 = _seed_decision(conn, series_key, sig1, nature="contains junk")
+    dec2 = _seed_decision(conn, series_key, sig2, nature="contains junk")
+    d1 = _seed_dossier_with_kept(conn, series_key, pf1, "signature", sig1, decision_id=dec1)
+    d2 = _seed_dossier_with_kept(conn, series_key, pf2, "signature", sig2, decision_id=dec2)
+    return (pf1, d1, dec1, sig1), (pf2, d2, dec2, sig2)
+
+
+@budget(load="db")
+def test_resolve_run_skips_claude_when_all_items_covered(site, monkeypatch):
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        (pf1, _, dec1, sig1), (pf2, _, dec2, sig2) = _seed_two_kept(conn, site.cfg)
+    by_sig = {sig1: dec1, sig2: dec2}
+    monkeypatch.setattr(
+        locate,
+        "locate",
+        lambda _cfg, _conn, items, _w, _d: [
+            locate.Found((), 0, is_strip=False, reason=None, covered_by=(by_sig[it.key_value],), from_original=True)
+            for it in items
+        ],
+    )
+    monkeypatch.setattr(review_run, "launch", lambda *_a, **_kw: pytest.fail("Claude must not launch when all covered"))
+    run_cfg = copy.deepcopy(site.cfg)
+    run_cfg["junk"]["claude_path"] = sys.executable
+    with closing(db.connect(run_cfg)) as conn:
+        resolve_run.run(run_cfg, conn)
+        assert (workflow.get_meta(conn, "junk-resolve.last_result") or "").startswith("ok:")
+        assert workflow.get_meta(conn, "junk-resolve.last_success") is not None
+        rows = conn.execute("SELECT result FROM resolver_attempt ORDER BY key_value").fetchall()
+        assert [str(r[0]) for r in rows] == ["resolved", "resolved"]
+        reached = {
+            (int(r[0]), int(r[1])) for r in conn.execute("SELECT published_file_id, decision_id FROM reach").fetchall()
+        }
+        assert reached == {(pf1, dec1), (pf2, dec2)}
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    ("from_original", "applied_in_dossier", "expect_reach"),
+    [(True, True, False), (True, False, True), (False, True, True)],
+    ids=["orig-applied", "orig-unapplied", "lib-even-if-applied"],
+)
+def test_resolve_run_reach_safeguard_branches(site, monkeypatch, from_original, applied_in_dossier, expect_reach):
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        _, pf1, _ = _seed_series_and_file(conn, site.cfg, series_key="Safeguard")
+        sig = images.sig_to_str(images.signature(Image.fromarray(_banner_page())))
+        dec = _seed_decision(conn, "Safeguard", sig, nature="junk")
+        dos = _seed_dossier_with_kept(conn, "Safeguard", pf1, "signature", sig, decision_id=dec)
+        if applied_in_dossier:
+            conn.execute(
+                """INSERT INTO judged_unit (dossier_id, unit_no, series_key, key_kind, key_value,
+                                            nature, determiner, decision_id, resolution)
+                   VALUES (%s, 1, 'Safeguard', 'template', 'tpl-1', 'junk', 'human', %s, 'blanked')""",
+                (dos, dec),
+            )
+    monkeypatch.setattr(
+        locate,
+        "locate",
+        lambda *_a: [locate.Found((), 0, is_strip=False, reason=None, covered_by=(dec,), from_original=from_original)],
+    )
+    monkeypatch.setattr(review_run, "launch", lambda *_a, **_kw: pytest.fail("Claude must not launch"))
+    run_cfg = copy.deepcopy(site.cfg)
+    run_cfg["junk"]["claude_path"] = sys.executable
+    with closing(db.connect(run_cfg)) as conn:
+        resolve_run.run(run_cfg, conn)
+        reached = conn.execute("SELECT published_file_id, decision_id FROM reach").fetchall()
+        assert bool(reached) is expect_reach
+        if expect_reach:
+            assert [(int(r[0]), int(r[1])) for r in reached] == [(pf1, dec)]
+
+
+@budget(load="db")
+def test_resolve_run_skips_covered_item_when_decision_retired_meanwhile(site, monkeypatch):
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        _, pf1, _ = _seed_series_and_file(conn, site.cfg, series_key="StaleRace")
+        sig = images.sig_to_str(images.signature(Image.fromarray(_banner_page())))
+        dec = _seed_decision(conn, "StaleRace", sig, nature="junk")
+        _seed_dossier_with_kept(conn, "StaleRace", pf1, "signature", sig, decision_id=dec)
+
+    def _retire_then_return(_cfg, conn, *_a):
+        with db.transaction(conn):
+            act = decision_store.new_act(conn, "retire", db.now(conn))
+            decision_store.retire(conn, [dec], act)
+        return [locate.Found((), 0, is_strip=False, reason=None, covered_by=(dec,), from_original=True)]
+
+    monkeypatch.setattr(locate, "locate", _retire_then_return)
+    monkeypatch.setattr(review_run, "launch", lambda *_a, **_kw: pytest.fail("Claude must not launch"))
+    run_cfg = copy.deepcopy(site.cfg)
+    run_cfg["junk"]["claude_path"] = sys.executable
+    with closing(db.connect(run_cfg)) as conn:
+        resolve_run.run(run_cfg, conn)
+        assert db.one_row(conn, "SELECT count(*) FROM resolver_attempt")[0] == 0
+        assert db.one_row(conn, "SELECT count(*) FROM reach")[0] == 0
+        assert "stale skipped" in (workflow.get_meta(conn, "junk-resolve.last_result") or "")
+
+
+@budget(load="db")
+def test_resolve_run_mixed_batch_clean_exit_and_failing_claude(site, monkeypatch):
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        (_, _, dec1, sig1), (_, _, _, sig2) = _seed_two_kept(conn, site.cfg, series_key="Mixed")
+    # Locate returns item order; match by key_value so test does not depend on query sort order.
+    monkeypatch.setattr(
+        locate,
+        "locate",
+        lambda _cfg, _conn, items, _w, _d: [
+            locate.Found((), 0, is_strip=False, reason=None, covered_by=(dec1,), from_original=True)
+            if it.key_value == sig1
+            else NOWHERE
+            for it in items
+        ],
+    )
+    seen_scopes: list[resolver_store.Scope] = []
+    seen_manifests: list[str] = []
+
+    def _clean_claude(call: review_run.Call) -> review_run.Outcome:
+        seen_scopes.append(resolver_store.read_scope(call.cwd))
+        seen_manifests.append(call.manifest)
+        return review_run.Outcome("ok: 1 turn(s)", ran=True, text="ok")
+
+    run_cfg = copy.deepcopy(site.cfg)
+    run_cfg["junk"]["claude_path"] = sys.executable
+    with monkeypatch.context() as mp, closing(db.connect(run_cfg)) as conn:
+        mp.setattr(review_run, "launch", _clean_claude)
+        resolve_run.run(run_cfg, conn)
+        assert len(seen_scopes) == 1
+        assert [(it.id, it.key_value) for it in seen_scopes[0].items] == [(1, sig2)]
+        assert seen_manifests[0].count("item 1\t") == 1
+        assert "item 2\t" not in seen_manifests[0]
+        got = {str(r[0]): str(r[1]) for r in conn.execute("SELECT key_value, result FROM resolver_attempt").fetchall()}
+        assert got == {sig1: "resolved", sig2: "failed"}
+
+    # Failing Claude outcome leaves item 1 resolved and records 0 attempts for item 2.
+    with closing(db.connect(run_cfg)) as conn, db.transaction(conn):
+        conn.execute("DELETE FROM resolver_attempt")
+    with monkeypatch.context() as mp, closing(db.connect(run_cfg)) as conn:
+        mp.setattr(
+            review_run,
+            "launch",
+            lambda _call: review_run.Outcome("error: exit 1", ran=True, text="boom"),
+        )
+        with pytest.raises(review_run.ReviewError):
+            resolve_run.run(run_cfg, conn)
+        got = {str(r[0]): str(r[1]) for r in conn.execute("SELECT key_value, result FROM resolver_attempt").fetchall()}
+        assert got == {sig1: "resolved"}
+
+
+@budget(load="db")
+def test_resolve_run_build_manifest_unreachable_preserves_covered(site, monkeypatch):
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        (_, _, dec1, sig1), _ = _seed_two_kept(conn, site.cfg, series_key="Unreach")
+    monkeypatch.setattr(
+        locate,
+        "locate",
+        lambda _cfg, _conn, items, _w, _d: [
+            locate.Found((), 0, is_strip=False, reason=None, covered_by=(dec1,), from_original=True)
+            if it.key_value == sig1
+            else NOWHERE
+            for it in items
+        ],
+    )
+
+    def _down(*_a, **_kw):
+        svc = "share"
+        raise workflow.Unreachable(svc, "down")
+
+    monkeypatch.setattr(resolve_run, "build_manifest", _down)
+    run_cfg = copy.deepcopy(site.cfg)
+    run_cfg["junk"]["claude_path"] = sys.executable
+    with closing(db.connect(run_cfg)) as conn:
+        resolve_run.run(run_cfg, conn)  # must NOT raise ReviewError
+        assert workflow.get_meta(conn, "junk-resolve.last_result") == "unreachable: share"
+        got = {str(r[0]): str(r[1]) for r in conn.execute("SELECT key_value, result FROM resolver_attempt").fetchall()}
+        assert got == {sig1: "resolved"}
+
+
+@budget(load="db")
+def test_resolve_run_missing_token_fails_before_locate_even_when_all_covered(site, monkeypatch):
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        _seed_two_kept(conn, site.cfg, series_key="NoTok")
+    monkeypatch.setattr(locate, "locate", lambda *_a: pytest.fail("locate must not run without claude_token"))
+    run_cfg = copy.deepcopy(site.cfg)
+    run_cfg["junk"]["claude_path"] = sys.executable
+    run_cfg["junk"]["claude_token"] = None
+    with closing(db.connect(run_cfg)) as conn:
+        with pytest.raises(review_run.ReviewError, match="claude_token"):
+            resolve_run.run(run_cfg, conn)
+        assert db.one_row(conn, "SELECT count(*) FROM resolver_attempt")[0] == 0
+
+
+@budget(load="db")
+def test_resolve_run_mixed_stale_and_active_does_not_fail_stale(site, monkeypatch):
+    """In a mixed batch, a stale-skipped covered item is not marked failed when Claude finishes cleanly."""
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        (_, _, dec1, sig1), (_, _, _, sig2) = _seed_two_kept(conn, site.cfg, series_key="StaleMix")
+
+    def _retire_and_locate(_cfg, conn, items, *_a):
+        with db.transaction(conn):
+            act = decision_store.new_act(conn, "retire", db.now(conn))
+            decision_store.retire(conn, [dec1], act)
+        return [
+            locate.Found((), 0, is_strip=False, reason=None, covered_by=(dec1,), from_original=True)
+            if it.key_value == sig1
+            else NOWHERE
+            for it in items
+        ]
+
+    monkeypatch.setattr(locate, "locate", _retire_and_locate)
+    monkeypatch.setattr(review_run, "launch", lambda _call: review_run.Outcome("ok: 1 turn(s)", ran=True, text="ok"))
+    run_cfg = copy.deepcopy(site.cfg)
+    run_cfg["junk"]["claude_path"] = sys.executable
+    with closing(db.connect(run_cfg)) as conn:
+        resolve_run.run(run_cfg, conn)
+        got = {str(r[0]): str(r[1]) for r in conn.execute("SELECT key_value, result FROM resolver_attempt").fetchall()}
+        assert got == {sig2: "failed"}
+
+
+@budget(load="db")
+def test_resolve_run_multifile_cluster_real_locate_reaches_unapplied_sibling(site, tmp_path, monkeypatch):
+    """Real locate + 2-file cluster: applied original sample is skipped, unapplied sibling enters reach."""
+    page = np.full((1200, 400, 3), 255, np.uint8)
+    stamp = np.full((44, 200, 3), 30, np.uint8)
+    for x in range(0, 200, 14):
+        stamp[:, x : x + 7] = 200
+    stamp[10:26, 20:180] = (255, 0, 0)
+    page[300:344, 100:300] = stamp
+    cbz_bytes = _cbz_bytes([page])
+    badge = badges.make(page, (90, 290, 310, 354), 400, (255, 255, 255))
+    sample_png = tmp_path / "p0.png"
+    Image.fromarray(page).save(sample_png)
+    sig = segment.segment_chapter([str(sample_png)], ["000.png"], [(400, 1200)], layout="pages").units[0]["signature"]
+
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        # Insert sibling first (lower id) and sample second (higher id) so `worklist` (pf.id DESC) picks pf_sample.
+        sid, pf_sib, lib1 = _seed_series_and_file(conn, site.cfg, series_key="ClusterReal", cbz_data=cbz_bytes)
+        orig1 = lib1.with_name("orig1.cbz")
+        orig1.write_bytes(cbz_bytes)
+        conn.execute(
+            "UPDATE published_file SET original = %s WHERE id = %s",
+            (config.to_stored(site.cfg, orig1), pf_sib),
+        )
+        lib2 = lib1.with_name("ch002.cbz")
+        lib2.write_bytes(cbz_bytes)
+        orig2 = lib1.with_name("orig2.cbz")
+        orig2.write_bytes(cbz_bytes)
+        pf_sample = int(
+            db.one_row(
+                conn,
+                """INSERT INTO published_file (series_id, identity, library_path, state, origin, original)
+                   VALUES (%s, %s, %s, 'confirmed', 'pipeline', %s) RETURNING id""",
+                (
+                    sid,
+                    json.dumps(["", None, None, "2", ""]),
+                    config.to_stored(site.cfg, lib2),
+                    config.to_stored(site.cfg, orig2),
+                ),
+            )[0]
+        )
+        at = db.now(conn)
+        act = decision_store.new_act(conn, "seed-search", at)
+        res = decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="ClusterReal",
+                nature="junk",
+                determiner="human",
+                decided_at=at,
+                keys=(decision_store.KeySpec("template", badges.search_key(badge)),),
+                command="seed-search",
+                found_by="search",
+                geometry=json.dumps({"kind": "paint", "fill": [255, 255, 255], "shape": False}),
+            ),
+            act_id=act,
+        )
+        assert res.decision_id is not None
+        dec = res.decision_id
+        d_sample = _seed_dossier_with_kept(conn, "ClusterReal", pf_sample, "signature", sig, decision_id=dec)
+        # Sample file's dossier already applied `dec`; sibling file's dossier has NOT applied `dec`.
+        conn.execute(
+            """INSERT INTO judged_unit (dossier_id, unit_no, series_key, key_kind, key_value,
+                                        nature, determiner, decision_id, resolution)
+               VALUES (%s, 1, 'ClusterReal', 'template', %s, 'junk', 'human', %s, 'blanked')""",
+            (d_sample, badges.search_key(badge), dec),
+        )
+        _seed_dossier_with_kept(conn, "ClusterReal", pf_sib, "signature", sig, decision_id=dec)
+
+    def _red_boxes(arr, *_a, **_kw):
+        im = np.asarray(arr)
+        red = (im[..., 0] > 200) & (im[..., 1] < 60) & (im[..., 2] < 60)
+        ys, xs = np.nonzero(red)
+        if not len(xs):
+            return []
+        return [((int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1), "READ AT EXAMPLE.COM")]
+
+    monkeypatch.setattr(ocr, "boxes", _red_boxes)
+    monkeypatch.setattr(review_run, "launch", lambda *_a, **_kw: pytest.fail("Claude must not launch"))
+    run_cfg = copy.deepcopy(site.cfg)
+    run_cfg["junk"]["claude_path"] = sys.executable
+    with closing(db.connect(run_cfg)) as conn:
+        items = resolver_store.worklist(conn, include_attempted=False)
+        assert len(items) == 1
+        assert items[0].sample_file_id == pf_sample
+        assert set(items[0].file_ids) == {pf_sample, pf_sib}
+        resolve_run.run(run_cfg, conn)
+        reached = {
+            (int(r[0]), int(r[1])) for r in conn.execute("SELECT published_file_id, decision_id FROM reach").fetchall()
+        }
+        assert reached == {(pf_sib, dec)}
+        attempts = conn.execute("SELECT result FROM resolver_attempt").fetchall()
+        assert [str(r[0]) for r in attempts] == ["resolved"]

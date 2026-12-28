@@ -13,7 +13,20 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import archive, config, db, images, workflow
-from manga_pipeline.junk import canvas, cut, groups, locate, ocr, resolve_run, resolver_store, segment
+from manga_pipeline.junk import (
+    badges,
+    canvas,
+    cut,
+    decision_store,
+    groups,
+    locate,
+    ocr,
+    outcome,
+    propose_lookup,
+    resolve_run,
+    resolver_store,
+    segment,
+)
 
 from tests.test_junk_stage import Site
 from tests.timing import budget
@@ -159,7 +172,8 @@ def test_a_place_never_crosses_a_page_and_near_lines_join(tmp_path):
         Image.new("RGB", size).save(path)
     cv = canvas.build_canvas(paths, [p.name for p in paths], sizes, layout="strip")
     lines = [(100, 1900, 500, 1940), (200, 1960, 400, 2060), (100, 2100, 500, 2140), (100, 3000, 500, 3040)]
-    got = [(s.pos, s.box) for s in locate.join_lines(cv, lines)]
+    projected = [s for line in lines for s in canvas.box_to_pages(cv, line, min_share=locate.SLIVER_SHARE)]
+    got = [(s.pos, s.box) for s in locate.join_spans(cv, projected)]
     assert got == [
         (0, (100, 1900, 500, 2000)),
         (1, (50, 0, 250, 70)),
@@ -172,7 +186,8 @@ def test_marks_side_by_side_but_far_apart_are_2_places(tmp_path):
     Image.new("RGB", (1000, 2000)).save(tmp_path / "0.png")
     cv = canvas.build_canvas([tmp_path / "0.png"], ["0.png"], [(1000, 2000)], layout="strip")
     lines = [(20, 500, 120, 540), (880, 505, 980, 545), (20, 560, 200, 600)]
-    assert [s.box for s in locate.join_lines(cv, lines)] == [(20, 500, 200, 600), (880, 505, 980, 545)], (
+    projected = [s for line in lines for s in canvas.box_to_pages(cv, line, min_share=locate.SLIVER_SHARE)]
+    assert [s.box for s in locate.join_spans(cv, projected)] == [(20, 500, 200, 600), (880, 505, 980, 545)], (
         "2 corner marks do not make 1 box over the art between them"
     )
 
@@ -341,3 +356,421 @@ def test_an_unreachable_share_ends_the_search(site, tmp_path, monkeypatch):
         fid = publish(conn, site.cfg, cbz)
         with pytest.raises(workflow.Unreachable):
             locate.locate(site.cfg, conn, [item(fid, "k")], tmp_path / "work", tmp_path)
+
+
+def _seed_search_decision(
+    conn,
+    series_key: str,
+    badge: badges.Badge,
+    geometry: dict[str, object],
+    *,
+    determiner: str = "human",
+) -> int:
+    with db.transaction(conn):
+        at = db.now(conn)
+        act = decision_store.new_act(conn, "seed-search", at)
+        res = decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key=series_key,
+                nature="junk",
+                determiner=determiner,
+                decided_at=at,
+                keys=(decision_store.KeySpec("template", badges.search_key(badge)),),
+                command="seed-search",
+                found_by="search",
+                geometry=json.dumps(geometry),
+            ),
+            act_id=act,
+        )
+    assert res.decision_id is not None
+    return res.decision_id
+
+
+def _retire_decision(conn, dec_id: int) -> None:
+    with db.transaction(conn):
+        act = decision_store.new_act(conn, "retire", db.now(conn))
+        decision_store.retire(conn, [dec_id], act)
+
+
+def _textured_stamp(w: int = 200, h: int = 44, *, seed: int = 7) -> np.ndarray:
+    """High-contrast 2D RGB stamp on dark background with strong Sobel gradients on both axes."""
+    stamp = np.full((h, w, 3), 40, np.uint8)
+    rng = np.random.default_rng(seed)
+    stamp[4 : h - 4, 8 : w - 8] = rng.integers(140, 250, (h - 8, w - 16, 1), np.uint8).repeat(3, axis=2)
+    stamp[8:14, 16 : w - 16] = RED
+    return stamp
+
+
+def _item_for(series_key: str, file_id: int, key: str) -> resolver_store.WorklistItem:
+    return item(file_id, key)._replace(series_key=series_key, series_name=series_key)
+
+
+def _mock_boxes(
+    monkeypatch: pytest.MonkeyPatch,
+    boxes_on_page: Sequence[tuple[int, int, int, int]],
+    *,
+    top: int = 300,
+) -> None:
+    """Return fixed site lines in unit-relative coords (subtracting `top` so `_find` maps back to page pixels)."""
+    monkeypatch.setattr(
+        ocr,
+        "boxes",
+        lambda _im, _dev, _dir: [((x0, y0 - top, x1, y1 - top), SITE_LINE) for x0, y0, x1, y1 in boxes_on_page],
+    )
+
+
+@budget(load="db")
+def test_locate_covered_by_plain_paint_and_from_original(site, tmp_path, monkeypatch):
+    """Plain-ground paint template covers its line, skips picture drawing, and tracks from_original safely."""
+    stamp = _textured_stamp()
+    page = np.full((1200, 400, 3), 255, np.uint8)
+    page[300:344, 100:300] = stamp
+    cbz = config.abs_path(site.cfg["paths"]["library"]) / "PlainCov" / "PlainCov.cbz"
+    orig = config.abs_path(site.cfg["paths"]["retention"]) / "src" / "PlainCov" / "PlainCov.cbz"
+    write_cbz(cbz, [("000.png", page)])
+    write_cbz(orig, [("000.png", page)])
+    _mock_boxes(monkeypatch, [(105, 305, 295, 339)])
+    badge = badges.make(page, (90, 290, 310, 354), 400, None)
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with closing(db.connect(site.cfg)) as conn:
+        fid = publish(conn, site.cfg, cbz)
+        dec_id = _seed_search_decision(
+            conn, "PlainCov", badge, {"kind": "paint", "fill": None, "shape": False, "infill": False}
+        )
+        key = key_of_red(cbz, tmp_path, "pages")
+        (f_lib,) = locate.locate(site.cfg, conn, [_item_for("PlainCov", fid, key)], tmp_path / "w1", dest)
+        assert (f_lib.places, f_lib.total, f_lib.reason) == ((), 0, None)
+        assert f_lib.covered_by == (dec_id,)
+        assert f_lib.from_original is False
+        assert list(dest.iterdir()) == []
+
+        conn.execute("UPDATE published_file SET original = %s WHERE id = %s", (config.to_stored(site.cfg, orig), fid))
+        (f_orig,) = locate.locate(site.cfg, conn, [_item_for("PlainCov", fid, key)], tmp_path / "w2", dest)
+        assert f_orig.covered_by == (dec_id,)
+        assert f_orig.from_original is True
+
+        # Unusable original path (empty string) falls back to library_path without raising PathError.
+        conn.execute("UPDATE published_file SET original = '' WHERE id = %s", (fid,))
+        (f_empty,) = locate.locate(site.cfg, conn, [_item_for("PlainCov", fid, key)], tmp_path / "w3", dest)
+        assert f_empty.covered_by == (dec_id,)
+        assert f_empty.from_original is False
+
+
+@budget(load="db")
+def test_locate_shape_infill_checks_actual_polygon_mask_and_eligibility(site, tmp_path, monkeypatch):
+    """On-art polygon infill covers inside the polygon mask only, never empty bbox corners, infill=False, or ML."""
+    page = art(42, width=600, height=1200)
+    # Right-triangle polygon covering bottom-left; top-right corner of its bbox stays unpainted.
+    tri = [(100, 300), (100, 480), (300, 480)]
+    stamp = _textured_stamp(w=200, h=180, seed=13)
+    stamp[120:140, 16:120] = RED
+    for y in range(300, 480):
+        x_end = 100 + round((y - 300) * 200 / 180)
+        if x_end > 100:
+            page[y, 100:x_end] = stamp[y - 300, : x_end - 100]
+    cbz = config.abs_path(site.cfg["paths"]["library"]) / "PolyArt" / "PolyArt.cbz"
+    write_cbz(cbz, [("000.png", page)])
+    badge = badges.make_shape(page, tri, 600, None, solid=True)
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    inside_line = (110, 420, 210, 460)
+    corner_line = (220, 310, 290, 345)  # inside bbox (100..300, 300..480) but outside the triangle mask
+    with closing(db.connect(site.cfg)) as conn:
+        fid = publish(conn, site.cfg, cbz)
+        key = key_of_red(cbz, tmp_path, "pages")
+        # Infill disabled on art -> not covered.
+        dec_no_inf = _seed_search_decision(
+            conn, "PolyArt", badge, {"kind": "paint", "fill": None, "shape": True, "infill": False, "solid": True}
+        )
+        _mock_boxes(monkeypatch, [inside_line], top=0)
+        (f_off,) = locate.locate(site.cfg, conn, [_item_for("PolyArt", fid, key)], tmp_path / "w1", dest)
+        assert f_off.covered_by == ()
+        assert len(f_off.places) == 1
+
+        # ML decision on art -> not covered.
+        _retire_decision(conn, dec_no_inf)
+        dec_ml = _seed_search_decision(
+            conn,
+            "PolyArt",
+            badge,
+            {"kind": "paint", "fill": None, "shape": True, "infill": True, "solid": True},
+            determiner="ml",
+        )
+        (f_ml,) = locate.locate(site.cfg, conn, [_item_for("PolyArt", fid, key)], tmp_path / "w2", dest)
+        assert f_ml.covered_by == ()
+
+        # Eligible human infill -> covers inside line, refuses empty bbox corner.
+        _retire_decision(conn, dec_ml)
+        dec_ok = _seed_search_decision(
+            conn, "PolyArt", badge, {"kind": "paint", "fill": None, "shape": True, "infill": True, "solid": True}
+        )
+        (f_in,) = locate.locate(site.cfg, conn, [_item_for("PolyArt", fid, key)], tmp_path / "w3", dest)
+        assert f_in.covered_by == (dec_ok,)
+        assert f_in.places == ()
+
+        _mock_boxes(monkeypatch, [corner_line], top=0)
+        (f_corner,) = locate.locate(site.cfg, conn, [_item_for("PolyArt", fid, key)], tmp_path / "w4", dest)
+        assert f_corner.covered_by == ()
+        assert len(f_corner.places) == 1
+
+
+@budget(load="db")
+def test_locate_cut_template_requires_blank_outside_anchor(site, tmp_path, monkeypatch):
+    """Remembered cut covers its band only when rows outside the anchor mask are blank."""
+    clean = np.full((1200, 400, 3), 255, np.uint8)
+    clean[300:344, 100:300] = _textured_stamp()
+    dirty = clean.copy()
+    dirty[305:335, 10:80] = 40  # non-blank pixels outside anchor mask inside the cut band
+    cbz_clean = config.abs_path(site.cfg["paths"]["library"]) / "CutClean" / "CutClean.cbz"
+    cbz_dirty = config.abs_path(site.cfg["paths"]["library"]) / "CutDirty" / "CutDirty.cbz"
+    write_cbz(cbz_clean, [("000.png", clean)])
+    write_cbz(cbz_dirty, [("000.png", dirty)])
+    _mock_boxes(monkeypatch, [(110, 305, 290, 339)])
+    badge, pad_top, pad_bot = badges.make_cut_template(clean, 290, 354, 400, box=(100, 300, 300, 344))
+    geom = {"kind": "cut", "pad_top": pad_top, "pad_bottom": pad_bot}
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with closing(db.connect(site.cfg)) as conn:
+        fid_c = publish(conn, site.cfg, cbz_clean)
+        fid_d = publish(conn, site.cfg, cbz_dirty)
+        dec_c = _seed_search_decision(conn, "CutClean", badge, geom)
+        _seed_search_decision(conn, "CutDirty", badge, geom)
+        kc = key_of_red(cbz_clean, tmp_path / "kc", "pages")
+        kd = key_of_red(cbz_dirty, tmp_path / "kd", "pages")
+        (fc,) = locate.locate(site.cfg, conn, [_item_for("CutClean", fid_c, kc)], tmp_path / "wc", dest)
+        (fd,) = locate.locate(site.cfg, conn, [_item_for("CutDirty", fid_d, kd)], tmp_path / "wd", dest)
+    assert fc.covered_by == (dec_c,)
+    assert fc.places == ()
+    assert fd.covered_by == ()
+    assert len(fd.places) == 1
+
+
+@budget(load="db")
+def test_locate_partial_joint_zero_pixel_touch_and_above_region_miss(site, tmp_path, monkeypatch):
+    """Partial/above-region lines stay uncovered; joint masks >= 0.85 cover and exclude 0-pixel-touch templates."""
+    page = np.full((1200, 400, 3), 255, np.uint8)
+    # Distinct stripe/noise stamps with explicit white fill override so adjacent rings stay plain.
+    s1 = np.full((44, 140, 3), 30, np.uint8)
+    for x in range(0, 140, 12):
+        s1[:, x : x + 6] = 200
+    s1[6:12, 10:130] = RED
+    s2 = np.full((44, 140, 3), 30, np.uint8)
+    for y in range(0, 44, 8):
+        s2[y : y + 4, :] = 190
+    s3 = _textured_stamp(w=50, h=44, seed=3)
+    page[300:344, 60:200] = s1
+    page[300:344, 200:340] = s2
+    # 3rd mark placed so its GROW=8 box overlaps covered_line (x<=335) with 0 True mask pixels inside.
+    page[300:344, 342:392] = s3
+    cbz = config.abs_path(site.cfg["paths"]["library"]) / "JointCov" / "JointCov.cbz"
+    write_cbz(cbz, [("000.png", page)])
+    b1 = badges.make(page, (56, 296, 200, 348), 400, (255, 255, 255))
+    b2 = badges.make(page, (200, 296, 340, 348), 400, (255, 255, 255))
+    b3 = badges.make(page, (340, 296, 396, 348), 400, (255, 255, 255))
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with closing(db.connect(site.cfg)) as conn:
+        fid = publish(conn, site.cfg, cbz)
+        key = key_of_red(cbz, tmp_path, "pages")
+        d1 = _seed_search_decision(conn, "JointCov", b1, {"kind": "paint", "fill": [255, 255, 255], "shape": False})
+        d2 = _seed_search_decision(conn, "JointCov", b2, {"kind": "paint", "fill": [255, 255, 255], "shape": False})
+        _seed_search_decision(conn, "JointCov", b3, {"kind": "paint", "fill": [255, 255, 255], "shape": False})
+
+        # Uncovered line directly ABOVE the paint regions (gap < region height -> negative iy1 - ry0 if unguarded).
+        above_line = (100, 250, 300, 285)
+        covered_line = (65, 304, 335, 340)
+        _mock_boxes(monkeypatch, [above_line, covered_line])
+        (f_mix,) = locate.locate(site.cfg, conn, [_item_for("JointCov", fid, key)], tmp_path / "w1", dest)
+        assert f_mix.covered_by == ()
+        assert len(f_mix.places) == 1
+        assert f_mix.places[0].box[1] < 290
+
+        # Single line < 0.85 covered -> NOT covered.
+        _mock_boxes(monkeypatch, [(65, 304, 335, 380)])
+        (f_part,) = locate.locate(site.cfg, conn, [_item_for("JointCov", fid, key)], tmp_path / "w2", dest)
+        assert f_part.covered_by == ()
+
+        # Joint >= 0.85 coverage attributes d1 and d2 only (b3 has 0 True mask pixels inside [65..335]).
+        _mock_boxes(monkeypatch, [covered_line])
+        (f_joint,) = locate.locate(site.cfg, conn, [_item_for("JointCov", fid, key)], tmp_path / "w3", dest)
+        assert f_joint.covered_by == tuple(sorted((d1, d2)))
+
+        # > MAX_PLACES lines: first 3 covered, 4th uncovered -> returns 4th line.
+        _mock_boxes(
+            monkeypatch,
+            [
+                (65, 304, 195, 340),
+                (205, 304, 335, 340),
+                (100, 304, 300, 340),
+                (80, 900, 280, 940),
+            ],
+        )
+        (f_four,) = locate.locate(site.cfg, conn, [_item_for("JointCov", fid, key)], tmp_path / "w4", dest)
+        assert f_four.covered_by == ()
+        assert len(f_four.places) == 1
+        assert f_four.places[0].box[1] >= 895
+
+
+@budget(load="db")
+def test_locate_cut_above_region_miss_and_degenerate_geometry_catches(site, tmp_path, monkeypatch):
+    """Stacked line above cut band skips cleanly; ValueError in collector or placement_coverage never aborts batch."""
+    page = np.full((1200, 400, 3), 255, np.uint8)
+    # Distinct non-overlapping cut anchor (left) and paint mark (right) so badges.find matches both simultaneously.
+    s_cut = np.full((44, 140, 3), 30, np.uint8)
+    for x in range(0, 140, 12):
+        s_cut[:, x : x + 6] = 200
+    s_paint = np.full((44, 140, 3), 30, np.uint8)
+    for y in range(0, 44, 8):
+        s_paint[y : y + 4, :] = 190
+    s_paint[6:12, 10:130] = RED
+    page[300:344, 40:180] = s_cut
+    page[300:344, 210:350] = s_paint
+    cbz = config.abs_path(site.cfg["paths"]["library"]) / "Degenerate" / "Degenerate.cbz"
+    write_cbz(cbz, [("000.png", page)])
+    cbadge, pt, pb = badges.make_cut_template(page, 290, 354, 400, box=(40, 300, 180, 344))
+    pbadge = badges.make(page, (206, 296, 354, 348), 400, (255, 255, 255))
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with closing(db.connect(site.cfg)) as conn:
+        fid = publish(conn, site.cfg, cbz)
+        key = key_of_red(cbz, tmp_path, "pages")
+        _seed_search_decision(conn, "Degenerate", cbadge, {"kind": "cut", "pad_top": pt, "pad_bottom": pb})
+        dp = _seed_search_decision(
+            conn, "Degenerate", pbadge, {"kind": "paint", "fill": [255, 255, 255], "shape": False}
+        )
+
+        # Uncovered line directly above cut band (gap < band height).
+        _mock_boxes(monkeypatch, [(100, 250, 300, 285), (215, 305, 345, 339)])
+        (f_above,) = locate.locate(site.cfg, conn, [_item_for("Degenerate", fid, key)], tmp_path / "w1", dest)
+        assert f_above.covered_by == ()
+        assert len(f_above.places) == 1
+        assert f_above.places[0].box[1] < 290
+
+        # Per-placement ValueError inside outcome.placement_coverage: cut fails, sibling paint still covers.
+        def _boom_cut(*_a, **_kw):
+            msg = "bad cut check"
+            raise ValueError(msg)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(outcome, "cut_rows_blank_outside_mask", _boom_cut)
+            _mock_boxes(monkeypatch, [(215, 305, 345, 339)])
+            (f_sib,) = locate.locate(site.cfg, conn, [_item_for("Degenerate", fid, key)], tmp_path / "w2", dest)
+        assert f_sib.covered_by == (dp,)
+
+        # Page-level ValueError inside collector.finish(): page skipped cleanly, item gets its place.
+        def _boom_span(*_a, **_kw):
+            msg = "empty span"
+            raise ValueError(msg)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(propose_lookup, "cut_row_span", _boom_span)
+            (f_page,) = locate.locate(site.cfg, conn, [_item_for("Degenerate", fid, key)], tmp_path / "w3", dest)
+        assert f_page.covered_by == ()
+        assert len(f_page.places) == 1
+
+
+@budget(load="db")
+def test_locate_all_sliver_hits_returns_not_found(site, tmp_path, monkeypatch):
+    """If OCR hits are all dropped by SLIVER_SHARE in box_to_pages, locate returns not found (never covered)."""
+    page = np.full((1200, 400, 3), 255, np.uint8)
+    page[300:344, 100:300] = _textured_stamp()
+    cbz = config.abs_path(site.cfg["paths"]["library"]) / "SliverOnly" / "SliverOnly.cbz"
+    write_cbz(cbz, [("000.png", page)])
+    badge = badges.make(page, (90, 290, 310, 354), 400, None)
+    monkeypatch.setattr(canvas, "box_to_pages", lambda *_a, **_kw: [])
+    _mock_boxes(monkeypatch, [(110, 305, 290, 339)])
+    with closing(db.connect(site.cfg)) as conn:
+        fid = publish(conn, site.cfg, cbz)
+        _seed_search_decision(conn, "SliverOnly", badge, {"kind": "paint", "fill": None, "shape": False})
+        key = key_of_red(cbz, tmp_path, "pages")
+        (found,) = locate.locate(site.cfg, conn, [_item_for("SliverOnly", fid, key)], tmp_path / "w", tmp_path)
+    assert found.covered_by == ()
+    assert found.places == ()
+    assert found.reason == "no text line of its unit names a site"
+
+
+@budget(load="db")
+def test_locate_multi_unit_checks_all_matching_units(site, tmp_path, monkeypatch):
+    """When 2 units match an item's key, an uncovered or site-less 2nd unit blocks auto-cover."""
+    p0 = np.full((1200, 400, 3), 255, np.uint8)
+    p0[300:344, 100:300] = _textured_stamp()
+    p1 = p0.copy()
+    cbz = config.abs_path(site.cfg["paths"]["library"]) / "MultiUnit" / "MultiUnit.cbz"
+    write_cbz(cbz, [("000.png", p0), ("001.png", p1)])
+    badge = badges.make(p0, (90, 290, 310, 354), 400, (255, 255, 255))
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with closing(db.connect(site.cfg)) as conn:
+        fid = publish(conn, site.cfg, cbz)
+        _seed_search_decision(conn, "MultiUnit", badge, {"kind": "paint", "fill": [255, 255, 255], "shape": False})
+        key = key_of_red(cbz, tmp_path, "pages")
+        # Both units match the exact same key; unit 0 is covered, unit 1 has an uncovered line.
+        reads = iter(
+            [
+                [((110, 5, 290, 39), SITE_LINE)],
+                [((110, 5, 290, 39), SITE_LINE), ((80, 500, 280, 540), SITE_LINE)],
+            ]
+        )
+        monkeypatch.setattr(ocr, "boxes", lambda *_a, **_kw: next(reads))
+        (f_uncov,) = locate.locate(site.cfg, conn, [_item_for("MultiUnit", fid, key)], tmp_path / "w1", dest)
+        assert f_uncov.covered_by == ()
+        assert len(f_uncov.places) == 1
+        assert f_uncov.places[0].page == 1
+
+        # Unit 0 is covered, unit 1 has no site OCR lines -> conservative not found.
+        reads2 = iter(
+            [
+                [((110, 5, 290, 39), SITE_LINE)],
+                [],
+            ]
+        )
+        monkeypatch.setattr(ocr, "boxes", lambda *_a, **_kw: next(reads2))
+        (f_nosite,) = locate.locate(site.cfg, conn, [_item_for("MultiUnit", fid, key)], tmp_path / "w2", dest)
+        assert f_nosite.covered_by == ()
+        assert f_nosite.places == ()
+        assert f_nosite.reason == "no text line of another matching unit names a site"
+
+
+@budget(load="db")
+def test_locate_strip_mixed_width_and_cache_reuse(site, tmp_path, monkeypatch):
+    """Strip layout with mixed page widths scales templates accurately and caches regions per page."""
+    p_narrow = art(42, width=400, height=900)
+    p_wide = np.full((1200, 600, 3), 255, np.uint8)
+    stamp = _textured_stamp()
+    p_wide[300:344, 200:400] = stamp
+    cbz = config.abs_path(site.cfg["paths"]["library"]) / "MixedStrip" / "MixedStrip.cbz"
+    write_cbz(cbz, [("000.png", p_narrow), ("001.png", p_wide)])
+    # Template built at modal canvas width (400) for a mark living on the 600-wide page.
+    badge = badges.make(p_wide, (190, 290, 410, 354), 400, (255, 255, 255))
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with closing(db.connect(site.cfg)) as conn:
+        fid = publish(conn, site.cfg, cbz, layout="strip")
+        dec = _seed_search_decision(
+            conn, "MixedStrip", badge, {"kind": "paint", "fill": [255, 255, 255], "shape": False}
+        )
+        key = key_of_red(cbz, tmp_path, "strip")
+        calls = 0
+        real_cov = outcome.placement_coverage
+
+        def _counting_cov(rgb, p, tpl):
+            nonlocal calls
+            calls += 1
+            return real_cov(rgb, p, tpl)
+
+        monkeypatch.setattr(outcome, "placement_coverage", _counting_cov)
+
+        def _read_strip(arr):
+            box = ink(np.asarray(arr))
+            return [] if box is None else [(box, SITE_LINE)]
+
+        monkeypatch.setattr(ocr, "boxes", lambda arr, *_a, **_kw: _read_strip(arr))
+        it1 = _item_for("MixedStrip", fid, key)
+        it2 = _item_for("MixedStrip", fid, key)
+        f1, f2 = locate.locate(site.cfg, conn, [it1, it2], tmp_path / "w", dest)
+    assert f1.covered_by == (dec,)
+    assert f2.covered_by == (dec,)
+    assert f1.is_strip is True
+    assert calls == 1

@@ -274,6 +274,76 @@ class _ResolveContext(NamedTuple):
     native_cache: dict[str, Image.Image]
 
 
+def _cut_span_if_clean(
+    rgb: NDArray[np.uint8],
+    page_h: int,
+    p: propose_lookup.Placement,
+    tpl: decision_store.SearchTemplate,
+) -> tuple[tuple[int, int] | None, str | None]:
+    """Return `((y0, y1), None)` for a clean remembered cut, else `(None, reason)`."""
+    y0, y1 = propose_lookup.cut_row_span(p["tight"], p["pad_top"], p["pad_bottom"], page_h)
+    ok, why = cut_rows_blank_outside_mask(rgb, y0, y1, p["tight"], tpl.badge.mask)
+    if not ok:
+        return None, why or "non-blank pixels outside cut mask"
+    return (y0, y1), None
+
+
+def _art_paint_rejection(
+    rgb: NDArray[np.uint8],
+    p: propose_lookup.Placement,
+    tpl: decision_store.SearchTemplate,
+    determiner: str,
+) -> str | None:
+    """Return the rejection reason for an on-art paint placement, or None if infill applies."""
+    if not paint_mask_covers_search(p["mask"], p["box"], tpl.badge.mask, p["tight"]):
+        return "paint mask does not cover search mask"
+    if not p["infill"]:
+        return "on art with infill disabled"
+    if determiner == decision_store.ML:
+        return "infill is disallowed for ML decisions"
+    ok, why = infill_safety(rgb, p["box"], p["mask"])
+    if not ok:
+        return why or "infill safety check failed"
+    return None
+
+
+def _paint_rejection(
+    rgb: NDArray[np.uint8],
+    p: propose_lookup.Placement,
+    tpl: decision_store.SearchTemplate,
+    determiner: str,
+) -> str | None:
+    """Return the rejection reason for a paint placement, preserving distinct plain vs art rules."""
+    if not p["mask"]:
+        return "template match has no paint mask"
+    if p["ground"] == "plain":
+        if p.get("mask_source", "adaptive") == "stored" and not paint_mask_covers_search(
+            p["mask"], p["box"], tpl.badge.mask, p["tight"]
+        ):
+            return "paint mask does not cover search mask"
+        return None
+    return _art_paint_rejection(rgb, p, tpl, determiner)
+
+
+def placement_coverage(
+    rgb: NDArray[np.uint8],
+    p: propose_lookup.Placement,
+    tpl: decision_store.SearchTemplate,
+) -> tuple[images.Box, NDArray[np.bool_] | None] | None:
+    """Return `(box, mask)` for an applicable placement (`mask=None` for cuts), else None on reject or bad geometry."""
+    try:
+        if p["tpl_kind"] == "cut":
+            span, _ = _cut_span_if_clean(rgb, rgb.shape[0], p, tpl)
+            if span is None:
+                return None
+            return (0, span[0], rgb.shape[1], span[1]), None
+        if _paint_rejection(rgb, p, tpl, tpl.decision.determiner) is not None:
+            return None
+        return p["box"], images.mask_of(p["mask"], p["box"])
+    except (ValueError, cv2.error):
+        return None
+
+
 def _resolve_cut_placement(
     p: propose_lookup.Placement,
     j: propose_lookup.Judgement,
@@ -282,10 +352,10 @@ def _resolve_cut_placement(
     tpl: decision_store.SearchTemplate,
 ) -> UnitResolution:
     lp, rgb = page_info
-    y0, y1 = propose_lookup.cut_row_span(p["tight"], p["pad_top"], p["pad_bottom"], lp["h"])
-    ok, why = cut_rows_blank_outside_mask(rgb, y0, y1, p["tight"], tpl.badge.mask)
-    if not ok:
+    span, why = _cut_span_if_clean(rgb, lp["h"], p, tpl)
+    if span is None:
         return _kept_res(p["id"], key, j, why or "non-blank pixels outside cut mask")
+    y0, y1 = span
     op: edit.RemoveRowsOp = {
         "op": "remove_rows",
         "page": p["page"],
@@ -297,32 +367,6 @@ def _resolve_cut_placement(
     )
 
 
-def _resolve_infill_placement(
-    p: propose_lookup.Placement,
-    j: propose_lookup.Judgement,
-    key: tuple[str, str],
-    rgb: NDArray[np.uint8],
-) -> tuple[UnitResolution, InfillCandidate | None]:
-    pid = p["id"]
-    if not p["infill"]:
-        return _kept_res(pid, key, j, "on art with infill disabled"), None
-    if j.determiner == decision_store.ML:
-        return _kept_res(pid, key, j, "infill is disallowed for ML decisions"), None
-    ok, why = infill_safety(rgb, p["box"], p["mask"])
-    if not ok:
-        return _kept_res(pid, key, j, why or "infill safety check failed"), None
-    i_op: edit.InfillOp = {
-        "op": "infill",
-        "page": p["page"],
-        "box": list(p["box"]),
-        "mask": p["mask"],
-        "cause": _cause_for(pid, j),
-    }
-    cand = InfillCandidate(pid, p["decision_id"], p["page"], p["box"], p["mask"], p["rows"])
-    res = UnitResolution(pid, key[0], key[1], j.nature, j.determiner, j.decision_id, j.rule, "infilled", None, (i_op,))
-    return res, cand
-
-
 def _resolve_paint_placement(
     p: propose_lookup.Placement,
     j: propose_lookup.Judgement,
@@ -331,13 +375,10 @@ def _resolve_paint_placement(
     tpl: decision_store.SearchTemplate,
 ) -> tuple[UnitResolution, InfillCandidate | None]:
     pid = p["id"]
-    if not p["mask"]:
-        return _kept_res(pid, key, j, "template match has no paint mask"), None
+    why = _paint_rejection(rgb, p, tpl, j.determiner)
+    if why is not None:
+        return _kept_res(pid, key, j, why), None
     if p["ground"] == "plain":
-        if p.get("mask_source", "adaptive") == "stored" and not paint_mask_covers_search(
-            p["mask"], p["box"], tpl.badge.mask, p["tight"]
-        ):
-            return _kept_res(pid, key, j, "paint mask does not cover search mask"), None
         b_op: edit.BlankOp = {
             "op": "blank",
             "page": p["page"],
@@ -350,9 +391,16 @@ def _resolve_paint_placement(
             pid, key[0], key[1], j.nature, j.determiner, j.decision_id, j.rule, "blanked", None, (b_op,)
         )
         return res, None
-    if not paint_mask_covers_search(p["mask"], p["box"], tpl.badge.mask, p["tight"]):
-        return _kept_res(pid, key, j, "paint mask does not cover search mask"), None
-    return _resolve_infill_placement(p, j, key, rgb)
+    i_op: edit.InfillOp = {
+        "op": "infill",
+        "page": p["page"],
+        "box": list(p["box"]),
+        "mask": p["mask"],
+        "cause": _cause_for(pid, j),
+    }
+    cand = InfillCandidate(pid, p["decision_id"], p["page"], p["box"], p["mask"], p["rows"])
+    res = UnitResolution(pid, key[0], key[1], j.nature, j.determiner, j.decision_id, j.rule, "infilled", None, (i_op,))
+    return res, cand
 
 
 def _resolve_placement(

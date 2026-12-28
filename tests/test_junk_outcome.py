@@ -474,3 +474,88 @@ def test_decision_4_10_mask_source_gates_stored_plain_masks(tmp_path: Path):
         outcome.ResolveOptions(decisions=dec_plain),
     )
     assert r_ok.resolutions[300].resolution == "blanked"
+
+
+@budget(load="fs")
+def test_plain_ground_allows_ml_and_oversized_paint_placements(tmp_path: Path):
+    """Plain-ground paint placements bypass both ML and LaMa infill_safety size caps."""
+    arr = np.full((120, 200, 3), 255, dtype=np.uint8)
+    arr[20:100, 20:180] = 20
+    path, name, sz = _save_page(tmp_path, "001.png", arr)
+    cv = canvas.build_canvas([path], [name], [sz], layout="pages")
+    badge = _make_badge((160, 80), 200)
+    raw_kv = "|".join(badge.key_text().split("|")[:2])
+    big_box = (20, 20, 180, 100)  # 80% w, 66% h, 53% area: far above LaMa infill caps
+    big_mask = images.mask_text(np.ones((80, 160), dtype=bool))
+
+    row = _search_row(40, determiner="ml", geometry={"fill": None, "shape": False, "infill": False})
+    dec = _decisions_with([(row, raw_kv)])
+    tpl = next(iter(dec.search_templates().values()))
+    p: propose_lookup.Placement = {
+        "id": 400,
+        "kind": "placement",
+        "template_id": tpl.template_id,
+        "decision_id": 40,
+        "key_value": raw_kv,
+        "page": 0,
+        "tight": big_box,
+        "box": big_box,
+        "rows": (20, 100),
+        "fill": (255, 255, 255),
+        "ring_frac": 1.0,
+        "ground": "plain",
+        "tpl_kind": "paint",
+        "pad_top": 0,
+        "pad_bottom": 0,
+        "shape": False,
+        "mask": big_mask,
+        "flat": True,
+        "infill": False,
+        "parent": None,
+        "mask_source": "adaptive",
+    }
+    j = propose_lookup.Judgement("junk", "ml", 40, "template", "own")
+    res = outcome.resolve(
+        cv,
+        [],
+        propose_lookup.PageScanExtras((p,), (), (), {}),
+        {400: j},
+        outcome.ResolveOptions(decisions=dec),
+    )
+    assert res.resolutions[400].resolution == "blanked"
+    assert outcome.placement_coverage(arr, p, tpl) is not None
+
+
+@budget(load="pure")
+def test_placement_coverage_returns_none_on_malformed_mask():
+    """Malformed mask text raises ValueError inside images.mask_of; placement_coverage returns None cleanly."""
+    arr = np.full((120, 200, 3), 255, dtype=np.uint8)
+    badge = _make_badge((20, 12), 200)
+    raw_kv = "|".join(badge.key_text().split("|")[:2])
+    row = _search_row(41, geometry={"fill": None, "shape": False, "infill": False})
+    dec = _decisions_with([(row, raw_kv)])
+    tpl = next(iter(dec.search_templates().values()))
+    p: propose_lookup.Placement = {
+        "id": 401,
+        "kind": "placement",
+        "template_id": tpl.template_id,
+        "decision_id": 41,
+        "key_value": raw_kv,
+        "page": 0,
+        "tight": (80, 40, 100, 52),
+        "box": (78, 38, 102, 54),
+        "rows": (40, 52),
+        "fill": (255, 255, 255),
+        "ring_frac": 1.0,
+        "ground": "plain",
+        "tpl_kind": "paint",
+        "pad_top": 0,
+        "pad_bottom": 0,
+        "shape": False,
+        "mask": "not-valid-mask-data",
+        "flat": True,
+        "infill": False,
+        "parent": None,
+        "mask_source": "adaptive",
+    }
+    assert outcome.placement_coverage(arr, p, tpl) is None
