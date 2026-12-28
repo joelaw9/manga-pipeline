@@ -22,8 +22,8 @@ from typing import Literal, TypedDict
 from manga_pipeline import config, db, errors, volumes, workflow
 from manga_pipeline.clients import http
 from manga_pipeline.clients import kavita as kavita_client
-from manga_pipeline.clients.kavita_match import normalize
 from manga_pipeline.db import sql
+from manga_pipeline.kavita_match import normalize
 from manga_pipeline.metadata import ids, merge, tags
 from manga_pipeline.replies.kavita import Person, Tag
 

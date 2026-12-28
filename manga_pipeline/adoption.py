@@ -34,8 +34,8 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline.clients import kavita as kavita_client
-from manga_pipeline.clients.kavita_match import normalize
 from manga_pipeline.db import sql
+from manga_pipeline.kavita_match import normalize
 from manga_pipeline.metadata import merge, naming
 
 SCRATCH_PREFIX = "adopt-"  # <paths.scratch>/adopt-<series id>-<pid>/: the layout sample
