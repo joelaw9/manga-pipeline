@@ -445,7 +445,7 @@ def identity_problem(original: Path, file: db.Row) -> str | None:
     parsed = names.identity(names.parse(file["source_name"], comicinfo.download_number(original)))
     if parsed == file["identity"]:
         return None
-    return f"its identity {file['identity']} would be parsed as {parsed} (first published from a re-download)"
+    return f"its identity {file['identity']} would be parsed as {parsed} from its original"
 
 
 def _offered_pages(source: Path, offers: Sequence[int], what: str = "its original") -> tuple[str, str | None]:

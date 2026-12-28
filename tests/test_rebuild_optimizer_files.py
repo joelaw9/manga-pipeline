@@ -14,10 +14,10 @@ from manga_pipeline.convert import record_reader
 from manga_pipeline.metadata import step
 from scripts import rebuild_optimizer_files as script
 
-from tests.builders import config_file
+from tests.builders import WinFileNotFoundError, config_file
 from tests.test_better_copies import SERIES, library
 from tests.test_record_reader import RUN_ID, series_record
-from tests.test_rewrites import scan
+from tests.test_rewrites import progress, read, scan
 from tests.timing import budget
 from tests.world import World, cbz
 
@@ -101,6 +101,8 @@ def finish_open(world):
 @budget(load="db", seconds=60)
 def test_a_series_is_rebuilt_from_its_originals_and_a_file_put_back_stays_until_named(world):
     first, second = ids(world)
+    ((kavita_id,),) = world.rows("SELECT kavita_series_id FROM series WHERE kavita_series_id IS NOT NULL")
+    read(world, kavita_id, "Vol.1 Ch.2.cbz", 4)
     old = original_of(world).stat().st_mtime - 90 * 86400
     os.utime(original_of(world), (old, old))
     lines = run(world, series=[series_id(world)])
@@ -115,6 +117,7 @@ def test_a_series_is_rebuilt_from_its_originals_and_a_file_put_back_stays_until_
     after = row(world, first)
     assert (after["origin"], after["state"]) == ("pipeline", "confirmed")
     assert after["previous"] is not None, "the replaced file is kept"
+    assert progress(world, kavita_id)["Vol.1 Ch.2.cbz"] == (4, 4), "the reader's progress is kept"
     assert archive.pages_digest(config.to_local(world.cfg, after["original"])) == archive.pages_digest(
         original_of(world)
     ), "made from the original's pages"
@@ -266,27 +269,37 @@ def test_a_series_whose_record_does_not_load_is_listed_and_the_others_go_on(worl
 
 
 @budget(load="db", seconds=20)
-def test_a_file_changed_after_its_selection_is_listed_and_not_recorded(world, monkeypatch):
+@pytest.mark.parametrize(
+    "change",
+    [
+        "UPDATE published_file SET library_path = 'library/S/new.cbz' WHERE id = %s RETURNING id",
+        "UPDATE published_file SET origin = 'pipeline' WHERE id = %s RETURNING id",
+        "UPDATE published_file SET state = 'unconfirmed' WHERE id = %s RETURNING id",
+        "UPDATE published_file SET pending_error = 'x' WHERE id = %s RETURNING id",
+    ],
+    ids=["renamed", "replaced", "unconfirmed", "busy"],
+)
+def test_a_file_changed_after_its_selection_is_listed_and_not_recorded(world, monkeypatch, change):
     file_id = ids(world)[0]
     check = script.validation.check
 
-    def renamed_meanwhile(*args):
-        world.rows("UPDATE published_file SET library_path = 'library/S/new.cbz' WHERE id = %s RETURNING id", file_id)
+    def changed_meanwhile(*args):
+        world.rows(change, file_id)
         return check(*args)
 
-    monkeypatch.setattr(script.validation, "check", renamed_meanwhile)
+    monkeypatch.setattr(script.validation, "check", changed_meanwhile)
     assert run(world, files=[file_id])[0] == f"file {file_id}: changed since it was selected: name it again"
     assert (row(world, file_id)["original"], open_chapters(world)) == (None, [])
 
 
 @budget(load="db", seconds=20)
-def test_another_file_at_the_links_place_stops_the_run(world):
+def test_a_file_with_another_file_at_its_links_place_is_listed(world):
     file_id = ids(world)[0]
     place = config.abs_path(world.cfg["paths"]["retention"]) / script.FOLDER / str(series_id(world))
     place.mkdir(parents=True)
     (place / f"{file_id}.cbz").write_bytes(b"other")
-    with pytest.raises(FileExistsError):
-        run(world, files=[file_id])
+    assert "another file is at its link's place" in run(world, files=[file_id])[0]
+    assert (row(world, file_id)["original"], open_chapters(world)) == (None, [])
     assert (place / f"{file_id}.cbz").read_bytes() == b"other"
 
 
@@ -303,6 +316,48 @@ def test_the_command_lists_all_in_a_dry_run_and_queues_up_to_its_limit(world, tm
     out = capsys.readouterr().out
     assert "file 999999: no such published file" in out
     assert "1 queued, 1 listed, 1 left by --limit" in out
+
+
+@budget(load="db", seconds=20)
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        ("UPDATE published_file SET origin = 'pipeline' WHERE id = %s RETURNING id", "origin pipeline"),
+        ("UPDATE published_file SET state = 'unconfirmed' WHERE id = %s RETURNING id", "not confirmed yet"),
+        (
+            "UPDATE series s SET status = 'needs_human' FROM published_file f WHERE f.id = %s RETURNING 1",
+            "its series is needs_human",
+        ),
+    ],
+)
+def test_a_file_that_cannot_be_rebuilt_now_is_not_selected(world, change, why):
+    file_id = ids(world)[0]
+    world.rows(change, file_id)
+    assert why in run(world, files=[file_id])[0]
+    assert untouched(world)
+
+
+@budget(load="db", seconds=20)
+def test_a_file_out_of_scope_and_a_series_without_bulk_files_are_listed(world):
+    world.cfg["series"]["only"] = ["Another Series"]
+    assert "out of scope" in run(world, files=ids(world)[:1])[0]
+    assert run(world, series=[999999])[0] == "series 999999: no bulk file"
+    assert untouched(world)
+
+
+@budget(load="db", seconds=20)
+@pytest.mark.parametrize("act", ["load", "check"], ids=["its record", "its original"])
+def test_a_share_that_drops_stops_the_run_with_exit_1(world, tmp_path, capsys, monkeypatch, act):
+    def dropped(*_args):
+        error = WinFileNotFoundError(2, "no such file")
+        error.winerror = 53
+        raise error
+
+    monkeypatch.setattr({"load": record_reader, "check": script.validation}[act], act, dropped)
+    args = [str(originals(world)), "--config", str(config_file(tmp_path, world.cfg)), "--limit", "9"]
+    assert script.main([*args, "--series", str(series_id(world))]) == 1
+    assert "stopped, run it again" in capsys.readouterr().err
+    assert untouched(world)
 
 
 @budget(load="pure")

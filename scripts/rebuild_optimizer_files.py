@@ -16,7 +16,8 @@ transactions, as in `rewrite rebuild`.
 Usage, from the project root:
 python -m scripts.rebuild_optimizer_files ORIGINALS (--series ID... | --files ID...) --limit N [--dry-run]
     [--config PATH]
-Exit 0; 1 when the share or a file operation failed (run it again); 2 bad arguments; 4 when a preflight check fails.
+Exit 0; 1 when the share, a file operation or the database failed (run it again); 2 bad arguments or config; 4 when a
+preflight check fails or the database cannot be opened.
 """
 
 import argparse
@@ -96,17 +97,18 @@ def original_place(record: record_reader.Record, source_name: str) -> str:
 
 def not_selected(row: db.Row, *, by_series: bool) -> str | None:
     """Return why a named file is not selected, None when it is."""
-    if row["origin"] != "bulk":
-        return f"origin {row['origin']}: not a file of the optimizer"
-    if row["state"] != "confirmed":
-        return "not confirmed yet"
-    if row["series_status"] != "ok" or not row["in_scope"]:
-        return f"its series is {row['series_status']}" if row["in_scope"] else "its series is out of scope"
-    if row["busy"]:
-        return "busy (a rebuild or another change is open)"
-    if by_series and row["rebuilt"]:
-        return "it had a rebuild that was dropped or put back: name it with --files to take it again"
-    return None
+    reasons = (
+        (row["origin"] != "bulk", f"origin {row['origin']}: not a file of the optimizer"),
+        (row["state"] != "confirmed", "not confirmed yet"),
+        (not row["in_scope"], "its series is out of scope"),
+        (row["series_status"] != "ok", f"its series is {row['series_status']}"),
+        (row["busy"], "busy (a rebuild or another change is open)"),
+        (
+            by_series and row["rebuilt"],
+            "it had a rebuild that was dropped or put back: name it with --files to take it again",
+        ),
+    )
+    return next((why for holds, why in reasons if holds), None)
 
 
 class Rebuilder:
@@ -136,6 +138,8 @@ class Rebuilder:
         for missing in sorted(set(self.request.files) - {r["id"] for r in rows}):
             self.listed += 1
             yield f"file {missing}: no such published file"
+        for empty in sorted(set(self.request.series) - {r["series_id"] for r in rows}):
+            yield f"series {empty}: no bulk file"
         left = 0
         for row in rows:
             if (why := not_selected(row, by_series=bool(self.request.series))) is not None:
@@ -211,7 +215,9 @@ class Rebuilder:
             return "its series has no folder"
         try:
             return record_reader.load(config.to_local(self.cfg, folder))
-        except FileNotFoundError:
+        except FileNotFoundError as e:
+            if errors.dropped_share(e):
+                raise
             return f"its series has no {record_reader.RECORD_NAME}"
         except record_reader.RecordError as e:
             return f"its series' record cannot be used: {e}"
@@ -226,7 +232,8 @@ class Rebuilder:
             os.link(original, link)
         except FileExistsError:
             if not link.samefile(original):
-                raise
+                msg = f"another file is at its link's place, {link}"
+                raise NotTakenError(msg) from None
         return link
 
     def _record(self, row: db.Row, link: Path) -> None:
@@ -274,17 +281,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         if isinstance(stream, io.TextIOWrapper):
             stream.reconfigure(encoding="utf-8")
     request, config_path = parse(argv)
-    cfg = config.load(config_path)
     try:
+        cfg = config.load(config_path)
         preflight.run(cfg, CHECKS)
         with closing(db.open_database(cfg, builds=False)) as conn:
             for line in Rebuilder(cfg, conn, request).run():
                 sys.stdout.write(f"{line}\n")
                 sys.stdout.flush()
-    except preflight.PreflightError as e:
+    except config.ConfigError as e:
+        sys.stderr.write(f"error: {e}\n")
+        return 2
+    except (preflight.PreflightError, db.CannotConnectError, db.NoDatabaseError, db.SchemaError) as e:
         sys.stderr.write(f"error: {e}\n")
         return 4
-    except (workflow.Unreachable, OSError) as e:
+    except (workflow.Unreachable, OSError, db.Error) as e:
         sys.stderr.write(f"error: stopped, run it again: {e}\n")
         return 1
     return 0
