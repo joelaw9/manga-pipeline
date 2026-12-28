@@ -258,6 +258,7 @@ def find_seams(
     *,
     on_page: PageHook | None = None,
     on_settled: SettledHook | None = None,
+    page_cache: dict[str, Image.Image] | None = None,
 ) -> CanvasSeams:
     """Compute whole-canvas blank profile, voids, gutters, and agreed/lone junctions in 1 streaming pass."""
     if not cv.pages:
@@ -273,7 +274,7 @@ def find_seams(
     for k, p in enumerate(cv.pages):
         if p["th"] <= 0:
             continue
-        native_im = strip.open_page(p["path"])
+        native_im = (page_cache.pop(p["path"], None) if page_cache is not None else None) or strip.open_page(p["path"])
         scaled = (
             native_im
             if native_im.width == cv.width and native_im.height == p["th"]

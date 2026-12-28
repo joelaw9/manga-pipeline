@@ -196,7 +196,7 @@ def test_op_line_and_outcome_lines_format_redesigned_edit_ops(site, monkeypatch)
         "  applies: blank page 1 box [0, 0, 20, 20]",
         "  applies: infill page 2 box [5, 5, 25, 25]",
         "  applies: merge page 4 sliver 5",
-        "  applies: divide pages=8",
+        "  applies: divide (resliced) pages=8",
     ]
 
 

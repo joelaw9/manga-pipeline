@@ -1095,10 +1095,13 @@ def _settle(conn: db.Connection, row: db.Row) -> None:
             _joined(conn, row)
         extra_sets: sql.Composable = sql.SQL("")
         extra_params: list[object] = []
-        if is_rework_copy(row):  # rework: only junk_dossier, junk, pages_out, and junk_chapter = NULL
+        if is_rework_copy(row):  # rework: junk_dossier, junk, pages_out, optional reshaped, and junk_chapter = NULL
             values = row["pending_copy"]["values"]
             extra_sets = sql.SQL(", junk_dossier = %s, junk = %s, pages_out = %s, junk_chapter = NULL")
             extra_params = [values["junk_dossier"], values["junk"], values["pages_out"]]
+            if "reshaped" in values:
+                extra_sets += sql.SQL(", reshaped = %s")
+                extra_params.append(values["reshaped"])
         elif row["pending_copy"]:  # a better copy: the row describes it now (SPEC "Retroactive updates")
             skip = ("size", "cover_state", "comicinfo_volume", "volume_source", "comicinfo_title")
             values = {k: v for k, v in row["pending_copy"]["values"].items() if k not in skip}

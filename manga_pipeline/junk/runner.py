@@ -396,7 +396,10 @@ def _op_to_json(op: edit_mod.EditOp) -> dict[str, Json]:
         }
     if op["op"] == "merge":
         return {"op": "merge", "page": op["page"], "sliver": op["sliver"], "cause": _cause_to_json(op["cause"])}
-    return {"op": "divide", "pages": op["pages"], "cause": _cause_to_json(op["cause"])}
+    out_div: dict[str, Json] = {"op": "divide", "pages": op["pages"], "cause": _cause_to_json(op["cause"])}
+    if "cuts" in op:
+        out_div["cuts"] = list(op["cuts"])
+    return out_div
 
 
 def _edit_to_json(ed: edit_mod.Edit) -> dict[str, Json]:

@@ -175,20 +175,44 @@ def _units(cbz: Path, read: _Read, x_dir: Path, layout: plan.SeriesLayout) -> Un
     try:
         with workflow.share_errors():
             split = _split(read, layout)
-            ch_edit: edit.Edit = (
-                NO_EDIT
-                if split is None
-                else {
+            if split is None:
+                ch_edit: edit.Edit = NO_EDIT
+            elif split.kind == "restitched":
+                content = strip.content_indexes([p["name"] for p in read.measured])
+                cuts = strip.restitch_cuts(
+                    [read.files[i] for i in content],
+                    [(read.measured[i]["width"], read.measured[i]["height"]) for i in content],
+                    [() for _ in content],
+                )
+                ch_edit = (
+                    NO_EDIT
+                    if cuts is None
+                    else {
+                        "version": 1,
+                        "ops": [
+                            {
+                                "op": "divide",
+                                "pages": len(cuts) - 1,
+                                "cuts": cuts,
+                                "cause": {"kind": "cleanup", "reason": "restitched"},
+                            }
+                        ],
+                    }
+                )
+            else:
+                ch_edit = {
                     "version": 1,
                     "ops": [
                         {
                             "op": "divide",
                             "pages": split.pages,
-                            "cause": {"kind": "cleanup", "reason": "stitched" if split.pages is None else "resliced"},
+                            "cause": {
+                                "kind": "cleanup",
+                                "reason": "resliced" if split.kind == "resliced" else "stitched",
+                            },
                         }
                     ],
                 }
-            )
             routed = plan.routes(plan.build(cbz.name, read.measured, read.files, ch_edit, layout))
             rendered = image.render(routed, x_dir, _render_dir(x_dir)) if routed.render else []
             got = calibrate.units(routed, x_dir, rendered)

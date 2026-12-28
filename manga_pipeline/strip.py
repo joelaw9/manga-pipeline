@@ -16,7 +16,9 @@ the page geometry; the genres' claims only flag a disagreement with the sample. 
 its callers (volumes.override_layout).
 """
 
+import bisect
 import itertools
+import math
 import statistics
 from collections import Counter
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -58,6 +60,16 @@ class SliceRepair(TypedDict):
     reslice_stack_window: ReadOnly[float]
     reslice_boundaries: ReadOnly[float]
     reslice_joins: ReadOnly[float]
+
+
+class KeptPage(TypedDict):
+    """A kept content page laid in a stack at modal width: native size, stack top, height (th), and kept spans."""
+
+    w: int
+    h: int
+    top: int
+    th: int
+    kept: list[tuple[int, int]]
 
 
 class GeometryConfig(TypedDict):
@@ -894,6 +906,420 @@ def cuts_on_boundaries(
     if inside and shows < cfg["reslice_boundaries"] * inside:
         return False
     return not joins or continuous >= cfg["reslice_joins"] * joins
+
+
+# Restitched mid-art-sliced page-format chapters (SPEC "Junk decisions", Pages).
+RESTITCH_MIN_JUNCTIONS = 3
+RESTITCH_EDGE_SHARE = 0.38
+RESTITCH_STITCHED_SHORT_TAIL = 4
+RESTITCH_STITCHED_SHORT_SHARE = 0.50
+RESTITCH_MIN_EDGE_STD = 8.0
+RESTITCH_MIN_INK_SHARE = 0.08
+RESTITCH_INK_DELTA = 10.0
+RESTITCH_MIN_CORR = 0.70
+RESTITCH_MIN_HEIGHT_RATIO = 2.30
+RESTITCH_LAG_LO = 1.15
+RESTITCH_LAG_HI = 1.70
+RESTITCH_MIN_IMPULSE_SUM = 2.0
+RESTITCH_BLANK_IMPULSE_MIN = 4
+RESTITCH_BLANK_IMPULSE = 0.6
+RESTITCH_SMOOTH_ROWS = 5
+RESTITCH_MIN_SNR = 3.5
+RESTITCH_MAD_SCALE = 1.4826
+RESTITCH_SNR_FLOOR = 2.0
+RESTITCH_PEAK_RADIUS = 6
+RESTITCH_WEAK_SCORE = 2.5
+RESTITCH_WEAK_MULT = 0.4
+RESTITCH_SCORE_CAP = 10.0
+RESTITCH_BLANK_REWARD_MIN = 2
+RESTITCH_BLANK_MID_REWARD = 4.0
+RESTITCH_BLANK_EDGE_REWARD = 3.0
+RESTITCH_STRONG_REWARD = 3.0
+RESTITCH_MAX_STRONG_NODES = 2000
+RESTITCH_TOL_FRAC = 0.015
+RESTITCH_TOL_MIN = 6
+RESTITCH_IRR_LO = 0.15
+RESTITCH_IRR_HI = 1.45
+RESTITCH_HALF_LO = 0.44
+RESTITCH_HALF_HI = 0.58
+RESTITCH_TARGET_REWARD = 5.0
+RESTITCH_NORMAL_SLOPE = 0.15
+RESTITCH_EDGE_COST = 6.5
+RESTITCH_HALF_COST = 7.5
+RESTITCH_IRR_COST = 12.0
+RESTITCH_IRR_MIN_REWARD = 4.0
+RESTITCH_MIN_BOUNDARY_HIT = 0.50
+RESTITCH_MIN_STD_SHARE = 0.70
+RESTITCH_LUMA_CHUNK = 16384
+
+
+def _stack_luma(
+    image: Callable[[int], Image.Image],
+    laid: Sequence[LaidPage],
+    *,
+    kept_spans: Sequence[Sequence[Rows]] | None = None,
+    analysis_width: int = RESTITCH["analysis_width"],
+) -> NDArray[np.uint8]:
+    """Build a uint8 grayscale stack at (analysis_width, target-width th), excluding removed spans when given."""
+    chunks: list[NDArray[np.uint8]] = []
+    for i, p in enumerate(laid):
+        if p["th"] <= 0:
+            continue
+        spans = None if kept_spans is None else kept_spans[i]
+        if spans is not None and not spans:
+            continue
+        im = image(i)
+        g = im.convert("L")
+        if g.size != (analysis_width, p["th"]):
+            g = g.resize((analysis_width, p["th"]))
+        arr = np.asarray(g, np.uint8)
+        if spans is None:
+            chunks.append(arr)
+        else:
+            chunks.extend(arr[a:b] for a, b in spans if a < b)
+    if not chunks:
+        return np.zeros((0, analysis_width), np.uint8)
+    return np.concatenate(chunks, axis=0)
+
+
+def _blank_runs_1d(blank: NDArray[np.bool_]) -> list[Rows]:
+    """Maximal True runs [(start, end)] in a 1D boolean array."""
+    if blank.size == 0:
+        return []
+    padded = np.empty(blank.size + 2, dtype=np.bool_)
+    padded[0] = False
+    padded[1:-1] = blank
+    padded[-1] = False
+    diff = np.diff(padded.view(np.int8))
+    starts = np.flatnonzero(diff == 1)
+    ends = np.flatnonzero(diff == -1)
+    return [(int(s), int(e)) for s, e in zip(starts, ends, strict=True)]
+
+
+def _luma_profiles(
+    full_luma: NDArray[np.uint8] | NDArray[np.float32], cfg: Restitch = RESTITCH
+) -> tuple[NDArray[np.bool_], NDArray[np.float32]]:
+    """Compute per-row blank mask and vectorized seam_score array in chunks to bound float memory."""
+    h = len(full_luma)
+    blank = np.zeros(h, dtype=np.bool_)
+    row_diff = np.zeros(max(0, h - 1), dtype=np.float32)
+    step = RESTITCH_LUMA_CHUNK
+    for s in range(0, h, step):
+        e = min(h, s + step)
+        blk = full_luma[s:e].astype(np.float32, copy=False)
+        blank[s:e] = blank_rows(blk, cfg)
+        if e - s > 1:
+            row_diff[s : e - 1] = np.abs(blk[1:] - blk[:-1]).mean(axis=1)
+        if e < h:
+            next_row = full_luma[e].astype(np.float32, copy=False)
+            row_diff[e - 1] = float(np.abs(next_row - blk[-1]).mean())
+    scores = np.zeros(h, dtype=np.float32)
+    if h >= 2 * SEAM_ROWS:
+        csum = np.empty(len(row_diff) + 1, dtype=np.float64)
+        csum[0] = 0.0
+        np.cumsum(row_diff, dtype=np.float64, out=csum[1:])
+        r = np.arange(SEAM_ROWS, h - SEAM_ROWS)
+        span = SEAM_ROWS - 1
+        bot_sum = csum[r - 1] - csum[r - SEAM_ROWS]
+        top_sum = csum[r + span] - csum[r]
+        inside = np.maximum((bot_sum + top_sum) / (2 * span), 1.0)
+        scores[r] = (row_diff[r - 1] / inside).astype(np.float32)
+    return blank, scores
+
+
+def _restitch_period(scores: NDArray[np.float32], runs: Sequence[Rows], bounds: Rows, seam_max: float) -> int | None:
+    """Return dominant page period P in [lo, hi) from FFT autocorrelation, or None if SNR < RESTITCH_MIN_SNR."""
+    lo, hi = bounds
+    h = len(scores)
+    b = (scores >= seam_max).astype(np.float32)
+    for s, e in runs:
+        if e - s >= RESTITCH_BLANK_IMPULSE_MIN:
+            mid = (s + e) // 2
+            if 0 <= mid < h and b[mid] < RESTITCH_BLANK_IMPULSE:
+                b[mid] = RESTITCH_BLANK_IMPULSE
+    kernel = np.ones(RESTITCH_SMOOTH_ROWS, dtype=np.float32)
+    b_sm = np.convolve(b, kernel, mode="same")
+    if float(b_sm.sum()) < RESTITCH_MIN_IMPULSE_SUM:
+        return None
+    b0 = b_sm - float(b_sm.mean())
+    n_fft = 1 << (2 * h - 1).bit_length()
+    spec = np.fft.rfft(b0, n=n_fft)
+    ac = np.fft.irfft(spec * np.conj(spec), n=n_fft)[:hi]
+    window = ac[lo:hi]
+    if window.size == 0:
+        return None
+    best = int(np.argmax(window))
+    med = float(np.median(window))
+    mad = float(np.median(np.abs(window - med)))
+    snr = (float(window[best]) - med) / max(mad * RESTITCH_MAD_SCALE, RESTITCH_SNR_FLOOR)
+    if snr < RESTITCH_MIN_SNR:
+        return None
+    return lo + best
+
+
+def _restitch_reward(
+    scores: NDArray[np.float32], runs: Sequence[Rows], h: int, cfg: SliceRepair
+) -> NDArray[np.float32]:
+    """Per-row boundary reward array of length h + 1."""
+    reward = np.zeros(h + 1, dtype=np.float32)
+    seam_max = cfg["max_seam_score"]
+    for r in np.flatnonzero(scores >= RESTITCH_WEAK_SCORE):
+        ri = int(r)
+        val = float(scores[ri])
+        w_lo = max(0, ri - RESTITCH_PEAK_RADIUS)
+        w_hi = min(h, ri + RESTITCH_PEAK_RADIUS + 1)
+        if val >= float(scores[w_lo:w_hi].max()):
+            reward[ri] = min(val, RESTITCH_SCORE_CAP) if val >= seam_max else RESTITCH_WEAK_MULT * val
+    for s, e in runs:
+        if e - s >= RESTITCH_BLANK_REWARD_MIN:
+            mid = (s + e) // 2
+            reward[mid] = max(reward[mid], RESTITCH_BLANK_MID_REWARD)
+            if 0 < s < h:
+                reward[s] = max(reward[s], RESTITCH_BLANK_EDGE_REWARD)
+            if 0 < e < h:
+                reward[e] = max(reward[e], RESTITCH_BLANK_EDGE_REWARD)
+    return reward
+
+
+class _DpParams(NamedTuple):
+    h: int
+    period: int
+    tol: int
+    irr_lo: int
+    irr_hi: int
+    half_lo: int
+    half_hi: int
+
+
+def _dp_nodes(reward: NDArray[np.float32], h: int, period: int) -> list[int]:
+    strong_all = np.flatnonzero(reward[1:h] >= RESTITCH_STRONG_REWARD) + 1
+    if len(strong_all) > RESTITCH_MAX_STRONG_NODES:
+        bucket_size = max(1, math.ceil(h / RESTITCH_MAX_STRONG_NODES))
+        best_in_bucket: dict[int, int] = {}
+        for y in strong_all:
+            yi = int(y)
+            b = yi // bucket_size
+            prev_y = best_in_bucket.get(b)
+            if prev_y is None or float(reward[yi]) > float(reward[prev_y]):
+                best_in_bucket[b] = yi
+        strong = sorted(best_in_bucket.values())
+    else:
+        strong = [int(y) for y in strong_all]
+    node_set: set[int] = {0, h}
+    for c in strong:
+        node_set.update(y for y in (c - period, c, c + period) if 0 < y < h)
+    for m in range(1, h // period + 1):
+        mp = m * period
+        node_set.update(y for y in (mp, h - mp) if 0 < y < h)
+    return sorted(node_set)
+
+
+def _dp_edge_cost(yi: int, yj: int, rj: float, params: _DpParams) -> float:
+    seg = yj - yi
+    miss = 0.0 if yj == params.h else max(0.0, RESTITCH_TARGET_REWARD - rj)
+    best_edge = math.inf
+    if abs(seg - params.period) <= params.tol:
+        best_edge = RESTITCH_NORMAL_SLOPE * abs(seg - params.period) + miss
+    if yi == 0 or yj == params.h:
+        best_edge = min(best_edge, RESTITCH_EDGE_COST + miss)
+    if params.half_lo <= seg <= params.half_hi and (yj == params.h or rj >= RESTITCH_STRONG_REWARD):
+        best_edge = min(best_edge, RESTITCH_HALF_COST + miss)
+    if yj == params.h or rj >= RESTITCH_IRR_MIN_REWARD:
+        best_edge = min(best_edge, RESTITCH_IRR_COST + miss)
+    return best_edge
+
+
+def _backtrack_dp(
+    nodes: Sequence[int], prev: Sequence[int], reward: NDArray[np.float32], params: _DpParams
+) -> list[int] | None:
+    cuts: list[int] = []
+    cur = len(nodes) - 1
+    while cur >= 0:
+        cuts.append(nodes[cur])
+        cur = prev[cur]
+    cuts.reverse()
+    if len(cuts) < RESLICE_MIN_N + 1:
+        return None
+    interior = cuts[1:-1]
+    bh_f = sum(1 for y in interior if reward[y] >= RESTITCH_STRONG_REWARD) / len(interior)
+    std_f = sum(1 for a, b in itertools.pairwise(cuts) if abs((b - a) - params.period) <= params.tol) / (len(cuts) - 1)
+    if bh_f < RESTITCH_MIN_BOUNDARY_HIT or std_f < RESTITCH_MIN_STD_SHARE:
+        return None
+    return cuts
+
+
+def _dp_restitch(reward: NDArray[np.float32], h: int, period: int) -> list[int] | None:
+    """Solve sparse DP over candidate page boundaries for period P; return cuts or None if thresholds fail."""
+    nodes = _dp_nodes(reward, h, period)
+    params = _DpParams(
+        h=h,
+        period=period,
+        tol=max(RESTITCH_TOL_MIN, round(RESTITCH_TOL_FRAC * period)),
+        irr_lo=round(RESTITCH_IRR_LO * period),
+        irr_hi=round(RESTITCH_IRR_HI * period),
+        half_lo=round(RESTITCH_HALF_LO * period),
+        half_hi=round(RESTITCH_HALF_HI * period),
+    )
+    n_nodes = len(nodes)
+    dp = [math.inf] * n_nodes
+    prev = [-1] * n_nodes
+    dp[0] = 0.0
+    for i, yi in enumerate(nodes):
+        base = dp[i]
+        if math.isinf(base):
+            continue
+        j_lo = bisect.bisect_left(nodes, yi + params.irr_lo, i + 1)
+        j_hi = bisect.bisect_right(nodes, yi + params.irr_hi, j_lo)
+        for j in range(j_lo, j_hi):
+            yj = nodes[j]
+            total = base + _dp_edge_cost(yi, yj, float(reward[yj]), params)
+            if total < dp[j]:
+                dp[j] = total
+                prev[j] = i
+    if math.isinf(dp[-1]):
+        return None
+    return _backtrack_dp(nodes, prev, reward, params)
+
+
+def plan_restitched(
+    full_luma: NDArray[np.uint8] | NDArray[np.float32],
+    width: int,
+    cfg: SliceRepair = SLICE_REPAIR,
+) -> list[int] | None:
+    """Detect periodic manga page boundaries inside a mid-art-sliced stack and return cuts [0, ..., H] or None."""
+    h = len(full_luma)
+    if width <= 0 or h < max(2 * SEAM_ROWS, round(width * RESTITCH_MIN_HEIGHT_RATIO)):
+        return None
+    lo = round(RESTITCH_LAG_LO * width)
+    hi = min(h // 2, round(RESTITCH_LAG_HI * width))
+    if hi <= lo:
+        return None
+    blank, scores = _luma_profiles(full_luma)
+    runs = _blank_runs_1d(blank)
+    period = _restitch_period(scores, runs, (lo, hi), cfg["max_seam_score"])
+    if period is None:
+        return None
+    reward = _restitch_reward(scores, runs, h, cfg)
+    return _dp_restitch(reward, h, period)
+
+
+def _is_midart_junction(bottom: NDArray[np.float32], top: NDArray[np.float32], cfg: SliceRepair) -> bool:
+    """Return True when meeting edge rows show textured, non-margin, continuous mid-art slicing."""
+    if bool(blank_rows(bottom).all()) or bool(blank_rows(top).all()):
+        return False
+    if min(float(np.std(bottom)), float(np.std(top))) < RESTITCH_MIN_EDGE_STD:
+        return False
+    rb, rt = bottom[-1], top[0]
+    med_b = float(np.median(rb))
+    med_t = float(np.median(rt))
+    ink_b = float((np.abs(rb - med_b) > RESTITCH_INK_DELTA).mean())
+    ink_t = float((np.abs(rt - med_t) > RESTITCH_INK_DELTA).mean())
+    if min(ink_b, ink_t) < RESTITCH_MIN_INK_SHARE:
+        return False
+    if seam_score(bottom, top) >= cfg["max_seam_score"]:
+        return False
+    corr = float(np.corrcoef(rb, rt)[0, 1])
+    return bool(math.isfinite(corr) and corr >= RESTITCH_MIN_CORR)
+
+
+def _has_midart_edges(
+    image: Callable[[int], Image.Image],
+    sample: Sequence[Size],
+    *,
+    stitched: bool,
+    cfg: SliceRepair,
+) -> bool:
+    juncs = len(sample) - 1
+    needed = (
+        max(1, math.ceil(RESTITCH_STITCHED_SHORT_SHARE * juncs))
+        if stitched and juncs <= RESTITCH_STITCHED_SHORT_TAIL
+        else max(RESTITCH_MIN_JUNCTIONS, math.ceil(RESTITCH_EDGE_SHARE * juncs))
+    )
+    if juncs < needed:
+        return False
+    midart = 0
+    slivers: set[int] = set() if stitched else set(slice_pairs(sample, cfg))
+    edge_cache: dict[int, EdgeRows] = {}
+    for k in range(juncs):
+        if midart + (juncs - k) < needed:
+            return False
+        if (k + 1) in slivers or sample[k][0] != sample[k + 1][0]:
+            continue
+        if k not in edge_cache:
+            edge_cache[k] = edge_rows(image(k))
+        if k + 1 not in edge_cache:
+            edge_cache[k + 1] = edge_rows(image(k + 1))
+        if _is_midart_junction(edge_cache[k][1], edge_cache[k + 1][0], cfg):
+            midart += 1
+            if midart >= needed:
+                return True
+    return midart >= needed
+
+
+def is_restitched(
+    image: Callable[[int], Image.Image],
+    sizes: Sequence[Size],
+    aspects: Sequence[float] | None,
+    cfg: SliceRepair = SLICE_REPAIR,
+) -> bool:
+    """Return True when a page chapter is sliced mid-art and has periodic manga page boundaries."""
+    if len(sizes) < RESLICE_MIN_N:
+        return False
+    stitched = is_stitched(sizes, aspects, cfg)
+    if not _has_midart_edges(image, sizes[:SAMPLE_PAGES], stitched=stitched, cfg=cfg):
+        return False
+    width, laid, _ = strip_layout(sizes)
+    full_luma = _stack_luma(image, laid)
+    return plan_restitched(full_luma, width, cfg) is not None
+
+
+def kept_stack_layout(
+    kept_sizes: Sequence[Size],
+    removed_per_page: Sequence[Sequence[Rows]],
+) -> tuple[int, list[KeptPage], int]:
+    """Lay out kept pages at post-drop modal width with surviving row spans in [0, th) coords."""
+    if len(kept_sizes) != len(removed_per_page):
+        msg = f"kept_sizes ({len(kept_sizes)}) and removed_per_page ({len(removed_per_page)}) must match"
+        raise ValueError(msg)
+    width, laid, _ = strip_layout(kept_sizes)
+    entries: list[KeptPage] = []
+    kept_height = 0
+    for p, removed in zip(laid, removed_per_page, strict=True):
+        if p["th"] <= 0:
+            spans: list[Rows] = []
+        else:
+            scaled_rm: list[Rows] = []
+            for y0, y1 in removed:
+                a = max(0, min(p["th"], round(y0 * p["th"] / p["h"])))
+                b = max(a, min(p["th"], round(y1 * p["th"] / p["h"])))
+                if b > a:
+                    scaled_rm.append((a, b))
+            spans = edit.surviving_row_spans(p["th"], scaled_rm)
+        entries.append({"w": p["w"], "h": p["h"], "top": p["top"], "th": p["th"], "kept": spans})
+        kept_height += sum(b - a for a, b in spans)
+    return width, entries, kept_height
+
+
+def restitch_cuts(
+    kept_paths: Sequence[str | Path],
+    kept_sizes: Sequence[Size],
+    removed_per_page: Sequence[Sequence[Rows]],
+    cfg: SliceRepair = SLICE_REPAIR,
+) -> list[int] | None:
+    """Compute DP page cuts [0, ..., kept_height] for post-drop kept pages, or None if non-periodic."""
+    if not (len(kept_paths) == len(kept_sizes) == len(removed_per_page)):
+        msg = (
+            f"kept_paths ({len(kept_paths)}), kept_sizes ({len(kept_sizes)}), "
+            f"and removed_per_page ({len(removed_per_page)}) must match"
+        )
+        raise ValueError(msg)
+    if not kept_paths:
+        return None
+    width, entries, _ = kept_stack_layout(kept_sizes, removed_per_page)
+    laid: list[LaidPage] = [{"w": e["w"], "h": e["h"], "top": e["top"], "th": e["th"]} for e in entries]
+    spans: list[Sequence[Rows]] = [e["kept"] for e in entries]
+    full_luma = _stack_luma(lambda i: open_page(kept_paths[i], "L"), laid, kept_spans=spans)
+    return plan_restitched(full_luma, width, cfg)
 
 
 def plan_pages(

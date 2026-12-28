@@ -610,14 +610,16 @@ def test_segment_round_trip_strip_pages_split_and_empty(tmp_path, monkeypatch):
     seg_pages = segment.segment_chapter([p0, pt], ["001.png", "002.png"], [s0, st], layout="pages", aspects=[1.0])
     assert seg_pages.extra_splits == (300,)
 
-    # 3. Pages layout stitched (Split(None)) and synthetic resliced (Split(2)).
+    # 3. Pages layout stitched (Split("stitched")) and synthetic resliced (Split("resliced", 2)).
     ps = tmp_path / "stitched.png"
     ss = _save(ps, _textured(rng, 600, 200, 90))
     seg_stitched = segment.segment_chapter([ps], ["001.png"], [ss], layout="pages", aspects=[1.0])
-    assert seg_stitched.cv.split == canvas.Split(None)
+    assert seg_stitched.cv.split == canvas.Split("stitched")
     seg_resliced = segment.SegmentResult(
         version=seg_stitched.version,
-        cv=canvas.build_canvas_spec([ps], ["001.png"], [ss], canvas.CanvasSpec("pages", [1.0], canvas.Split(2))),
+        cv=canvas.build_canvas_spec(
+            [ps], ["001.png"], [ss], canvas.CanvasSpec("pages", [1.0], canvas.Split("resliced", 2))
+        ),
         canvas_seams=seg_stitched.canvas_seams,
         units=seg_stitched.units,
         extra_splits=seg_stitched.extra_splits,

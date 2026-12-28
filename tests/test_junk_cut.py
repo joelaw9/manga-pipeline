@@ -843,3 +843,25 @@ def test_check_cut_overlap_distinguishes_covered_failing_and_partial(site, run, 
     monkeypatch.setattr(cut.propose_lookup, "cut_row_span", lambda *_a, **_kw: (115, 165))
     with pytest.raises(workflow.Refused, match=r"matches this anchor but cuts only rows 115:165"):
         cut.propose(site.cfg, cut.parse(str(ch), "100:180"))
+
+
+@budget(load="db", seconds=30)
+def test_seams_strip_cover_page_reports_archive_junction_indexes(site):
+    """Strip seam sheet prints archive indexes (p1->p2) when a 000_cover page precedes content."""
+    cover = np.full((600, 400, 3), 120, np.uint8)
+    body_a = np.full((600, 400, 3), 250, np.uint8)
+    body_b = np.full((600, 400, 3), 250, np.uint8)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for name, arr in (("000_cover.png", cover), ("001.png", body_a), ("002.png", body_b)):
+            img = io.BytesIO()
+            Image.fromarray(arr).save(img, format="PNG")
+            z.writestr(name, img.getvalue())
+    site.world.kavita_series("CoverStrip", layout="strip")
+    site.mangas["CoverStrip"] = site.world.manga("CoverStrip")
+    site.download("CoverStrip", 1, buf.getvalue())
+    site.parts()
+    pf_id = _publish_cbz(site, "CoverStrip", buf.getvalue())
+    lines = cut.seams_sheet(site.cfg, [str(pf_id), "500:700"], is_file=True)
+    assert any("(p1->p2)" in ln for ln in lines), lines
+    assert not any("(p2->p3)" in ln for ln in lines), lines

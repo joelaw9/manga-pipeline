@@ -654,6 +654,346 @@ def test_rework_comicinfo_sparse_pages_and_exact_progress_shift(tmp_path: Path, 
 
 
 @budget(load="pool", seconds=30)
+def test_ordinary_rework_exact_progress_shift_15_of_20(tmp_path: Path, monkeypatch):
+    """Ordinary rework with 15/20 read and page 19 dropped keeps exact shift 0 (not proportional -1)."""
+    site = Site(tmp_path, monkeypatch)
+    pages = [(f"{i + 1:03d}.jpg", _img_bytes(_noise_page(10 + i, 40, 60), "JPEG")) for i in range(20)]
+    _sid, pf_id, lib_path, digest = _seed_series_and_file(site, pages)
+    with closing(db.connect(site.cfg)) as conn:
+        (ch_id,) = rework.queue(site.cfg, conn, [pf_id])
+        cause: edit.UnitCause = {"kind": "unit", "unit": 1, "decision": 1, "rule": None}
+        ed: edit.Edit = {"version": 1, "ops": [{"op": "remove_page", "page": 19, "cause": cause}]}
+        with db.transaction(conn):
+            _save_rework_dossier(conn, ch_id, digest, ed)
+        ctx = _test_ctx(site.cfg, conn, "process")
+        ch = _claim_ch(conn, ch_id, "convert")
+        out = rework.convert_run(ctx, ch)
+        assert isinstance(out, workflow.Done)
+        with db.transaction(conn):
+            assert out.record is not None
+            out.record(conn)
+        ch = _claim_ch(conn, ch_id, "publish")
+        monkeypatch.setattr(
+            ctx.kavita,
+            "series_files",
+            lambda _kid: [
+                {
+                    "path": lib_path,
+                    "pages": 20,
+                    "pages_read": 15,
+                    "modified": "2026-01-01T00:00:00",
+                    "size": lib_path.stat().st_size,
+                    "format": 1,
+                }
+            ],
+        )
+        pub_out = rework.publish_run(ctx, ch)
+        assert isinstance(pub_out, workflow.Done)
+        with db.transaction(conn):
+            assert pub_out.record is not None
+            pub_out.record(conn)
+        row = db.one_row(conn, "SELECT carry_page_shift, pending_copy FROM published_file WHERE id = %s", (pf_id,))
+        assert row["carry_page_shift"] == 0
+        assert "reshaped" not in row["pending_copy"]["values"]
+
+
+@budget(load="pool", seconds=30)
+def test_legacy_rework_result_without_reshaped_keys(tmp_path: Path, monkeypatch):
+    """Pre-deploy convert_result lacking reshaped/reshape_delta succeeds in comicinfo_run and publish_run."""
+    site = Site(tmp_path, monkeypatch)
+    pages = [(f"{i + 1:03d}.jpg", _img_bytes(_noise_page(30 + i, 40, 60), "JPEG")) for i in range(4)]
+    _sid, pf_id, lib_path, digest = _seed_series_and_file(site, pages)
+    with closing(db.connect(site.cfg)) as conn:
+        (ch_id,) = rework.queue(site.cfg, conn, [pf_id])
+        cause: edit.UnitCause = {"kind": "unit", "unit": 1, "decision": 1, "rule": None}
+        ed: edit.Edit = {"version": 1, "ops": [{"op": "remove_page", "page": 3, "cause": cause}]}
+        with db.transaction(conn):
+            _save_rework_dossier(conn, ch_id, digest, ed)
+        ctx = _test_ctx(site.cfg, conn, "process")
+        ch = _claim_ch(conn, ch_id, "convert")
+        out = rework.convert_run(ctx, ch)
+        assert isinstance(out, workflow.Done)
+        with db.transaction(conn):
+            assert out.record is not None
+            out.record(conn)
+            raw_res = json.loads(db.one_row(conn, "SELECT convert_result FROM chapter WHERE id = %s", (ch_id,))[0])
+            raw_res.pop("reshaped", None)
+            raw_res.pop("reshape_delta", None)
+            conn.execute("UPDATE chapter SET convert_result = %s WHERE id = %s", (json.dumps(raw_res), ch_id))
+        ch = _claim_ch(conn, ch_id, "comicinfo")
+        ci_out = rework.comicinfo_run(ctx, ch)
+        assert isinstance(ci_out, workflow.Done)
+        with db.transaction(conn):
+            assert ci_out.record is not None
+            ci_out.record(conn)
+        ch = _claim_ch(conn, ch_id, "publish")
+        monkeypatch.setattr(
+            ctx.kavita,
+            "series_files",
+            lambda _kid: [
+                {
+                    "path": lib_path,
+                    "pages": 4,
+                    "pages_read": 2,
+                    "modified": "2026-01-01T00:00:00",
+                    "size": lib_path.stat().st_size,
+                    "format": 1,
+                }
+            ],
+        )
+        pub_out = rework.publish_run(ctx, ch)
+        assert isinstance(pub_out, workflow.Done)
+        with db.transaction(conn):
+            assert pub_out.record is not None
+            pub_out.record(conn)
+        row = db.one_row(conn, "SELECT carry_page_shift, pending_copy FROM published_file WHERE id = %s", (pf_id,))
+        assert row["carry_page_shift"] == 0
+        assert "reshaped" not in row["pending_copy"]["values"]
+
+
+def _publish_restitch(monkeypatch, ctx, ids: tuple[int, int], lib_path: Path, progress: tuple[int, int]):
+    ch_id, pf_id = ids
+    old_pages, read = progress
+    conn = ctx.conn
+    ch = _claim_ch(conn, ch_id, "publish")
+    monkeypatch.setattr(
+        ctx.kavita,
+        "series_files",
+        lambda _kid: [
+            {
+                "path": lib_path,
+                "pages": old_pages,
+                "pages_read": read,
+                "modified": "2026-01-01T00:00:00",
+                "size": lib_path.stat().st_size,
+                "format": 1,
+            }
+        ],
+    )
+    pub_out = rework.publish_run(ctx, ch)
+    assert isinstance(pub_out, workflow.Done)
+    with db.transaction(conn):
+        assert pub_out.record is not None
+        pub_out.record(conn)
+    return db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (pf_id,))
+
+
+def _run_convert_and_comicinfo(ctx, conn, ch_id):
+    ch = _claim_ch(conn, ch_id, "convert")
+    out = rework.convert_run(ctx, ch)
+    assert isinstance(out, workflow.Done)
+    with db.transaction(conn):
+        assert out.record is not None
+        out.record(conn)
+    ch = _claim_ch(conn, ch_id, "comicinfo")
+    ci_out = rework.comicinfo_run(ctx, ch)
+    assert isinstance(ci_out, workflow.Done)
+    with db.transaction(conn):
+        assert ci_out.record is not None
+        ci_out.record(conn)
+    return ch
+
+
+@budget(load="pool", seconds=30)
+def test_restitched_rework_cover_nested_zip_blank_reshaped_and_restore(tmp_path: Path, monkeypatch):
+    """Restitched rework keeps cover.jpg + FrontCover, handles nested zip & blank, updates reshaped & restores."""
+    site = Site(tmp_path, monkeypatch)
+    rng = np.random.default_rng(91)
+    pages = [
+        ("cover.jpg", _img_bytes(rng.integers(30, 220, (120, 80, 3), dtype=np.uint8), "JPEG")),
+        ("sub/01.jpg", _img_bytes(rng.integers(20, 230, (100, 80, 3), dtype=np.uint8), "JPEG")),
+        ("sub/02.jpg", _img_bytes(rng.integers(20, 230, (100, 80, 3), dtype=np.uint8), "JPEG")),
+        ("sub/03.jpg", _img_bytes(rng.integers(20, 230, (100, 80, 3), dtype=np.uint8), "JPEG")),
+    ]
+    _sid, pf_id, lib_path, _ = _seed_series_and_file(site, pages)
+    xml = comicinfo.build(
+        {"Series": "Alpha", "Volume": "1", "Number": "1", "Title": "Chapter 1", "PageCount": 4},
+        [{"Image": "0", "Type": "FrontCover"}],
+    )
+    archive.write(lib_path, [*pages, (archive.COMICINFO, xml)])
+    digest = archive.pages_digest(lib_path) or ""
+    with closing(db.connect(site.cfg)) as conn:
+        with db.transaction(conn):
+            conn.execute("UPDATE published_file SET reshaped = 1 WHERE id = %s", (pf_id,))
+        (ch_id,) = rework.queue(site.cfg, conn, [pf_id])
+        cause: edit.UnitCause = {"kind": "unit", "unit": 1, "decision": 1, "rule": None}
+        ed: edit.Edit = {
+            "version": 1,
+            "ops": [
+                {"op": "blank", "page": 1, "box": [0, 0, 20, 20], "fill": [255, 255, 255], "cause": cause},
+                {
+                    "op": "divide",
+                    "pages": 2,
+                    "cuts": [0, 150, 300],
+                    "cause": {"kind": "cleanup", "reason": "restitched"},
+                },
+            ],
+        }
+        with db.transaction(conn):
+            _save_rework_dossier(conn, ch_id, digest, ed)
+        ctx = _test_ctx(site.cfg, conn, "process")
+        ch = _run_convert_and_comicinfo(ctx, conn, ch_id)
+        assert not (config.abs_path(site.cfg["paths"]["scratch"]) / workflow.claim_name(ch)).exists()
+        staged = config.to_local(site.cfg, ch["staged_path"])
+        with zipfile.ZipFile(staged) as z:
+            assert archive.archive_pages(z.namelist()) == ["001.jpg", "002.jpg", "cover.jpg"]
+            by_img = {int(e["Image"]): e for e in comicinfo.read_pages(z.read(archive.COMICINFO))}
+            out_ims = [Image.open(io.BytesIO(z.read(n))) for n in ("001.jpg", "002.jpg")]
+        assert by_img[2].get("Type") == "FrontCover"
+        assert not rework.strip.is_restitched(lambda k: out_ims[k], [im.size for im in out_ims], [1.42])
+        pf = _publish_restitch(monkeypatch, ctx, (ch_id, pf_id), lib_path, (4, 2))
+        assert pf["pending_copy"]["values"]["reshaped"] == 2
+        assert pf["carry_page_shift"] == rewrite.copy_shift(2, 4, 3)
+        exp_ctx = _test_ctx(site.cfg, conn, "export")
+        rewrite.finish(exp_ctx, pf)
+        with db.transaction(conn):
+            conn.execute("UPDATE chapter SET status = 'done', claimed_by = NULL WHERE id = %s", (ch_id,))
+            conn.execute("UPDATE published_file SET indexed_since = NULL, carry_cover = FALSE WHERE id = %s", (pf_id,))
+        monkeypatch.setattr(
+            exp_ctx.kavita,
+            "series_files",
+            lambda _kid: [
+                {
+                    "path": lib_path,
+                    "pages": 3,
+                    "pages_read": 1,
+                    "modified": "2026-01-02T00:00:00",
+                    "size": lib_path.stat().st_size,
+                    "format": 1,
+                }
+            ],
+        )
+        assert restore.run(exp_ctx, [pf_id]) == (1, [])
+        rewrite.finish(
+            exp_ctx,
+            db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (pf_id,)),
+        )
+        reverted = db.one_row(conn, "SELECT reshaped, pages_out FROM published_file WHERE id = %s", (pf_id,))
+        assert (reverted["reshaped"], reverted["pages_out"]) == (1, 4)
+
+
+@budget(load="pool", seconds=30)
+def test_restitched_rework_avif_400_chroma_and_missing_av1c(tmp_path: Path, monkeypatch):
+    """Restitched AVIF rework accepts '400' chroma and holds NeedsHuman when no av1C is readable."""
+    site = Site(tmp_path, monkeypatch)
+    pages = [(f"{i + 1:03d}.avif", _img_bytes(_noise_page(70 + i, 40, 60), "PNG")) for i in range(2)]
+    _sid, pf_id, _lib_path, digest = _seed_series_and_file(site, pages)
+    with closing(db.connect(site.cfg)) as conn:
+        (ch_id,) = rework.queue(site.cfg, conn, [pf_id])
+        ed: edit.Edit = {
+            "version": 1,
+            "ops": [
+                {"op": "divide", "pages": 2, "cuts": [0, 60, 120], "cause": {"kind": "cleanup", "reason": "restitched"}}
+            ],
+        }
+        with db.transaction(conn):
+            _save_rework_dossier(conn, ch_id, digest, ed)
+        monkeypatch.setattr(rework.rebuild_encode, "detect_format", lambda _raw: images.AVIF)
+        monkeypatch.setattr(rework.images, "avif_chroma", lambda _raw: None)
+        ctx = _test_ctx(site.cfg, conn, "process")
+        ch = _claim_ch(conn, ch_id, "convert")
+        out_none = rework.convert_run(ctx, ch)
+        assert isinstance(out_none, workflow.NeedsHuman)
+        assert "av1C" in out_none.reason
+
+        seen_raw: list[bytes] = []
+
+        def fake_encode(_cfg, members, _cal_q, _opts):
+            seen_raw.extend(m.raw_source for m in members)
+            return (
+                {m.name: _img_bytes(_noise_page(99, 40, 60), "PNG") for m in members},
+                {m.archive_index: (100, 40, 60) for m in members},
+            )
+
+        monkeypatch.setattr(rework.images, "avif_chroma", lambda _raw: "400")
+        monkeypatch.setattr(rework.rebuild_encode, "encode_rebuilt", fake_encode)
+        out_400 = rework.convert_run(ctx, ch)
+        assert isinstance(out_400, workflow.Done)
+        assert seen_raw
+        assert seen_raw[0] == pages[0][1]
+
+
+@budget(load="pool", seconds=30)
+def test_restitched_rework_volume_cover_frontcover_and_infill(tmp_path: Path, monkeypatch):
+    """Restitched rework tags 000_cover FrontCover from cover_state and runs infill before rendering."""
+    site = Site(tmp_path, monkeypatch)
+    rng = np.random.default_rng(92)
+    pages = [
+        ("000_cover.jpg", _img_bytes(rng.integers(30, 220, (80, 60, 3), dtype=np.uint8), "JPEG")),
+        ("001.jpg", _img_bytes(rng.integers(20, 230, (80, 60, 3), dtype=np.uint8), "JPEG")),
+        ("002.jpg", _img_bytes(rng.integers(20, 230, (80, 60, 3), dtype=np.uint8), "JPEG")),
+    ]
+    _sid, pf_id, _lib_path, digest = _seed_series_and_file(site, pages)
+    infill_calls: list[tuple[int, int]] = []
+
+    def fake_inpaint(rgb, mask):
+        infill_calls.append((rgb.shape[0], int(mask.sum())))
+        return np.full_like(rgb, 240)
+
+    monkeypatch.setattr(rework.inpaint, "for_config", lambda _cfg: fake_inpaint)
+    with closing(db.connect(site.cfg)) as conn:
+        with db.transaction(conn):
+            conn.execute("UPDATE published_file SET cover_state = 'volume:1' WHERE id = %s", (pf_id,))
+        (ch_id,) = rework.queue(site.cfg, conn, [pf_id])
+        mask = images.mask_text(np.ones((10, 10), dtype=np.bool_))
+        cause: edit.UnitCause = {"kind": "unit", "unit": 1, "decision": 1, "rule": None}
+        ed: edit.Edit = {
+            "version": 1,
+            "ops": [
+                {"op": "infill", "page": 1, "box": [0, 0, 10, 10], "mask": mask, "cause": cause},
+                {
+                    "op": "divide",
+                    "pages": 2,
+                    "cuts": [0, 80, 160],
+                    "cause": {"kind": "cleanup", "reason": "restitched"},
+                },
+            ],
+        }
+        with db.transaction(conn):
+            _save_rework_dossier(conn, ch_id, digest, ed)
+        ch = _run_convert_and_comicinfo(_test_ctx(site.cfg, conn, "process"), conn, ch_id)
+        assert infill_calls
+        staged = config.to_local(site.cfg, ch["staged_path"])
+        with zipfile.ZipFile(staged) as z:
+            by_img = {int(e["Image"]): e for e in comicinfo.read_pages(z.read(archive.COMICINFO))}
+        assert by_img[0].get("Type") == "FrontCover"
+
+
+@budget(load="pool", seconds=30)
+def test_restitched_rework_cleans_scratch_on_encode_error(tmp_path: Path, monkeypatch):
+    site = Site(tmp_path, monkeypatch)
+    pages = [(f"{i + 1:03d}.jpg", _img_bytes(_noise_page(80 + i, 40, 60), "JPEG")) for i in range(2)]
+    _sid, pf_id, _lib_path, digest = _seed_series_and_file(site, pages)
+    with closing(db.connect(site.cfg)) as conn:
+        (ch_id,) = rework.queue(site.cfg, conn, [pf_id])
+        ed: edit.Edit = {
+            "version": 1,
+            "ops": [
+                {
+                    "op": "divide",
+                    "pages": 2,
+                    "cuts": [0, 60, 120],
+                    "cause": {"kind": "cleanup", "reason": "restitched"},
+                }
+            ],
+        }
+        with db.transaction(conn):
+            _save_rework_dossier(conn, ch_id, digest, ed)
+        ctx = _test_ctx(site.cfg, conn, "process")
+        ch = _claim_ch(conn, ch_id, "convert")
+
+        def boom(*_a, **_kw):
+            msg = "forced encode failure"
+            raise rework.errors.CommandError(msg)
+
+        monkeypatch.setattr(rework.rebuild_encode, "encode_rebuilt", boom)
+        out = rework.convert_run(ctx, ch)
+        assert isinstance(out, workflow.NeedsHuman)
+        scratch_dir = config.abs_path(site.cfg["paths"]["scratch"]) / workflow.claim_name(ch)
+        assert not scratch_dir.exists()
+
+
+@budget(load="pool", seconds=30)
 def test_rework_transfer_offers_dedupes_and_subsumes_rows(tmp_path: Path, monkeypatch):
     """Queueing a rework deduplicates identical pending offers and subsumes row offers under whole-page."""
     site = Site(tmp_path, monkeypatch)
@@ -692,6 +1032,9 @@ def test_rework_transfer_offers_dedupes_and_subsumes_rows(tmp_path: Path, monkey
         {"dropped_names": [1]},
         {"format": {"AVIF": "2"}},
         {"rework": False},
+        {"reshaped": "yes"},
+        {"reshape_delta": True},
+        {"unknown": 1},
     ],
 )
 def test_a_stored_result_of_another_shape_is_refused(change):
@@ -706,5 +1049,139 @@ def test_a_stored_result_of_another_shape_is_refused(change):
         "page0_changed": False,
     }
     assert rework.read_result(json.dumps(result)) == result
+    restitched = result | {"reshaped": True, "reshape_delta": -2}
+    assert rework.read_result(json.dumps(restitched)) == restitched
     with pytest.raises(ValueError, match="not a rework result"):
         rework.read_result(json.dumps(result | change))
+
+
+@budget(load="pool", seconds=30)
+def test_restitched_rework_modal_format_chroma_and_unsupported(tmp_path: Path, monkeypatch):
+    site = Site(tmp_path, monkeypatch)
+    pages = [(f"{i + 1:03d}.png", _img_bytes(_noise_page(40 + i, 40, 60), "PNG")) for i in range(4)]
+    _sid, pf_id, _lib_path, digest = _seed_series_and_file(site, pages)
+    with closing(db.connect(site.cfg)) as conn:
+        (ch_id,) = rework.queue(site.cfg, conn, [pf_id])
+        ed: edit.Edit = {
+            "version": 1,
+            "ops": [
+                {
+                    "op": "divide",
+                    "pages": 2,
+                    "cuts": [0, 120, 240],
+                    "cause": {"kind": "cleanup", "reason": "restitched"},
+                }
+            ],
+        }
+        with db.transaction(conn):
+            _save_rework_dossier(conn, ch_id, digest, ed)
+        ctx = _test_ctx(site.cfg, conn, "process")
+        ch = _claim_ch(conn, ch_id, "convert")
+
+        seen: list[tuple[str, bytes]] = []
+
+        def fake_encode(_cfg, members, _cal_q, _opts):
+            seen.extend((m.fmt, m.raw_source) for m in members)
+            return (
+                {m.name: _img_bytes(_noise_page(99, 40, 60), "PNG") for m in members},
+                {m.archive_index: (100, 40, 60) for m in members},
+            )
+
+        monkeypatch.setattr(rework.rebuild_encode, "encode_rebuilt", fake_encode)
+
+        # Modal selection picks JPEG over PNG.
+        seq_modal = [images.PNG, images.JPEG, images.JPEG, images.PNG]
+        idx = 0
+
+        def next_fmt(_raw):
+            nonlocal idx
+            out = seq_modal[idx % len(seq_modal)]
+            idx += 1
+            return out
+
+        monkeypatch.setattr(rework.rebuild_encode, "detect_format", next_fmt)
+        seq_modal[:] = [images.PNG, images.JPEG, images.JPEG, images.JPEG]
+        assert isinstance(rework.convert_run(ctx, ch), workflow.Done)
+        assert seen[0][0] == images.JPEG
+
+        # Tie-breaking follows FORMAT_ORDER.
+        seen.clear()
+        idx = 0
+        seq_modal[:] = [images.JPEG, images.PNG, images.JPEG, images.PNG]
+        expected_tie = min((images.JPEG, images.PNG), key=rework.rebuild_encode.FORMAT_ORDER.index)
+        assert isinstance(rework.convert_run(ctx, ch), workflow.Done)
+        assert seen[0][0] == expected_tie
+
+        # AVIF picks highest chroma (444 > 422 > 420 > 400, ignoring None).
+        seen.clear()
+        chroma_seq = [None, "400", "420", "444"]
+        c_idx = 0
+
+        def next_chroma(_raw):
+            nonlocal c_idx
+            out = chroma_seq[c_idx % len(chroma_seq)]
+            c_idx += 1
+            return out
+
+        monkeypatch.setattr(rework.rebuild_encode, "detect_format", lambda _raw: images.AVIF)
+        monkeypatch.setattr(rework.images, "avif_chroma", next_chroma)
+        assert isinstance(rework.convert_run(ctx, ch), workflow.Done)
+        assert seen[0][0] == images.AVIF
+        assert seen[0][1] == pages[3][1]
+
+        # Unsupported format (GIF) returns NeedsHuman.
+        monkeypatch.setattr(rework.rebuild_encode, "detect_format", lambda _raw: "GIF")
+        out_bad = rework.convert_run(ctx, ch)
+        assert isinstance(out_bad, workflow.NeedsHuman)
+
+
+@budget(load="pool", seconds=30)
+def test_restitched_rework_remove_page_rows_null_reshaped_and_decode_error(tmp_path: Path, monkeypatch):
+    """Restitched rework applies remove_page/remove_rows, omits reshaped when NULL, and holds decode errors."""
+    site = Site(tmp_path, monkeypatch)
+    rng = np.random.default_rng(93)
+    pages = [
+        ("001.jpg", _img_bytes(rng.integers(20, 230, (100, 80, 3), dtype=np.uint8), "JPEG")),
+        ("002.jpg", _img_bytes(rng.integers(20, 230, (100, 80, 3), dtype=np.uint8), "JPEG")),
+        ("003.jpg", _img_bytes(rng.integers(20, 230, (100, 80, 3), dtype=np.uint8), "JPEG")),
+        ("004.jpg", _img_bytes(rng.integers(20, 230, (100, 80, 3), dtype=np.uint8), "JPEG")),
+    ]
+    _sid, pf_id, lib_path, digest = _seed_series_and_file(site, pages)
+    with closing(db.connect(site.cfg)) as conn:
+        (ch_id,) = rework.queue(site.cfg, conn, [pf_id])
+        cause: edit.UnitCause = {"kind": "unit", "unit": 1, "decision": 1, "rule": None}
+        ed: edit.Edit = {
+            "version": 1,
+            "ops": [
+                {"op": "remove_page", "page": 0, "cause": cause},
+                {"op": "remove_rows", "page": 1, "rows": [0, 20], "cause": cause},
+                {
+                    "op": "divide",
+                    "pages": 2,
+                    "cuts": [0, 140, 280],
+                    "cause": {"kind": "cleanup", "reason": "restitched"},
+                },
+            ],
+        }
+        with db.transaction(conn):
+            _save_rework_dossier(conn, ch_id, digest, ed)
+        ctx = _test_ctx(site.cfg, conn, "process")
+        ch = _run_convert_and_comicinfo(ctx, conn, ch_id)
+        res = rework.read_result(ch["convert_result"])
+        assert res["dropped"] == [0]
+        assert res.get("reshaped") is True
+        assert res.get("reshape_delta") == 3 - 2
+        assert res["junk"] > 0
+        pf = _publish_restitch(monkeypatch, ctx, (ch_id, pf_id), lib_path, (4, 2))
+        assert "reshaped" not in pf["pending_copy"]["values"]
+
+        ch_retry = _claim_ch(conn, ch_id, "convert")
+
+        def bad_render(*_a, **_kw):
+            msg = "truncated JPEG body"
+            raise OSError(msg)
+
+        monkeypatch.setattr(rework.strip, "render", bad_render)
+        out = rework.convert_run(ctx, ch_retry)
+        assert isinstance(out, workflow.NeedsHuman)
+        assert "decode failed" in out.reason
