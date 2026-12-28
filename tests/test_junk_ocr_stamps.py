@@ -1,5 +1,6 @@
 """Unit tests for deterministic OCR-anchored stamp inpainting (`manga_pipeline/junk/ocr_stamps.py`)."""
 
+import re
 from pathlib import Path
 
 import numpy as np
@@ -91,6 +92,12 @@ def _ctx(
         ),
         ("harimanga", [((300, 100, 520, 132), "harimanga.com"), ((320, 72, 410, 94), "READ AT")], False),
         ("likemanga", [((300, 100, 520, 132), "likemanga.io")], True),
+        ("lua", [((400, 110, 580, 140), "LUACOMIC.ORG")], True),
+        ("mangastic", [((300, 100, 520, 132), "mangastic9.com"), ((320, 72, 410, 94), "READ AT")], False),
+        ("mangastic", [((300, 100, 520, 132), "Read at MANGASTIC9COM")], True),
+        ("mangastic", [((300, 100, 520, 132), "mangastic9,com")], True),
+        ("mangastic", [((300, 100, 520, 132), "MangaStic.me")], True),
+        ("mangastic", [((300, 100, 520, 132), "MangaStic.cc")], True),
     ],
     ids=[
         "asura-flush-left",
@@ -104,12 +111,18 @@ def _ctx(
         "drake-lines",
         "harimanga-lines",
         "likemanga-lines",
+        "lua-org",
+        "mangastic-lines",
+        "mangastic-lost-dot",
+        "mangastic-misread-dot",
+        "mangastic-me",
+        "mangastic-cc",
     ],
 )
-def test_all_7_profiles_match_and_build_expected_mask(
+def test_every_profile_matches_and_builds_expected_mask(
     tmp_path: Path, profile: str, boxes: list[ocr.TextBox], *, mask_is_full: bool
 ):
-    """All 7 stamp profiles match anchored lines, join companions, and produce filled-pill or sparse masks."""
+    """Every stamp profile matches anchored lines, joins companions, and produces filled-pill or sparse masks."""
     seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
     res = ocr_stamps.find_stamps(seg.cv, seg.units[0], boxes, _ctx())
     assert res.refused is None
@@ -120,6 +133,22 @@ def test_all_7_profiles_match_and_build_expected_mask(
     mask = images.mask_of(m.mask, m.box)
     assert bool(mask.any())
     assert bool(mask.all()) is mask_is_full
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("text", "expect"),
+    [
+        ("What was that?\n  LIKEMANGA.IO \nRun!", True),
+        ("visit likemanga.io to read the latest updated manga", False),
+        ("sevenseasentertainment.com", False),
+        ("", False),
+    ],
+    ids=["own-line", "inside-a-sentence", "official-address", "no-text"],
+)
+def test_might_contain_stamp_needs_a_whole_stamp_line(text: str, *, expect: bool):
+    """Only a text with a line that is a profile's whole anchor might hold a stamp."""
+    assert ocr_stamps.might_contain_stamp(text) is expect
 
 
 @budget(load="fs")
@@ -314,6 +343,74 @@ def test_refuses_cross_page_split_sliver_padded_seam_and_oversized_stamp(tmp_pat
     assert huge.matches == ()
     assert huge.refused is not None
     assert "cap" in huge.refused
+
+
+@budget(load="fs")
+@pytest.mark.parametrize("gap", [3, 10])
+def test_likemanga_line_below_a_seam_is_painted_from_row_4(tmp_path: Path, gap: int):
+    """A `likemanga.io` line below a page seam is 1 match whose mask keeps the first 4 rows of its page."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, 500))])
+    unit = seg.units[0]
+    unit["rows"] = (0, 1000)
+    res = ocr_stamps.find_stamps(seg.cv, unit, [((300, 500 + gap, 520, 530 + gap), "LIKEMANGA.IO")], _ctx())
+    assert res.refused is None
+    assert [(m.page, m.box) for m in res.matches] == [(1, (292, 4, 528, 38 + gap))]
+
+
+@budget(load="fs")
+def test_likemanga_line_at_the_top_of_the_first_page_is_painted_from_row_0(tmp_path: Path):
+    """Row 4 is the first painted row only below a page seam: with no page above, the mask starts at row 0."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, 500))])
+    unit = seg.units[0]
+    unit["rows"] = (0, 1000)
+    res = ocr_stamps.find_stamps(seg.cv, unit, [((300, 3, 520, 33), "LIKEMANGA.IO")], _ctx())
+    assert res.refused is None
+    assert [(m.page, m.box) for m in res.matches] == [(0, (292, 0, 528, 41))]
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("last_page_h", "box", "text", "reason"),
+    [
+        (500, (300, 485, 520, 515), "likemanga.io", "multiple pages"),
+        (500, (300, 465, 520, 495), "likemanga.io", "page boundary"),
+        (4, (300, 500, 520, 504), "likemanga.io", "page boundary"),
+        (500, (300, 503, 520, 533), "harimanga.com", "page boundary"),
+    ],
+    ids=["across-the-seam", "clearance-over-the-bottom-edge", "page-of-4-rows", "another-site-below-the-seam"],
+)
+def test_line_at_a_seam_is_refused(tmp_path: Path, last_page_h: int, box: images.Box, text: str, reason: str):
+    """A line stamp at a seam is refused unless it is a `likemanga` line with rows to paint below row 4."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, last_page_h))])
+    unit = seg.units[0]
+    unit["rows"] = (0, 500 + last_page_h)
+    res = ocr_stamps.find_stamps(seg.cv, unit, [(box, text)], _ctx())
+    assert res.matches == ()
+    assert res.refused is not None
+    assert reason in res.refused
+
+
+@budget(load="fs")
+def test_companion_at_a_seam_is_refused_for_a_profile_with_seam_rows(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """`seam_rows` applies to the anchor only: a companion whose clearance crosses the seam refuses the unit."""
+    profile = ocr_stamps.StampProfile(
+        name="sample",
+        anchor=re.compile(r"^sample\.io$", re.IGNORECASE),
+        companions=(re.compile(r"^read\s+at$", re.IGNORECASE),),
+        mode="lines",
+        seam_rows=4,
+    )
+    monkeypatch.setattr(ocr_stamps, "PROFILES", (profile,))
+    seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, 500))])
+    unit = seg.units[0]
+    unit["rows"] = (0, 1000)
+    anchor: ocr.TextBox = ((300, 530, 520, 560), "sample.io")
+    alone = ocr_stamps.find_stamps(seg.cv, unit, [anchor], _ctx())
+    assert [m.box for m in alone.matches] == [(292, 22, 528, 68)]
+    res = ocr_stamps.find_stamps(seg.cv, unit, [anchor, ((320, 503, 420, 523), "READ AT")], _ctx())
+    assert res.matches == ()
+    assert res.refused is not None
+    assert "page boundary" in res.refused
 
 
 @budget(load="fs")
