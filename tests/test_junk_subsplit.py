@@ -730,3 +730,12 @@ def test_a_remainder_is_clean_without_stamps_and_junk_words(tmp_path):
     texts = {"Hello there": True, "asurascans.com": False, "see mangadot.net/x": False, _CARD: False}
     for text, clean in texts.items():
         assert subsplit.is_clean(_ctx(seg, lambda _im, t=text: [(20, 40, t)]), (0, 200)) is clean, text
+
+
+@budget(load="fs", seconds=1.0)
+def test_a_stamp_read_twice_over_a_tile_overlap_counts_once(tmp_path):
+    stamp = (270, 290, "asurascans.com")
+    lines = [(60, 90, "Hello there"), (225, 260, "thanks for reading it"), stamp, stamp, (400, 430, "Go away")]
+    known = _decisions(wordings=[("s1", "thanks for reading it asurascans.com", 100)])
+    got = subsplit.carve(_ctx(_carve_seg(tmp_path), lambda _im: lines, decisions=known), (0, 500), None)
+    assert got == subsplit.Carving((206, 306), ((206, 306),))

@@ -2087,6 +2087,22 @@ def test_what_is_not_carved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
 
 
 @budget(load="fs", seconds=1.0)
+def test_pages_and_clean_strips_never_enter_the_carve_step(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    tried: list[tuple[int, int]] = []
+    monkeypatch.setattr(subsplit, "carve", lambda _ctx, rows, _ev: tried.append(rows))
+    seg, _, opts = _bands(tmp_path, [(130, "hello there"), (200, "how are you"), (130, "go away")])
+    assert runner.run_chapter(seg, _decided(), opts).status == "done"
+    assert tried == [], "a strip with no question and no `contains junk` block"
+
+    path, name, size = _save_page(tmp_path, "page.png", _make_art(700, 500, seed=92))
+    pages = segment.segment_chapter([path], [name], [size], layout="pages", aspects=(1.4,))
+    no_text = opts._replace(ocr_fn=lambda ims: ["" for _ in ims], ocr_lines_fn=lambda _im: [])
+    mixed = _decided(*(("contains junk", "signature", u["signature"], None) for u in pages.units if u["signature"]))
+    assert runner.run_chapter(pages, mixed, no_text).kept_notes
+    assert tried == [], "a `pages` chapter"
+
+
+@budget(load="fs", seconds=1.0)
 def test_the_carve_step_leaves_the_edge_splits_card_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     seg, spans, opts = _bands(tmp_path, [(100, _CARD), (60, "hot deals"), (100, _CARD), (400, "go away")])
     tried: list[tuple[int, int]] = []

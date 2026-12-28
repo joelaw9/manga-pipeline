@@ -1891,11 +1891,14 @@ def _makes_split_off(state: _LoopState, target: _SubsplitTarget) -> bool:
     return _is_unresolved_cj(state, target.uid) or propose.within_any(target.scan_rows, state.split_off)
 
 
-def _record_split_off(state: _LoopState, rows: tuple[int, int], junk: Sequence[tuple[int, int]]) -> None:
-    """Record that the block at `rows` was split and which of its pieces are junk."""
+def _record_split_off(
+    state: _LoopState, rows: tuple[int, int], children: Sequence[segment.Unit], junk: Sequence[tuple[int, int]]
+) -> None:
+    """Record that the block at `rows` was split into `children`, of which those inside `junk` are junk."""
     state.split_off.append(rows)
     # A junk piece that is split again is junk only where its own junk pieces are.
-    state.split_junk = [*(r for r in state.split_junk if not propose.within_any(r, [rows])), *junk]
+    kept = [r for r in state.split_junk if not propose.within_any(r, [rows])]
+    state.split_junk = [*kept, *(c["rows"] for c in children if propose.within_any(c["rows"], junk))]
 
 
 def _commit_subsplit(
@@ -1910,7 +1913,7 @@ def _commit_subsplit(
     if state.seg.cv.layout == "strip":
         state.subsplit_banners.append(cand.banner_rows)
         if _makes_split_off(state, target):
-            _record_split_off(state, target.scan_rows, [cand.banner_rows])
+            _record_split_off(state, target.scan_rows, children, [cand.banner_rows])
     _replace_with_children(state, work, target, children)
     if cand.remainder_clean:
         state.subsplit_clean_remainders.update(
@@ -2101,7 +2104,7 @@ def _carve_block(
     state.extra_splits.extend(new_splits)
     _replace_with_children(state, work, _SubsplitTarget(uid, "block", rows, None, uid), children)
     state.carved.append(rows)
-    _record_split_off(state, rows, carving.junk_rows)
+    _record_split_off(state, rows, children, carving.junk_rows)
     others = [c["rows"] for c in children if not propose.within_any(c["rows"], carving.junk_rows)]
     state.subsplit_clean_remainders.update(r for r in others if subsplit.is_clean(sub_ctx, r))
 

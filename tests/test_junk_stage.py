@@ -39,6 +39,7 @@ from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.junk import (
     badges,
     decision_store,
+    keys,
     marks,
     ml_scorer,
     ocr,
@@ -1484,6 +1485,51 @@ def test_a_remembered_cut_with_non_blank_outside_mask_is_kept(site, monkeypatch)
     assert site.rows("SELECT resolution FROM judged_unit WHERE resolution = 'kept'"), "dirty cut must be kept"
     ((notes,),) = site.rows("SELECT notes FROM chapter")
     assert "non-blank pixels outside mask" in (notes or ""), notes
+
+
+@budget(load="db", seconds=30)
+def test_a_card_cut_out_of_strip_art_is_asked_about_once_and_removed_by_its_answer(site, monkeypatch):
+    short = "read on discord.gg/abc"
+    arr = np.random.default_rng(7).integers(30, 200, (2400, 500, 3), dtype=np.uint8)
+    arr[700:714] = arr[914:928] = 255
+    whole = [(300, 320, "hello there"), (800, 820, short), (1500, 1520, "go away")]
+
+    def lines(im):
+        return [(90, 110, short)] if im.height < 300 else whole if im.height > 2000 else []
+
+    monkeypatch.setattr(ocr, "text", lambda im, _device, _model_dir: "\n".join(t for *_, t in lines(im)))
+    monkeypatch.setattr(junk_stage, "_make_ocr_lines_fn", lambda _cfg: lines)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        at = db.now(conn)
+        act = decision_store.new_act(conn, "test", at)
+        other = images.signature(Image.open(io.BytesIO(noise("elsewhere", (500, 200)))))
+        elsewhere = decision_store.KeySpec("signature", images.sig_to_str(other))
+        wording = decision_store.KeySpec("wording", present(keys.wording_key(short)), 400)
+        write = decision_store.DecisionWrite(
+            series_key="Long",
+            nature="junk",
+            determiner="human",
+            decided_at=at,
+            keys=(elsewhere, wording),
+            command="test",
+        )
+        decision_store.upsert(conn, write, act_id=act)
+    site.world.kavita_series("Long", layout="strip")
+    site.mangas["Long"] = site.world.manga("Long")
+    site.download("Long", 2, _single_png_cbz(arr))
+    site.parts()
+    for _ in range(2):
+        assert site.chapters() == [("junk", "waiting", "junk_decision")], "a stored short wording ends no wait"
+        (question,) = open_questions(site)
+        assert "wording" not in {k.key_kind for k in question.meta.extra_keys}
+        run_part(site.cfg, process)
+    decide_question_rows(site, [question], "junk")
+    run_part(site.cfg, process)
+    assert all(c[0] != "junk" for c in site.chapters())
+    ((raw_doc,),) = site.rows("SELECT document FROM dossier ORDER BY id DESC LIMIT 1")
+    removed = [op["rows"] for op in json.loads(raw_doc)["edit"]["ops"] if op["op"] == "remove_rows"]
+    assert [714, 914] in removed, removed
+    assert all(700 <= a < b <= 928 for a, b in removed), "the card and its white gutters, no art"
 
 
 @budget(load="db", seconds=30)

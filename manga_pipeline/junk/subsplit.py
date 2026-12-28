@@ -699,7 +699,7 @@ def _spaced_edges(edges_in: Sequence[tuple[int, int]], min_gap: float) -> list[t
 
 
 def _is_junk_part(ctx: SubsplitContext, rows: tuple[int, int], lines: Sequence[ocr.Line]) -> bool:
-    part = [ln for ln in lines if rows[0] <= (ln[0] + ln[1]) / 2 < rows[1]]
+    part = _dedup_lines([ln for ln in lines if rows[0] <= (ln[0] + ln[1]) / 2 < rows[1]])
     text = "\n".join(txt for _, _, txt in part)
     others = split_compact_stamps(part)[1]
     if not others or ocr.is_suppressed(text, ctx.words):
