@@ -1,7 +1,7 @@
 """The Claude Code guard hook (AGENTS.md, "Merging"): `scripts/hooks/`.
 
-The guard reads a tool call and names why it is refused, or nothing. It reads the words of each command in the text: a
-direct act is refused, an alias or a script is not (the rule in AGENTS.md still holds for those).
+The guard reads a tool call and names why it is refused, or nothing. A long flag is refused wherever it stands in the
+text; `-n`, the settings and an automatic merge are read from the words of each command.
 """
 
 import json
@@ -18,71 +18,100 @@ from tests.timing import budget
 ROOT = Path(__file__).resolve().parent.parent
 
 
+# Commands that hold a whole flag: the guard refuses each, whatever quotes, here-documents or shells surround it.
+FLAG_IN_TEXT = [
+    "git commit --no-verify -m x",
+    "git push --no-verify",
+    "echo ok\ngit commit --NO-VERIFY -m x",
+    "git merge --ff-only main",
+    "git merge --ff main",
+    "git -C ../wt merge --ff-only main",
+    "(git pull --ff-only)",
+    "`git commit --no-verify -m x`",
+    "x=`git merge --ff-only main`",
+    'out="$(git merge --ff-only main 2>&1)"; echo "$out"',
+    'bash -c "git commit --no-verify -m x"',
+    "wsl bash -lc 'git pull --ff-only'",
+    "eval 'git merge --ff-only main'",
+    "FLAGS=--ff-only; git merge $FLAGS main",
+    "git merge ${x:- --ff-only} main",
+    "git merge {--ff-only,main}",
+    "git config branch.main.mergeOptions --ff",
+    'git config alias.m "merge --ff-only"',
+    "# don't\ngit commit --no-verify -m x\n# isn't",
+    "git commit -F - <<'EOF'\nDon't x\nEOF\ngit merge --ff-only main; echo 'it'",
+    'git commit -m "$(cat <<\'EOF\'\nfix: 5" wide\nEOF\n)" --no-verify',
+    "git commit -m \"$(cat <<'EOF'\nfix: don't\nEOF\n)\" --no-verify",
+    "cat > n.txt <<'EOF'\nit's\nEOF\ngit commit -m \"a\nb\" --no-verify",
+    "cat > n.txt <<'EOF'\nit's\nEOF\ngit commit -m \"fix; (a)\" --no-verify",
+    "# main hasn't moved\ngit fetch\ngit merge --ff-only origin/main\n# so it's done",
+    "git commit -m @'\nfix: x\n'@ --no-verify",
+    "git commit -m @'\nfix: don't\n'@ --no-verify",
+    "git commit -m 'C:\\x\\' ; git merge --ff-only b",
+    "$o = git merge --ff-only main",
+    "if ($true) { git merge --ff-only main }",
+    "git commit -m 'never use --no-verify'",
+    "git commit -m x -- --no-verify",
+    "git tag -a v1 -m '--ff'",
+    "git grep -n -e --no-verify",
+    "git diff | grep --ff",
+]
+
+
+@pytest.mark.parametrize("tool", ["Bash", "PowerShell"])
+@pytest.mark.parametrize("command", FLAG_IN_TEXT)
+@budget(load="pure")
+def test_a_whole_flag_anywhere_in_the_text_is_refused(command, tool):
+    assert guard_git.decide(tool, {"command": command}), f"{command!r} holds a refused flag as a whole word"
+
+
 @pytest.mark.parametrize(
-    "command",
+    ("command", "reason"),
     [
-        "git commit --no-verify -m x",
-        "git push --no-verify",
-        "echo ok\ngit commit --NO-VERIFY -m x",
-        "git commit --no-verif -m x",
-        "git merge --no-veri b",
-        "git commit -n",
-        "git commit -nm x",
-        "git commit -anm 'a message'",
-        "git commit -m x -n",
-        "git commit -m 'a; b' \\\n  -n",
-        "git -C ../wt -c user.name=x commit -n",
-        "git am -n x.patch",
-        "(cd x && git commit -n)",
-        "git commit 2>&1 -n | tail -1",
-        "'C:\\Program Files\\Git\\bin\\git.exe' commit -n",
+        ("git commit --no-verif -m x", guard_git.SKIP),
+        ("git merge --no-veri b", guard_git.SKIP),
+        ("git am --no-v x.patch", guard_git.SKIP),
+        ("git commit -n", guard_git.SKIP),
+        ("git commit -nm x", guard_git.SKIP),
+        ("git commit -anm 'a message'", guard_git.SKIP),
+        ("git commit -m x -n", guard_git.SKIP),
+        ("git commit -m 'x'-n -n", guard_git.SKIP),
+        ("git commit --amend --no-edit -n", guard_git.SKIP),
+        ("git commit -C HEAD -n", guard_git.SKIP),
+        ("git commit -m 'a; b' \\\n  -n", guard_git.SKIP),
+        ('git commit -m "it\'s" && git commit -m "it\'s" -n', guard_git.SKIP),
+        ("git -C ../wt -c user.name=x commit -n", guard_git.SKIP),
+        ("git am -n x.patch", guard_git.SKIP),
+        ("git am -m -n x.patch", guard_git.SKIP),
+        ("(cd x && git commit -n)", guard_git.SKIP),
+        ("out=$(git commit -n)", guard_git.SKIP),
+        ("'C:\\Program Files\\Git\\bin\\git.exe' commit -n", guard_git.SKIP),
+        ("git merge --ff-o main", guard_git.NO_HOOK),
+        ("git -c merge.ff=true merge b", guard_git.SETTING),
+        ("git -c merge.ff merge b", guard_git.SETTING),
+        ("git -c core.hooksPath=/dev/null commit -m x", guard_git.SETTING),
+        ("git -c CORE.HOOKSPATH= commit -m x", guard_git.SETTING),
+        ("git config core.hooksPath x", guard_git.SETTING),
+        ("git config --local core.hooksPath 'x y'", guard_git.SETTING),
+        ("git config --replace-all core.hooksPath x", guard_git.SETTING),
+        ("git config set core.hooksPath x", guard_git.SETTING),
+        ("git config set --all core.hooksPath x --comment --get", guard_git.SETTING),
+        ('git config core.hooksPath "$(git rev-parse --show-toplevel)/.githooks"', guard_git.SETTING),
+        ("git config core.hooksPath get", guard_git.SETTING),
+        ("git config core.hooksPath list", guard_git.SETTING),
+        ("git config core.hooksPath -- /dev/null", guard_git.SETTING),
+        ("git config --unset core.hooksPath", guard_git.SETTING),
+        ("git config unset core.hooksPath", guard_git.SETTING),
+        ("git config --remove-section core", guard_git.SETTING),
+        ("git config --local remove-section merge", guard_git.SETTING),
+        ("git config merge.ff only", guard_git.SETTING),
+        ("gh pr merge 5 --auto --merge", guard_git.AUTO),
+        ("gh -R o/r pr merge 5 --auto=true", guard_git.AUTO),
     ],
 )
 @budget(load="pure")
-def test_the_git_guard_refuses_a_hook_skip(command):
-    assert guard_git.decide("Bash", {"command": command}) == guard_git.SKIP, f"{command!r} skips the hooks: refused"
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
-        "git merge --ff-only main",
-        "git merge --ff main",
-        "git merge --ff-o main",
-        "git -C ../wt merge --ff-only main",
-        "(git pull --ff-only)",
-    ],
-)
-@budget(load="pure")
-def test_the_git_guard_refuses_a_fast_forward(command):
-    assert guard_git.decide("Bash", {"command": command}) == guard_git.FAST_FORWARD, f"{command!r} runs no hook"
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
-        "git -c merge.ff=true merge b",
-        "git -c merge.ff=only merge b",
-        "git -c merge.ff merge b",
-        "git -c core.hooksPath=/dev/null commit -m x",
-        "git -c CORE.HOOKSPATH= commit -m x",
-        "git config core.hooksPath x",
-        "git config --local core.hooksPath 'x y'",
-        "git config set core.hooksPath x",
-        "git config --unset core.hooksPath",
-        "git config unset core.hooksPath",
-        "git config merge.ff only",
-    ],
-)
-@budget(load="pure")
-def test_the_git_guard_refuses_a_setting_that_turns_the_hooks_off(command):
-    assert guard_git.decide("Bash", {"command": command}) == guard_git.SETTING, f"{command!r} is refused"
-
-
-@pytest.mark.parametrize("command", ["gh pr merge 5 --auto --merge", "gh pr merge --auto=true 5"])
-@budget(load="pure")
-def test_the_git_guard_refuses_an_automatic_merge(command):
-    assert guard_git.decide("Bash", {"command": command}) == guard_git.AUTO, f"{command!r} waits for no check"
+def test_the_git_guard_refuses_what_skips_the_hooks_or_the_checks(command, reason):
+    assert guard_git.decide("Bash", {"command": command}) == reason, f"{command!r} is refused, for its own reason"
 
 
 @pytest.mark.parametrize(
@@ -92,25 +121,38 @@ def test_the_git_guard_refuses_an_automatic_merge(command):
         "git merge --no-ff feat/x",
         "git merge -n feat/x",
         "git push -n",
+        "git revert -n HEAD",
+        "git cherry-pick -n x",
         "git pull",
         "git log -n 5",
         "git log --diff-filter=A",
+        "git show --stat -n 3",
         "git commit -m x && git log -n 5",
+        'git commit -m "x" | tail -n 3',
+        "git commit -m x 2>&1 | head -n3",
         "git commit -uno -m x",
         "git commit -mn",
         "git commit -m '-n is refused'",
-        "git commit -m 'never use --no-verify or --ff' -m \"it's -n\"",
+        "git commit -qm 'skip -n and no-verify talk'",
         "git commit -m x -- -n",
         "git commit --no-verbose -m x",
-        'echo "never use git commit --no-verify"',
-        "git grep -n -e --no-verify",
+        'git commit -m "$(cat <<\'EOF\'\nAdd "pytest -n auto" support\nEOF\n)"',
+        'git commit -m "$(cat <<\'EOF\'\nCatch "git commit -n" in the guard\nEOF\n)"',
+        'git commit -m "$(cat <<\'EOF\'\nCatch "a git commit -n here" in it\nEOF\n)"',
+        'git commit -m "$(cat <<\'EOF\'\nfix: "head -n 5" and it\'s 5" wide\nEOF\n)"',
+        'git commit -m "$(cat <<\'EOF\'\nfix: 5" wide\nEOF\n)" && git log -n 5',
         "git -c core.hooksPath=.githooks commit -m x",
         "git -c merge.ff=false merge b",
         "git config core.hooksPath",
+        "git config merge.ff",
         "git config core.hooksPath 2>/dev/null",
+        "git config --get core.hooksPath x",
         "git config --show-origin --get-all core.hooksPath",
+        "git config --default x --get core.hooksPath",
+        "git config --type=path core.hooksPath",
         "git config get core.hooksPath",
-        "git config core.hooksPath .githooks",
+        "git config --get core.hooksPath || git config core.hooksPath .githooks",
+        "git config --unset user.name",
         "git config user.name x",
         "gh pr merge 5 --merge --match-head-commit abc",
         "gh pr merge 5 --disable-auto",
@@ -122,20 +164,27 @@ def test_the_git_guard_passes_other_commands(command):
     assert guard_git.decide("Bash", {"command": command}) is None, f"{command!r} is allowed"
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git commit -m x -n; echo it's",
+        'bash -c "git commit -n"',
+        "`git commit -n`",
+        "git commit 2>&1 -n",
+        'git commit -m "a\nb" -n',
+        "git am -mn x.patch",
+        "git commit --no-\\\nverify -m x",
+        "git config --rename-section core x",
+    ],
+)
 @budget(load="pure")
-def test_a_command_with_an_open_quote_is_read_without_quotes():
-    text = "cat <<EOF\nit's\nEOF\ngit commit "
-    assert guard_git.decide("Bash", {"command": text + "-n"}) == guard_git.SKIP, "a direct act is still refused"
-    assert guard_git.decide("Bash", {"command": text + "-m x"}) is None, "a plain commit passes"
+def test_what_the_docstring_says_passes_does(command):
+    assert guard_git.decide("Bash", {"command": command}) is None, f"{command!r} is a stated limit"
 
 
 @pytest.mark.parametrize(
     "command",
-    [
-        "git merge --ff-only main",
-        "& 'C:\\Git\\git.exe' commit `\n -n",
-        "Set-Location C:\\x\\\ngit commit -n",
-    ],
+    ["& 'C:\\Git\\git.exe' commit `\n -n", "Set-Location C:\\x\\\ngit commit -n", "git commit -m 'it''s' -n"],
 )
 @budget(load="pure")
 def test_the_git_guard_reads_powershell(command):

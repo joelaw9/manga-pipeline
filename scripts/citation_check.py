@@ -39,6 +39,8 @@ NEXT = r"""\s*(?:,\s*and\s+|,\s*(?:[^"',;:().]*;\s*)?|;\s*|\s+and\s+)""" + NAME
 CITATION = re.compile(rf"SPEC\s+({NAME}(?:{NEXT})*)")
 QUOTED = re.compile(r""""([^"]+)"|'([^']+)'""")
 
+LAYOUT_TOKENS = frozenset({tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT})
+TEXT_TOKENS = frozenset({tokenize.STRING, tokenize.FSTRING_MIDDLE})
 MD = MarkdownIt("commonmark").enable("table")
 
 
@@ -67,11 +69,11 @@ def python_texts(source: str) -> list[str]:
     for tok in tokenize.generate_tokens(io.StringIO(source).readline):
         if tok.type == tokenize.COMMENT:
             run.append(tok.string.lstrip("#"))
-        elif tok.type not in {tokenize.NL, tokenize.NEWLINE, tokenize.INDENT, tokenize.DEDENT}:
+        elif tok.type not in LAYOUT_TOKENS:
             if run:
                 texts.append(" ".join(run))
                 run = []
-            if tok.type in {tokenize.STRING, tokenize.FSTRING_MIDDLE}:
+            if tok.type in TEXT_TOKENS:
                 texts.append(tok.string)
     if run:
         texts.append(" ".join(run))

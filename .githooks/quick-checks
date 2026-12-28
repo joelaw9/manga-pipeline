@@ -1,10 +1,11 @@
 #!/bin/sh
-# The checks of every commit, on its own (pre-commit) or as the first part of static-checks: no ignored file is staged,
-# then side by side, to stay quick, lint, format, SPEC citations and the Layout table. These 4 read the working tree,
-# not the index.
-ignored="$(git ls-files -ci --exclude-standard)" || exit 1
+# The checks of every commit, on its own (pre-commit) or as the first part of static-checks: no tracked file is one a
+# .gitignore of the repository covers, then, side by side to stay quick, lint, format, SPEC citations and the
+# Layout table. These 4 read the working tree, not the index.
+ignored="$(git ls-files -ci --exclude-per-directory=.gitignore)" || exit 1
 if [ -n "$ignored" ]; then
-  echo "quick-checks: .gitignore covers these staged files; unstage each with: git rm --cached FILE" >&2
+  echo "quick-checks: a .gitignore covers these tracked files. One this commit adds: git rm --cached FILE." \
+    "One already committed: change the .gitignore rule." >&2
   echo "$ignored" >&2
   exit 1
 fi
