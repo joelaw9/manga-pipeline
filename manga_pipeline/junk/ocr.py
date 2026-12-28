@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import TypedDict, TypeIs
 
 import numpy as np
+import onnxruntime
 from numpy.typing import NDArray
 from PIL import Image
 
@@ -143,7 +144,7 @@ def _model_problem(model_dir: Path) -> str | None:
 def provider_problem(device: str, model_dir: Path) -> str | None:
     """Return why `device` cannot run OCR with `model_dir` here, or None.
 
-    Unknown device, missing OCR model file, no onnxruntime, or a session on the device's provider that falls back to
+    Unknown device, missing OCR model file, or a session on the device's provider that falls back to
     another (listing a provider is no proof it loads).
     """
     if device not in PROVIDERS:
@@ -152,8 +153,6 @@ def provider_problem(device: str, model_dir: Path) -> str | None:
     if model_err is not None:
         return model_err
     try:
-        import onnxruntime  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR; every command imports junk.ocr
-
         if device == "cuda":
             onnxruntime.preload_dlls()
         model = model_dir / DET_MEDIUM_NAME
@@ -164,7 +163,7 @@ def provider_problem(device: str, model_dir: Path) -> str | None:
             str(model), options, providers=list(dict.fromkeys([PROVIDERS[device], "CPUExecutionProvider"]))
         )
         first = session.get_providers()[0]
-    except Exception as e:  # noqa: BLE001  # a missing or broken onnxruntime raises many types; reported as text
+    except Exception as e:  # noqa: BLE001  # onnxruntime raises many types for a device it cannot start; reported as text
         return f"OCR on {device} cannot start: {type(e).__name__}: {e}"
     if first != PROVIDERS[device]:
         return f"OCR on {device}: onnxruntime ran the session on {first}, not {PROVIDERS[device]}"
@@ -172,7 +171,7 @@ def provider_problem(device: str, model_dir: Path) -> str | None:
 
 
 def _extract_boxes(result: object) -> list[TextBox]:
-    from rapidocr.utils.output import RapidOCROutput  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR
+    from rapidocr.utils.output import RapidOCROutput  # noqa: PLC0415  # lazy: 0.5 s at every command's start otherwise
 
     if not isinstance(result, RapidOCROutput):  # detection, classification and recognition all run
         msg = f"RapidOCR returned {type(result).__name__}, not its full result"
@@ -200,8 +199,7 @@ def make_reader(device: str, *, det_model: Path, rec_model: Path) -> Reader:
         if not path.is_file():
             msg = f"OCR model missing: {path} (run python -m scripts.fetch_ocr_models)"
             raise FileNotFoundError(msg)
-    import onnxruntime  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR; every command imports junk.ocr
-    from rapidocr import ModelType, OCRVersion, RapidOCR  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR
+    from rapidocr import ModelType, OCRVersion, RapidOCR  # noqa: PLC0415  # lazy: 0.5 s at every command's start otherwise
 
     if device == "cuda":
         onnxruntime.preload_dlls()
@@ -233,8 +231,7 @@ def _new_line_reader(device: str) -> LineReader:
     if not KOREAN_MODEL.is_file():
         msg = f"OCR Korean model missing: {KOREAN_MODEL}"
         raise FileNotFoundError(msg)
-    import onnxruntime  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR; every command imports junk.ocr
-    from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR  # noqa: PLC0415  # lazy: only process loads onnxruntime/RapidOCR
+    from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR  # noqa: PLC0415  # lazy: 0.5 s at every command's start otherwise
 
     if device == "cuda":
         onnxruntime.preload_dlls()

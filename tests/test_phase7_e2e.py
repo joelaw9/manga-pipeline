@@ -20,6 +20,7 @@ import dataclasses
 import io
 import json
 import os
+import secrets
 import sys
 import zipfile
 from collections import Counter
@@ -463,7 +464,7 @@ def test_check_6_resolver_cuts_kept_unit_and_rework_clears_worklist(site: Site, 
             conn.execute("UPDATE published_file SET junk_dossier = %s WHERE id = %s", (old_dossier, pf_id))
         assert len(resolver_store.worklist(conn)) == 1
 
-    token = "secret-e2e-token-6"  # noqa: S105
+    token = secrets.token_hex(16)
     script = tmp_path / "mock_claude_cut.py"
     script.write_text(
         "\n".join(
@@ -652,7 +653,7 @@ def test_check_8_resolver_staff_credits_cut_refused_without_needs_human(site: Si
         with db.transaction(conn):
             conn.execute("UPDATE published_file SET junk_dossier = %s WHERE id = %s", (dossier_id, pf_id))
 
-    token = "secret-e2e-token-8"  # noqa: S105
+    token = secrets.token_hex(16)
     script = tmp_path / "mock_claude_credit.py"
     script.write_text(
         "\n".join(

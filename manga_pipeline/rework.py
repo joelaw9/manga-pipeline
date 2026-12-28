@@ -27,7 +27,7 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, NamedTuple, NotRequired, TypedDict
+from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict
 
 import numpy as np
 from PIL import Image
@@ -52,6 +52,9 @@ from manga_pipeline.db import sql
 from manga_pipeline.junk import dossier_store, offer
 from manga_pipeline.stages import comicinfo as comicinfo_stage
 from manga_pipeline.stages import convert
+
+if TYPE_CHECKING:
+    from manga_pipeline.replies import Json
 
 log = logging.getLogger(__name__)
 
@@ -86,8 +89,43 @@ def is_rework(row: db.Row) -> bool:
 
 
 def read_result(text: str) -> ReworkResult:
-    """Decode a rework chapter's `convert_result` JSON text."""
-    return json.loads(text)
+    """Return a rework chapter's `convert_result` (JSON text); ValueError unless it has exactly the fields and types."""
+    raw: Json = json.loads(text)
+    match raw:
+        case {
+            "rework": True,
+            "pages_in": int(pages_in),
+            "pages_out": int(pages_out),
+            "dropped": list(dropped),
+            "dropped_names": list(dropped_names),
+            "format": dict(formats),
+            "junk": int(junk) | float(junk),
+            "page0_changed": bool(page0_changed),
+        } if not any(isinstance(n, bool) for n in (pages_in, pages_out, junk)):
+            result: ReworkResult = {
+                "rework": True,
+                "pages_in": pages_in,
+                "pages_out": pages_out,
+                "dropped": [i for i in dropped if isinstance(i, int) and not isinstance(i, bool)],
+                "dropped_names": [n for n in dropped_names if isinstance(n, str)],
+                "format": {
+                    name: count
+                    for name, count in formats.items()
+                    if isinstance(count, int) and not isinstance(count, bool)
+                },
+                "junk": junk,
+                "page0_changed": page0_changed,
+            }
+            if isinstance(reshaped := raw.get("reshaped"), bool):
+                result["reshaped"] = reshaped
+            if isinstance(delta := raw.get("reshape_delta"), int) and not isinstance(delta, bool):
+                result["reshape_delta"] = delta
+            if result == raw:
+                return result
+        case _:
+            pass
+    msg = f"convert_result is not a rework result: {text[:200]}"
+    raise ValueError(msg)
 
 
 def _compute_digest(cbz: Path) -> str | None:

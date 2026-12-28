@@ -5,6 +5,7 @@ import errno
 import io
 import json
 import os
+import secrets
 import sys
 import zipfile
 from contextlib import closing
@@ -486,7 +487,7 @@ def test_resolve_run_end_to_end_and_failure_never_sets_needs_human(site, tmp_pat
         dec_id = _seed_decision(conn, "Alpha", sig_str, nature="contains junk", determiner="claude")
         _seed_dossier_with_kept(conn, "Alpha", pf_id, "signature", sig_str, decision_id=dec_id)
 
-    token = "secret-resolve-token-xyz"  # noqa: S105
+    token = secrets.token_hex(16)
     script = tmp_path / "mock_claude.py"
     mock_body = "\n".join(
         [
@@ -844,7 +845,7 @@ def test_resolve_manifest_includes_target_hint_and_handles_legacy_decided_missin
                 )
             )
 
-    manifest = resolve_run._build_manifest(site.cfg, items, [NOWHERE] * len(items))  # noqa: SLF001
+    manifest = resolve_run.build_manifest(site.cfg, items, [NOWHERE] * len(items))
     blocks = manifest.split("item ")[1:]
     assert len(blocks) == 8
     assert "  target: unit=block zone=first page=0 rows=100:420 canvas_height=320" in blocks[0]
@@ -870,7 +871,7 @@ def test_resolve_manifest_includes_target_hint_and_handles_legacy_decided_missin
 
     monkeypatch.setattr(Path, "read_bytes", _boom_read)
     with pytest.raises(workflow.Unreachable, match="share"):
-        resolve_run._build_manifest(site.cfg, [items[0]], [NOWHERE])  # noqa: SLF001
+        resolve_run.build_manifest(site.cfg, [items[0]], [NOWHERE])
 
 
 @budget(load="db")

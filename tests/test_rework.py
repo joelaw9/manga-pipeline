@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from manga_pipeline import (
@@ -1018,6 +1019,40 @@ def test_rework_transfer_offers_dedupes_and_subsumes_rows(tmp_path: Path, monkey
         leftover = conn.execute("SELECT count(*) FROM offer WHERE published_file_id = %s", (pf_id,)).fetchone()
         assert leftover is not None
         assert leftover[0] == 0
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"pages_out": None},
+        {"pages_in": True},
+        {"dropped": [True]},
+        {"dropped": ["1"]},
+        {"dropped_names": [1]},
+        {"format": {"AVIF": "2"}},
+        {"rework": False},
+        {"reshaped": "yes"},
+        {"reshape_delta": True},
+        {"unknown": 1},
+    ],
+)
+def test_a_stored_result_of_another_shape_is_refused(change):
+    result = {
+        "rework": True,
+        "pages_in": 3,
+        "pages_out": 2,
+        "dropped": [1],
+        "dropped_names": ["001.jpg"],
+        "format": {"AVIF": 2},
+        "junk": 0,
+        "page0_changed": False,
+    }
+    assert rework.read_result(json.dumps(result)) == result
+    restitched = result | {"reshaped": True, "reshape_delta": -2}
+    assert rework.read_result(json.dumps(restitched)) == restitched
+    with pytest.raises(ValueError, match="not a rework result"):
+        rework.read_result(json.dumps(result | change))
 
 
 @budget(load="pool", seconds=30)

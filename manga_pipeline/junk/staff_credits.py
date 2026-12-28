@@ -14,9 +14,34 @@ from manga_pipeline.junk import ocr
 
 # staff roles a credit line opens with; LOOSE ones count only when no letter of their own script follows
 CREDIT_ROLES = (
-    "원작", "작화", "글", "그림", "스토리", "각색", "각본", "콘티", "연출", "선화", "채색", "밑색", "펜터치", "배경",
-    "보정", "책임편집", "편집", "기획", "제작", "발행", "유통", "총괄", "담당", "식자", "어시스턴트", "프로듀서", "PD",
-)  # fmt: skip
+    "원작",
+    "작화",
+    "글",
+    "그림",
+    "스토리",
+    "각색",
+    "각본",
+    "콘티",
+    "연출",
+    "선화",
+    "채색",
+    "밑색",
+    "펜터치",
+    "배경",
+    "보정",
+    "책임편집",
+    "편집",
+    "기획",
+    "제작",
+    "발행",
+    "유통",
+    "총괄",
+    "담당",
+    "식자",
+    "어시스턴트",
+    "프로듀서",
+    "PD",
+)
 LOOSE = ("글", "그림", "PD")  # 그림자, 글자 and PDF are no credits
 NOTICE_WORDS = ("저작", "무단", "금합니다")  # a copyright or anti-piracy notice line names no role
 LEADERS = " \t[(<·•|※-"  # bullets and brackets before a role

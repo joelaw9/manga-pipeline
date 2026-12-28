@@ -400,11 +400,21 @@ NO_KAVITA_ID = (
         (_set(NO_KAVITA_ID), "its series is not in Kavita"),
     ],
     ids=[
-        "unconfirmed", "busy", "no-previous-values", "purged", "unreadable", "library-missing", "series-renamed",
-        "rewritten", "cover-rewritten",
-        "joined", "series-not-ok", "out-of-scope", "not-in-kavita",
+        "unconfirmed",
+        "busy",
+        "no-previous-values",
+        "purged",
+        "unreadable",
+        "library-missing",
+        "series-renamed",
+        "rewritten",
+        "cover-rewritten",
+        "joined",
+        "series-not-ok",
+        "out-of-scope",
+        "not-in-kavita",
     ],
-)  # fmt: skip
+)
 def test_a_file_a_restore_cannot_take_is_listed_with_why(world, change, why):
     _kid, adopted, _ = converted(world)
     file_id = adopted["Ch.1.cbz"]["id"]

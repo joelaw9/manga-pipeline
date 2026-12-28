@@ -126,7 +126,8 @@ class DossierSummary(NamedTuple):
     kept_notes: tuple[tuple[str, int], ...]
 
 
-def _parse_json_object(raw_text: str, label: str) -> dict[str, "Json"]:
+def parse_json_object(raw_text: str, label: str) -> dict[str, "Json"]:
+    """Return the JSON object a stored text holds; ValueError naming `label` for any other value."""
     raw: Json = json.loads(raw_text)
     if not isinstance(raw, dict):
         msg = f"{label} must be a JSON object, got {type(raw).__name__}"
@@ -135,7 +136,7 @@ def _parse_json_object(raw_text: str, label: str) -> dict[str, "Json"]:
 
 
 def _parse_counts(raw_text: str, label: str) -> dict[str, int]:
-    obj = _parse_json_object(raw_text, label)
+    obj = parse_json_object(raw_text, label)
     out: dict[str, int] = {}
     for k, v in obj.items():
         if type(v) is not int or v < 0:
@@ -231,7 +232,7 @@ def _validate_draft(draft: DossierDraft) -> None:
 
 
 def _row_to_dossier(row: db.Row) -> DossierRow:
-    doc = _parse_json_object(str(row[13]), "dossier.document")
+    doc = parse_json_object(str(row[13]), "dossier.document")
     return DossierRow(
         id=int(row[0]),
         series_key=str(row[1]),
