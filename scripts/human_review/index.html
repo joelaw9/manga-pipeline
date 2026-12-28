@@ -3064,7 +3064,7 @@ function renderAudit() {
 
 async function auditAnswer(dossierId, unitNo, answer, isRule) {
   const warn = isRule
-    ? `Mark rule infill dossier #${dossierId} unit ${unitNo} BAD? This records the bad audit only; restore the file manually with rewrite restore if needed.`
+    ? `Mark rule infill dossier #${dossierId} unit ${unitNo} BAD? This records the bad audit only; the file itself is not changed.`
     : `Mark dossier #${dossierId} unit ${unitNo} infill BAD? This disables infill on its decision and queues retained-original files on reach.`;
   if (answer === "bad" && !confirm(warn)) return;
   const bar = document.getElementById("actBar");
