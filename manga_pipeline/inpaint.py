@@ -23,6 +23,7 @@ THREADS = 4
 _INTER_THREADS = 1
 _MASK_HALF = 0.5
 _MIN_CHANNELS = 3
+_ORT_LOG_ERROR = 3
 
 
 class InpaintSession(Protocol):
@@ -81,6 +82,7 @@ def _load_session(path: Path) -> _CachedSession:
         options = ort.SessionOptions()
         options.intra_op_num_threads = THREADS
         options.inter_op_num_threads = _INTER_THREADS
+        ort.set_default_logger_severity(_ORT_LOG_ERROR)
         session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
         entry: _CachedSession = (session, threading.Lock())
         _sessions[key] = entry

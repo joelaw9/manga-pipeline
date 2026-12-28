@@ -8,7 +8,7 @@ from manga_pipeline.junk import auto_rules, junk_domains, ocr
 from tests.timing import budget
 
 WORDS: ocr.WordLists = {
-    "keywords": ["discord", "repost*", "clean*", "next chapter preview", ".com", ".top", ".me", "*scans"],
+    "keywords": ["discord", "repost*", "clean*", ".com", ".top", ".me", "*scans"],
     "weak": [".com", ".top", ".me", "*scans"],
     "paired": ["clean*"],
     "suppress": ["yen press", "all rights reserved"],

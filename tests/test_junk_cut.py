@@ -811,3 +811,35 @@ def test_seams_strip_skips_removed_zero_height_sliver_page_and_default_read_skip
     assert pages.digest is None
     assert pages.indexes == [0]
     assert pages.names[pages.indexes[0]] == "001.png"
+
+
+@budget(load="db", seconds=30)
+def test_check_cut_overlap_distinguishes_covered_failing_and_partial(site, run, monkeypatch):
+    """`_check_cut_overlap` reports covered (even with different blank margins), failing, and partial cuts."""
+    page = _banner_page(height=1200, y=100, banner_h=80, seed=55)
+    ch = _download_chapter(site, _cbz([page]), series="OverlapCut", layout="strip")
+    code, _, err = run("junk", "cut", str(ch), "100:180", "--apply-if-clean")
+    assert code == 0, err
+
+    # Different blank margins around the same anchor still count as covered.
+    code, _, err = run("junk", "cut", str(ch), "95:185")
+    assert code == 2
+    assert "already cuts this anchor" in err
+
+    # Failing old cut (non-blank outside mask) reports skipped, not already cuts.
+    calls = 0
+
+    def _fail_second(*_a, **_kw):
+        nonlocal calls
+        calls += 1
+        return (True, None) if calls == 1 else (False, "non-blank test")
+
+    monkeypatch.setattr(cut.outcome, "cut_rows_blank_outside_mask", _fail_second)
+    with pytest.raises(workflow.Refused, match=r"matches this anchor but skips it here \(non-blank test\)"):
+        cut.propose(site.cfg, cut.parse(str(ch), "100:180"))
+
+    # Passing old cut whose row span does not contain own.tight reports partial.
+    monkeypatch.setattr(cut.outcome, "cut_rows_blank_outside_mask", lambda *_a, **_kw: (True, None))
+    monkeypatch.setattr(cut.propose_lookup, "cut_row_span", lambda *_a, **_kw: (115, 165))
+    with pytest.raises(workflow.Refused, match=r"matches this anchor but cuts only rows 115:165"):
+        cut.propose(site.cfg, cut.parse(str(ch), "100:180"))

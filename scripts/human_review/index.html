@@ -2956,9 +2956,11 @@ function renderWorklist() {
       : `<span style="color:var(--muted)">none</span>`;
     const who = it.decision_id != null ? `#${it.decision_id} (${esc(it.determiner)})` : esc(it.rule || it.determiner);
     const cmds = `<code>junk cut --file ${it.sample_file_id}</code> · <code>junk blank --file ${it.sample_file_id}</code>`;
-    const retry = it.attempted_current
-      ? `<button class="btn primary" style="padding:2px 8px;font-size:11px;" onclick="wlRetry(${i})">Retry with resolver</button>`
-      : "";
+    const retry = it.key_kind === "template"
+      ? `<span style="color:var(--muted);font-size:11px;">manual only</span>`
+      : it.attempted_current
+        ? `<button class="btn primary" style="padding:2px 8px;font-size:11px;" onclick="wlRetry(${i})">Retry with resolver</button>`
+        : "";
     return `<tr>
       <td>${esc(it.series_name)}<br><span style="color:var(--muted);font-size:11px;">${esc(it.series_key)}</span></td>
       <td>${esc(it.key_kind)}<br><span class="wl-key" title="${esc(it.key_value)}">${esc(it.key_value)}</span></td>

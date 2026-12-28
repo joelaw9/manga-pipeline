@@ -21,7 +21,7 @@ import yaml
 from manga_pipeline import cli, config, db, errors, fleet, intake, logs, preflight, process
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
-from manga_pipeline.junk import groups, ml_embeddings, review, review_run
+from manga_pipeline.junk import groups, ml_embeddings, question_store, review, review_run, show
 from manga_pipeline.metadata import sources
 
 from tests import base_cfg
@@ -414,13 +414,19 @@ def test_the_junk_command_prefix_is_posix_with_forward_slashes():
 
 
 @budget(load="pure")
-def test_the_prompt_is_version_22_determiner_only():
-    """Prompt v22 is determiner-only: natures, optional subject/origin, no cut/settle commands."""
+def test_the_prompt_is_version_23_determiner_only():
+    """Prompt v23 is determiner-only: picture-read rule, A1/A3/badge/contains-junk rules, batching, no cut/settle."""
     text = review_run.PROMPT.read_text(encoding="utf-8")
-    assert "prompt version 22" in text
+    assert "prompt version 23" in text
     assert "determiner only" in text
     assert "junk cut" not in text
     assert "junk settle" not in text
+    assert "NEVER answer `junk` from OCR text alone" in text
+    assert "cut-off edge of a panel" in text
+    assert "parallel" in text
+    assert "contains-junk" in text
+    assert "official next-chapter preview panels" in text
+    assert "group sheet" in text
     for form in (
         "{prefix} list",
         "{prefix} show ID [ID ...]",
@@ -977,3 +983,66 @@ def test_review_run_syncs_embeddings_on_held_and_ran_and_swallows_errors(tmp_pat
     with closing(db.connect(site.cfg)) as conn:
         review_run.run(site.cfg, conn)
     assert sync_calls == []
+
+
+@budget(load="pure")
+def test_show_lines_deduplicates_non_empty_removed_lists_only(tmp_path, monkeypatch):
+    """`seen_removed` deduplicates identical non-empty `(chapter, removed)` lists and skips empty lists."""
+    cfg = copy.deepcopy(base_cfg())
+    cfg["paths"]["candidates"] = str(tmp_path / "cand")
+    cand = tmp_path / "cand"
+
+    def _make_q(qid: int, folder: str, chapter: int, removed: list[dict[str, Any]]) -> question_store.QuestionRow:
+        d = cand / folder
+        d.mkdir(parents=True, exist_ok=True)
+        info = {
+            "series": "Alpha",
+            "unit_kind": "block",
+            "ground": "own",
+            "zone": "head",
+            "reasons": ["r"],
+            "text": "t",
+            "wording": None,
+            "unit_height": 100,
+            "chapters": 1,
+            "position": {"chapter": chapter, "page": 0, "rows": [0, 100], "box": None, "height": 100},
+            "removed": removed,
+            "cited": [],
+            "page_end": None,
+            "semantic_own_series": False,
+        }
+        (d / "info.json").write_text(json.dumps(info), encoding="utf-8")
+        return question_store.QuestionRow(
+            id=qid,
+            series_key="Alpha",
+            key_kind="signature",
+            key_value=f"sig-{qid}",
+            unsure=False,
+            offered=False,
+            reasons=("r",),
+            folder=folder,
+            closed_at=None,
+            reviews=0,
+            review_id=None,
+            review_open=0,
+            meta=question_store.QuestionMeta(unit_kind="block"),
+        )
+
+    monkeypatch.setattr(show, "waiting_line", lambda _conn, _row: "waiting chapters 0: none")
+    monkeypatch.setattr(show, "seen_line", lambda _conn, _row: "seen in 0 chapters: none")
+    r_same = [{"start": 0, "end": 50, "label": "removed 0:50 decision 1"}]
+    r_diff = [{"start": 0, "end": 80, "label": "removed 0:80 decision 2"}]
+    q1 = _make_q(1, "q1", 10, r_same)
+    q2 = _make_q(2, "q2", 10, r_same)
+    q3 = _make_q(3, "q3", 10, r_diff)
+    q4 = _make_q(4, "q4", 10, [])
+    q5 = _make_q(5, "q5", 10, [])
+
+    seen: dict[tuple[int, tuple[str, ...]], int] = {}
+    fake_conn: Any = None
+    out = [show.lines(cfg, fake_conn, q, seen_removed=seen) for q in (q1, q2, q3, q4, q5)]
+    assert "removed 0:50 decision 1" in out[0]
+    assert "removed: same as question 1" in out[1]
+    assert "removed 0:80 decision 2" in out[2]
+    assert not any(line.startswith("removed") for line in out[3])
+    assert not any(line.startswith("removed") for line in out[4])

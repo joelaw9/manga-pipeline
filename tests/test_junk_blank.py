@@ -408,7 +408,7 @@ def test_a_shape_over_a_recorded_box_paint_mark_is_refused(site):
     with closing(db.connect(site.cfg)) as conn:
         blank.record(site.cfg, conn, args, digest_of(blank.propose(site.cfg, args)))
     shape = blank.parse(f"{chapter_id(site)}:1", None, corners(BOX), "0,0,0")
-    with pytest.raises(workflow.Refused, match="already blanks this mark"):
+    with pytest.raises(workflow.Refused, match="overlaps this mark only partially"):
         blank.propose(site.cfg, shape)
 
 
@@ -506,3 +506,126 @@ def test_blank_checks_all_published_files_caches_scan_and_populates_reach(site, 
         rows2 = conn.execute("SELECT published_file_id FROM reach").fetchall()
     assert len(pub_scans) == 2 * after_propose, f"cache miss must re-scan open + published: {pub_scans}"
     assert [int(r[0]) for r in rows2] == [pub_id]
+
+
+@budget(load="db", seconds=20)
+def test_paint_overlap_distinguishes_covered_partial_and_skipped_on_art(site, monkeypatch):
+    """Overlap checks report covered (incl. shifted-ground multi-word box), partial, and skipped-on-art."""
+    ch = chapter_id(site)
+    bx0, by0, bx1, by1 = map(int, BOX.split(","))
+
+    # 1. Shifted-ground multi-word box watermark: painted on white (255), checked on light grey (220).
+    p_white = np.full((600, 400, 3), 255, np.uint8)
+    _draw_mark(p_white, (50, 80, 100, 110))
+    _draw_mark(p_white, (130, 80, 200, 110))
+    p_grey = np.full((600, 400, 3), 220, np.uint8)
+    _draw_mark(p_grey, (50, 80, 100, 110))
+    _draw_mark(p_grey, (130, 80, 200, 110))
+    mw_box = "45,75,205,115"
+    with closing(db.connect(site.cfg)) as conn:
+        stored = db.one_row(conn, "SELECT download_path FROM chapter WHERE id = %s", (ch,))[0]
+    dl = config.to_local(site.cfg, stored)
+    archive.write(
+        dl,
+        [
+            ("001.png", _png_bytes(p_white)),
+            ("002.png", _png_bytes(p_grey)),
+        ],
+    )
+    mw_args = blank.parse(f"{ch}:0", mw_box, None, None)
+    with closing(db.connect(site.cfg)) as conn:
+        blank.record(site.cfg, conn, mw_args, digest_of(blank.propose(site.cfg, mw_args)))
+    with pytest.raises(workflow.Refused, match="already blanks this mark"):
+        blank.propose(site.cfg, blank.parse(f"{ch}:1", mw_box, None, None))
+
+    # 2. Wider box over a smaller recorded box reports partial overlap with m.box.
+    small_box = f"{bx0 + 4},{by0 + 4},{bx1 - 4},{by1 - 4}"
+    p_plain = np.full((1200, 900, 3), 255, np.uint8)
+    _draw_mark(p_plain, (bx0 + 8, by0 + 8, bx1 - 8, by1 - 8))
+    p_art = np.asarray(manga_page((900, 1200), seed=9, noise=40).convert("RGB")).copy()
+    _draw_mark(p_art, (bx0 + 8, by0 + 8, bx1 - 8, by1 - 8))
+    # Clear chapter decisions so each sub-case starts clean.
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE decision SET active = FALSE, retired_by = 1 WHERE found_by = 'search'")
+    archive.write(
+        dl,
+        [
+            ("001.png", _png_bytes(p_plain)),
+            ("002.png", _png_bytes(p_art)),
+        ],
+    )
+    flat_args = blank.parse(f"{ch}:0", small_box, None, None)
+    with closing(db.connect(site.cfg)) as conn:
+        blank.record(site.cfg, conn, flat_args, digest_of(blank.propose(site.cfg, flat_args)))
+
+    # Non-infill flat template matching textured art page -> skipped on art.
+    with pytest.raises(workflow.Refused, match="matches this mark but skips it on art"):
+        blank.propose(site.cfg, blank.parse(f"{ch}:1", small_box, None, None, blank.BlankOptions(infill=True)))
+
+    # Valid non-ML infill on art -> covered (same box) and partial (wider box).
+    monkeypatch.setattr(outcome, "infill_safety", lambda *_a, **_kw: (True, None))
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE decision SET active = FALSE, retired_by = 1 WHERE found_by = 'search'")
+    inf_args = blank.parse(f"{ch}:1", small_box, None, None, blank.BlankOptions(infill=True))
+    with closing(db.connect(site.cfg)) as conn:
+        blank.record(site.cfg, conn, inf_args, digest_of(blank.propose(site.cfg, inf_args)))
+    with pytest.raises(workflow.Refused, match="already blanks this mark"):
+        blank.propose(site.cfg, inf_args)
+    wider_box = f"{bx0 - 20},{by0 - 20},{bx1 + 20},{by1 + 20}"
+    with pytest.raises(workflow.Refused, match=r"overlaps this mark only partially \(covers "):
+        blank.propose(site.cfg, blank.parse(f"{ch}:1", wider_box, None, None, blank.BlankOptions(infill=True)))
+
+    # ML determiner on infill template -> matches but skips it on art.
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE decision SET determiner = 'ml' WHERE found_by = 'search' AND active")
+    with pytest.raises(workflow.Refused, match="matches this mark but skips it on art"):
+        blank.propose(site.cfg, inf_args)
+
+
+@budget(load="db", seconds=20)
+def test_plain_apply_if_clean_prints_skipped_on_art_lines(site, monkeypatch):
+    """Plain `blank --apply-if-clean` lists skipped art pages; `--infill` counts eligible art pages as found."""
+    ch = chapter_id(site)
+    bx0, by0, bx1, by1 = map(int, BOX.split(","))
+    p_plain = np.full((1200, 900, 3), 255, np.uint8)
+    _draw_mark(p_plain, (bx0 + 6, by0 + 6, bx1 - 6, by1 - 6))
+    p_art = np.asarray(manga_page((900, 1200), seed=15, noise=40).convert("RGB")).copy()
+    _draw_mark(p_art, (bx0 + 6, by0 + 6, bx1 - 6, by1 - 6))
+    with closing(db.connect(site.cfg)) as conn:
+        stored = db.one_row(conn, "SELECT download_path FROM chapter WHERE id = %s", (ch,))[0]
+    archive.write(config.to_local(site.cfg, stored), [("001.png", _png_bytes(p_plain)), ("002.png", _png_bytes(p_art))])
+    with closing(db.connect(site.cfg)) as conn:
+        act, out = blank.apply_if_clean(site.cfg, conn, blank.parse(f"{ch}:0", BOX, None, None))
+    assert act is not None
+    joined = "\n".join(out)
+    assert "paint decision" in joined
+    assert "recorded" in joined
+    assert "skipped on art 1 times: page 1 (1)" in joined, joined
+
+    # With --infill, the eligible art match on page 1 counts as found, never skipped on art.
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE decision SET active = FALSE, retired_by = 1 WHERE found_by = 'search'")
+    monkeypatch.setattr(outcome, "infill_safety_for_size", lambda *_a, **_kw: (True, None))
+    with closing(db.connect(site.cfg)) as conn:
+        act_inf, out_inf = blank.apply_if_clean(
+            site.cfg, conn, blank.parse(f"{ch}:1", BOX, None, None, blank.BlankOptions(infill=True))
+        )
+    assert act_inf is not None
+    joined_inf = "\n".join(out_inf)
+    assert "found 2 times in the chapter: page 0 (1), page 1 (1)" in joined_inf, joined_inf
+    assert not any(ln.startswith("skipped on art ") for ln in out_inf), joined_inf
+    assert "0 skipped on art" in joined_inf, joined_inf
+
+
+def _draw_mark(page: np.ndarray, box: tuple[int, int, int, int]) -> None:
+    """Paint a multi-tone patterned mark inside `box` so normalized correlation finds it."""
+    x0, y0, x1, y1 = box
+    page[y0:y1, x0:x1] = (200, 30, 30)
+    page[y0 + 5 : y1 - 5, x0 + 6 : x1 - 6] = (240, 220, 40)
+    page[y0 + 9 : y1 - 9, x0 + 12 : x1 - 12] = (30, 30, 180)
+
+
+def _png_bytes(arr: np.ndarray) -> bytes:
+    buf = io.BytesIO()
+    Image.fromarray(arr).save(buf, format="PNG")
+    return buf.getvalue()

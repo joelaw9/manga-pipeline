@@ -15,6 +15,7 @@ check across all open chapters and confirmed published files of the series (`ori
 import contextlib
 import hashlib
 import json
+import math
 import shutil
 import time
 import uuid
@@ -55,7 +56,10 @@ CONTEXT = 300  # rows shown above and below a strip window or proposal sheet
 SHEET_W = 400  # sheet width (px)
 SEAM_WINDOW = 1200  # default head/tail window height (canvas rows)
 RULER_W = 64
-RULER_STEP = 100
+X_RULER_H = 20
+_RULER_STEPS = (100, 200, 500, 1000, 2000)
+_Y_LABEL_MIN_PX = 18
+_X_LABEL_MIN_PX = 42
 BOX_PARTS = 4
 RANGE_PARTS = 2
 FORM_PARTS = 2
@@ -108,10 +112,11 @@ def _parse_where(where: str, *, is_file: bool = False) -> tuple[int, int | None]
     return int(parts[0]), int(parts[1]) if len(parts) == FORM_PARTS else None
 
 
-def _parse_range_pair(text: str) -> tuple[int, int]:
+def parse_row_range(text: str, *, label: str = "junk cut") -> tuple[int, int]:
+    """Parse `START:END` row bounds; raise `workflow.Refused` with `label` when malformed."""
     parts = text.split(":")
     if len(parts) != RANGE_PARTS or not all(p.isdecimal() for p in parts):
-        msg = f"junk cut takes START:END, got {text!r}"
+        msg = f"{label} takes START:END, got {text!r}"
         raise workflow.Refused(msg)
     start, end = int(parts[0]), int(parts[1])
     if start >= end:
@@ -144,7 +149,7 @@ def parse(
 ) -> CutArgs:
     """Parse `junk cut [--file] ID[:PAGE] START:END [--box X0,Y0,X1,Y1] [--resolves ID]`; `Refused` otherwise."""
     chapter, page = _parse_where(where, is_file=is_file)
-    start, end = _parse_range_pair(row_range)
+    start, end = parse_row_range(row_range)
     parsed_box = _parse_box(box)
     if resolves is not None and resolves <= 0:
         msg = f"--resolves must be a positive decision id, got {resolves}"
@@ -561,16 +566,58 @@ def _resolve_seams_target(
     return ch, ser, layout, fb, args[1] if len(args) == SEAM_ARGS_MAX else None
 
 
+def _ruler_step(scale: float, min_px: int) -> int:
+    return next((step for step in _RULER_STEPS if step * scale >= min_px), _RULER_STEPS[-1])
+
+
 def draw_ruler(draw: ImageDraw.ImageDraw, pg: sheet_draw.SheetPage, y_offset: int = 0) -> None:
-    """Draw a sheet's row numbers, every RULER_STEP rows, in its left RULER_W px."""
+    """Draw a sheet's row numbers in its left RULER_W px using a scale-aware step from `_RULER_STEPS`."""
     font = sheet_draw.font()
-    first = (pg.a // RULER_STEP) * RULER_STEP
-    for row in range(first, pg.b + 1, RULER_STEP):
+    step = _ruler_step(pg.scale, _Y_LABEL_MIN_PX)
+    first = (pg.a // step) * step
+    drew = False
+    for row in range(first, pg.b + 1, step):
         if row < pg.a:
             continue
+        drew = True
         y = pg.y(row)
         draw.line((RULER_W - 8, y, RULER_W - 1, y), fill=BLACK, width=1)
         draw.text((2, max(0, min(pg.last_text(), y - 6))), str(row + y_offset), fill=BLACK, font=font)
+    if not drew:
+        y = pg.y(pg.a)
+        draw.line((RULER_W - 8, y, RULER_W - 1, y), fill=BLACK, width=1)
+        draw.text((2, max(0, min(pg.last_text(), y - 6))), str(pg.a + y_offset), fill=BLACK, font=font)
+
+
+def draw_x_ruler(draw: ImageDraw.ImageDraw, x0: int, x1: int, scale: float, y_top: int) -> None:
+    """Draw column numbers across `[x0, x1)` along `y_top` using a scale-aware step from `_RULER_STEPS`."""
+    font = sheet_draw.font()
+    step = _ruler_step(scale, _X_LABEL_MIN_PX)
+    for col in range(math.ceil(x0 / step) * step, x1, step):
+        x = RULER_W + round((col - x0) * scale)
+        draw.line((x, y_top, x, y_top + 4), fill=BLACK, width=1)
+        draw.text((x + 2, y_top + 2), str(col), fill=BLACK, font=font)
+
+
+def ruled_crop(page: Image.Image, box: images.Box | None = None) -> tuple[Image.Image, float]:
+    """Return `(sheet, scale)` of `page` cropped to `box` with native X/Y rulers inside sheet size caps."""
+    cx0, cy0, cx1, cy1 = (0, 0, page.width, page.height) if box is None else box
+    crop = page.crop((cx0, cy0, cx1, cy1))
+    long = groups.SHEET_LONG_EDGE
+    pixels = groups.SHEET_PIXELS - (RULER_W + X_RULER_H) * long
+    scale = min(
+        1.0,
+        (long - RULER_W) / crop.width,
+        (long - X_RULER_H) / crop.height,
+        math.sqrt(pixels / (crop.width * crop.height)),
+    )
+    w, h = max(1, int(crop.width * scale)), max(1, int(crop.height * scale))
+    sheet = Image.new("RGB", (RULER_W + w, h + X_RULER_H), WHITE)
+    sheet.paste(crop.resize((w, h)), (RULER_W, 0))
+    draw = ImageDraw.Draw(sheet)
+    draw_ruler(draw, sheet_draw.SheetPage(cy0, cy1, scale, h))
+    draw_x_ruler(draw, cx0, cx1, scale, h)
+    return sheet, scale
 
 
 class _PagesSheetCtx(NamedTuple):
@@ -808,7 +855,7 @@ def _seams_strip(
     elif spec == "tail":
         windows = [("tail", (max(0, h - SEAM_WINDOW), h))]
     elif ":" in spec:
-        a, b = _parse_range_pair(spec)
+        a, b = parse_row_range(spec)
         windows = [(f"{a}-{b}", (max(0, a - CONTEXT), min(h, b + CONTEXT)))]
     else:
         msg = f"--seams on a strip series takes head, tail, or START:END, got {spec!r}"
@@ -952,13 +999,24 @@ def _check_cut_overlap(
 ) -> None:
     if not inp.cuts:
         return
+    label = target_label(args.chapter, is_file=args.is_file)
+    tail = "" if resolver_store.active_resolve() is not None else ": undo its act first to cut it anew"
     old = badges.find(rgb, [t.badge for t in inp.cuts], width, cut_indices=range(len(inp.cuts)))
     for m in old.matches:
         if badges.overlaps(m.tight, own.tight):
-            msg = (
-                f"chapter {args.chapter}: cut decision {inp.cuts[m.badge].decision.id} already cuts this anchor:"
-                " undo its act first to cut it anew"
-            )
+            tpl = inp.cuts[m.badge]
+            pad_top, pad_bottom = propose_lookup.scale_cut_pads(tpl.pad_top, tpl.pad_bottom, width, tpl.badge.width)
+            ry0, ry1 = propose_lookup.cut_row_span(m.tight, pad_top, pad_bottom, rgb.shape[0])
+            ok, why = outcome.cut_rows_blank_outside_mask(rgb, ry0, ry1, m.tight, tpl.badge.mask)
+            if ok and ry0 <= own.tight[1] and own.tight[3] <= ry1:
+                msg = f"{label}: cut decision {tpl.decision.id} already cuts this anchor{tail}"
+            elif not ok:
+                msg = f"{label}: cut decision {tpl.decision.id} matches this anchor but skips it here ({why}){tail}"
+            else:
+                msg = (
+                    f"{label}: cut decision {tpl.decision.id} matches this anchor"
+                    f" but cuts only rows {ry0}:{ry1} (not {own.tight[1]}:{own.tight[3]}){tail}"
+                )
             raise workflow.Refused(msg)
 
 

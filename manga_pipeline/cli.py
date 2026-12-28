@@ -704,14 +704,22 @@ def junk_audit(cfg: config.Config, args: argparse.Namespace) -> None:
 
 
 def junk_inspect(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Draw a chapter's or published file's edge pages, or 1 page among its neighbours (`junk inspect`, read only)."""
+    """Draw a chapter's or published file's edge pages, 1 page among neighbours, or native rulers (read only)."""
+    if args.rows is not None and not args.rulers:
+        msg = "--rows requires --rulers"
+        raise workflow.Refused(msg)
+    if args.rulers and args.page is None:
+        msg = "--rulers requires PAGE"
+        raise workflow.Refused(msg)
+    rows = cut.parse_row_range(args.rows, label="junk inspect --rows") if args.rows is not None else None
+    opts = inspect_pages.InspectOptions(rulers=bool(args.rulers), rows=rows)
     if not db.built(cfg):
         raise _no_database(cfg, "inspect")
     review_id = os.environ.get(review.REVIEW_ID_VARIABLE) or None
     if args.file:
-        _lines(inspect_pages.inspect_file(cfg, args.chapter, args.page, review_id))
+        _lines(inspect_pages.inspect_file(cfg, args.chapter, args.page, review_id, opts=opts))
         return
-    _lines(inspect_pages.inspect_chapter(cfg, args.chapter, args.page, review_id))
+    _lines(inspect_pages.inspect_chapter(cfg, args.chapter, args.page, review_id, opts=opts))
 
 
 def _offer_extra_checks(args: argparse.Namespace) -> tuple[preflight.Check, ...]:
@@ -1450,6 +1458,8 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
     inspect_.add_argument("chapter", type=int, metavar="ID", help="chapter id, or published file id with --file")
     inspect_.add_argument("page", nargs="?", type=int, metavar="PAGE", help="0-indexed page in archive order")
     inspect_.add_argument("--file", action="store_true", help="target ID is a confirmed published file id")
+    inspect_.add_argument("--rulers", action="store_true", help="draw PAGE alone with native X/Y pixel rulers")
+    inspect_.add_argument("--rows", metavar="START:END", help="crop PAGE to native rows [START, END) with --rulers")
     inspect_.set_defaults(command="junk inspect")
     _junk_offer_command(junk.add_parser)
     _junk_read_commands(junk.add_parser)

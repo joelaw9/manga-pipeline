@@ -21,6 +21,7 @@ class SessionOptions:
     inter_op_num_threads: int
 
 def get_available_providers() -> list[str]: ...
+def set_default_logger_severity(level: int) -> None: ...
 
 class InferenceSession:
     def __init__(

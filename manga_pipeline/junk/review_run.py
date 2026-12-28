@@ -239,9 +239,10 @@ def _build_manifest(
     review_id: str,
 ) -> str:
     """Format the pre-injected listing and `show` details for `rows`, writing near-group sheets."""
+    seen_removed: dict[tuple[int, tuple[str, ...]], int] = {}
     with workflow.share_errors():
         list_lines = review.format_listing(cfg, conn, rows, review_id)
-        details = ["\n".join(show.lines(cfg, conn, r)) for r in rows]
+        details = ["\n".join(show.lines(cfg, conn, r, seen_removed=seen_removed)) for r in rows]
     return "## Questions to review\n\n" + "\n".join(list_lines) + "\n\n## Question details\n\n" + "\n\n".join(details)
 
 

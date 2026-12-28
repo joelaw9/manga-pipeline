@@ -871,3 +871,105 @@ def test_resolve_manifest_includes_target_hint_and_handles_legacy_decided_missin
     monkeypatch.setattr(Path, "read_bytes", _boom_read)
     with pytest.raises(workflow.Unreachable, match="share"):
         resolve_run._build_manifest(site.cfg, [items[0]], [NOWHERE])  # noqa: SLF001
+
+
+@budget(load="db")
+def test_resolver_refuses_fill_omits_fill_hint_sets_timeout_env_and_skips_templates(site, tmp_path, monkeypatch):
+    """Resolver refuses --fill before scanning, omits --fill from hint, sets 30m env, skips template items."""
+    resolve_dir = tmp_path / "r1"
+    env = resolve_run.child_env("tok", "r1", resolve_dir, {})
+    assert env["BASH_DEFAULT_TIMEOUT_MS"] == "1800000"
+    assert env["BASH_MAX_TIMEOUT_MS"] == "1800000"
+    assert env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
+
+    badge = _badge_page()
+    art_badge = _textured_badge_page()
+    data = _cbz_bytes([badge, art_badge])
+    sig_str = images.sig_to_str(images.signature(Image.fromarray(badge)))
+    tpl_key = _spot_template((200, 30, 30)).key_text()
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        sid, pf_id, _ = _seed_series_and_file(conn, site.cfg, series_key="ResGuard", cbz_data=data)
+        dec_id = _seed_decision(conn, "ResGuard", sig_str, nature="contains junk", determiner="claude")
+        _seed_dossier_with_kept(conn, "ResGuard", pf_id, "signature", sig_str, decision_id=dec_id)
+        pf2 = int(
+            db.one_row(
+                conn,
+                """INSERT INTO published_file (series_id, identity, library_path, state, origin)
+                   VALUES (%s, '["",null,null,"2",""]', 'library/ResGuard/ch2.cbz', 'confirmed', 'pipeline')
+                   RETURNING id""",
+                (sid,),
+            )[0]
+        )
+        _seed_dossier_with_kept(conn, "ResGuard", pf2, "template", tpl_key)
+        all_wl = resolver_store.worklist(conn, include_attempted=False)
+        assert {it.key_kind for it in all_wl} == {"signature", "template"}
+
+    seen_calls: list[review_run.Call] = []
+    monkeypatch.setattr(
+        review_run,
+        "launch",
+        lambda call: (seen_calls.append(call), review_run.Outcome("ok: 1 turn(s)", ran=True, text="ok"))[1],
+    )
+    run_cfg = copy.deepcopy(site.cfg)
+    run_cfg["junk"]["claude_path"] = sys.executable
+    with closing(db.connect(run_cfg)) as conn:
+        resolve_run.run(run_cfg, conn)
+    assert len(seen_calls) == 1
+    assert "key_kind=signature" in seen_calls[0].manifest
+    assert "key_kind=template" not in seen_calls[0].manifest
+
+    # --fill and --fill --solid refused inside junk resolve before opening CBZ; art-ground hint omits --fill.
+    resolver_store.write_scope(resolve_dir, "r1", ["ResGuard"], [])
+    monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, "r1")
+    monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(resolve_dir))
+    real_read_cbz = cut.read_cbz
+    monkeypatch.setattr(cut, "read_cbz", lambda *_a, **_kw: pytest.fail("must refuse --fill before CBZ scan"))
+    with closing(db.connect(site.cfg)) as conn:
+        for solid in (False, True):
+            with pytest.raises(workflow.Refused, match="blank --fill is refused inside junk resolve"):
+                blank.apply_if_clean(
+                    site.cfg,
+                    conn,
+                    blank.parse(
+                        f"{pf_id}:0",
+                        "20,20,60,60",
+                        None,
+                        "255,255,255",
+                        blank.BlankOptions(solid=solid, is_file=True),
+                    ),
+                )
+    monkeypatch.setattr(cut, "read_cbz", real_read_cbz)
+    with closing(db.connect(site.cfg)) as conn, pytest.raises(workflow.Refused) as exc:
+        blank.apply_if_clean(
+            site.cfg,
+            conn,
+            blank.parse(f"{pf_id}:1", "20,20,60,60", None, None, blank.BlankOptions(is_file=True)),
+        )
+    assert "--fill" not in str(exc.value)
+    assert "--infill" in str(exc.value)
+
+
+@budget(load="pure")
+def test_resolve_prompt_contract():
+    text = resolve_run.PROMPT.read_text(encoding="utf-8")
+    for required in (
+        "inspect --file FILE_ID PAGE --rulers [--rows START:END]",
+        "run_in_background",
+        "2>/dev/null",
+        "blank --infill --apply-if-clean",
+        "Read",
+        "matches:",
+        "--shape",
+        "already blanks this mark",
+        "already cuts this anchor",
+        "are already removed",
+        "overlaps this mark only partially",
+        "matches this mark but skips it on art",
+        "skipped on art",
+        "non-blank skipped",
+        "cross page boundary",
+        "no_safe_geometry",
+    ):
+        assert required in text, f"resolve_prompt.md missing {required!r}"
+    assert "--fill" not in text
+    assert "--solid" not in text
