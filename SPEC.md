@@ -1,6 +1,6 @@
 # manga_pipeline — Spec
 
-The single reference for every settled decision. This file is the index: each section below names what it covers and the file under `docs/spec/` that holds its rules. Settings live in `config.yaml`; the spec explains them. Update the section's file in the same change as the behaviour it describes, and this file when a section is added, renamed or moved.
+The single reference for every settled decision. This file is the index: each section below names what it covers and the file under `docs/spec/` that holds its rules. Settings live in each machine's `config.yaml` and in the database; the spec explains them. Update the section's file in the same change as the behaviour it describes, and this file when a section is added, renamed or moved.
 
 ## Purpose
 
@@ -21,7 +21,7 @@ Suwayomi to Kavita manga pipeline: junk removal, metadata, bad-download repair, 
 
 ## State
 
-1 PostgreSQL 17 database on a server holds workflow state, knowledge and sync records; its write transactions run 1 at a time; a claim names its owner and count and is freed when its owner's session ends; paths are stored relative to their share root and times from the server's clock; a library series with no bulk-converter record is adopted: its own files are its baseline, and each is then converted through the pipeline; `state reset` clears only the workflow state. Rules: [docs/spec/pipeline.md](docs/spec/pipeline.md#state)
+1 PostgreSQL 17 database on a server holds workflow state, knowledge and sync records; its write transactions run 1 at a time; a claim names its owner and count and is freed when its owner's session ends; paths are stored relative to their share root and times from the server's clock; a library series with no bulk-converter record is adopted: its own files are its baseline, and each is then converted through the pipeline; `state reset` clears only the workflow state and keeps the settings. Rules: [docs/spec/pipeline.md](docs/spec/pipeline.md#state)
 
 ## Chapter stages
 
@@ -89,7 +89,7 @@ A finished CBZ is staged on the share and renamed into its series folder under t
 
 ## Config
 
-`config.yaml.example` is the schema; each key comes from the file, a `MANGA_PIPELINE_` variable or `--set`, in rising priority; each key is machine-local or shared, and shared keys must match across machines. Rules and key table: [docs/spec/runtime.md](docs/spec/runtime.md#config)
+a setting is per-machine or shared, and kept in 1 place: per-machine settings and secrets in `config.yaml` (schema `config.yaml.example`), overridden by a `MANGA_PIPELINE_` variable or `--set`; shared settings in the database (schema `manga_pipeline/settings.yaml`), changed with `settings set`. Rules and key table: [docs/spec/runtime.md](docs/spec/runtime.md#config)
 
 ## Logging
 

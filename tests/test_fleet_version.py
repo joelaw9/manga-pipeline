@@ -47,7 +47,7 @@ def test_the_machine_that_set_the_version_passes(cfg):
     ],
 )
 def test_a_machine_local_key_may_differ(cfg, section, key, value):
-    assert problem({**cfg, section: {**cfg[section], key: value}}) is None, f"{section}.{key} is machine-local"
+    assert problem({**cfg, section: {**cfg[section], key: value}}) is None, f"{section}.{key} is no part of the digest"
 
 
 @budget(load="db")
