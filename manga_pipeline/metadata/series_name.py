@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from pathlib import PurePosixPath
 
 from manga_pipeline import names
-from manga_pipeline.clients.kavita_match import normalize
+from manga_pipeline.kavita_match import normalize
 from manga_pipeline.metadata.records import SeriesRecords
 from manga_pipeline.replies.sources import AniListMedia
 

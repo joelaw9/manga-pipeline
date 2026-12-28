@@ -1,8 +1,8 @@
-"""Tests of clients.kavita_match: `normalize` (Kavita's own rule) and `series_names` (SPEC "Services")."""
+"""Tests of kavita_match: `normalize` (Kavita's own rule) and `series_names` (SPEC "Services")."""
 
 import pytest
 
-from manga_pipeline.clients.kavita_match import normalize, series_names
+from manga_pipeline.kavita_match import normalize, series_names
 
 from tests.builders import kavita_series
 from tests.timing import budget

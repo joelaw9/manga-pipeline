@@ -16,7 +16,7 @@ from typing import TypedDict, override
 from markdown_it import MarkdownIt
 
 from manga_pipeline import db, names
-from manga_pipeline.clients.kavita_match import normalize
+from manga_pipeline.kavita_match import normalize
 from manga_pipeline.metadata import ids, search, tags
 from manga_pipeline.metadata.records import SOURCE_RECORDS, STORED, SeriesRecords
 from manga_pipeline.replies.sources import (

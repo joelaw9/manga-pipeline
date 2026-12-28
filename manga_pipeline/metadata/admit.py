@@ -16,8 +16,8 @@ import logging
 from collections.abc import Iterable, Sequence
 
 from manga_pipeline import config, db, errors, names, preflight, workflow
-from manga_pipeline.clients.kavita_match import series_names
 from manga_pipeline.db import sql
+from manga_pipeline.kavita_match import series_names
 from manga_pipeline.metadata import ids, merge, series_name
 from manga_pipeline.replies.kavita import Series
 

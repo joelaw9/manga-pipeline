@@ -8,7 +8,7 @@ from collections.abc import Sequence
 
 from manga_pipeline import config, db, kavita_link, workflow
 from manga_pipeline.clients import kavita as kavita_client
-from manga_pipeline.clients.kavita_match import normalize, series_names
+from manga_pipeline.kavita_match import normalize, series_names
 from manga_pipeline.metadata import check
 from manga_pipeline.replies.kavita import Series
 

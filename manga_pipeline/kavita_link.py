@@ -10,8 +10,8 @@ from pathlib import Path
 
 from manga_pipeline import config, db, workflow
 from manga_pipeline.clients import kavita as kavita_client
-from manga_pipeline.clients.kavita_match import normalize, series_names
 from manga_pipeline.db import sql
+from manga_pipeline.kavita_match import normalize, series_names
 from manga_pipeline.replies import kavita as kavita_replies
 
 log = logging.getLogger(__name__)
