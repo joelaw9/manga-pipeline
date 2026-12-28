@@ -1,8 +1,8 @@
 """Deterministic cross-series OCR-anchored stamp inpainting (SPEC "Junk decisions").
 
-Matches 7 compact scanlator/aggregator stamp profiles (`asura`, `lua`, `violet`, `madara`, `drake`, `harimanga`,
-`likemanga`) from 2D `PP-OCRv6` boxes projected to native page coordinates, building either filled-pill or sparse
-per-line dilated masks ready for LaMa ONNX inpainting.
+Matches 8 compact scanlator/aggregator stamp profiles (`asura`, `lua`, `violet`, `madara`, `drake`, `harimanga`,
+`likemanga`, `mangastic`) from 2D `PP-OCRv6` boxes projected to native page coordinates, building either filled-pill or
+sparse per-line dilated masks ready for LaMa ONNX inpainting.
 
 Pill profiles scale padding from anchor character width (`cw = (ax1 - ax0) / max(1, len(norm))`) with an 8 px
 minimum LaMa clearance floor; `asura` selects icon side from flush-left position or left/right Sobel gradient density
@@ -44,16 +44,6 @@ _ASURA_MIN_ZONE_PX = 4
 MAX_STAMP_W_FRAC = 0.55
 MAX_STAMP_H_FRAC = 0.25
 MAX_STAMP_AREA_FRAC = 0.10
-_FAST_TOKENS = (
-    "asura",
-    "luacomic",
-    "luascans",
-    "violetscans",
-    "madarascans",
-    "drakescans",
-    "harimanga",
-    "likemanga",
-)
 
 
 @dataclass(frozen=True)
@@ -97,7 +87,10 @@ PROFILES: tuple[StampProfile, ...] = (
     ),
     StampProfile(
         name="lua",
-        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?lua(?:comic|scans)\.(?:net|com)[\W_]*$", re.IGNORECASE),
+        anchor=re.compile(
+            r"^[\W_]*(?:https?://)?(?:www\.)?lua(?:comic|scans)\.(?:net|com|org)[\W_]*$",
+            re.IGNORECASE,
+        ),
         companions=(re.compile(r"^read\s+at:?$", re.IGNORECASE),),
         mode="pill",
         pad_l=6.2,
@@ -153,6 +146,16 @@ PROFILES: tuple[StampProfile, ...] = (
         mode="lines",
         seam_rows=4,
     ),
+    StampProfile(
+        name="mangastic",
+        # OCR misreads or loses the dot.
+        anchor=re.compile(
+            r"^[\W_]*(?:read\s+at\s+)?(?:https?://)?(?:www\.)?mangastic9?[.,:]?(?:com|me|cc)[\W_]*$",
+            re.IGNORECASE,
+        ),
+        companions=(re.compile(r"^read\s+at:?$", re.IGNORECASE),),
+        mode="lines",
+    ),
 )
 
 
@@ -206,9 +209,8 @@ class _StampBuildCtx(NamedTuple):
 
 
 def might_contain_stamp(text: str) -> bool:
-    """Fast substring pre-filter checking whether OCR text might hold any profiled stamp anchor."""
-    low = text.lower()
-    return any(tok in low for tok in _FAST_TOKENS)
+    """Return whether any line of the OCR text is a profiled stamp anchor."""
+    return any(_match_profile(ocr.normalize(line)) is not None for line in text.splitlines())
 
 
 def _iou(a: images.Box, b: images.Box) -> float:
