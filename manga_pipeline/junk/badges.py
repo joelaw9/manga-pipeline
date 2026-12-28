@@ -70,6 +70,7 @@ AGREE_TOL = 20  # a shape's pixel is painted when its luma is within this of the
 SHAPE_CLOSE = 3  # px: the square that closes a shape's agreeing pixels (compression speckle)
 SHAPE_PAD = 6  # px a non-solid shape's paint and polygon grow (scale and antialiasing between chapters)
 SOLID_PAD = 8  # px a solid shape's polygon grows for full-enclosure LaMa infill clearance
+SOLID_GRAD_MIN = 0.25  # minimum Sobel gx and gy Pearson correlation over b.mask for solid=True shapes
 RING_MIN = 0.98  # a match (box or shape) whose ring share is under this is on art: skipped, never painted
 
 
@@ -374,15 +375,38 @@ def _place(page: NDArray[np.uint8], b: Badge, x: int, y: int) -> tuple[int, int,
     return bx, by, delta
 
 
+def _pearson(a: NDArray[np.float64], t: NDArray[np.float64]) -> float:
+    """Return the Pearson correlation between 2 flat float64 arrays (0.0 when either std is 0)."""
+    sa, st = float(a.std()), float(t.std())
+    if sa == 0.0 or st == 0.0:
+        return 0.0
+    return float(((a - a.mean()) * (t - t.mean())).mean() / (sa * st))
+
+
+def _place_corr(page: NDArray[np.uint8], b: Badge, x: int, y: int) -> tuple[int, int, float]:
+    """Refine (x, y) within NEAR via TM_CCOEFF_NORMED (unmasked when b.mask.all()), returning (bx, by, delta)."""
+    th, tw = b.luma.shape
+    ph, pw = page.shape
+    x0, y0 = max(0, x - NEAR), max(0, y - NEAR)
+    x1, y1 = min(pw, x + NEAR + tw), min(ph, y + NEAR + th)
+    patch = page[y0:y1, x0:x1]
+    res = (
+        cv2.matchTemplate(patch, b.luma, cv2.TM_CCOEFF_NORMED)
+        if bool(b.mask.all())
+        else cv2.matchTemplate(patch, b.luma, cv2.TM_CCOEFF_NORMED, mask=b.mask.astype(np.uint8))
+    )
+    res = np.nan_to_num(np.asarray(res, dtype=np.float32), nan=-1.0, posinf=-1.0, neginf=-1.0)
+    iy, ix = np.unravel_index(int(np.argmax(res)), res.shape)
+    bx, by = x0 + int(ix), y0 + int(iy)
+    area = page[by : by + th, bx : bx + tw].astype(np.int16)
+    delta = float(np.abs(area - b.luma.astype(np.int16))[b.mask].mean())
+    return bx, by, delta
+
+
 def _corr(page: NDArray[np.uint8], b: Badge, tight: images.Box) -> float:
     """Return the Pearson correlation of the template's luma and the page's at `tight` (0 when either is flat)."""
     x0, y0, x1, y1 = tight
-    a = page[y0:y1, x0:x1].astype(np.float64).ravel()
-    t = b.luma.astype(np.float64).ravel()
-    sa, st = a.std(), t.std()
-    if sa == 0 or st == 0:
-        return 0.0
-    return float(((a - a.mean()) * (t - t.mean())).mean() / (sa * st))
+    return _pearson(page[y0:y1, x0:x1].astype(np.float64).ravel(), b.luma.astype(np.float64).ravel())
 
 
 def _stands_out(page: NDArray[np.uint8], b: Badge, tight: images.Box) -> bool:
@@ -507,12 +531,32 @@ def find(
 
 def _masked_corr(area: NDArray[np.uint8], b: Badge) -> float:
     """Return the Pearson correlation of the template's and `area`'s luma over the mask (0 when either is flat)."""
-    a = area.astype(np.float64)[b.mask]
-    t = b.luma.astype(np.float64)[b.mask]
-    sa, st = a.std(), t.std()
-    if sa == 0 or st == 0:
-        return 0.0
-    return float(((a - a.mean()) * (t - t.mean())).mean() / (sa * st))
+    return _pearson(area.astype(np.float64)[b.mask], b.luma.astype(np.float64)[b.mask])
+
+
+class _SolidGrads(NamedTuple):
+    """Precomputed Sobel x and y gradients over a solid template's mask."""
+
+    tgx: NDArray[np.float64]
+    tgy: NDArray[np.float64]
+
+
+def _solid_template_grads(b: Badge) -> _SolidGrads | None:
+    """Return 2D Sobel gradients over `b.mask`, or None if the mask is empty or either axis is flat."""
+    if not bool(b.mask.any()):
+        return None
+    tgx = cv2.Sobel(b.luma, cv2.CV_32F, 1, 0, ksize=3)[b.mask].astype(np.float64)
+    tgy = cv2.Sobel(b.luma, cv2.CV_32F, 0, 1, ksize=3)[b.mask].astype(np.float64)
+    if float(tgx.std()) == 0.0 or float(tgy.std()) == 0.0:
+        return None
+    return _SolidGrads(tgx, tgy)
+
+
+def _solid_grad_corr(area: NDArray[np.uint8], mask: NDArray[np.bool_], grads: _SolidGrads) -> float:
+    """Return `min(gx_corr, gy_corr)` between `area` and precomputed template gradients over `mask`."""
+    agx = cv2.Sobel(area, cv2.CV_32F, 1, 0, ksize=3)[mask].astype(np.float64)
+    agy = cv2.Sobel(area, cv2.CV_32F, 0, 1, ksize=3)[mask].astype(np.float64)
+    return min(_pearson(agx, grads.tgx), _pearson(agy, grads.tgy))
 
 
 class _Shaped(NamedTuple):
@@ -533,17 +577,24 @@ def _find_shape(
     """Return a scaled shape badge's sightings on a page, best candidate first; mark each one's mask in `taken`.
 
     A sighting's mask never shares a pixel with `taken` (earlier matches' tight boxes or masks); its ring leaves out
-    the blank boxes of `earlier` matches and of this badge's sightings before it.
+    the blank boxes of `earlier` matches and of this badge's sightings before it. Solid shapes refine via `_place_corr`
+    and require 2D Sobel gradient correlation >= `SOLID_GRAD_MIN` over `b.mask`.
     """
+    grads = _solid_template_grads(b) if b.solid else None
+    if b.solid and grads is None:
+        return []
     th, tw = b.luma.shape
     boxes = [m.box for m in earlier]
     out: list[_Shaped] = []
     for x, y in _candidates(page, b):
-        bx, by, delta = _place(page, b, x, y)
+        bx, by, delta = _place_corr(page, b, x, y) if b.solid else _place(page, b, x, y)
         if delta > SHAPE_DELTA_MAX or bool((taken[by : by + th, bx : bx + tw] & b.mask).any()):
             continue
-        corr = _masked_corr(page[by : by + th, bx : bx + tw], b)
+        area = page[by : by + th, bx : bx + tw]
+        corr = _masked_corr(area, b)
         if corr < CORR_MIN:
+            continue
+        if grads is not None and _solid_grad_corr(area, b.mask, grads) < SOLID_GRAD_MIN:
             continue
         tight = (bx, by, bx + tw, by + th)
         ring = _shape_ring(rgb, b, tight, boxes)

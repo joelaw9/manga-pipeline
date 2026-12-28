@@ -530,3 +530,164 @@ def test_solid_pad_is_8px_while_nonsolid_keeps_6px():
     (m_plain,) = badges.find(page, [b_plain], 800).matches
     assert m_solid.box == grown(m_solid.tight, badges.SOLID_PAD)
     assert m_plain.box == grown(m_plain.tight, badges.SHAPE_PAD)
+
+
+def _rect_pts(x0: int, y0: int, x1: int, y1: int) -> list[tuple[int, int]]:
+    return [(x0, y0), (x1 - 1, y0), (x1 - 1, y1 - 1), (x0, y1 - 1)]
+
+
+def _pill_stamp_crop() -> np.ndarray:
+    """72x220 synthetic stamp over a dark-to-white horizontal panel step (like RINKOCOMICS pills)."""
+    patch = np.full((72, 220, 3), 255, np.uint8)
+    patch[:44, :] = 155
+    patch[44:48, :] = 30
+    # Textured rounded-pill core + pseudo-letter vertical/horizontal strokes (strong 2D Sobel gradients).
+    patch[14:58, 18:202] = 175
+    patch[14:17, 18:202] = 245
+    patch[55:58, 18:202] = 245
+    for x in range(30, 190, 14):
+        patch[24:48, x : x + 6] = 245
+        if (x // 14) % 2 == 0:
+            patch[24:29, x : x + 11] = 245
+        else:
+            patch[43:48, x : x + 11] = 245
+    return patch
+
+
+@budget(seconds=2.0, load="pure")
+def test_solid_shape_rejects_panel_border_false_positives():
+    """Solid rectangular template rejects clean horizontal border, vertical border, and speech-bubble rim FPs."""
+    src = np.full((400, 600, 3), 255, np.uint8)
+    src[100:172, 100:320] = _pill_stamp_crop()
+    badge_on = badges.make_shape(src, _rect_pts(100, 100, 320, 172), 600, None, solid=True)
+    badge_off = badges.make_shape(src, _rect_pts(100, 100, 320, 172), 600, None, solid=False)
+
+    # (a) Clean horizontal panel border matching the dark-top / white-bottom envelope.
+    horiz = np.full((400, 600, 3), 255, np.uint8)
+    horiz[:144, :] = 170
+    horiz[144:148, :] = 30
+    f_off = badges.find(horiz, [badge_off], 600)
+    assert len(f_off.matches + f_off.skipped) >= 1
+    f_on = badges.find(horiz, [badge_on], 600)
+    assert (f_on.matches, f_on.skipped) == ([], [])
+
+    # (b) Transposed vertical pill on a clean vertical panel border (exercises the gy gradient gate).
+    src_v = np.full((400, 600, 3), 255, np.uint8)
+    src_v[100:320, 100:172] = _pill_stamp_crop().transpose(1, 0, 2)
+    bv_on = badges.make_shape(src_v, _rect_pts(100, 100, 172, 320), 600, None, solid=True)
+    bv_off = badges.make_shape(src_v, _rect_pts(100, 100, 172, 320), 600, None, solid=False)
+    vert = np.full((400, 600, 3), 255, np.uint8)
+    vert[:, :244] = 170
+    vert[:, 244:248] = 30
+    fv_off = badges.find(vert, [bv_off], 600)
+    assert len(fv_off.matches + fv_off.skipped) >= 1
+    fv_on = badges.find(vert, [bv_on], 600)
+    assert (fv_on.matches, fv_on.skipped) == ([], [])
+
+    # (c) Curved speech-bubble rim matching the dark-top / white-bottom envelope.
+    bubble = np.full((400, 600, 3), 255, np.uint8)
+    yy, xx = np.mgrid[:400, :600]
+    ell = ((yy + 60) / 210.0) ** 2 + ((xx - 300) / 480.0) ** 2
+    bubble[ell < 0.96] = 170
+    bubble[(ell >= 0.96) & (ell <= 1.0)] = 30
+    fb_off = badges.find(bubble, [badge_off], 600)
+    assert len(fb_off.matches + fb_off.skipped) >= 1
+    fb_on = badges.find(bubble, [badge_on], 600)
+    assert (fb_on.matches, fb_on.skipped) == ([], [])
+
+
+@budget(seconds=2.0, load="pure")
+def test_solid_shape_keeps_real_stamp_on_shifted_background_and_uses_corr_placement():
+    """Correlation placement keeps a real stamp aligned <=1 px on a shifted background where SQDIFF drifts >=2 px."""
+    # Smooth low-contrast 2D stamp on a sloped base: a uniform brightness shift slides SQDIFF along the ramp.
+    yy, xx = np.mgrid[:60, :120]
+    base = 120.0 + 0.65 * xx + 0.35 * yy
+    blob = 18.0 * np.exp(-(((xx - 60) / 14.0) ** 2 + ((yy - 30) / 10.0) ** 2))
+    wave = 14.0 * np.sin(xx / 7.0) * np.cos(yy / 6.0)
+    tpl_2d = np.clip(np.round(base + blob + wave), 0, 255).astype(np.uint8)
+    src = np.full((400, 600, 3), 120, np.uint8)
+    src[100:160, 100:220] = tpl_2d[..., None].repeat(3, axis=2)
+
+    target = np.full((400, 600, 3), 120, np.uint8)
+    tx, ty = 260, 180
+    yy_t, xx_t = np.mgrid[:80, :140]
+    ext_base = 120.0 + 0.65 * (xx_t - 10) + 0.35 * (yy_t - 10)
+    ext = np.clip(np.round(ext_base - 18.0), 0, 255).astype(np.uint8)[..., None].repeat(3, axis=2)
+    target[ty - 10 : ty + 70, tx - 10 : tx + 130] = ext
+    shifted = np.clip(np.round(base + blob + wave - 18.0), 0, 255).astype(np.uint8)[..., None].repeat(3, axis=2)
+    target[ty : ty + 60, tx : tx + 120] = shifted
+
+    box_pts = _rect_pts(100, 100, 220, 160)
+    poly_pts = [(108, 100), (212, 100), (219, 112), (219, 148), (212, 159), (108, 159), (100, 148), (100, 112)]
+    for pts, expect_full in ((box_pts, True), (poly_pts, False)):
+        b_on = badges.make_shape(src, pts, 600, None, solid=True)
+        b_off = badges.make_shape(src, pts, 600, None, solid=False)
+        assert bool(b_on.mask.all()) is expect_full
+
+        f_off = badges.find(target, [b_off], 600)
+        h_off = f_off.matches + f_off.skipped
+        assert len(h_off) == 1
+        assert 2 <= max(abs(h_off[0].tight[0] - tx), abs(h_off[0].tight[1] - ty)) <= badges.NEAR
+
+        f_on = badges.find(target, [b_on], 600)
+        h_on = f_on.matches + f_on.skipped
+        assert len(h_on) == 1
+        assert abs(h_on[0].tight[0] - tx) <= 1
+        assert abs(h_on[0].tight[1] - ty) <= 1
+
+
+@budget(seconds=2.0, load="pure")
+def test_solid_shape_rejects_different_interior_text_and_1d_templates():
+    """Solid shape rejects same-envelope wrong-interior boxes and synthetic 1D horizontal/vertical templates."""
+    src = np.full((400, 600, 3), 255, np.uint8)
+    src[100:172, 100:320] = _pill_stamp_crop()
+    badge_on = badges.make_shape(src, _rect_pts(100, 100, 320, 172), 600, None, solid=True)
+    badge_off = badges.make_shape(src, _rect_pts(100, 100, 320, 172), 600, None, solid=False)
+
+    # (a) Identical dark-top / white-bottom envelope, different interior strokes (clears delta<=40, corr>=0.50).
+    wrong = np.full((400, 600, 3), 255, np.uint8)
+    patch = _pill_stamp_crop()
+    patch[14:58, 18:202] = 175
+    for y in range(20, 52, 8):
+        patch[y : y + 3, 24:196] = 245
+    wrong[150:222, 200:420] = patch
+    f_off = badges.find(wrong, [badge_off], 600)
+    assert len(f_off.matches + f_off.skipped) >= 1
+    f_on = badges.find(wrong, [badge_on], 600)
+    assert (f_on.matches, f_on.skipped) == ([], [])
+
+    # (b) Purely 1D horizontal-bar solid template (std(gx) == 0.0).
+    bars_h = np.full((400, 600, 3), 255, np.uint8)
+    bars_h[100:130, 100:300] = 80
+    bars_h[130:160, 100:300] = 240
+    tpl_h = badges.make_shape(bars_h, _rect_pts(100, 100, 300, 160), 600, None, solid=True)
+    fh = badges.find(bars_h, [tpl_h], 600)
+    assert (fh.matches, fh.skipped) == ([], [])
+
+    # (c) Purely 1D vertical-bar solid template (std(gy) == 0.0).
+    bars_v = np.full((400, 600, 3), 255, np.uint8)
+    bars_v[100:300, 100:130] = 80
+    bars_v[100:300, 130:160] = 240
+    tpl_v = badges.make_shape(bars_v, _rect_pts(100, 100, 160, 300), 600, None, solid=True)
+    fv = badges.find(bars_v, [tpl_v], 600)
+    assert (fv.matches, fv.skipped) == ([], [])
+
+
+@budget(seconds=2.0, load="pure")
+def test_nonsolid_shape_unchanged():
+    """Non-solid traced shape (solid=False) bypasses both axes of the solid 2D gradient gate."""
+    bars_h = np.full((400, 600, 3), 255, np.uint8)
+    bars_h[100:130, 100:300] = 80
+    bars_h[130:160, 100:300] = 240
+    tpl_h = badges.make_shape(bars_h, _rect_pts(100, 100, 300, 160), 600, None, solid=False)
+    assert not tpl_h.solid
+    fh = badges.find(bars_h, [tpl_h], 600)
+    assert len(fh.matches + fh.skipped) == 1
+
+    bars_v = np.full((400, 600, 3), 255, np.uint8)
+    bars_v[100:300, 100:130] = 80
+    bars_v[100:300, 130:160] = 240
+    tpl_v = badges.make_shape(bars_v, _rect_pts(100, 100, 160, 300), 600, None, solid=False)
+    assert not tpl_v.solid
+    fv = badges.find(bars_v, [tpl_v], 600)
+    assert len(fv.matches + fv.skipped) == 1
