@@ -163,7 +163,7 @@ def test_each_file_a_rebuild_cannot_take_is_listed_and_the_rest_queued(world):
     assert listed == [
         "file 999999: no such published file",
         f"file {row['id']}: named twice",
-        f"file {bulk}: origin bulk: only a pipeline or dropped adopted file is rebuilt",
+        f"file {bulk}: no original recorded",
     ]
     assert rebuild(world, row["id"]) == (0, [f"file {row['id']}: queued"]), "its rebuild is open already"
 

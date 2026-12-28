@@ -517,7 +517,7 @@ def rewrite_drop(cfg: config.Config, args: argparse.Namespace) -> None:
 
 
 def rewrite_rebuild(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Give each named pipeline file a rebuild from its original, or each dropped adopted file another conversion.
+    """Give each named pipeline or bulk file a rebuild from its original, or a dropped adopted file another conversion.
 
     `rewrite rebuild` prints what was queued and each file not. --offer PAGE records a `junk offer` of each rebuild
     chapter's page as it is queued. errors.CommandError (exit 1) when a file is listed; a negative or repeated PAGE is
@@ -1347,7 +1347,7 @@ def _rewrite_commands(command: argparse.ArgumentParser) -> None:
     retry_rewrite.add_argument("file_id", type=int, help="published file id")
     retry_rewrite.set_defaults(command="rewrite retry")
     rebuild = rewrites.add_parser(
-        "rebuild", help="rebuild pipeline files from their originals, or dropped adopted files"
+        "rebuild", help="rebuild pipeline or bulk files from their originals, or dropped adopted files"
     )
     rebuild.add_argument("file_ids", type=int, nargs="+", metavar="FILE_ID", help="published file ids")
     rebuild.add_argument(

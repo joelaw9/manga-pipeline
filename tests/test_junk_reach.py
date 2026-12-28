@@ -569,6 +569,21 @@ def _seed_drain_reach_files(conn: db.Connection, cfg: config.Config, sid: int) -
 
 
 @budget(load="db", seconds=10)
+def test_a_bulk_file_with_an_original_on_disk_is_reworked_never_rebuilt_by_export(tmp_path, monkeypatch):
+    site = Site(tmp_path, monkeypatch)
+    with closing(db.connect(site.cfg)) as conn:
+        sid = _series(conn, "Alpha")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET comicinfo_series = 'Alpha' WHERE id = %s", (sid,))
+            bulk, *others = _seed_drain_reach_files(conn, site.cfg, sid)
+            conn.execute("UPDATE published_file SET origin = 'bulk' WHERE id = %s", (bulk,))
+            conn.execute("DELETE FROM reach WHERE published_file_id = ANY(%s)", (others,))
+        export.drain_reach(workflow.context(site.cfg, conn, "export"))
+        rows = conn.execute("SELECT kind, stage FROM chapter WHERE published_file_id = %s", (bulk,)).fetchall()
+        assert [tuple(r) for r in rows] == [("rewrite", "junk")], "a rebuild of a bulk file is a person's choice"
+
+
+@budget(load="db", seconds=10)
 def test_drain_reach_dual_caps_fallbacks_library_skip_and_atomicity(tmp_path, monkeypatch):
     site = Site(tmp_path, monkeypatch)
     cfg = site.cfg
