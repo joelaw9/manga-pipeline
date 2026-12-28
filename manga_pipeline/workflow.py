@@ -82,11 +82,30 @@ NOT_PAUSED = sql.SQL("({c}.retry_after IS NULL OR {c}.retry_after <= %(now)s)")
 # A stored path holding a name Windows cannot use over the share (SPEC "Parts"): a Windows machine skips it.
 WINDOWS_UNUSABLE = r"""([<>:"|?*]|[. ](/|$))"""
 # Columns of a queued rewrite on its published_file row, cleared together (aliased by rewrite.py).
-FILE_PENDING = ("pending_path", "pending_staged", "pending_size", "pending_volume", "pending_volume_source",
-                "pending_step", "pending_cover", "pending_copy", "pending_title", "pending_unedited",
-                "pending_parts", "pending_previous", "pending_removed", "pending_junk")  # fmt: skip
-FILE_CARRY = ("carry_pages_read", "carry_old_pages", "carry_new_pages", "carry_page_shift",
-              "carry_kavita_modified", "carry_cover")  # fmt: skip
+FILE_PENDING = (
+    "pending_path",
+    "pending_staged",
+    "pending_size",
+    "pending_volume",
+    "pending_volume_source",
+    "pending_step",
+    "pending_cover",
+    "pending_copy",
+    "pending_title",
+    "pending_unedited",
+    "pending_parts",
+    "pending_previous",
+    "pending_removed",
+    "pending_junk",
+)
+FILE_CARRY = (
+    "carry_pages_read",
+    "carry_old_pages",
+    "carry_new_pages",
+    "carry_page_shift",
+    "carry_kavita_modified",
+    "carry_cover",
+)
 # A published file busy with a change, {p} its alias (fill it with sql.Identifier(alias)): an open chapter names it (a
 # rewrite or a copy) or joins it, a queued rewrite or a queued join holds it, a wait for Kavita, a cover refresh due, or
 # a failed rewrite. No new rewrite, copy, join or gone-row reuse takes it meanwhile.

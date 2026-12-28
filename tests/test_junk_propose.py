@@ -1437,7 +1437,7 @@ def test_page_end_scope_preserves_own_junk_leaf_not_self_collapsed_and_handles_n
     assert not any("shape_outlier" in p.reasons for p in res.proposals.values()), res.proposals
     assert 0 in res.lookup.judgements
     assert 30 in res.lookup.judgements
-    _, scope = propose._page_end_scope(cv, units, res.lookup.judgements, opts)  # noqa: SLF001
+    _, scope = propose.page_end_scope(cv, units, res.lookup.judgements, opts)
     assert 0 not in scope.dropped
     assert scope.mid_exclude is not None
     assert 3 in scope.mid_exclude

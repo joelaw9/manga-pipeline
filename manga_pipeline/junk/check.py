@@ -84,7 +84,7 @@ def _op_line(op: edit.EditOp) -> str:
         return f"  applies: infill page {op['page']} box {op['box']}"
     if op["op"] == "merge":
         return f"  applies: merge page {op['page']} sliver {op['sliver']}"
-    return f"  applies: divide pages={op['pages']}"
+    return f"  applies: divide ({op['cause']['reason']}) pages={op['pages']}"
 
 
 def _outcome_lines(res: runner.RunResult) -> list[str]:

@@ -193,7 +193,7 @@ def test_scan_page_extras_single_decode_and_split_guards(tmp_path):
     lp: canvas.CanvasPage = {"page": 0, "w": 1200, "h": 1800, "top": 0, "th": 1800, "path": str(page_path)}
     ez = canvas.EndZones(1800, 0, (0,), (0,))
     cv_unsplit = canvas.Canvas(1200, 1800, (lp,), ez, None, "pages", 1.5)
-    cv_split = canvas.Canvas(1200, 1800, (lp,), ez, canvas.Split(None), "pages", 1.5)
+    cv_split = canvas.Canvas(1200, 1800, (lp,), ez, canvas.Split("stitched"), "pages", 1.5)
     # Leaf 0 + inner block 1 enclosing the red spot -> 3-level innermost nesting picks block 1.
     units = [
         _unit(0, "leaf", (0, 1800), _sig(0x1111_2222_3333_4444), page=0, members=[1]),
@@ -528,7 +528,7 @@ def test_plain_placement_suppresses_spot_and_art_does_not(tmp_path, monkeypatch)
     assert extras_plain.spots == ()
 
     # Split chapter still emits placements while skipping spots and text features.
-    cv_split = canvas.Canvas(1200, 1800, cv_plain.pages, cv_plain.end_zones, canvas.Split(None), "pages", 1.5)
+    cv_split = canvas.Canvas(1200, 1800, cv_plain.pages, cv_plain.end_zones, canvas.Split("stitched"), "pages", 1.5)
     extras_split = propose_lookup.scan_page_extras(cv_split, units_plain, [tpl])
     assert any(p["ground"] == "plain" for p in extras_split.placements)
     assert extras_split.spots == ()

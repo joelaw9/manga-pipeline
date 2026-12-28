@@ -2,26 +2,32 @@
 
 A rework chapter is a `chapter` row with `kind = 'rewrite'`, `join_parts IS NULL`, and `content_digest IS NOT NULL`
 (0 schema changes; discriminator owned by `workflow.REWORK` / `workflow.is_rework`). It runs through:
-- `junk` (`stages/junk.py`, reading `published_file.library_path` in-memory with `rework=True` so merge/divide skip;
-  an empty edit finishes at `junk` via `workflow.Done(..., finish=True)` updating `published_file.junk_dossier`),
-- `convert` (`convert_run`: applies `remove_page`, `remove_rows`, `blank`, and `infill` from the latest dossier, copying
-  untouched pages byte-for-byte via `rewrite.copy_replacing` and re-encoding only modified pages in their own format via
-  `rebuild_encode.encode_rebuilt` over `PAGE_FORMATS`),
+- `junk` (`stages/junk.py`, reading `published_file.library_path` in-memory with `rework=True` so `merge` and
+  `stitched`/`resliced` `divide` skip while `divide("restitched")` runs; an empty edit finishes at `junk` via
+  `workflow.Done(..., finish=True)` updating `published_file.junk_dossier`),
+- `convert` (`convert_run`: for ordinary reworks, applies `remove_page`, `remove_rows`, `blank`, and `infill` from the
+  latest dossier, copying untouched pages byte-for-byte via `rewrite.copy_replacing` and re-encoding only modified pages
+  in their own format via `rebuild_encode.encode_rebuilt` over `PAGE_FORMATS`; for `divide("restitched")`, renders the
+  kept content pages via `strip.render` with `blank`/`infill` applied first, re-encodes them in the modal format via
+  `rebuild_encode.encode_rebuilt` keeping cover-named pages untouched, and marks `reshaped=True` / `reshape_delta`),
 - `comicinfo` (`comicinfo_run`: reads `ComicInfo.xml` from live `published_file.library_path` so concurrent
-  `series rename` survives, rebuilds `<Pages>` and `<PageCount>`, updates `chapter.library_path`),
-- `publish` (`publish_run`: queues a restorable replace on `published_file` with `pending_copy["rework"] = True`).
+  `series rename` survives, rebuilds `<Pages>` and `<PageCount>`, preserving `FrontCover` on kept covers when
+  `reshaped`, and updates `chapter.library_path`),
+- `publish` (`publish_run`: queues a restorable replace on `published_file` with `pending_copy["rework"] = True`,
+  updating `published_file.reshaped` on restitched copies when the row tracks it).
 
 `offer_file` handles `junk offer --file` (so `junk/offer.py` never imports `rework`).
 """
 
 import json
 import logging
+import shutil
 import zipfile
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal, NamedTuple, TypedDict
+from typing import TYPE_CHECKING, Literal, NamedTuple, NotRequired, TypedDict
 
 import numpy as np
 from PIL import Image
@@ -37,15 +43,29 @@ from manga_pipeline import (
     inpaint,
     rebuild_encode,
     rewrite,
+    rewrite_covers,
     strip,
     workflow,
 )
 from manga_pipeline.convert import calibrate, plan
 from manga_pipeline.db import sql
 from manga_pipeline.junk import dossier_store, offer
+from manga_pipeline.stages import comicinfo as comicinfo_stage
 from manga_pipeline.stages import convert
 
+if TYPE_CHECKING:
+    from manga_pipeline.replies import Json
+
 log = logging.getLogger(__name__)
+
+_AVIF_CHROMA_RANK: dict[str, int] = {"444": 3, "422": 2, "420": 1, "400": 0}
+_FORMAT_EXT: dict[str, str] = {
+    images.AVIF: ".avif",
+    images.PNG: ".png",
+    images.JPEG: ".jpg",
+    images.WEBP_LOSSY: ".webp",
+    images.WEBP_LOSSLESS: ".webp",
+}
 
 
 class ReworkResult(TypedDict):
@@ -59,6 +79,8 @@ class ReworkResult(TypedDict):
     format: dict[str, int]
     junk: float
     page0_changed: bool
+    reshaped: NotRequired[bool]
+    reshape_delta: NotRequired[int]
 
 
 def is_rework(row: db.Row) -> bool:
@@ -67,8 +89,43 @@ def is_rework(row: db.Row) -> bool:
 
 
 def read_result(text: str) -> ReworkResult:
-    """Decode a rework chapter's `convert_result` JSON text."""
-    return json.loads(text)
+    """Return a rework chapter's `convert_result` (JSON text); ValueError unless it has exactly the fields and types."""
+    raw: Json = json.loads(text)
+    match raw:
+        case {
+            "rework": True,
+            "pages_in": int(pages_in),
+            "pages_out": int(pages_out),
+            "dropped": list(dropped),
+            "dropped_names": list(dropped_names),
+            "format": dict(formats),
+            "junk": int(junk) | float(junk),
+            "page0_changed": bool(page0_changed),
+        } if not any(isinstance(n, bool) for n in (pages_in, pages_out, junk)):
+            result: ReworkResult = {
+                "rework": True,
+                "pages_in": pages_in,
+                "pages_out": pages_out,
+                "dropped": [i for i in dropped if isinstance(i, int) and not isinstance(i, bool)],
+                "dropped_names": [n for n in dropped_names if isinstance(n, str)],
+                "format": {
+                    name: count
+                    for name, count in formats.items()
+                    if isinstance(count, int) and not isinstance(count, bool)
+                },
+                "junk": junk,
+                "page0_changed": page0_changed,
+            }
+            if isinstance(reshaped := raw.get("reshaped"), bool):
+                result["reshaped"] = reshaped
+            if isinstance(delta := raw.get("reshape_delta"), int) and not isinstance(delta, bool):
+                result["reshape_delta"] = delta
+            if result == raw:
+                return result
+        case _:
+            pass
+    msg = f"convert_result is not a rework result: {text[:200]}"
+    raise ValueError(msg)
 
 
 def _compute_digest(cbz: Path) -> str | None:
@@ -253,6 +310,7 @@ class _PagePlan:
     overlays: dict[int, list[edit.BlankOp | edit.InfillOp]]
     removed_rows: dict[int, list[tuple[int, int]]]
     modified: set[int]
+    restitch_cuts: list[int] | None = None
 
 
 def _page_size(data: bytes) -> tuple[int, int]:
@@ -263,6 +321,27 @@ def _page_size(data: bytes) -> tuple[int, int]:
     return im.size
 
 
+def _parse_plan_op(
+    op: edit.EditOp,
+    dropped: set[int],
+    overlays: dict[int, list[edit.BlankOp | edit.InfillOp]],
+    removed_rows: dict[int, list[tuple[int, int]]],
+) -> tuple[list[int] | None, str | None]:
+    if op["op"] == "merge":
+        return None, "rework edit holds unsupported merge op"
+    if op["op"] == "divide":
+        if op["cause"]["reason"] != "restitched" or "cuts" not in op:
+            return None, f"rework edit holds unsupported divide op ({op['cause']['reason']})"
+        return list(op["cuts"]), None
+    if op["op"] == "remove_page":
+        dropped.add(op["page"])
+    elif op["op"] == "remove_rows":
+        removed_rows.setdefault(op["page"], []).append((op["rows"][0], op["rows"][1]))
+    elif op["op"] == "blank" or op["op"] == "infill":
+        overlays.setdefault(op["page"], []).append(op)
+    return None, None
+
+
 def _plan_page_edits(
     ch_edit: edit.Edit,
     page_sizes: Sequence[tuple[int, int]],
@@ -270,29 +349,23 @@ def _plan_page_edits(
     dropped: set[int] = set()
     overlays: dict[int, list[edit.BlankOp | edit.InfillOp]] = {}
     removed_rows: dict[int, list[tuple[int, int]]] = {}
+    restitch_cuts: list[int] | None = None
     for op in ch_edit["ops"]:
-        if op["op"] in ("merge", "divide"):
-            return _PagePlan(set(), {}, {}, set()), f"rework edit holds unsupported {op['op']} op"
-        if op["op"] == "remove_page":
-            dropped.add(op["page"])
-        elif op["op"] == "remove_rows":
-            removed_rows.setdefault(op["page"], []).append((op["rows"][0], op["rows"][1]))
-        elif op["op"] == "blank" or op["op"] == "infill":
-            overlays.setdefault(op["page"], []).append(op)
+        cuts, err = _parse_plan_op(op, dropped, overlays, removed_rows)
+        if err is not None:
+            return _PagePlan(set(), {}, {}, set()), err
+        if cuts is not None:
+            restitch_cuts = cuts
     # On strip layout, edit.normalize_ops preserves full-page remove_rows instead of promoting them.
     for idx, intervals in list(removed_rows.items()):
-        if idx in dropped:
-            removed_rows.pop(idx, None)
-            continue
-        _w, h = page_sizes[idx]
-        if not edit.surviving_row_spans(h, intervals):
+        if idx in dropped or not edit.surviving_row_spans(page_sizes[idx][1], intervals):
             dropped.add(idx)
             removed_rows.pop(idx, None)
             overlays.pop(idx, None)
     for idx in dropped:
         overlays.pop(idx, None)
     modified = (set(overlays) | set(removed_rows)) - dropped
-    return _PagePlan(dropped, overlays, removed_rows, modified), None
+    return _PagePlan(dropped, overlays, removed_rows, modified, restitch_cuts=restitch_cuts), None
 
 
 def _apply_page_ops(
@@ -424,14 +497,12 @@ def _read_live_cbz(
     return source, members, old_xml, None
 
 
-def _prepare_edit_plan(
+def _measure_and_validate_edit(
     conn: db.Connection,
     series_id: int,
     ch_edit: edit.Edit,
     members: Sequence[tuple[str, bytes]],
-    *,
-    inpainter: images.Inpainter | None = None,
-) -> tuple[list[tuple[int, int]], str, _PagePlan, list[rebuild_encode.RebuiltMember], dict[int, str], str | None]:
+) -> tuple[list[tuple[int, int]], str, _PagePlan, str | None]:
     page_sizes: list[tuple[int, int]] = []
     for idx, (name, raw) in enumerate(members):
         try:
@@ -439,7 +510,7 @@ def _prepare_edit_plan(
         except images.DECODE_ERRORS as e:
             if errors.is_share_error(e):
                 raise
-            return [], "", _PagePlan(set(), {}, {}, set()), [], {}, f"page {idx} ({name}) cannot be measured: {e}"
+            return [], "", _PagePlan(set(), {}, {}, set()), f"page {idx} ({name}) cannot be measured: {e}"
     layout = plan.series_layout(conn, series_id).kind or "pages"
     entries: list[edit.PageEntry] = [
         {"name": name, "index": idx, "size": page_sizes[idx], "cover": archive.is_cover_name(name)}
@@ -448,39 +519,270 @@ def _prepare_edit_plan(
     try:
         edit.validate_against_pages(ch_edit, entries, layout)
     except edit.EditError as e:
-        return [], "", _PagePlan(set(), {}, {}, set()), [], {}, f"rework edit invalid: {e}"
+        return [], "", _PagePlan(set(), {}, {}, set()), f"rework edit invalid: {e}"
     plan_edits, plan_err = _plan_page_edits(ch_edit, page_sizes)
     if plan_err is not None:
-        return [], "", _PagePlan(set(), {}, {}, set()), [], {}, plan_err
+        return [], "", _PagePlan(set(), {}, {}, set()), plan_err
     if len(plan_edits.dropped) >= len(members):
-        return [], "", _PagePlan(set(), {}, {}, set()), [], {}, "rework would leave 0 pages"
-    rebuilt, rebuilt_formats, build_err = _build_rebuilt_members(members, plan_edits, inpainter=inpainter)
-    return page_sizes, layout, plan_edits, rebuilt, rebuilt_formats, build_err
+        return [], "", _PagePlan(set(), {}, {}, set()), "rework would leave 0 pages"
+    return page_sizes, layout, plan_edits, None
 
 
-def convert_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workflow.NeedsHuman:
-    """Apply a rework chapter's latest dossier edit, copying untouched pages byte-for-byte."""
-    conn = ctx.conn
-    file = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (chapter["published_file_id"],))
-    ch_edit = dossier_store.edit_for_chapter(conn, chapter["id"])
-    if ch_edit is None:
-        return workflow.NeedsHuman(f"chapter {chapter['id']} has no dossier for rework")
-    source, members, old_xml, err = _read_live_cbz(ctx, chapter, file)
-    if err is not None:
-        return workflow.NeedsHuman(err)
-    needs_inpaint = any(op["op"] == "infill" for op in ch_edit["ops"])
-    inpainter = inpaint.for_config(ctx.cfg) if needs_inpaint else None
-    page_sizes, layout, plan_edits, rebuilt, rebuilt_formats, prep_err = _prepare_edit_plan(
-        conn, int(chapter["series_id"]), ch_edit, members, inpainter=inpainter
+def _pick_restitch_format(
+    kept_content: Sequence[tuple[int, str, bytes]],
+) -> tuple[str, bytes, str | None]:
+    kept_fmts: dict[int, str] = {}
+    for idx, name, raw in kept_content:
+        fmt = rebuild_encode.detect_format(raw)
+        try:
+            rebuild_encode.check_format(idx, name, fmt, allowed=rebuild_encode.PAGE_FORMATS, unit_label="page")
+        except errors.CommandError as e:
+            return "", b"", str(e)
+        kept_fmts[idx] = fmt
+    fmt_counts = Counter(kept_fmts.values())
+    modal_fmt = min(fmt_counts, key=lambda f: (-fmt_counts[f], rebuild_encode.FORMAT_ORDER.index(f)))
+    if modal_fmt != images.AVIF:
+        return modal_fmt, b"", None
+    best_rank = -1
+    rep_raw = b""
+    for idx, _, raw in kept_content:
+        if kept_fmts[idx] != images.AVIF:
+            continue
+        chroma = images.avif_chroma(raw)
+        if chroma is None:
+            continue
+        rank = _AVIF_CHROMA_RANK.get(chroma, -1)
+        if rank > best_rank:
+            best_rank = rank
+            rep_raw = raw
+    if best_rank < 0:
+        return "", b"", "restitched AVIF rework has no readable av1C chroma box"
+    return modal_fmt, rep_raw, None
+
+
+class _RestitchInput(NamedTuple):
+    chapter: db.Row
+    file: db.Row
+    members: Sequence[tuple[str, bytes]]
+    old_xml: bytes
+    page_sizes: Sequence[tuple[int, int]]
+    layout: str
+    ch_edit: edit.Edit
+    plan_edits: _PagePlan
+    restitch_cuts: list[int]
+    inpainter: images.Inpainter | None
+
+
+def _write_restitch_inputs(
+    inp: _RestitchInput,
+    kept_content: Sequence[tuple[int, str, bytes]],
+    flat_names: Sequence[str],
+    x_dir: Path,
+) -> str | None:
+    x_dir.mkdir(parents=True, exist_ok=True)
+    for (idx, name, raw), flat_name in zip(kept_content, flat_names, strict=True):
+        dest = x_dir / flat_name
+        if idx not in inp.plan_edits.overlays:
+            dest.write_bytes(raw)
+            continue
+        try:
+            decoded, has_alpha = images.open_image(raw)
+        except images.DECODE_ERRORS as e:
+            if errors.is_share_error(e):
+                raise
+            return f"page {idx} ({name}) cannot be decoded: {e}"
+        edited = _apply_page_ops(
+            decoded,
+            has_alpha=has_alpha,
+            page_overlays=inp.plan_edits.overlays[idx],
+            page_rows=(),
+            inpainter=inp.inpainter,
+        )
+        images.save_png(edited, dest)
+    return None
+
+
+def _render_and_encode_restitch(
+    ctx: workflow.Context,
+    inp: _RestitchInput,
+    spec: plan.StripSpec,
+    fmt_info: tuple[str, bytes],
+    dirs: tuple[Path, Path],
+) -> tuple[list[rebuild_encode.RebuiltMember], dict[str, bytes], dict[int, tuple[int, int, int]], str | None]:
+    modal_fmt, rep_raw = fmt_info
+    x_dir, out_dir = dirs
+    cuts = spec["cuts"]
+    outputs: list[strip.RenderOutput] = [
+        {"name": strip.output_name(i), "rows": [cuts[i - 1], cuts[i]]} for i in range(1, len(cuts))
+    ]
+    render_strip: strip.RenderStrip = {"width": spec["width"], "pages": spec["pages"], "kept": spec["kept"]}
+    try:
+        rendered_paths = strip.render(outputs, x_dir, out_dir, render_strip)
+    except images.DECODE_ERRORS as e:
+        if errors.is_share_error(e):
+            raise
+        return [], {}, {}, f"restitched rework render decode failed: {e}"
+    ext = _FORMAT_EXT[modal_fmt]
+    rebuilt: list[rebuild_encode.RebuiltMember] = []
+    for pos, png_path in enumerate(rendered_paths, start=1):
+        im, _ = images.open_image(png_path)
+        rebuilt.append(
+            rebuild_encode.RebuiltMember(
+                archive_index=pos,
+                name=f"{strip.output_name(pos)}{ext}",
+                image=im,
+                fmt=modal_fmt,
+                raw_source=rep_raw,
+            )
+        )
+    cal_q = calibrate.quality(calibrate.rows(ctx.conn, inp.chapter["series_id"]))
+    opts = rebuild_encode.EncodeOptions(
+        file_id=int(inp.file["id"]),
+        unit_label="page",
+        scratch_prefix="rework-restitch-",
+        allowed_formats=rebuild_encode.PAGE_FORMATS,
     )
-    if prep_err is not None:
-        return workflow.NeedsHuman(prep_err)
+    try:
+        encoded, meta = rebuild_encode.encode_rebuilt(ctx.cfg, rebuilt, cal_q, opts)
+    except errors.CommandError as e:
+        return [], {}, {}, str(e)
+    return rebuilt, encoded, meta, None
+
+
+class _RestitchKept(NamedTuple):
+    covers: Sequence[tuple[int, str, bytes]]
+    content: Sequence[tuple[int, str, bytes]]
+
+
+class _RestitchRendered(NamedTuple):
+    rebuilt: Sequence[rebuild_encode.RebuiltMember]
+    encoded: Mapping[str, bytes]
+    meta: Mapping[int, tuple[int, int, int]]
+
+
+def _finalize_restitch(
+    ctx: workflow.Context,
+    inp: _RestitchInput,
+    kept: _RestitchKept,
+    modal_fmt: str,
+    rendered: _RestitchRendered,
+) -> workflow.Done:
+    fmt_counts: Counter[str] = Counter()
+    combined: list[tuple[str, bytes, tuple[int, int]]] = []
+    for idx, name, raw in kept.covers:
+        combined.append((name, raw, inp.page_sizes[idx]))
+        fmt_counts[rebuild_encode.detect_format(raw)] += 1
+    for m in rendered.rebuilt:
+        _nbytes, w, h = rendered.meta[m.archive_index]
+        combined.append((m.name, rendered.encoded[m.name], (w, h)))
+        fmt_counts[modal_fmt] += 1
+    combined.sort(key=lambda item: archive.natural_key(item[0]))
+    out_pages: list[convert.StagedPage] = [
+        {"index": pos, "name": name, "width": size[0], "height": size[1], "bytes": len(data)}
+        for pos, (name, data, size) in enumerate(combined)
+    ]
+    staged = config.abs_path(ctx.cfg["paths"]["staging"]) / convert.staged_name(ctx.conn, inp.chapter)
+    workflow.holds_claim(ctx, inp.chapter)
+    staged_size = archive.write(staged, [(archive.COMICINFO, inp.old_xml), *((n, d) for n, d, _ in combined)])
+    omit_names = [inp.members[i][0] for i in sorted(inp.plan_edits.dropped)]
+    page_measures: list[edit.PageMeasure] = [{"width": w, "height": h} for w, h in inp.page_sizes]
+    page0_kept_cover = (
+        0 not in inp.plan_edits.dropped
+        and archive.is_cover_name(inp.members[0][0])
+        and bool(out_pages)
+        and out_pages[0]["name"] == inp.members[0][0]
+    )
+    result: ReworkResult = {
+        "rework": True,
+        "pages_in": len(inp.members),
+        "pages_out": len(out_pages),
+        "dropped": sorted(inp.plan_edits.dropped),
+        "dropped_names": omit_names,
+        "format": dict(fmt_counts),
+        "junk": edit.junk_measure(inp.ch_edit, inp.layout, page_measures),
+        "page0_changed": not page0_kept_cover,
+        "reshaped": True,
+        "reshape_delta": len(kept.content) - len(rendered.rebuilt),
+    }
+    stored_staged = config.to_stored(ctx.cfg, staged)
+
+    def record(c: db.Connection) -> None:
+        c.execute(
+            """UPDATE chapter SET staged_path = %s, staged_size = %s, convert_result = %s, output_pages = %s
+            WHERE id = %s""",
+            (stored_staged, staged_size, json.dumps(result), json.dumps(out_pages), inp.chapter["id"]),
+        )
+
+    return workflow.Done(record)
+
+
+def _convert_restitch(ctx: workflow.Context, inp: _RestitchInput) -> workflow.Done | workflow.NeedsHuman:
+    kept_covers = [
+        (idx, name, raw)
+        for idx, (name, raw) in enumerate(inp.members)
+        if archive.is_cover_name(name) and idx not in inp.plan_edits.dropped
+    ]
+    kept_content = [
+        (idx, name, raw)
+        for idx, (name, raw) in enumerate(inp.members)
+        if not archive.is_cover_name(name) and idx not in inp.plan_edits.dropped
+    ]
+    if not kept_content:
+        return workflow.NeedsHuman(plan.DROPS_EVERY_PAGE)
+    modal_fmt, rep_raw, fmt_err = _pick_restitch_format(kept_content)
+    if fmt_err is not None:
+        return workflow.NeedsHuman(fmt_err)
+    flat_names = [f"{pos:04d}{Path(name).suffix.lower() or '.bin'}" for pos, (_, name, _) in enumerate(kept_content)]
+    edit_entries: list[plan.EditPage] = [
+        {"name": flat_name, "index": idx, "size": inp.page_sizes[idx], "cover": False}
+        for (idx, _, _), flat_name in zip(kept_content, flat_names, strict=True)
+    ]
+    try:
+        spec = plan.restitched_spec(edit_entries, set(), inp.plan_edits.removed_rows, inp.restitch_cuts)
+    except (plan.NeedsHuman, plan.EditError) as e:
+        return workflow.NeedsHuman(str(e))
+    scratch_dir = config.abs_path(ctx.cfg["paths"]["scratch"]) / workflow.claim_name(inp.chapter)
+    x_dir, out_dir = scratch_dir / "in", scratch_dir / "out"
+    try:
+        write_err = _write_restitch_inputs(inp, kept_content, flat_names, x_dir)
+        if write_err is not None:
+            return workflow.NeedsHuman(write_err)
+        rebuilt, encoded, meta, enc_err = _render_and_encode_restitch(
+            ctx, inp, spec, (modal_fmt, rep_raw), (x_dir, out_dir)
+        )
+        if enc_err is not None:
+            return workflow.NeedsHuman(enc_err)
+    finally:
+        shutil.rmtree(scratch_dir, ignore_errors=True)
+    return _finalize_restitch(
+        ctx, inp, _RestitchKept(kept_covers, kept_content), modal_fmt, _RestitchRendered(rebuilt, encoded, meta)
+    )
+
+
+class _InPlaceInput(NamedTuple):
+    chapter: db.Row
+    file: db.Row
+    source: Path
+    old_xml: bytes
+    members: Sequence[tuple[str, bytes]]
+    page_sizes: Sequence[tuple[int, int]]
+    layout: str
+    ch_edit: edit.Edit
+    plan_edits: _PagePlan
+    inpainter: images.Inpainter | None
+
+
+def _convert_in_place(ctx: workflow.Context, inp: _InPlaceInput) -> workflow.Done | workflow.NeedsHuman:
+    conn = ctx.conn
+    rebuilt, rebuilt_formats, build_err = _build_rebuilt_members(inp.members, inp.plan_edits, inpainter=inp.inpainter)
+    if build_err is not None:
+        return workflow.NeedsHuman(build_err)
     replaced: dict[str, bytes] = {}
     rebuilt_meta: dict[int, tuple[int, int, int]] = {}
     if rebuilt:
-        cal_q = calibrate.quality(calibrate.rows(conn, chapter["series_id"]))
+        cal_q = calibrate.quality(calibrate.rows(conn, inp.chapter["series_id"]))
         opts = rebuild_encode.EncodeOptions(
-            file_id=int(file["id"]),
+            file_id=int(inp.file["id"]),
             unit_label="page",
             scratch_prefix="rework-",
             allowed_formats=rebuild_encode.PAGE_FORMATS,
@@ -489,21 +791,23 @@ def convert_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
             replaced, rebuilt_meta = rebuild_encode.encode_rebuilt(ctx.cfg, rebuilt, cal_q, opts)
         except errors.CommandError as e:
             return workflow.NeedsHuman(str(e))
-    omit_names = [members[i][0] for i in sorted(plan_edits.dropped)]
-    staged = config.abs_path(ctx.cfg["paths"]["staging"]) / convert.staged_name(conn, chapter)
-    workflow.holds_claim(ctx, chapter)
-    size = rewrite.copy_replacing(source, staged, old_xml, omit=omit_names, replace=replaced)
-    out_pages, fmt_counts = _output_pages_and_formats(members, page_sizes, plan_edits, rebuilt_meta, rebuilt_formats)
-    page_measures: list[edit.PageMeasure] = [{"width": w, "height": h} for w, h in page_sizes]
+    omit_names = [inp.members[i][0] for i in sorted(inp.plan_edits.dropped)]
+    staged = config.abs_path(ctx.cfg["paths"]["staging"]) / convert.staged_name(conn, inp.chapter)
+    workflow.holds_claim(ctx, inp.chapter)
+    size = rewrite.copy_replacing(inp.source, staged, inp.old_xml, omit=omit_names, replace=replaced)
+    out_pages, fmt_counts = _output_pages_and_formats(
+        inp.members, inp.page_sizes, inp.plan_edits, rebuilt_meta, rebuilt_formats
+    )
+    page_measures: list[edit.PageMeasure] = [{"width": w, "height": h} for w, h in inp.page_sizes]
     result: ReworkResult = {
         "rework": True,
-        "pages_in": len(members),
+        "pages_in": len(inp.members),
         "pages_out": len(out_pages),
-        "dropped": sorted(plan_edits.dropped),
+        "dropped": sorted(inp.plan_edits.dropped),
         "dropped_names": omit_names,
         "format": fmt_counts,
-        "junk": edit.junk_measure(ch_edit, layout, page_measures),
-        "page0_changed": 0 in plan_edits.dropped or 0 in plan_edits.modified,
+        "junk": edit.junk_measure(inp.ch_edit, inp.layout, page_measures),
+        "page0_changed": 0 in inp.plan_edits.dropped or 0 in inp.plan_edits.modified,
     }
     stored_staged = config.to_stored(ctx.cfg, staged)
 
@@ -511,10 +815,48 @@ def convert_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
         c.execute(
             """UPDATE chapter SET staged_path = %s, staged_size = %s, convert_result = %s, output_pages = %s
             WHERE id = %s""",
-            (stored_staged, size, json.dumps(result), json.dumps(out_pages), chapter["id"]),
+            (stored_staged, size, json.dumps(result), json.dumps(out_pages), inp.chapter["id"]),
         )
 
     return workflow.Done(record)
+
+
+def convert_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workflow.NeedsHuman:
+    """Apply a rework chapter's latest dossier edit (in-place byte-for-byte copy or `divide("restitched")` render)."""
+    conn = ctx.conn
+    file = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (chapter["published_file_id"],))
+    ch_edit = dossier_store.edit_for_chapter(conn, chapter["id"])
+    if ch_edit is None:
+        return workflow.NeedsHuman(f"chapter {chapter['id']} has no dossier for rework")
+    source, members, old_xml, err = _read_live_cbz(ctx, chapter, file)
+    if err is not None:
+        return workflow.NeedsHuman(err)
+    inpainter = inpaint.for_config(ctx.cfg) if any(op["op"] == "infill" for op in ch_edit["ops"]) else None
+    page_sizes, layout, plan_edits, prep_err = _measure_and_validate_edit(
+        conn, int(chapter["series_id"]), ch_edit, members
+    )
+    if prep_err is not None:
+        return workflow.NeedsHuman(prep_err)
+    if plan_edits.restitch_cuts is not None:
+        return _convert_restitch(
+            ctx,
+            _RestitchInput(
+                chapter,
+                file,
+                members,
+                old_xml,
+                page_sizes,
+                layout,
+                ch_edit,
+                plan_edits,
+                plan_edits.restitch_cuts,
+                inpainter,
+            ),
+        )
+    return _convert_in_place(
+        ctx,
+        _InPlaceInput(chapter, file, source, old_xml, members, page_sizes, layout, ch_edit, plan_edits, inpainter),
+    )
 
 
 # --- rework comicinfo & publish stages
@@ -530,25 +872,37 @@ def comicinfo_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | wor
         return workflow.NeedsHuman(f"{source} holds no ComicInfo.xml")
     result = read_result(chapter["convert_result"])
     out_pages = convert.read_output_pages(chapter["output_pages"])
+    reshaped = bool(result.get("reshaped", False))
     dropped = set(result["dropped"])
     try:
         old_fields = comicinfo.valid_fields(old_xml)
         old_entries = comicinfo.read_pages(old_xml)
         updated: list[dict[str, str]] = []
-        for e in old_entries:
-            idx = int(e["Image"])
-            if idx in dropped:
-                continue
-            new_idx = idx - sum(1 for g in dropped if g < idx)
-            entry = dict(e) | {"Image": str(new_idx)}
-            if 0 <= new_idx < len(out_pages):
-                p = out_pages[new_idx]
-                entry |= {
-                    "ImageSize": str(p["bytes"]),
-                    "ImageWidth": str(p["width"]),
-                    "ImageHeight": str(p["height"]),
-                }
-            updated.append(entry)
+        if reshaped:
+            layout = plan.series_layout(conn, int(chapter["series_id"])).kind
+            had_front_cover = any(e.get("Type") == "FrontCover" for e in old_entries)
+            keep_cover = rewrite_covers.cover_volume(file["cover_state"]) is not None or had_front_cover
+            built = comicinfo_stage.page_entries(out_pages, cover=False, spreads=layout == "pages")
+            for p, entry_raw in zip(out_pages, built, strict=True):
+                row_entry = {k: str(v) for k, v in entry_raw.items()}
+                if keep_cover and archive.is_cover_name(p["name"]):
+                    row_entry["Type"] = "FrontCover"
+                updated.append(row_entry)
+        else:
+            for e in old_entries:
+                idx = int(e["Image"])
+                if idx in dropped:
+                    continue
+                new_idx = idx - sum(1 for g in dropped if g < idx)
+                entry = dict(e) | {"Image": str(new_idx)}
+                if 0 <= new_idx < len(out_pages):
+                    p = out_pages[new_idx]
+                    entry |= {
+                        "ImageSize": str(p["bytes"]),
+                        "ImageWidth": str(p["width"]),
+                        "ImageHeight": str(p["height"]),
+                    }
+                updated.append(entry)
         xml = comicinfo.build(dict(old_fields) | {"PageCount": str(result["pages_out"])}, updated)
     except comicinfo.UNPARSEABLE as e:
         return workflow.NeedsHuman(f"its ComicInfo.xml cannot be rebuilt: {e}")
@@ -587,17 +941,25 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
     new_digest = archive.pages_digest(staged)
     new_pages = result["pages_out"]
     read = int(seen["pages_read"])
-    shift = -sum(1 for p in result["dropped"] if p < read)
+    reshaped = bool(result.get("reshaped", False))
+    shift = (
+        rewrite.copy_shift(read, int(seen["pages"]), new_pages)
+        if reshaped
+        else -sum(1 for p in result["dropped"] if p < read)
+    )
     prev_junk = 0.0 if file["junk"] is None else float(file["junk"])
+    values: dict[str, int | float] = {
+        "junk_dossier": dossier.id,
+        "junk": prev_junk + result["junk"],
+        "pages_out": new_pages,
+    }
+    if reshaped and file["reshaped"] is not None:
+        values["reshaped"] = int(file["reshaped"]) + result.get("reshape_delta", 0)
     # Never place unedited, joined_parts, original, or cover_state inside pending_copy["values"].
     pending_copy = json.dumps(
         {
             "rework": True,
-            "values": {
-                "junk_dossier": dossier.id,
-                "junk": prev_junk + result["junk"],
-                "pages_out": new_pages,
-            },
+            "values": values,
             "digest": new_digest,
         }
     )

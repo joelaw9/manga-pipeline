@@ -184,7 +184,6 @@ forbidden_modules = [
     "manga_pipeline.metadata.sources",
     "psycopg",
 ]
-ignore_imports = ["manga_pipeline.metadata.series_name -> manga_pipeline.clients.kavita_match"]
 
 [[tool.importlinter.contracts]]
 name = "C10: the program never imports scripts"
@@ -214,10 +213,7 @@ ignore_names = [
     "intra_op_num_threads",  # onnxruntime.SessionOptions attributes the session reads (junk/ocr.py, junk/ml_scorer.py)
     "inter_op_num_threads",
     "ready_junk",  # called by scripts/human_review/junk_queue.py
-    "superseded_ids",  # called by scripts/junk_journal.py
-    "subject_disagrees",  # called by scripts/human_review/server.py
-    "set_tags",  # called by scripts/human_review/batch_apply.py, scripts/junk_journal.py
-    "set_reviewed",  # called by scripts/human_review/reviewed.py
+    "set_tags",  # called by scripts/human_review/batch_apply.py, scripts/human_review/reviewed.py, scripts/junk_journal.py
     "set_subject_origin",  # called by scripts/human_review/batch_apply.py, scripts/junk_journal.py
 ]
 # TypedDict fields are read by key, which vulture cannot see: scripts/vulture_check.py drops the findings on them.

@@ -22,7 +22,7 @@ from numpy.typing import NDArray
 
 from manga_pipeline import db, images
 from manga_pipeline.db import sql
-from manga_pipeline.junk import decision_store, keys, marks, ocr
+from manga_pipeline.junk import decision_store, dossier_store, keys, marks, ocr
 
 if TYPE_CHECKING:
     from manga_pipeline.replies import Json
@@ -64,14 +64,6 @@ def _parse_questions(raw_text: str) -> tuple[int, ...]:
         msg = f"scan.questions must be a JSON array of ints, got {type(raw).__name__}"
         raise ValueError(msg)
     return tuple(v for v in raw if isinstance(v, int) and not isinstance(v, bool))
-
-
-def _parse_document(raw_text: str) -> dict[str, "Json"]:
-    raw: Json = json.loads(raw_text)
-    if not isinstance(raw, dict):
-        msg = f"scan.document must be a JSON object, got {type(raw).__name__}"
-        raise ValueError(msg)
-    return raw
 
 
 def _validate_scan_row(row: ScanRow) -> None:
@@ -143,7 +135,7 @@ def load_scan(conn: db.Connection, chapter_id: int) -> ScanRow | None:
         embedding_version=None if row[7] is None else str(row[7]),
         scanned_at=str(row[8]),
         questions=_parse_questions(str(row[9])),
-        document=_parse_document(str(row[10])),
+        document=dossier_store.parse_json_object(str(row[10]), "scan.document"),
     )
 
 

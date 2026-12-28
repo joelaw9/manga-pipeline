@@ -2043,11 +2043,11 @@ def _run_pass1_counting_decodes(site, monkeypatch, cid):
             seg_open_calls += 1
         return real_open(p)
 
-    def wrap_seg_canvas(cv, *, on_page=None):
+    def wrap_seg_canvas(cv, *, on_page=None, page_cache=None):
         nonlocal in_seg
         in_seg = True
         try:
-            return real_seg_canvas(cv, on_page=on_page)
+            return real_seg_canvas(cv, on_page=on_page, page_cache=page_cache)
         finally:
             in_seg = False
 
@@ -2077,7 +2077,7 @@ def test_pass1_stores_v4_segment_and_pass2_and_predict_skip_resegment_and_decode
     seg_open_calls, sr = _run_pass1_counting_decodes(site, monkeypatch, cid)
     assert seg_open_calls == 3, f"Pass 1 segment_canvas + collector must decode each page once, got {seg_open_calls}"
     assert sr is not None
-    assert sr.segment_version == 4
+    assert sr.segment_version == segment.SEGMENT_VERSION
     assert {"segment", "logos", "text_features"}.issubset(sr.document)
     assert "unit_rows" not in sr.document
 

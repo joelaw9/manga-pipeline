@@ -29,6 +29,6 @@ def set_reviewed(conn: db.Connection, ids: Iterable[int], *, on: bool) -> list[i
         did = int(r["id"])
         tags = tuple(r["tags"])
         if (decision_store.REVIEWED in tags) != on:
-            decision_store.set_reviewed(conn, did, on=on)
+            decision_store.set_tags(conn, did, decision_store.tagged(tags, decision_store.REVIEWED, on=on))
             changed.append(did)
     return changed

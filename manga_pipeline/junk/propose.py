@@ -393,12 +393,13 @@ def _clamp_cropped_sizes(
     return cropped
 
 
-def _page_end_scope(
+def page_end_scope(
     cv: canvas.Canvas,
     units: Sequence[segment.Unit],
     judgements: Mapping[int, propose_lookup.Judgement],
     opts: ProposeOptions,
 ) -> tuple[list[strip.Size], SizeScope]:
+    """Return the canvas pages' sizes and the SizeScope of the page-end tests, less the rows already taken."""
     page_pos = {lp["page"]: i for i, lp in enumerate(cv.pages)}
     sizes = [(lp["w"], lp["h"]) for lp in cv.pages]
     banded_pos: set[int] = set()
@@ -452,7 +453,7 @@ def _shape_outlier_reasons(
     leaves_by_page: dict[int, segment.Unit] = {
         u["page_index"]: u for u in units if u["kind"] == "leaf" and u["page_index"] is not None
     }
-    sizes, scope = _page_end_scope(cv, units, judgements, opts)
+    sizes, scope = page_end_scope(cv, units, judgements, opts)
     aspects = opts.series_aspects if opts.series_aspects is not None else ([cv.page_shape] if cv.page_shape else None)
     lone_pages = _lone_junction_pages(cv, units, opts.lone_junction_pages)
     for pos, why in page_candidates(sizes, aspects, (), (), scope=scope):

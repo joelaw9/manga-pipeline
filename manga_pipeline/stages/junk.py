@@ -743,14 +743,15 @@ def segment_pages(
         modal_width=modal_width,
         gray_mark_pages=frozenset(i for i, m in enumerate(pages.measured) if m["colour_class"] == images.GRAY_MARK),
     )
-    cv = canvas.build_canvas(
+    page_cache: dict[str, Image.Image] = {}
+    cv = canvas.build_canvas_spec(
         pages.paths,
         pages.names,
         pages.sizes,
-        layout="strip" if layout == "strip" else "pages",
-        aspects=aspects,
+        canvas.CanvasSpec(layout="strip" if layout == "strip" else "pages", aspects=aspects),
+        page_cache=page_cache,
     )
-    seg = segment.segment_canvas(cv, on_page=collector.on_page)
+    seg = segment.segment_canvas(cv, on_page=collector.on_page, page_cache=page_cache)
     extras = collector.finish(seg.cv, seg.units, next_id=runner.overlay_start_id(seg))
     return SegmentedPages(seg, extras, collector.logos, collector.text_features)
 

@@ -492,3 +492,59 @@ def test_edit_guards_refuse_zero_rows_cover_oob_strip_merge_divide_and_drop_all(
             ),
             layout="pages",
         )
+
+
+@budget(load="fs")
+def test_pages_divide_restitched_renders_cuts_and_checks_end(tmp_path):
+    p0 = _stripe_img([(40, (20, 120, 220))], width=20)
+    p1 = _stripe_img([(10, (255, 0, 0)), (30, (80, 200, 80))], width=20)
+    p2 = _stripe_img([(40, (200, 200, 40))], width=20)
+    ch = Chapter(tmp_path, [("001.png", png(p0)), ("002.png", png(p1)), ("003.png", png(p2))])
+    # Kept height after removing rows [0, 10) from page 1 is 40 + 30 + 40 = 110.
+    e = _make_edit(
+        {"op": "remove_rows", "page": 1, "rows": [0, 10], "cause": _unit_cause(1)},
+        {"op": "divide", "pages": 2, "cuts": [0, 55, 110], "cause": {"kind": "cleanup", "reason": "restitched"}},
+    )
+    p = ch.plan(e, layout="pages")
+    assert p.edits["split"] is not None
+    assert p.edits["split"].get("restitched") is True
+    assert p.edits["split"]["cuts"] == [0, 55, 110]
+    assert plan.reshaped(ch.measured, e, None) == 1
+    rendered = image.render(p, ch.x, ch.rendered_dir)
+    assert len(rendered) == 2
+    assert _arr(rendered[0]).shape[0] == 55
+    assert _arr(rendered[1]).shape[0] == 55
+    note_lines = notes.notes(
+        p,
+        {
+            "route": "rendered-avif",
+            "pages": 2,
+            "formats": {"png": 2},
+            "dropped": [],
+            "bytes_in": 100,
+            "outcome": "avif",
+            "gate": "floor",
+            "edits": "all",
+            "avif_pages": [],
+            "blanked": [],
+            "cover": None,
+            "quality": {"colour": 80, "gray": 80},
+            "mean_score": 90.0,
+            "min_score": 90.0,
+            "gray": False,
+            "bytes_out": 100,
+            "output": [],
+            "scores": {},
+            "lossless": {},
+        },
+        sizes=notes.Sizes(download=100, staged=100),
+        odd_chroma=(),
+        calibrated=(),
+    )
+    assert "convert: split: restitched into 2 pages" in note_lines
+
+    bad = _make_edit(
+        {"op": "divide", "pages": 2, "cuts": [0, 55, 110], "cause": {"kind": "cleanup", "reason": "restitched"}}
+    )
+    with pytest.raises(plan.EditError, match="kept stack height"):
+        ch.plan(bad, layout="pages")

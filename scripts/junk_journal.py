@@ -3,7 +3,7 @@
 Exports active decisions (including `determiner='import'` so human tag/label/`no-train` edits on
 converted rows survive export/replay; non-geometry before geometry, with `resolves` serialized by
 target key and original `decided_at`), explicit retirements, and optional `decided/` image folders.
-Note: in-place `set_tags`/`set_subject_origin`/`set_reviewed` edits preserve `decision.id`, so a
+Note: in-place `set_tags`/`set_subject_origin` edits preserve `decision.id`, so a
 full export (`--since-decision-id 0`) is required to capture them. Replays a journal idempotently
 in 3 passes inside 1 transaction: non-geometry decisions, geometry decisions (remapping `resolves`
 by target key), and retirements. `import` entries are metadata-only on replay (never passed to

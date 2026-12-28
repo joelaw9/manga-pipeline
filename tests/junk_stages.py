@@ -326,7 +326,8 @@ def _op_page(op: edit.EditOp, page: int) -> bool:
 def op_text(op: edit.EditOp) -> str:
     """Return 1 edit operation as text, with what caused it."""
     if op["op"] == "divide":
-        what = f"divide into {op['pages'] or 'the images they were stitched from'}"
+        what = f"divide into {'the images they were stitched from' if op['pages'] is None else f'{op["pages"]} pages'}"
+        what += f" at strip rows {op['cuts']}" if "cuts" in op else ""
     elif op["op"] == "merge":
         what = f"merge page {op['sliver']} into page {op['page']}"
     elif op["op"] == "remove_page":

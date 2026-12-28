@@ -18,8 +18,8 @@ from typing import TypedDict
 
 from manga_pipeline import config
 from manga_pipeline.clients import http
-from manga_pipeline.clients.kavita_match import normalize
 from manga_pipeline.errors import Unreachable
+from manga_pipeline.kavita_match import normalize
 from manga_pipeline.replies.kavita import Library, Series, SeriesMetadata, Volume
 
 log = logging.getLogger(__name__)

@@ -113,6 +113,8 @@ def _irregular(chapter_plan: plan.ChapterPlan) -> list[str]:
     split = chapter_plan.edits["split"]
     if split is None:
         return []
+    if split.get("restitched"):
+        return [f"split: restitched into {len(split['cuts']) - 1} pages"]
     if split["resliced"] is not None:
         emitted = len(split["cuts"]) - 1
         if emitted != split["resliced"]:

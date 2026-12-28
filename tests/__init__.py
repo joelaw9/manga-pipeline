@@ -19,6 +19,9 @@ from typing import cast
 
 from manga_pipeline import config
 
+if sys.platform == "win32":
+    import _winapi
+
 TEST_CONFIG = Path(__file__).with_name("test_config.yaml")
 TEST_SETTINGS = Path(__file__).with_name("test_settings.yaml")
 LIVE_CONFIG = (config.ROOT / "config.yaml").resolve()
@@ -39,8 +42,6 @@ def link_ocr_models(ml_models_dir: Path) -> None:
         if link.exists() or link.is_symlink():
             continue
         if sys.platform == "win32":
-            import _winapi  # noqa: PLC0415  # Windows-only stdlib module
-
             _winapi.CreateJunction(str(src), str(link))
         else:
             link.symlink_to(src, target_is_directory=True)

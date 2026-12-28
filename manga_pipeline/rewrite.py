@@ -78,9 +78,22 @@ STEP_DATED, STEP_RETAINED, STEP_RENAMED, STEP_OLD_REMOVED, STEP_PARTS_REMOVED = 
 # The columns of a file version (previous_values' "before"): what a restore writes back.
 # junk_chapter is no column of publish.ROW_VALUES: stored previous versions may hold it, and a restore writes it back.
 VERSION = tuple(
-    dict.fromkeys((*publish.ROW_VALUES, "junk_chapter", "library_path", "size", "comicinfo_volume", "volume_source",
-                   "comicinfo_title", "cover_state", "unedited", "original", "joined_parts"))
-)  # fmt: skip
+    dict.fromkeys(
+        (
+            *publish.ROW_VALUES,
+            "junk_chapter",
+            "library_path",
+            "size",
+            "comicinfo_volume",
+            "volume_source",
+            "comicinfo_title",
+            "cover_state",
+            "unedited",
+            "original",
+            "joined_parts",
+        )
+    )
+)
 # What a replace by a download chapter leaves that a rewrite, a join or a series rename changes (previous_values'
 # "after"): a restore is refused once one differs. cover_volume: rewrite_covers.cover_volume of cover_state.
 COMPARED = ("comicinfo_series", "comicinfo_title", "comicinfo_volume", "cover_volume", "joined_parts")
@@ -1082,10 +1095,13 @@ def _settle(conn: db.Connection, row: db.Row) -> None:
             _joined(conn, row)
         extra_sets: sql.Composable = sql.SQL("")
         extra_params: list[object] = []
-        if is_rework_copy(row):  # rework: only junk_dossier, junk, pages_out, and junk_chapter = NULL
+        if is_rework_copy(row):  # rework: junk_dossier, junk, pages_out, optional reshaped, and junk_chapter = NULL
             values = row["pending_copy"]["values"]
             extra_sets = sql.SQL(", junk_dossier = %s, junk = %s, pages_out = %s, junk_chapter = NULL")
             extra_params = [values["junk_dossier"], values["junk"], values["pages_out"]]
+            if "reshaped" in values:
+                extra_sets += sql.SQL(", reshaped = %s")
+                extra_params.append(values["reshaped"])
         elif row["pending_copy"]:  # a better copy: the row describes it now (SPEC "Retroactive updates")
             skip = ("size", "cover_state", "comicinfo_volume", "volume_source", "comicinfo_title")
             values = {k: v for k, v in row["pending_copy"]["values"].items() if k not in skip}

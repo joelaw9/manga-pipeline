@@ -238,7 +238,13 @@ def _cut_notes(ch_edit: edit.Edit, n: int) -> list[str]:
         notes.append(f"cut pages: {joined} of {n} pages are the rest of the page before (convert joins them)")
     divide_op = next((op for op in ch_edit["ops"] if op["op"] == "divide"), None)
     if divide_op is not None:
-        if divide_op["pages"] is not None:
+        reason = divide_op["cause"]["reason"]
+        if reason == "restitched":
+            notes.append(
+                f"restitched pages: its {n} images are {divide_op['pages']} manga pages sliced mid-art "
+                "(convert cuts them back)"
+            )
+        elif divide_op["pages"] is not None:
             notes.append(
                 f"re-sliced pages: its {n} images are {divide_op['pages']} pages sliced at other heights "
                 "(convert cuts them back)"

@@ -538,7 +538,7 @@ def test_apply_chain_flip_meta_no_train_and_mark_and_ml_remaining(site):
     assert got_clr["marks"]["results"] == [{"unit": u_s, "decision_id": after_clear_id, "ok": True}]
     clr_row = decision_store.get(conn, after_clear_id)
     assert clr_row is not None
-    assert decision_store.REVIEWED not in clr_row.tags
+    assert clr_row.tags == ("hard",), "clearing the OK keeps the other tags"
 
     # Mark conflicting with staged flip fails only that mark (HTTP 200).
     status, got3 = apply(
