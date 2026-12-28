@@ -5,13 +5,13 @@ stand: a text that only names one is refused too (put such text in a file). Read
 shlex: `-n` on `git commit` (also in a cluster: `-nm`) and on `git am`; `core.hooksPath` and `merge.ff` given another
 value than SETTINGS, unset or removed with their section, through `-c` or `git config`; `--auto` on `gh pr merge`.
 
-What passes: an alias, a script, a variable, and a flag broken over 2 lines. Of what is read from words: a command
-whose quotes do not balance; one inside a quoted string or backticks; `-n` after a redirection, or after a word that
-holds a line break or `$(` (a here-document's message may hold any text); `git am -n` in a cluster; a setting changed
-by an environment variable, `--config-env`, `--rename-section`, an included file, an edit of the config file, or with an
-option between its name and its value; and `pull.ff`. A here-document's lines and a comment's words are read as
-commands. `git pull` of another branch is not guarded: this repo's `merge.ff = false` makes its merge a merge commit,
-which runs the hook.
+What passes: an alias, a script, a variable, and a long flag broken over 2 lines. Of what is read from words: a command
+whose quotes do not balance; one between 2 quote characters, even the apostrophes of a comment; a program name joined to
+a backtick or a brace; `-n` or `--auto` after a redirection, a parenthesis or a word that holds a line break or `$(`;
+`git am -n` in a cluster; a setting changed by an environment variable, `--config-env`, `--rename-section`, an included
+file, an edit of the config file, or with an option between its name and its value; and `pull.ff`. A here-document's
+lines and a comment's words are read as commands. `git pull` of another branch is not guarded: this repo's
+`merge.ff = false` makes its merge a merge commit, which runs the hook.
 """
 
 import re
@@ -26,18 +26,18 @@ NO_VERIFY = re.compile(r"(?<![\w-])--no-v(?:e(?:r(?:i(?:fy?)?)?)?)?(?![\w-])", r
 FAST_FORWARD = re.compile(r"(?<![\w-])--ff(?:-(?:o(?:n(?:ly?)?)?)?)?(?![\w-])", re.IGNORECASE)
 ESCAPES = {"Bash": "\\", "PowerShell": "`"}  # each shell's escape character, which also continues a line
 OPERATORS = "();<>|&\n"
-GIT_VALUES = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"})
+GIT_VALUES = frozenset({"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env", "--attr-source"})
 COMMIT_N = re.compile(r"-[aeiopqsvz]*n")  # after git commit's short options that take no value
 TAKES_NEXT = re.compile(r"-[aeiopqsvz]*[mFCctU]")  # the next word is this option's value
 SETTINGS = {"core.hookspath": ".githooks", "merge.ff": "false"}
-CONFIG_READS = frozenset({"get", "--get", "--get-all"})
+CONFIG_READS = frozenset({"--get", "--get-all", "--get-regexp", "--get-urlmatch"})
 CONFIG_REMOVALS = frozenset({"unset", "--unset", "--unset-all", "remove-section", "--remove-section"})
 
-IN_FILE = "Text that only names the flag goes in a file (`git commit -F FILE`)."
+IN_FILE = "Text that only names it goes in a file (`git commit -F FILE`)."
 SKIP = f"AGENTS.md, Merging: never skip the hooks with --no-verify (-n); fix the failing check instead. {IN_FILE}"
 NO_HOOK = f"AGENTS.md, Merging: a fast-forward runs no hook; merge with a plain `git merge BRANCH`. {IN_FILE}"
-SETTING = "AGENTS.md, Merging: core.hooksPath stays .githooks and merge.ff stays false, so that the hooks run."
-AUTO = "AGENTS.md, Merging: --auto can merge before the checks end; wait for them, then merge the checked commit."
+SETTING = f"AGENTS.md, Merging: core.hooksPath stays .githooks and merge.ff false, so that the hooks run. {IN_FILE}"
+AUTO = f"AGENTS.md, Merging: --auto can merge before the checks end; wait for them, then merge. {IN_FILE}"
 
 
 def _commands(text: str, escape: str) -> list[list[str]]:
@@ -49,8 +49,8 @@ def _commands(text: str, escape: str) -> list[list[str]]:
     lexer.escape = escape
     out: list[list[str]] = [[]]
     for token in lexer:
-        if token and not token.strip(OPERATORS):
-            if token[0] in "<>" and out[-1][-1:] in (["1"], ["2"]):  # the stream of `2>`
+        if token in {"{", "}"} or (token and not token.strip(OPERATORS)):
+            if token[0] in "<>" and out[-1][-1:] in (["1"], ["2"], ["*"]):  # the stream of `2>`
                 out[-1].pop()
             out.append([])
         else:
@@ -91,7 +91,8 @@ def _changes_setting(args: list[str]) -> bool:
     """Return whether a git call gives a setting of SETTINGS another value, or removes it."""
     settings, verb, rest = _parts(args)
     pairs = [setting.partition("=")[::2] for setting in settings]
-    if verb == "config" and rest[:1] and rest[0] not in CONFIG_READS:
+    is_read = rest[:1] == ["get"] or (rest[:1] != ["set"] and not CONFIG_READS.isdisjoint(rest))
+    if verb == "config" and not is_read:
         names = [word.lower() for word in rest]
         if CONFIG_REMOVALS.intersection(rest) and {"core", "merge", *SETTINGS}.intersection(names):
             return True
@@ -110,9 +111,9 @@ def _read(words: list[str]) -> str | None:
     plain = list(takewhile(lambda word: "\n" not in word and "$(" not in word, words))
     if any(map(_is_short_skip, _calls(plain, "git"))):
         return SKIP
-    if any(map(_changes_setting, _calls(words, "git"))):
+    if any(_changes_setting(args + words[len(plain) :]) for args in _calls(plain, "git")):
         return SETTING
-    return AUTO if any(map(_is_auto_merge, _calls(words, "gh"))) else None
+    return AUTO if any(map(_is_auto_merge, _calls(plain, "gh"))) else None
 
 
 def decide(tool: str, tool_input: Mapping[str, object]) -> str | None:

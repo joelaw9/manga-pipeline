@@ -105,6 +105,8 @@ def test_a_whole_flag_anywhere_in_the_text_is_refused(command, tool):
         ("git config --remove-section core", guard_git.SETTING),
         ("git config --local remove-section merge", guard_git.SETTING),
         ("git config merge.ff only", guard_git.SETTING),
+        ("git --attr-source HEAD config merge.ff only", guard_git.SETTING),
+        ("git --attr-source HEAD commit -n", guard_git.SKIP),
         ("gh pr merge 5 --auto --merge", guard_git.AUTO),
         ("gh -R o/r pr merge 5 --auto=true", guard_git.AUTO),
     ],
@@ -152,6 +154,12 @@ def test_the_git_guard_refuses_what_skips_the_hooks_or_the_checks(command, reaso
         "git config --type=path core.hooksPath",
         "git config get core.hooksPath",
         "git config --get core.hooksPath || git config core.hooksPath .githooks",
+        "git config --local --get core.hooksPath '^/'",
+        "git config --null --get-regexp core.hooksPath x",
+        "git config --get-urlmatch core.hooksPath x",
+        'git commit -m "$(cat <<\'EOF\'\nRefuse "a gh pr merge 5 --auto call" too\nEOF\n)"',
+        'git commit -m "$(cat <<\'EOF\'\nRefuse "the git config core.hooksPath x form"\nEOF\n)"',
+        'gh pr create --body "$(cat <<\'EOF\'\nRefuse "a gh pr merge 5 --auto call" too\nEOF\n)"',
         "git config --unset user.name",
         "git config user.name x",
         "gh pr merge 5 --merge --match-head-commit abc",
@@ -171,6 +179,10 @@ def test_the_git_guard_passes_other_commands(command):
         'bash -c "git commit -n"',
         "`git commit -n`",
         "git commit 2>&1 -n",
+        "echo don't; git commit -n; echo isn't",
+        "{git commit -n}",
+        "git commit -m $(date) -n",
+        'gh pr merge 5 --body "$(cat x)" --auto',
         'git commit -m "a\nb" -n',
         "git am -mn x.patch",
         "git commit --no-\\\nverify -m x",
@@ -184,11 +196,36 @@ def test_what_the_docstring_says_passes_does(command):
 
 @pytest.mark.parametrize(
     "command",
-    ["& 'C:\\Git\\git.exe' commit `\n -n", "Set-Location C:\\x\\\ngit commit -n", "git commit -m 'it''s' -n"],
+    [
+        "& 'C:\\Git\\git.exe' commit `\n -n",
+        "Set-Location C:\\x\\\ngit commit -n",
+        "git commit -m 'it''s' -n",
+        "if ($x) { git commit -n }",
+    ],
 )
 @budget(load="pure")
 def test_the_git_guard_reads_powershell(command):
     assert guard_git.decide("PowerShell", {"command": command}), "PowerShell's escape is the backtick, not `\\`"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git config core.hooksPath *>$null",
+        "if ($x) { git config core.hooksPath }",
+        "if ($x) { git config core.hooksPath } else { git log -n 5 }",
+        "git diff HEAD@{1} -- x",
+    ],
+)
+@budget(load="pure")
+def test_the_git_guard_passes_a_powershell_read(command):
+    assert guard_git.decide("PowerShell", {"command": command}) is None, f"{command!r} changes no setting"
+
+
+@pytest.mark.parametrize("reason", [guard_git.SKIP, guard_git.NO_HOOK, guard_git.SETTING, guard_git.AUTO])
+@budget(load="pure")
+def test_every_reason_says_where_a_text_goes(reason):
+    assert reason.endswith(guard_git.IN_FILE), "a text that only names the command has a way through"
 
 
 @budget(load="pure")
