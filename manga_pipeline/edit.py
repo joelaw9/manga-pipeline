@@ -27,15 +27,22 @@ CLEANUP_REASONS: dict[str, "CleanupReason"] = {
     "halved": "halved",
     "stitched": "stitched",
     "resliced": "resliced",
+    "restitched": "restitched",
 }
 MERGE_REASONS: dict[str, "MergeReason"] = {"slice": "slice", "halved": "halved"}
-DIVIDE_REASONS: dict[str, "DivideReason"] = {"stitched": "stitched", "resliced": "resliced"}
+DIVIDE_REASONS: dict[str, "DivideReason"] = {
+    "stitched": "stitched",
+    "resliced": "resliced",
+    "restitched": "restitched",
+}
 LAYOUTS = ("strip", "pages")
 SCALE_WIDTH = 1000
 
-type CleanupReason = Literal["gap_trim", "blank_end", "inter_taken", "slice", "halved", "stitched", "resliced"]
+type CleanupReason = Literal[
+    "gap_trim", "blank_end", "inter_taken", "slice", "halved", "stitched", "resliced", "restitched"
+]
 type MergeReason = Literal["slice", "halved"]
-type DivideReason = Literal["stitched", "resliced"]
+type DivideReason = Literal["stitched", "resliced", "restitched"]
 
 
 class EditError(ValueError):
@@ -123,10 +130,11 @@ class MergeOp(TypedDict):
 
 
 class DivideOp(TypedDict):
-    """Divide stitched (`pages=None`) or re-sliced (`pages>=2`) pages (`pages` layout only)."""
+    """Divide stitched (`pages=None`), re-sliced (`pages>=2`), or restitched (`pages>=2`, `cuts`) pages."""
 
     op: Literal["divide"]
     pages: int | None
+    cuts: NotRequired[list[int]]
     cause: DivideCause
 
 
@@ -341,8 +349,31 @@ def _parse_merge(raw: dict[str, Json], label: str) -> MergeOp:
     }
 
 
+def _parse_cuts(raw: Json, pages: int, label: str) -> list[int]:
+    if not isinstance(raw, list) or len(raw) < RESLICE_MIN_N + 1:
+        msg = f"edit {label}.cuts must be a list of at least {RESLICE_MIN_N + 1} integers, got {raw!r}"
+        raise EditError(msg)
+    cuts: list[int] = []
+    for item in raw:
+        if type(item) is not int:
+            msg = f"edit {label}.cuts must hold integers, got {raw!r}"
+            raise EditError(msg)
+        cuts.append(item)
+    if cuts[0] != 0:
+        msg = f"edit {label}.cuts must start at 0, got {cuts[0]!r}"
+        raise EditError(msg)
+    for a, b in itertools.pairwise(cuts):
+        if a >= b:
+            msg = f"edit {label}.cuts must be strictly increasing, got {cuts!r}"
+            raise EditError(msg)
+    if pages != len(cuts) - 1:
+        msg = f"edit {label}.pages ({pages}) must equal len(cuts) - 1 ({len(cuts) - 1})"
+        raise EditError(msg)
+    return cuts
+
+
 def _parse_divide(raw: dict[str, Json], label: str) -> DivideOp:
-    obj = _require_exact_keys(raw, frozenset({"op", "pages", "cause"}), label)
+    obj = _require_exact_keys(raw, frozenset({"op", "pages", "cause"}), label, optional=frozenset({"cuts"}))
     cause = _parse_cause(obj["cause"], f"{label}.cause")
     if cause["kind"] != "cleanup" or cause["reason"] not in DIVIDE_REASONS:
         msg = f"edit {label}.cause must be cleanup with reason in {tuple(DIVIDE_REASONS)}, got {cause!r}"
@@ -350,14 +381,26 @@ def _parse_divide(raw: dict[str, Json], label: str) -> DivideOp:
     pages = obj["pages"]
     reason = DIVIDE_REASONS[cause["reason"]]
     if reason == "stitched":
+        if "cuts" in obj:
+            msg = f"edit {label} stitched divide must not hold cuts"
+            raise EditError(msg)
         if pages is not None:
             msg = f"edit {label} stitched divide must have pages=null, got {pages!r}"
             raise EditError(msg)
         return {"op": "divide", "pages": None, "cause": {"kind": "cleanup", "reason": "stitched"}}
     if type(pages) is not int or pages < RESLICE_MIN_N:
-        msg = f"edit {label} resliced divide must have integer pages >= {RESLICE_MIN_N}, got {pages!r}"
+        msg = f"edit {label} {reason} divide must have integer pages >= {RESLICE_MIN_N}, got {pages!r}"
         raise EditError(msg)
-    return {"op": "divide", "pages": pages, "cause": {"kind": "cleanup", "reason": "resliced"}}
+    if reason == "resliced":
+        if "cuts" in obj:
+            msg = f"edit {label} resliced divide must not hold cuts"
+            raise EditError(msg)
+        return {"op": "divide", "pages": pages, "cause": {"kind": "cleanup", "reason": "resliced"}}
+    if "cuts" not in obj:
+        msg = f"edit {label} restitched divide must hold cuts"
+        raise EditError(msg)
+    cuts = _parse_cuts(obj["cuts"], pages, label)
+    return {"op": "divide", "pages": pages, "cuts": cuts, "cause": {"kind": "cleanup", "reason": "restitched"}}
 
 
 _OP_PARSERS = {

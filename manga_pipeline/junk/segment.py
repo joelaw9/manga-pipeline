@@ -25,7 +25,7 @@ from manga_pipeline import images, strip
 from manga_pipeline.junk import canvas, seams
 from manga_pipeline.replies import Json
 
-SEGMENT_VERSION = 4
+SEGMENT_VERSION = 5
 BAND_SEARCH = 0.12  # page-end block reach share of canvas page_th
 TALL_PAGE_WINDOW = 0.03  # +-3% of page_th around excess where a seam splits a tall page
 
@@ -536,6 +536,7 @@ def segment_canvas(
     cv: canvas.Canvas,
     *,
     on_page: Callable[[canvas.Canvas, int, canvas.CanvasPage, Image.Image], None] | None = None,
+    page_cache: dict[str, Image.Image] | None = None,
 ) -> SegmentResult:
     """Segment a pre-built `Canvas` into non-noise `block` and `leaf` units in 1 streaming pass."""
     ez_pages = tuple(dict.fromkeys((*cv.end_zones.first_pages, *cv.end_zones.last_pages)))
@@ -552,7 +553,7 @@ def segment_canvas(
 
         page_hook = _wrapped_hook
 
-    cs = seams.find_seams(cv, on_page=page_hook, on_settled=signer.on_settled)
+    cs = seams.find_seams(cv, on_page=page_hook, on_settled=signer.on_settled, page_cache=page_cache)
     signer.flush()
 
     leaves, leaf_by_pos = _build_leaves(cv, cs, ez_pages, signer.leaf_sigs)
@@ -598,8 +599,11 @@ def segment_chapter(
     aspects: Sequence[float] | None = None,
 ) -> SegmentResult:
     """Segment a chapter into non-noise `block` and `leaf` units in 1 streaming pass over `seams.find_seams`."""
-    cv = canvas.build_canvas(paths, names, sizes, layout=layout, aspects=aspects)
-    return segment_canvas(cv)
+    page_cache: dict[str, Image.Image] = {}
+    cv = canvas.build_canvas_spec(
+        paths, names, sizes, canvas.CanvasSpec(layout=layout, aspects=aspects), page_cache=page_cache
+    )
+    return segment_canvas(cv, page_cache=page_cache)
 
 
 def with_extra_splits(result: SegmentResult, extra_splits: Sequence[int]) -> SegmentResult:
@@ -660,7 +664,7 @@ def serialize_segment(seg: SegmentResult) -> dict[str, Json]:
     blank_b64 = (
         "" if blank_len == 0 else base64.b64encode(zlib.compress(np.packbits(cs.blank).tobytes())).decode("ascii")
     )
-    split_doc: Json = None if seg.cv.split is None else {"pages": seg.cv.split.pages}
+    split_doc: Json = None if seg.cv.split is None else {"kind": seg.cv.split.kind, "pages": seg.cv.split.pages}
     return {
         "version": seg.version,
         "split": split_doc,
@@ -754,10 +758,17 @@ def _req_pair_tuple(val: Json, label: str, max_height: int) -> tuple[tuple[int, 
 def _parse_split(val: Json) -> canvas.Split | None:
     if val is None:
         return None
-    if not isinstance(val, dict) or "pages" not in val:
-        msg = f"segment.split must be null or {{'pages': int | null}}, got {val!r}"
+    if not isinstance(val, dict) or "kind" not in val or "pages" not in val:
+        msg = f"segment.split must be null or {{'kind': ..., 'pages': int | null}}, got {val!r}"
         raise ValueError(msg)
-    return canvas.Split(_req_opt_int(val["pages"], "split.pages"))
+    raw_kind = _req_str(val["kind"], "split.kind")
+    if raw_kind not in ("stitched", "resliced", "restitched"):
+        msg = f"segment.split.kind must be 'stitched', 'resliced', or 'restitched', got {raw_kind!r}"
+        raise ValueError(msg)
+    kind: canvas.SplitKind = (
+        "stitched" if raw_kind == "stitched" else ("resliced" if raw_kind == "resliced" else "restitched")
+    )
+    return canvas.Split(kind, _req_opt_int(val["pages"], "split.pages"))
 
 
 def _parse_blank(raw_doc: dict[str, Json], cv_height: int) -> NDArray[np.bool_]:

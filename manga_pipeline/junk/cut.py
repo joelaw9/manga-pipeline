@@ -375,9 +375,15 @@ def _build_extracted_canvas(
     tag: str,
     pages: CbzPages,
     layout: canvas.Layout,
+    *,
+    page_cache: dict[str, Image.Image] | None = None,
 ) -> tuple[canvas.Canvas, list[Path], list[str], list[strip.Size]]:
     paths, names, sizes = extract_to(work, tag, pages)
-    cv = canvas.build_canvas(paths, names, sizes, layout=layout)
+    cv = (
+        canvas.build_canvas(paths, names, sizes, layout=layout)
+        if page_cache is None
+        else canvas.build_canvas_spec(paths, names, sizes, canvas.CanvasSpec(layout=layout), page_cache=page_cache)
+    )
     # Remap CanvasPage["page"] back to archive indexes (not content-list indexes).
     remapped: tuple[canvas.CanvasPage, ...] = tuple(
         {
@@ -701,7 +707,6 @@ class _StripSheetCtx(NamedTuple):
     cfg: config.Config
     dest: Path
     target_id: int
-    page_indexes: Sequence[int]
     is_file: bool = False
     removed_by_page: Mapping[int, Sequence[tuple[int, int]]] = MappingProxyType({})
     dossier_mismatch: bool = False
@@ -712,7 +717,6 @@ def _draw_strip_markers(
     pg: sheet_draw.SheetPage,
     sw: int,
     seg: segment.SegmentResult,
-    page_indexes: Sequence[int],
 ) -> list[str]:
     a, b = pg.a, pg.b
     cv, cs = seg.cv, seg.canvas_seams
@@ -736,11 +740,9 @@ def _draw_strip_markers(
         if a <= j["row"] < b:
             y = pg.y(j["row"])
             tag = "agreed" if j["agreed"] else "lone"
-            p_before = page_indexes[j["page_before"]] if j["page_before"] < len(page_indexes) else j["page_before"]
-            p_after = page_indexes[j["page_after"]] if j["page_after"] < len(page_indexes) else j["page_after"]
             draw.line((RULER_W, y, RULER_W + sw - 1, y), fill=PURPLE, width=2)
             draw.text((RULER_W + sw + 4, min(pg.last_text(), y)), f"junc({tag}) {j['row']}", fill=PURPLE, font=font)
-            lines.append(f"  junction({tag}) at {j['row']} (p{p_before}->p{p_after})")
+            lines.append(f"  junction({tag}) at {j['row']} (p{j['page_before']}->p{j['page_after']})")
     for sm in seams.interior_seams(cv, a, b, canvas_seams=cs):
         y = pg.y(sm["row"])
         kinds = "+".join(sm["kinds"])
@@ -791,7 +793,7 @@ def _draw_strip_seam_sheet(
     if ctx.dossier_mismatch:
         lines.append("note: opened archive differs from junk_dossier; already-removed overlay skipped")
     lines.extend(f"  already removed {r0}:{r1} ({r1 - r0} px)" for r0, r1 in canvas_removed if r1 > a and r0 < b)
-    lines.extend(_draw_strip_markers(draw, pg, sw, seg, ctx.page_indexes))
+    lines.extend(_draw_strip_markers(draw, pg, sw, seg))
     lines.extend(
         f"  unit {u['id']} ({u['kind']}) {u['rows'][0]}:{u['rows'][1]}"
         for u in seg.units
@@ -883,8 +885,9 @@ def seams_sheet(cfg: config.Config, args: Sequence[str], *, is_file: bool = Fals
         raise workflow.Refused(msg)
     with workspace(cfg) as work:
         dest = sheet_folder(work)
-        cv, paths, names, sizes = _build_extracted_canvas(
-            work, target_tag(int(target["id"]), is_file=is_file), pages, layout
+        page_cache: dict[str, Image.Image] = {}
+        cv, _paths, _names, _sizes = _build_extracted_canvas(
+            work, target_tag(int(target["id"]), is_file=is_file), pages, layout, page_cache=page_cache
         )
         page_heights = {p["page"]: p["h"] for p in cv.pages}
         removed_by_page, mismatch = (
@@ -893,7 +896,7 @@ def seams_sheet(cfg: config.Config, args: Sequence[str], *, is_file: bool = Fals
             else ({}, False)
         )
         if layout == "pages":
-            cs = seams.find_seams(cv)
+            cs = seams.find_seams(cv, page_cache=page_cache)
             pages_ctx = _PagesSheetCtx(
                 dest,
                 int(target["id"]),
@@ -902,13 +905,11 @@ def seams_sheet(cfg: config.Config, args: Sequence[str], *, is_file: bool = Fals
                 dossier_mismatch=mismatch,
             )
             return _seams_pages(pages_ctx, spec, cv, cs)
-        seg = segment.segment_chapter(paths, names, sizes, layout=layout)
-        seg = segment.SegmentResult(seg.version, cv, seg.canvas_seams, seg.units, seg.extra_splits)
+        seg = segment.segment_canvas(cv, page_cache=page_cache)
         ctx = _StripSheetCtx(
             cfg,
             dest,
             int(target["id"]),
-            pages.indexes,
             is_file=is_file,
             removed_by_page=removed_by_page,
             dossier_mismatch=mismatch,
