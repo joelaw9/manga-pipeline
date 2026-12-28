@@ -15,7 +15,13 @@ SHOWN = 5  # a list's first and last items shown
 _ROW_PAIR_LEN = 2
 
 
-def lines(cfg: config.Config, conn: db.Connection, row: question_store.QuestionRow) -> list[str]:
+def lines(
+    cfg: config.Config,
+    conn: db.Connection,
+    row: question_store.QuestionRow,
+    *,
+    seen_removed: dict[tuple[int, tuple[str, ...]], int] | None = None,
+) -> list[str]:
     """Return the lines `junk show` prints for open question `row`."""
     dest = question_store.folder(cfg, row.folder)
     raw_info = question_store.read_info(dest)
@@ -24,12 +30,19 @@ def lines(cfg: config.Config, conn: db.Connection, row: question_store.QuestionR
         raise ValueError(msg)
     info = raw_info
     reasons = "; ".join(row.reasons) or "; ".join(info["reasons"]) or "-"
+    rem = removed_lines(info)
+    if seen_removed is not None and rem:
+        rem_key = (int(info["position"]["chapter"]), tuple(rem))
+        if (first_id := seen_removed.get(rem_key)) is not None:
+            rem = [f"removed: same as question {first_id}"]
+        else:
+            seen_removed[rem_key] = row.id
     return [
         f"question {row.id}: {row.meta.unit_kind} of series {row.series_key}",
         f"why: {reasons}",
         f"text: {info['text'] or '-'}",
         position_line(info),
-        *removed_lines(info),
+        *rem,
         *cited_lines(cfg, conn, info),
         waiting_line(conn, row),
         seen_line(conn, row),
@@ -51,7 +64,7 @@ def position_line(info: question_store.QuestionInfo) -> str:
 
 def removed_lines(info: question_store.QuestionInfo) -> list[str]:
     """Return the removed ranges its context shows, labelled as its context labels them."""
-    return [f"removed {r['start']}:{r['end']} {r['label']}" for r in info["removed"]]
+    return [r["label"] for r in info["removed"]]
 
 
 def cited_lines(cfg: config.Config, conn: db.Connection, info: question_store.QuestionInfo) -> list[str]:

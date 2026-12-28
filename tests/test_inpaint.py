@@ -75,6 +75,8 @@ def test_for_model_loads_lazily_and_caches_per_path(tmp_path: Path, monkeypatch)
             return [feed["image"] * 255.0]
 
     monkeypatch.setattr(inpaint, "_sessions", {})
+    severities: list[int] = []
+    monkeypatch.setattr(inpaint.ort, "set_default_logger_severity", severities.append)
     monkeypatch.setattr(inpaint.ort, "InferenceSession", _FakeSession)
     fn = inpaint.for_model(model_file)
     assert loads == []
@@ -85,6 +87,7 @@ def test_for_model_loads_lazily_and_caches_per_path(tmp_path: Path, monkeypatch)
     out1 = fn(patch, mask)
     out2 = fn(patch, mask)
     assert len(loads) == 1
+    assert severities == [3]
     assert out1.shape == patch.shape
     assert out1.dtype == np.uint8
     assert out2.shape == patch.shape

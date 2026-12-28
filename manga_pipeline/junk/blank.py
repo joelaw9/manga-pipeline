@@ -180,11 +180,14 @@ def state(conn: db.Connection, key: str) -> Json:
     return sorted(t.decision.id for t in tpls.values() if t.kind == "paint")
 
 
-def _check_resolver_infill(conn: db.Connection, args: BlankArgs) -> None:
-    """Refuse `--infill` inside `junk resolve` when resolving an `ml`-determined decision (SPEC "Junk decisions")."""
-    if not args.infill or resolver_store.active_resolve() is None:
+def _check_resolver_args(conn: db.Connection, args: BlankArgs) -> None:
+    """Refuse `--fill` (and `--infill` on `ml` decisions) inside `junk resolve` (SPEC "Junk decisions")."""
+    if resolver_store.active_resolve() is None:
         return
-    if cut.resolve_determiner(conn, args.resolves) == decision_store.ML:
+    if args.fill is not None:
+        msg = "blank --fill is refused inside junk resolve: use plain blank on flat ground or --infill on art"
+        raise workflow.Refused(msg)
+    if args.infill and cut.resolve_determiner(conn, args.resolves) == decision_store.ML:
         msg = "infill is refused for ML-determined decisions"
         raise workflow.Refused(msg)
 
@@ -202,7 +205,7 @@ def _inputs(conn: db.Connection, args: BlankArgs) -> _Inputs:
         if resolved is None or not resolved.active or resolved.series_key != key:
             msg = f"{label}: --resolves {args.resolves} is not an active decision of series {key}"
             raise workflow.Refused(msg)
-    _check_resolver_infill(conn, args)
+    _check_resolver_args(conn, args)
     all_tpls = decision_store.Decisions(conn, key).search_templates()
     paints = {tid: t for tid, t in all_tpls.items() if t.kind == "paint"}
     return _Inputs(target, key, layout, paints, state(conn, key), pub_fallback)
@@ -340,9 +343,10 @@ def _pick_own_match(
                 msg = f"chapter {args.chapter}: --infill refused ({why})"
                 raise workflow.Refused(msg)
             return m
+        give = "or give --infill" if resolver_store.active_resolve() is not None else "or give --fill or --infill"
         msg = (
             f"chapter {args.chapter}: the mark lies on art here (ring under {round(100 * badges.RING_MIN)}%):"
-            " name it where it lies on a plain ground, or give --fill or --infill"
+            f" name it where it lies on a plain ground, {give}"
         )
         raise workflow.Refused(msg)
     if args.points:
@@ -355,18 +359,43 @@ def _pick_own_match(
     raise workflow.Refused(msg)
 
 
-def _check_paint_overlap(args: BlankArgs, inp: _Inputs, rgb: np.ndarray, width: int, own: badges.Match) -> None:
+def _check_paint_overlap(
+    args: BlankArgs, inp: _Inputs, rgb: np.ndarray, badge: badges.Badge, own: badges.Match
+) -> None:
     held = list(inp.paints.values())
     if not held:
         return
-    old = badges.find(rgb, [t.badge for t in held], width)
-    for m in [*old.matches, *old.skipped]:
-        if badges.footprint_overlaps(m, own):
-            msg = (
-                f"chapter {args.chapter}: paint decision {held[m.badge].decision.id} already blanks this mark:"
-                " undo its act first to name it anew (another box, shape, --fill, or --infill)"
+    label = cut.target_label(args.chapter, is_file=args.is_file)
+    in_resolve = resolver_store.active_resolve() is not None
+    old = badges.find(rgb, [t.badge for t in held], badge.width)
+    candidates = [*((m, True) for m in old.matches), *((m, False) for m in old.skipped)]
+    for m, is_match in candidates:
+        if not badges.footprint_overlaps(m, own):
+            continue
+        tpl = held[m.badge]
+        can_cover = is_match or (
+            tpl.infill
+            and tpl.decision.determiner != decision_store.ML
+            and outcome.paint_mask_covers_search(m.mask, m.box, tpl.badge.mask, m.tight)
+            and outcome.infill_safety(rgb, m.box, m.mask)[0]
+        )
+        covers = bool(m.mask) and outcome.paint_mask_covers_search(m.mask, m.box, badge.mask, own.tight)
+        if can_cover and covers:
+            tail = (
+                "" if in_resolve else ": undo its act first to name it anew (another box, shape, --fill, or --infill)"
             )
-            raise workflow.Refused(msg)
+            msg = f"{label}: paint decision {tpl.decision.id} already blanks this mark{tail}"
+        elif can_cover:
+            bx0, by0, bx1, by1 = m.box
+            tail = "" if in_resolve else ": undo its act first to replace it"
+            msg = (
+                f"{label}: paint decision {tpl.decision.id} overlaps this mark only partially"
+                f" (covers {bx0},{by0},{bx1},{by1}){tail}"
+            )
+        else:
+            tail = "" if in_resolve else ": undo its act first to replace it"
+            msg = f"{label}: paint decision {tpl.decision.id} matches this mark but skips it on art{tail}"
+        raise workflow.Refused(msg)
 
 
 def _scan_one_paint_cbz(
@@ -487,7 +516,7 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
         msg = f"{label}: {e}"
         raise workflow.Refused(msg) from None
     own = _pick_own_match(args, rgb, box, badge, badges.find(rgb, [badge], pages.width))
-    _check_paint_overlap(args, inp, rgb, pages.width, own)
+    _check_paint_overlap(args, inp, rgb, badge, own)
     found: list[badges.Finds] = []
     for i, r in enumerate(pages.raws):
         page_rgb = rgb if i == n else _decode(label, r)
@@ -632,16 +661,38 @@ def matches_sheet(tiles: Sequence[tuple[str, Image.Image]]) -> Image.Image:
     return sheet
 
 
+def _classify_page_hits(
+    args: BlankArgs,
+    badge: badges.Badge,
+    finds: badges.Finds,
+    lp: strip.LaidPage,
+) -> tuple[list[badges.Match], list[badges.Match]]:
+    if not args.infill or not finds.skipped:
+        return list(finds.matches), list(finds.skipped)
+    kept: list[badges.Match] = list(finds.matches)
+    skipped: list[badges.Match] = []
+    for m in finds.skipped:
+        ok = (
+            outcome.paint_mask_covers_search(m.mask, m.box, badge.mask, m.tight)
+            and outcome.infill_safety_for_size(lp["w"], lp["h"], m.box, m.mask)[0]
+        )
+        (kept if ok else skipped).append(m)
+    return kept, skipped
+
+
 def _lines(args: BlankArgs, plan: _Plan, pages: _Pages) -> list[str]:
-    total = sum(len(f.matches) for f in plan.found)
-    skipped = sum(len(f.skipped) for f in plan.found)
+    classified = [_classify_page_hits(args, plan.badge, f, lp) for f, lp in zip(plan.found, pages.laid, strict=True)]
+    total = sum(len(kept) for kept, _ in classified)
+    skipped = sum(len(off_list) for _, off_list in classified)
     on = (
-        ", ".join(f"page {i} ({len(f.matches)})" for i, f in zip(pages.indexes, plan.found, strict=True) if f.matches)
+        ", ".join(f"page {i} ({len(kept)})" for i, (kept, _) in zip(pages.indexes, classified, strict=True) if kept)
         or "none"
     )
-    off = ", ".join(f"page {i} ({len(f.skipped)})" for i, f in zip(pages.indexes, plan.found, strict=True) if f.skipped)
+    off = ", ".join(
+        f"page {i} ({len(off_list)})" for i, (_, off_list) in zip(pages.indexes, classified, strict=True) if off_list
+    )
     n = pages.indexes.index(plan.page)
-    hits_on_page = [*plan.found[n].matches, *plan.found[n].skipped] if args.infill else plan.found[n].matches
+    hits_on_page = classified[n][0]
     fills = "; ".join(
         f"box {','.join(map(str, m.box))} {badges.paint_text(m.fill, shape=m.shape)} ring {round(100 * m.ring_frac)}%"
         for m in hits_on_page
@@ -889,6 +940,7 @@ def _write_blank(
         raise
     label = cut.target_label(args.chapter, is_file=args.is_file)
     return act, [
+        *_lines(args, plan, pages),
         f"{label} page {plan.page}: paint decision {decision_id} recorded",
         f"junk act {act}: undo it with junk undo {act}",
         (

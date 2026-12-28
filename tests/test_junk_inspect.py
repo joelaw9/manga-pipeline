@@ -2,6 +2,7 @@
 
 import errno
 import io
+import itertools
 import os
 import time
 import zipfile
@@ -12,7 +13,7 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import cli, config, db, images, retention
-from manga_pipeline.junk import decision_store, groups, inspect_pages, ocr, question_store, review, sheet_draw
+from manga_pipeline.junk import cut, decision_store, groups, inspect_pages, ocr, question_store, review, sheet_draw
 
 from tests import pages as fx
 from tests.builders import config_file, site_cfg
@@ -301,3 +302,110 @@ def test_inspect_draws_and_tags_open_question_on_activated_reserve_page(site):
     (q,) = open_questions(site)
     lines = inspect_pages.inspect_chapter(site.cfg, ch_id, None)
     assert any(f"page 2: 450x852 #{q.id}" in line for line in lines), lines
+
+
+def _rulers_cbz(tall: Image.Image, wide: Image.Image) -> bytes:
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for idx, im in enumerate((tall, wide)):
+            b = io.BytesIO()
+            im.save(b, format="PNG")
+            z.writestr(f"{idx:03d}.png", b.getvalue())
+        z.writestr("002.png", b"not-a-valid-image")
+    return buf.getvalue()
+
+
+@budget(load="pool", seconds=30)
+def test_inspect_rulers_refusals_and_sizing(site, tmp_path, capsys):
+    """`--rulers [--rows START:END]` validates args, caps size, draws narrow ticks, and ignores corrupt neighbours."""
+    data = _rulers_cbz(Image.new("RGB", (800, 3500), "white"), Image.new("RGB", (2000, 1200), "white"))
+    dl = site.download("Alpha", 2, data)
+    site.parts()
+    ((ch_id,),) = site.rows("SELECT id FROM chapter")
+    cfg_path = str(config_file(tmp_path, site.cfg))
+
+    _assert_refused(cfg_path, capsys, str(ch_id), "--rulers", needle="--rulers requires page")
+    _assert_refused(cfg_path, capsys, str(ch_id), "0", "--rows", "10:20", needle="--rows requires --rulers")
+    _assert_refused(cfg_path, capsys, str(ch_id), "0", "--rulers", "--rows", "bad", needle="takes start:end")
+    _assert_refused(
+        cfg_path, capsys, str(ch_id), "0", "--rulers", "--rows", "500:400", needle="start must be below end"
+    )
+    _assert_refused(cfg_path, capsys, str(ch_id), "0", "--rulers", "--rows", "0:9999", needle="out of range")
+
+    assert cli.main(["--config", cfg_path, "junk", "inspect", str(ch_id), "1", "--rulers"]) == 0
+    wide_out = capsys.readouterr().out
+    assert f"chapter {ch_id}: 3 pages (page 1 with native rulers, rows 0:1200; pass with {ch_id}:1)" in wide_out
+    (wide_sheet,) = _sheets(wide_out)
+    assert wide_sheet.name == f"inspect-{ch_id}-p1-rulers.png"
+    with Image.open(wide_sheet) as im:
+        assert max(im.size) <= groups.SHEET_LONG_EDGE
+        assert im.width * im.height <= groups.SHEET_PIXELS
+
+    assert cli.main(["--config", cfg_path, "junk", "inspect", str(ch_id), "0", "--rulers"]) == 0
+    (tall_sheet,) = _sheets(capsys.readouterr().out)
+    with Image.open(tall_sheet) as im:
+        assert max(im.size) <= groups.SHEET_LONG_EDGE
+        assert im.width * im.height <= groups.SHEET_PIXELS
+
+    assert cli.main(["--config", cfg_path, "junk", "inspect", str(ch_id), "0", "--rulers", "--rows", "500:1200"]) == 0
+    crop_out = capsys.readouterr().out
+    assert "rows 500:1200" in crop_out
+    assert _sheets(crop_out)[0].name == f"inspect-{ch_id}-p0-r500-1200.png"
+
+    assert cli.main(["--config", cfg_path, "junk", "inspect", str(ch_id), "0", "--rulers", "--rows", "1010:1080"]) == 0
+    (narrow_sheet,) = _sheets(capsys.readouterr().out)
+    with Image.open(narrow_sheet) as im:
+        ruler_lane = im.crop((0, 0, 64, im.height - 20))
+        assert any(px != (255, 255, 255) for px in ruler_lane.get_flattened_data()), (
+            "narrow crop must draw pg.a fallback tick"
+        )
+
+    empty_buf = io.BytesIO()
+    with zipfile.ZipFile(empty_buf, "w"):
+        pass
+    dl.write_bytes(empty_buf.getvalue())
+    _assert_refused(cfg_path, capsys, str(ch_id), "0", "--rulers", needle="has no pages")
+
+
+@budget(load="pool", seconds=30)
+def test_inspect_rulers_file_routes_to_resolve_dir(site, tmp_path, monkeypatch):
+    """`inspect_file(..., opts=InspectOptions(rulers=True))` routes to resolve dir and prints `--file ID:PAGE`."""
+    data = _rulers_cbz(Image.new("RGB", (800, 1200), "white"), Image.new("RGB", (800, 1200), "white"))
+    site.download("Alpha", 2, data)
+    site.parts()
+    lib_dir = config.abs_path(site.cfg["paths"]["library"]) / "Alpha"
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    lib_cbz = lib_dir / "pub.cbz"
+    lib_cbz.write_bytes(data)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        sid = int(db.one_row(conn, "SELECT id FROM series WHERE name = 'Alpha'")[0])
+        pf_id = int(
+            db.one_row(
+                conn,
+                """INSERT INTO published_file (series_id, identity, library_path, state, origin)
+                   VALUES (%s, '["",null,null,"2",""]', %s, 'confirmed', 'pipeline') RETURNING id""",
+                (sid, config.to_stored(site.cfg, lib_cbz)),
+            )[0]
+        )
+    resolve_dir = tmp_path / "resolve-rulers"
+    resolve_dir.mkdir()
+    monkeypatch.setenv("MANGA_JUNK_RESOLVE_ID", "res-r1")
+    monkeypatch.setenv("MANGA_JUNK_RESOLVE_DIR", str(resolve_dir))
+    (resolve_dir / "scope.json").write_text(
+        '{"resolve_id":"res-r1","series_keys":["Alpha"],"items":[]}',
+        encoding="utf-8",
+    )
+    f_lines = inspect_pages.inspect_file(site.cfg, pf_id, 0, opts=inspect_pages.InspectOptions(rulers=True))
+    assert f"pass with --file {pf_id}:0" in f_lines[0], f_lines
+    (f_sheet,) = [Path(line.removeprefix("sheet: ")) for line in f_lines if line.startswith("sheet: ")]
+    assert f_sheet.parent == resolve_dir
+
+    # Ultra-tall page (800x14000) stays within sheet caps and uses a coarser ruler step (>100) to avoid overlap.
+    ultra_sheet, ultra_scale = cut.ruled_crop(Image.new("RGB", (800, 14000), "white"))
+    assert max(ultra_sheet.size) <= groups.SHEET_LONG_EDGE
+    assert ultra_sheet.width * ultra_sheet.height <= groups.SHEET_PIXELS
+    assert ultra_scale * 100 < 18
+    ruler_lane = ultra_sheet.crop((0, 0, cut.RULER_W, ultra_sheet.height - cut.X_RULER_H))
+    tick_rows = [y for y in range(ruler_lane.height) if ruler_lane.getpixel((cut.RULER_W - 1, y)) == cut.BLACK]
+    assert len(tick_rows) >= 2
+    assert all(b - a >= 18 for a, b in itertools.pairwise(tick_rows)), tick_rows

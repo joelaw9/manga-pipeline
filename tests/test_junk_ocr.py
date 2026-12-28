@@ -57,7 +57,7 @@ def test_keyword_hits_follow_the_weak_paired_and_suppress_rules(text, height, hi
         ("MANHUAGOLD.TOP", 801, []),
         ("1STKISSMANGA.ME", 800, [".me"]),
         ("mangasite.xyz", 800, [".xyz"]),
-        ("NEXT CHAPTER PREVIEW", 1400, ["next chapter preview"]),
+        ("NEXT CHAPTER PREVIEW", 1400, []),
         ("AsuraScans", 800, ["*scans"]),
         ("scanstation", 800, []),
         ("Scanlation by Cleaner Bob", 300, ["scanlat*", "clean*"]),

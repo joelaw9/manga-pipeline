@@ -35,6 +35,7 @@ SCRATCH = "junk-resolve"
 OWNER = "junk-resolve"
 RESOLVE_TIMEOUT_S = 3 * 3600  # under systemd TimeoutStartSec=4h; covers large-series pre-store checks (OP26)
 RESOLVE_BATCH = 5  # max worklist items per resolver session (each item takes multi-turn inspect/cut/blank calls)
+BASH_TIMEOUT_MS = "1800000"  # 30 min foreground Bash limit; prevents 120s auto-backgrounding
 
 
 def child_env(
@@ -54,6 +55,9 @@ def child_env(
     env["CLAUDE_CODE_OAUTH_TOKEN"] = token
     env[resolver_store.RESOLVE_ID_VARIABLE] = resolve_id
     env[resolver_store.RESOLVE_DIR_VARIABLE] = str(resolve_dir)
+    env["BASH_DEFAULT_TIMEOUT_MS"] = BASH_TIMEOUT_MS
+    env["BASH_MAX_TIMEOUT_MS"] = BASH_TIMEOUT_MS
+    env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] = "1"
     return env
 
 
@@ -95,10 +99,12 @@ def _meta(
 
 
 def _select_batch(conn: db.Connection, cfg: config.Config) -> list[resolver_store.WorklistItem]:
-    """Select unattempted worklist items a series at a time, capped by `min(junk.review_batch, RESOLVE_BATCH)`."""
+    """Select unattempted non-`template` worklist items a series at a time (manual-only `template` items skipped)."""
     batch = min(int(cfg["junk"]["review_batch"]), RESOLVE_BATCH)
     by_series: dict[str, list[resolver_store.WorklistItem]] = {}
     for item in resolver_store.worklist(conn, include_attempted=False):
+        if item.key_kind == "template":
+            continue
         by_series.setdefault(item.series_key, []).append(item)
     out: list[resolver_store.WorklistItem] = []
     for rows in by_series.values():

@@ -17,7 +17,7 @@ from PIL import Image, ImageDraw
 
 from manga_pipeline import config, db, errors, images, strip, workflow
 from manga_pipeline.convert import plan
-from manga_pipeline.junk import auto_rules, canvas, cut, groups, ocr, resolver_store, segment, sheet_draw
+from manga_pipeline.junk import auto_rules, canvas, cut, ocr, resolver_store, segment, sheet_draw
 
 log = logging.getLogger(__name__)
 
@@ -25,7 +25,6 @@ JOIN_SHARE = 0.3  # lines at most this share of the page's width apart, across a
 SLIVER_SHARE = 0.2  # a line's part on a page is dropped when it is under this share of the line's height
 MAX_PLACES = 3  # places given per item, top first
 MARGIN = 300  # px of the page shown around a place
-X_RULER_H = 20  # px of the picture's column ruler, below the page
 
 type Box = tuple[int, int, int, int]
 
@@ -99,24 +98,8 @@ def _draw(path: str, box: Box, dest: Path) -> None:
     x0, y0, x1, y1 = box
     cx0, cy0 = max(0, x0 - MARGIN), max(0, y0 - MARGIN)
     cx1, cy1 = min(page.width, x1 + MARGIN), min(page.height, y1 + MARGIN)
-    crop = page.crop((cx0, cy0, cx1, cy1))
-    long = groups.SHEET_LONG_EDGE
-    pixels = groups.SHEET_PIXELS - (cut.RULER_W + X_RULER_H) * long
-    scale = min(
-        1.0,
-        (long - cut.RULER_W) / crop.width,
-        (long - X_RULER_H) / crop.height,
-        math.sqrt(pixels / (crop.width * crop.height)),
-    )
-    w, h = max(1, int(crop.width * scale)), max(1, int(crop.height * scale))
-    sheet = Image.new("RGB", (cut.RULER_W + w, h + X_RULER_H), cut.WHITE)
-    sheet.paste(crop.resize((w, h)), (cut.RULER_W, 0))
+    sheet, scale = cut.ruled_crop(page, (cx0, cy0, cx1, cy1))
     draw = ImageDraw.Draw(sheet)
-    cut.draw_ruler(draw, sheet_draw.SheetPage(cy0, cy1, scale, h))
-    for col in range(math.ceil(cx0 / cut.RULER_STEP) * cut.RULER_STEP, cx1, cut.RULER_STEP):
-        x = cut.RULER_W + round((col - cx0) * scale)
-        draw.line((x, h, x, h + 4), fill=cut.BLACK, width=1)
-        draw.text((x + 2, h + 2), str(col), fill=cut.BLACK, font=sheet_draw.font())
     left, top = cut.RULER_W + round((x0 - cx0) * scale), round((y0 - cy0) * scale)
     right, bottom = cut.RULER_W + round((x1 - cx0) * scale) - 1, round((y1 - cy0) * scale) - 1
     draw.rectangle((left, top, max(left, right), max(top, bottom)), outline=sheet_draw.RED, width=2)

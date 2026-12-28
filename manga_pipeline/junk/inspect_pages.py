@@ -1,10 +1,12 @@
-"""`junk inspect [--file] ID [PAGE]` (SPEC "Junk decisions", decision commands): read-only page inspection.
+"""`junk inspect [--file] ID [PAGE] [--rulers [--rows START:END]]` (SPEC "Junk decisions", decision commands).
 
 Reads only the needed pages' bytes directly from the chapter's or published file's CBZ (0 disk unpack):
 - Without PAGE: draws a contact sheet of the sorted union of the edge non-cover pages (first 2 and last 3)
   and (for chapters) any non-cover page named by an open `question` waiting on `chapter` (via `scan.questions` and
   `info.json`).
 - With PAGE (0-indexed in archive order): draws page PAGE among its neighbours (PAGE-1, PAGE, PAGE+1) boxed red.
+- With `--rulers` (requiring PAGE): decodes only PAGE and draws 1 sheet (or native rows `[START, END)` with `--rows`)
+  with native X and Y pixel rulers via `cut.ruled_crop`.
 
 Database reads finish in 1 read-only snapshot before any share or archive I/O. Inside `junk resolve`, sheets go to
 `MANGA_JUNK_RESOLVE_DIR` (cleaned up when the resolver session exits). Inside `junk review`, sheets go to
@@ -213,10 +215,64 @@ def _read_single_page(cbz: Path, label: str, page: int) -> tuple[int, tuple[int,
     return len(names), target.size, context
 
 
+class InspectOptions(NamedTuple):
+    """Optional single-page native-ruler rendering options for `junk inspect`."""
+
+    rulers: bool = False
+    rows: tuple[int, int] | None = None
+
+
+def _validate_options(page: int | None, opts: InspectOptions) -> None:
+    if opts.rows is not None and not opts.rulers:
+        msg = "--rows requires --rulers"
+        raise workflow.Refused(msg)
+    if opts.rulers and page is None:
+        msg = "--rulers requires PAGE"
+        raise workflow.Refused(msg)
+
+
+def _read_target_page(cbz: Path, label: str, page: int) -> tuple[int, Image.Image]:
+    """Open `cbz`, validate `page`, and decode only `names[page]`."""
+    with _open_zip(cbz, label) as z:
+        names = archive.archive_pages(z.namelist())
+        if not names:
+            msg = f"{label} has no pages"
+            raise workflow.Refused(msg)
+        if page < 0 or page >= len(names):
+            msg = f"{label}: page {page} out of range (0..{len(names) - 1})"
+            raise workflow.Refused(msg)
+        try:
+            target = images.open_flat(z.read(names[page]))[0].convert("RGB")
+        except images.DECODE_ERRORS as e:
+            if errors.is_share_error(e):
+                raise
+            msg = f"{label}: cannot read archive or page image ({e})"
+            raise workflow.Refused(msg) from None
+    return len(names), target
+
+
+def _render_ruler_sheet(
+    target: Image.Image,
+    label: str,
+    page: int,
+    rows: tuple[int, int] | None,
+) -> tuple[Image.Image, tuple[int, int]]:
+    if rows is None:
+        y0, y1 = 0, target.height
+    else:
+        y0, y1 = rows
+        if y0 < 0 or y1 > target.height or y0 >= y1:
+            msg = f"{label} page {page}: --rows {y0}:{y1} out of range (0..{target.height})"
+            raise workflow.Refused(msg)
+    sheet, _ = cut.ruled_crop(target, (0, y0, target.width, y1))
+    return sheet, (y0, y1)
+
+
 class _RenderTarget(NamedTuple):
     cbz: Path
     label: str
     stem: str
+    target_ref: str
     by_page: Mapping[int, Sequence[int]]
 
 
@@ -225,6 +281,7 @@ def _render_target(
     target: _RenderTarget,
     page: int | None,
     review_id: str | None,
+    opts: InspectOptions,
 ) -> list[str]:
     cbz, label, stem, by_page = target.cbz, target.label, target.stem, target.by_page
     if page is None:
@@ -235,6 +292,21 @@ def _render_target(
             f"{label}: {total} pages ({len(selected)} drawn)",
             *(_page_line(i, decoded[i].size, by_page) for i in selected),
             *(f"sheet: {p}" for p in sheet_paths),
+        ]
+    if opts.rulers:
+        total, image = _read_target_page(cbz, label, page)
+        sheet, (y0, y1) = _render_ruler_sheet(image, label, page, opts.rows)
+        dest = _dest_dir(cfg, review_id)
+        name = f"{stem}-p{page}-rulers.png" if opts.rows is None else f"{stem}-p{page}-r{y0}-{y1}.png"
+        path = dest / name
+        images.save_png(sheet, path)
+        return [
+            (
+                f"{label}: {total} pages"
+                f" (page {page} with native rulers, rows {y0}:{y1}; pass with {target.target_ref}:{page})"
+            ),
+            _page_line(page, image.size, by_page),
+            f"sheet: {path}",
         ]
     total, size, context = _read_single_page(cbz, label, page)
     dest = _dest_dir(cfg, review_id)
@@ -247,8 +319,17 @@ def _render_target(
     ]
 
 
-def inspect_chapter(cfg: config.Config, chapter_id: int, page: int | None, review_id: str | None = None) -> list[str]:
-    """Render edge + open-question pages (or 1 page with neighbours) of `chapter_id`; return summary lines."""
+def inspect_chapter(
+    cfg: config.Config,
+    chapter_id: int,
+    page: int | None,
+    review_id: str | None = None,
+    *,
+    opts: InspectOptions | None = None,
+) -> list[str]:
+    """Render edge + open-question pages (or 1 page with neighbours or rulers) of `chapter_id`."""
+    opt = InspectOptions() if opts is None else opts
+    _validate_options(page, opt)
     with db.read_only_snapshot(cfg) as conn:
         chapter = conn.execute("SELECT * FROM chapter WHERE id = %s", (chapter_id,)).fetchone()
         if chapter is None:
@@ -264,12 +345,25 @@ def inspect_chapter(cfg: config.Config, chapter_id: int, page: int | None, revie
         msg = f"chapter {chapter_id}: no usable download, retention original, or published file found"
         raise workflow.Refused(msg)
     return _render_target(
-        cfg, _RenderTarget(cbz, f"chapter {chapter_id}", f"inspect-{chapter_id}", by_page), page, review_id
+        cfg,
+        _RenderTarget(cbz, f"chapter {chapter_id}", f"inspect-{chapter_id}", str(chapter_id), by_page),
+        page,
+        review_id,
+        opt,
     )
 
 
-def inspect_file(cfg: config.Config, file_id: int, page: int | None, review_id: str | None = None) -> list[str]:
-    """Render edge pages (or 1 page with neighbours) of confirmed published `file_id`; return summary lines."""
+def inspect_file(
+    cfg: config.Config,
+    file_id: int,
+    page: int | None,
+    review_id: str | None = None,
+    *,
+    opts: InspectOptions | None = None,
+) -> list[str]:
+    """Render edge pages (or 1 page with neighbours or rulers) of confirmed published `file_id`."""
+    opt = InspectOptions() if opts is None else opts
+    _validate_options(page, opt)
     with db.read_only_snapshot(cfg) as conn:
         pub = conn.execute(
             "SELECT * FROM published_file WHERE id = %s AND state = 'confirmed'",
@@ -285,4 +379,10 @@ def inspect_file(cfg: config.Config, file_id: int, page: int | None, review_id: 
     if cbz is None:
         msg = f"file {file_id}: no usable original or library file found"
         raise workflow.Refused(msg)
-    return _render_target(cfg, _RenderTarget(cbz, f"file {file_id}", f"inspect-f{file_id}", {}), page, review_id)
+    return _render_target(
+        cfg,
+        _RenderTarget(cbz, f"file {file_id}", f"inspect-f{file_id}", f"--file {file_id}", {}),
+        page,
+        review_id,
+        opt,
+    )

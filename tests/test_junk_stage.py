@@ -550,8 +550,8 @@ def test_show_labels_removed_ranges_as_the_context_does():
         "chapters": 1,
         "position": {"chapter": 1, "page": 0, "rows": [0, 10], "box": None, "height": 20},
         "removed": [
-            {"start": 0, "end": 9, "label": "decision 4"},
-            {"start": 9, "end": 20, "label": "join"},
+            {"start": 0, "end": 9, "label": "removed 0:9 decision 4"},
+            {"start": 9, "end": 20, "label": "removed 9:20 join"},
         ],
         "cited": [],
         "page_end": None,
