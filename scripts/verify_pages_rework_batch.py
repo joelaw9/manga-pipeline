@@ -256,13 +256,13 @@ def _scan_one_cbz_edges(local: Path, row: db.Row, env: _ScanEnv) -> list[dict[st
 
         def credits_fn(
             c: canvas.Canvas,
-            banner_rows: tuple[int, int],
+            targets: Sequence[tuple[int, int]],
             cache: dict[str, Image.Image],
         ) -> list[staff_credits.CreditRun]:
             return staff_credits.runs_over(
                 lambda a, b: canvas.render_rows(c, a, b, cache),
                 (c.width, c.height),
-                [banner_rows],
+                targets,
                 env.device,
             )
 

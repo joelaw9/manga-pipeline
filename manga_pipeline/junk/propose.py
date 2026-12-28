@@ -168,6 +168,11 @@ REASON_OFFERED = "offered"
 _DEFAULT_FILL = (255, 255, 255)
 
 
+# A shorter text is often a site's name alone, which also stands beside art: 16 and 22 characters where that was seen,
+# 47 and more on whole cards.
+SPLIT_OFF_WORDING_MIN_CHARS = 40
+
+
 class NeedsHumanError(Exception):
     """Raised when RapidOCR emits a NUL byte (chr 0) on a unit."""
 
@@ -229,6 +234,8 @@ class ProposeOptions(NamedTuple):
     offered_ids: frozenset[int] = frozenset()
     masked_taken: Sequence[tuple[int, int]] = ()
     subsplit_clean_remainders: Container[tuple[int, int]] = ()
+    split_off: Sequence[tuple[int, int]] = ()
+    split_junk: Sequence[tuple[int, int]] = ()
 
 
 class ProposeResult(NamedTuple):
@@ -240,6 +247,7 @@ class ProposeResult(NamedTuple):
     evidence: dict[int, UnitEvidence]
     sightings: tuple[scan_store.Sighting, ...]
     skipped_ocr_ids: frozenset[int]
+    split_off_ids: frozenset[int] = frozenset()  # units inside the rows of `ProposeOptions.split_off`
 
 
 def norm_height(rows_h: int, width: int) -> int:
@@ -247,6 +255,11 @@ def norm_height(rows_h: int, width: int) -> int:
     if width <= 0:
         return max(1, rows_h)
     return max(1, round(rows_h * ocr.WIDTH / width))
+
+
+def within_any(rows: tuple[int, int], spans: Iterable[tuple[int, int]]) -> bool:
+    """Return True if `rows` lie inside 1 of `spans`."""
+    return any(lo <= rows[0] and rows[1] <= hi for lo, hi in spans)
 
 
 def body_block(u: segment.Unit, width: int, *, max_height: int | None = None) -> bool:
@@ -590,6 +603,8 @@ def _add_unit_cheap_reasons(
         pj = judgements.get(parent_id)
         if pj is not None and pj.nature == "contains junk":
             found.append(REASON_MEMBER_OF_PROPOSED)
+    if within_any(u["rows"], opts.split_junk):
+        found.append(REASON_KEYWORD)
     return found
 
 
@@ -889,6 +904,8 @@ def _finish_unit(ctx: _EvidenceContext, item: _PendingUnit, raw_text: str) -> Un
         raise NeedsHumanError(msg)
 
     wording = keys.wording_key(raw_text)
+    if wording is not None and len(wording) < SPLIT_OFF_WORDING_MIN_CHARS and within_any(u["rows"], opts.split_off):
+        wording = None
     hits = tuple(ocr.text_hits(raw_text, item.nh, opts.words)) if raw_text else ()
     suppressed = bool(raw_text) and ocr.is_suppressed(raw_text, opts.words)
     domain_hit = bool(raw_text) and not suppressed and auto_rules.matches_junk_domain(raw_text, opts.domains)
@@ -1338,4 +1355,5 @@ def run(
 
     kept_units = [u for u in units if opts.unit_is_reserve is None or not opts.unit_is_reserve(u)]
     sightings = _collect_sightings(kept_units, lookup, proposals, suppressed, evidence)
-    return ProposeResult(lookup, proposals, suppressed, evidence, sightings, frozenset(skipped_ocr))
+    split_off_ids = frozenset(u["id"] for u in units if within_any(u["rows"], opts.split_off))
+    return ProposeResult(lookup, proposals, suppressed, evidence, sightings, frozenset(skipped_ocr), split_off_ids)

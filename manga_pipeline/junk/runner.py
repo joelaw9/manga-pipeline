@@ -235,6 +235,13 @@ class _LoopState:
     subsplit_cj_uids: set[int] = field(default_factory=set)
     subsplit_clean_remainders: set[tuple[int, int]] = field(default_factory=set)
     subsplits_done: int = 0
+    carve_attempted: set[tuple[int, int]] = field(default_factory=set)
+    carved: list[tuple[int, int]] = field(default_factory=list)
+    subsplit_banners: list[tuple[int, int]] = field(default_factory=list)
+    # On `strip`: the rows of each carved block and of each `contains junk` block an edge split divided. Whatever unit
+    # lies inside is removed only by a stored decision or an answer.
+    split_off: list[tuple[int, int]] = field(default_factory=list)
+    split_junk: list[tuple[int, int]] = field(default_factory=list)  # their junk pieces: always asked about
     stamp_rows: dict[int, tuple[int, int]] = field(default_factory=dict)
     ml_kept_ids: set[int] = field(default_factory=set)
 
@@ -1002,7 +1009,8 @@ def _protected_ranges(state: _LoopState) -> list[tuple[int, int]]:
     undecided = [
         u["rows"]
         for u in state.active_units
-        if u["id"] not in state.all_resolutions and propose.body_block(u, state.seg.cv.width)
+        if u["id"] not in state.all_resolutions
+        and (propose.body_block(u, state.seg.cv.width) or propose.within_any(u["rows"], state.split_off))
     ]
     # A page that lost rows is no longer the unit ML kept: protecting it would publish what is left of a junk page.
     ml_kept = [
@@ -1101,7 +1109,11 @@ def _apply_acted_ml_sigs(
     by_id = {u["id"]: u for u in state.active_units}
     for u in state.active_units:
         uid = u["id"]
-        if uid not in det.remaining_proposals or uid in det.judgements:
+        if (
+            uid not in det.remaining_proposals
+            or uid in det.judgements
+            or propose.within_any(u["rows"], state.split_off)
+        ):
             continue
         pid = determine.match_acted_ml_sig(u["signature"], _sole_block_sig(state, u), state.acted_ml_sigs)
         if pid is None:
@@ -1203,7 +1215,8 @@ def _score_proposals_for_ml(
                 chapters=chapters,
                 semantic_own_series=sem_ev.semantic_own_series if sem_ev is not None else False,
                 sole_block_sig=_sole_block_sig(state, u),
-                unsafe_junk=determine.is_unsafe_junk(
+                unsafe_junk=propose.within_any(u["rows"], state.split_off)
+                or determine.is_unsafe_junk(
                     u,
                     prop,
                     uctx,
@@ -1291,13 +1304,10 @@ def _apply_ml_junk_resolutions(
         _retire_and_resegment(state, new_taken)
 
 
-def _maybe_run_ml(state: _LoopState) -> bool:
-    """Run Determiner 2 (ML gate) once deterministic rounds converge; return True to trigger 1 re-pass."""
-    if state.opts.ml_score_fn is None:
-        return False
-    if not state.final_proposals:
-        _flush_held_keeps(state)
-        return False
+def _maybe_ml_junk(state: _LoopState) -> tuple[list[determine.MlScoreCandidate], bool]:
+    """Score the open proposals and let the ML gate remove once; return the scores and whether it removed."""
+    if state.opts.ml_score_fn is None or not state.final_proposals:
+        return [], False
     removed_ranges = _removed_ranges_for_context(state)
     scored = _score_proposals_for_ml(state, removed_ranges)
     if not state.ml_junk_acted:
@@ -1318,7 +1328,7 @@ def _maybe_run_ml(state: _LoopState) -> bool:
         if j_res.judgements:
             _apply_ml_junk_resolutions(state, j_res, removed_ranges)
             state.ml_junk_acted = True
-            return True
+            return scored, True
     else:
         for c in scored:
             if c.score.verdict == "junk":
@@ -1326,6 +1336,11 @@ def _maybe_run_ml(state: _LoopState) -> bool:
                     state.ml_predictions,
                     determine.MlPredictionDraft("signature", c.unit["signature"], c.score.prob, "junk", "held"),
                 )
+    return scored, False
+
+
+def _ml_keep(state: _LoopState, scored: Sequence[determine.MlScoreCandidate]) -> None:
+    """Drop the proposals the ML gate keeps."""
     keep_preds, suppressed = determine.apply_ml_keep(state.opts.series_key, scored, chapter_id=state.opts.chapter_id)
     for p in keep_preds:
         _note_ml_prediction(state.ml_predictions, p)
@@ -1333,6 +1348,14 @@ def _maybe_run_ml(state: _LoopState) -> bool:
         state.final_proposals.pop(uid, None)
     # A margined leaf is asked about in its sole block's place, e.g. for the line between 2 cut ads.
     state.ml_kept_ids |= suppressed | {b for leaf, b in state.margined_leaves.items() if leaf in suppressed}
+
+
+def _settle(state: _LoopState, *, may_carve: bool) -> bool:
+    """Run ML Auto-JUNK, the carve step and ML Auto-KEEP on converged rounds; return True when a round must follow."""
+    scored, acted = _maybe_ml_junk(state)
+    if acted or (may_carve and _maybe_carve(state)):
+        return True
+    _ml_keep(state, scored)
     _flush_held_keeps(state)
     return False
 
@@ -1384,13 +1407,19 @@ def _run_round(state: _LoopState) -> bool:
         prior_credit_start=state.credit_start,
         offered_ids=frozenset(state.offered_by_id),
         subsplit_clean_remainders=state.subsplit_clean_remainders,
+        split_off=state.split_off,
+        split_junk=state.split_junk,
     )
     p_res = propose.run(state.seg.cv, state.active_units, state.decisions, p_opts)
     state.margined_leaves.update(p_res.lookup.margined_leaves)
     state.last_members_of = dict(p_res.lookup.members_of)
     lift_offers(state.offered_by_id, p_res.lookup.margined_leaves, p_res.lookup.judgements)
     det = determine.apply_rules(
-        state.seg.cv, state.active_units, p_res, opts.words, known_repeating=state.known_repeating
+        state.seg.cv,
+        state.active_units,
+        p_res,
+        opts.words,
+        known_repeating=state.known_repeating,
     )
     _drop_leaves_of_junk_blocks(state, det)
     _apply_acted_ml_sigs(state, det, p_res.lookup.members_of)
@@ -1672,9 +1701,15 @@ def _cj_clear_ready(state: _LoopState, cj_uid: int) -> bool:
     if cj_u is None:
         return False
     lo, hi = cj_u["rows"]
+    # On `strip` a piece can itself be `contains junk` and cleared, its stamp painted out.
+    cleared = {
+        uid
+        for uid, res in state.all_resolutions.items()
+        if state.seg.cv.layout == "strip" and res.nature == "contains junk" and res.resolution is None
+    }
     has_removed = any(
         uid != cj_uid
-        and res.resolution == "removed"
+        and (res.resolution == "removed" or uid in cleared)
         and (u := state.all_units_by_id.get(uid)) is not None
         and u["kind"] == "block"
         and lo <= u["rows"][0]
@@ -1691,7 +1726,7 @@ def _cj_clear_ready(state: _LoopState, cj_uid: int) -> bool:
             return False
         ares = state.all_resolutions.get(aid)
         decided_ok = ares is not None and (
-            ares.nature == "content" or ares.resolution in ("removed", "blanked", "infilled")
+            aid in cleared or ares.nature == "content" or ares.resolution in ("removed", "blanked", "infilled")
         )
         if not decided_ok and au["rows"] not in state.subsplit_clean_remainders:
             return False
@@ -1785,8 +1820,10 @@ def _subsplit_leaf_target(
 
 def _subsplit_target(state: _LoopState, uid: int, work: _SubsplitWork) -> _SubsplitTarget | None:
     u = work.by_id.get(uid)
-    is_cj = state.seg.cv.layout == "pages" and _is_unresolved_cj(state, uid)
-    if u is None or u["zone"] == "body" or (uid in state.all_judgements and not is_cj) or uid in state.offered_by_id:
+    is_cj = _is_unresolved_cj(state, uid)
+    if u is None or u["zone"] == "body" or propose.within_any(u["rows"], state.carved):
+        return None
+    if (uid in state.all_judgements and not is_cj) or uid in state.offered_by_id:
         return None
     prop = state.final_proposals.get(uid)
     if prop is not None and propose.REASON_OFFERED in prop.reasons:
@@ -1827,6 +1864,40 @@ def _retire_subsplit_unit(state: _LoopState, work: _SubsplitWork, target: _Subsp
         state.margined_leaves.pop(leaf_id, None)
 
 
+def _replace_with_children(
+    state: _LoopState,
+    work: _SubsplitWork,
+    target: _SubsplitTarget,
+    children: Sequence[segment.Unit],
+) -> None:
+    _record_subsplit_cj_uids(state, work, target, children)
+    if target.retire_id is not None:
+        _retire_subsplit_unit(state, work, target, target.retire_id)
+    state.subsplit_clean_remainders.discard(target.scan_rows)
+    for child in children:
+        work.next_id = max(work.next_id, child["id"] + 1)
+        work.out_units.append(child)
+        work.by_id[child["id"]] = child
+        state.all_units_by_id[child["id"]] = child
+        if child["parent"] is not None and child["parent"] in work.by_id:
+            work.by_id[child["parent"]]["members"].append(child["id"])
+    state.final_proposals.pop(target.uid, None)
+    state.subsplits_done += 1
+    work.changed = True
+
+
+def _makes_split_off(state: _LoopState, target: _SubsplitTarget) -> bool:
+    """Tell whether the pieces of a split `strip` target are split-off pieces."""
+    return _is_unresolved_cj(state, target.uid) or propose.within_any(target.scan_rows, state.split_off)
+
+
+def _record_split_off(state: _LoopState, rows: tuple[int, int], junk: Sequence[tuple[int, int]]) -> None:
+    """Record that the block at `rows` was split and which of its pieces are junk."""
+    state.split_off.append(rows)
+    # A junk piece that is split again is junk only where its own junk pieces are.
+    state.split_junk = [*(r for r in state.split_junk if not propose.within_any(r, [rows])), *junk]
+
+
 def _commit_subsplit(
     state: _LoopState,
     work: _SubsplitWork,
@@ -1836,25 +1907,15 @@ def _commit_subsplit(
 ) -> None:
     if cand.split_row not in state.extra_splits:
         state.extra_splits.append(cand.split_row)
-    _record_subsplit_cj_uids(state, work, target, children)
-    if target.retire_id is not None:
-        _retire_subsplit_unit(state, work, target, target.retire_id)
-    is_pages = state.seg.cv.layout == "pages"
-    if is_pages:
-        state.subsplit_clean_remainders.discard(target.scan_rows)
-    rem_lo, rem_hi = cand.remainder_rows
-    for child in children:
-        work.next_id = max(work.next_id, child["id"] + 1)
-        work.out_units.append(child)
-        work.by_id[child["id"]] = child
-        state.all_units_by_id[child["id"]] = child
-        if child["parent"] is not None and child["parent"] in work.by_id:
-            work.by_id[child["parent"]]["members"].append(child["id"])
-        if is_pages and cand.remainder_clean and rem_lo <= child["rows"][0] and child["rows"][1] <= rem_hi:
-            state.subsplit_clean_remainders.add(child["rows"])
-    state.final_proposals.pop(target.uid, None)
-    state.subsplits_done += 1
-    work.changed = True
+    if state.seg.cv.layout == "strip":
+        state.subsplit_banners.append(cand.banner_rows)
+        if _makes_split_off(state, target):
+            _record_split_off(state, target.scan_rows, [cand.banner_rows])
+    _replace_with_children(state, work, target, children)
+    if cand.remainder_clean:
+        state.subsplit_clean_remainders.update(
+            c["rows"] for c in children if propose.within_any(c["rows"], [cand.remainder_rows])
+        )
 
 
 def _try_subsplit_unit(
@@ -1886,6 +1947,8 @@ def _try_subsplit_unit(
     if target.retire_id is None and any(c["rows"] in existing_rows for c in children):
         return
     new_children = [c for c in children if c["rows"] not in existing_rows]
+    if state.seg.cv.layout == "strip" and _makes_split_off(state, target):
+        cand = cand._replace(remainder_clean=subsplit.is_clean(sub_ctx, cand.remainder_rows))
     _commit_subsplit(state, work, target, cand, new_children)
 
 
@@ -1953,22 +2016,24 @@ def _pages_subsplit_candidates(
     return ordered
 
 
-def _maybe_subsplit(state: _LoopState) -> bool:
-    """Split qualifying end-zone units at clean edge seams before ML scoring or question opening."""
-    ocr_lines_fn = state.opts.ocr_lines_fn
-    if ocr_lines_fn is None or state.subsplits_done >= MAX_SUBSPLITS:
-        return False
-    if state.seg.cv.layout != "pages" and not state.final_proposals:
-        return False
+def _strip_split_candidates(state: _LoopState) -> list[int]:
+    kept = {u["id"] for u in state.active_units if _is_unresolved_cj(state, u["id"])}
+    return sorted(kept | state.final_proposals.keys())
+
+
+def _subsplit_work(state: _LoopState) -> _SubsplitWork:
     out_units: list[segment.Unit] = [{**unit, "members": list(unit["members"])} for unit in state.active_units]
-    work = _SubsplitWork(
+    return _SubsplitWork(
         out_units=out_units,
         by_id={unit["id"]: unit for unit in out_units},
         merged_all=_merge_taken(state.all_taken),
         live_margined=propose_lookup.find_margined_leaves(state.active_units),
         next_id=_next_unit_id(out_units, state.retired_ids),
     )
-    sub_ctx = subsplit.SubsplitContext(
+
+
+def _subsplit_context(state: _LoopState, ocr_lines_fn: subsplit.OcrLinesFn) -> subsplit.SubsplitContext:
+    return subsplit.SubsplitContext(
         cv=state.seg.cv,
         canvas_seams=state.seg.canvas_seams,
         decisions=state.decisions,
@@ -1978,20 +2043,83 @@ def _maybe_subsplit(state: _LoopState) -> bool:
         staff_credits_fn=state.opts.staff_credits_fn,
         render_cache=state.render_cache,
     )
-    candidate_ids = (
-        _pages_subsplit_candidates(state, work, sub_ctx)
-        if state.seg.cv.layout == "pages"
-        else sorted(state.final_proposals)
-    )
-    for uid in candidate_ids:
-        if state.subsplits_done >= MAX_SUBSPLITS:
-            break
-        _try_subsplit_unit(state, work, sub_ctx, uid)
+
+
+def _finish_subsplits(state: _LoopState, work: _SubsplitWork) -> bool:
     if not work.changed:
         return False
     state.active_units = work.out_units
     state.extras = _reparent_overlays(state.extras, state.active_units, work.merged_all)
     return True
+
+
+def _maybe_subsplit(state: _LoopState) -> bool:
+    """Split qualifying end-zone units at clean edge seams before ML scoring or question opening."""
+    ocr_lines_fn = state.opts.ocr_lines_fn
+    if ocr_lines_fn is None or state.subsplits_done >= MAX_SUBSPLITS:
+        return False
+    work = _subsplit_work(state)
+    sub_ctx = _subsplit_context(state, ocr_lines_fn)
+    candidate_ids = (
+        _pages_subsplit_candidates(state, work, sub_ctx)
+        if state.seg.cv.layout == "pages"
+        else _strip_split_candidates(state)
+    )
+    for uid in candidate_ids:
+        if state.subsplits_done >= MAX_SUBSPLITS:
+            break
+        _try_subsplit_unit(state, work, sub_ctx, uid)
+    return _finish_subsplits(state, work)
+
+
+def _carve_block(
+    state: _LoopState,
+    work: _SubsplitWork,
+    sub_ctx: subsplit.SubsplitContext,
+    u: segment.Unit,
+) -> None:
+    uid, rows = u["id"], u["rows"]
+    done = state.carved if _is_unresolved_cj(state, uid) else [*state.carved, *state.subsplit_banners]
+    prop = state.final_proposals.get(uid)
+    offered = uid in state.offered_by_id or (prop is not None and propose.REASON_OFFERED in prop.reasons)
+    if offered or rows in state.carve_attempted or propose.within_any(rows, done):
+        return
+    state.carve_attempted.add(rows)
+    carving = subsplit.carve(sub_ctx, rows, state.evidence_cache.get(uid))
+    if carving is None:
+        return
+    new_splits = [c for c in carving.cuts if c not in state.extra_splits]
+    children = segment.resegment_range(
+        segment.with_extra_splits(state.seg, (*state.extra_splits, *new_splits)),
+        rows,
+        next_id=work.next_id,
+        taken=work.merged_all,
+        cache=state.render_cache,
+    )
+    if len(children) < _MIN_SPLIT_CHILDREN:
+        return
+    state.extra_splits.extend(new_splits)
+    _replace_with_children(state, work, _SubsplitTarget(uid, "block", rows, None, uid), children)
+    state.carved.append(rows)
+    _record_split_off(state, rows, carving.junk_rows)
+    others = [c["rows"] for c in children if not propose.within_any(c["rows"], carving.junk_rows)]
+    state.subsplit_clean_remainders.update(r for r in others if subsplit.is_clean(sub_ctx, r))
+
+
+def _maybe_carve(state: _LoopState) -> bool:
+    """Split `strip` blocks still open or `contains junk` between their junk and their other parts."""
+    ocr_lines_fn = state.opts.ocr_lines_fn
+    if ocr_lines_fn is None or state.seg.cv.layout != "strip":
+        return False
+    work = _subsplit_work(state)
+    sub_ctx = _subsplit_context(state, ocr_lines_fn)
+    for uid in _strip_split_candidates(state):
+        if state.subsplits_done >= MAX_SUBSPLITS:
+            break
+        u = work.by_id.get(uid)
+        if u is not None and u["kind"] == "block":
+            _carve_block(state, work, sub_ctx, u)
+    return _finish_subsplits(state, work)
 
 
 def run_chapter(
@@ -2043,7 +2171,7 @@ def run_chapter(
         if not again:
             if round_no <= opts.max_rounds - 2 and _maybe_subsplit(state):
                 continue
-            if not _maybe_run_ml(state):
+            if not _settle(state, may_carve=round_no <= opts.max_rounds - 2):
                 break
     else:
         return RunResult(

@@ -316,9 +316,9 @@ def test_isolation_guards_ranking_known_wording_and_lazy_staff_credits(tmp_path)
     # Lazy staff_credits_fn rejects seam 181 and falls back to seam 81.
     credit_calls: list[tuple[int, int]] = []
 
-    def credit_guard(_cv, banner_rows: tuple[int, int], _cache):
-        credit_calls.append(banner_rows)
-        if banner_rows[1] > 100:
+    def credit_guard(_cv, targets: Sequence[tuple[int, int]], _cache):
+        credit_calls.extend(targets)
+        if targets[0][1] > 100:
             return [staff_credits.CreditRun(0, 25, ("원작",))]
         return []
 
@@ -550,7 +550,7 @@ def test_pages_pure_border_seam_and_strict_gutter_edge_exclusion(tmp_path, monke
 
     # Banner credit guard rejects the gutter's (0, 118) banner so only the row-130 break+border survives on pages.
     def only_edge_credit(_cv, br, _c):
-        return [staff_credits.CreditRun(0, 10, ("원작",))] if br[1] == 118 else []
+        return [staff_credits.CreditRun(0, 10, ("원작",))] if br[0][1] == 118 else []
 
     got_edge = subsplit.find_subsplit(
         _ctx(
@@ -669,3 +669,64 @@ def test_pages_weak_prefilter_excludes_safe_tlds_and_remainder_guards_scans_and_
     )
     assert got_rem is not None
     assert got_rem.remainder_clean is False
+
+
+_CARD = "JOIN OUR DISCORD FOR MORE"
+
+
+def _carve_seg(tmp_path: Path) -> segment.SegmentResult:
+    """Art 0:200, a card 212:300 and art 312:500 between gutters, 1000 px wide."""
+    arr = _textured(500, 1000)
+    arr[200:212] = 255
+    arr[300:312] = 255
+    return _make_strip(tmp_path, arr)
+
+
+@budget(load="fs", seconds=1.0)
+def test_carve_splits_a_card_from_the_art_on_both_sides(tmp_path):
+    ctx = _ctx(_carve_seg(tmp_path), lambda _im: [(60, 90, "Hello there"), (230, 260, _CARD), (400, 430, "Go away")])
+    got = subsplit.carve(ctx, (0, 500), None)
+    assert got == subsplit.Carving((206, 306), ((206, 306),)), "the card alone is junk"
+    assert subsplit.carve(ctx, (0, 500), _ev("Hello there", 500)) is None, "text already read without junk ends it"
+
+
+@budget(load="fs", seconds=1.0)
+def test_carve_leaves_text_whole(tmp_path):
+    seg = _carve_seg(tmp_path)
+    across = [(60, 90, "Hello there"), (190, 260, _CARD), (280, 330, "scan group"), (400, 430, "Go away")]
+    assert subsplit.carve(_ctx(seg, lambda _im: across), (0, 500), None) is None, "no cut through a line of text"
+    spaced = [(168, 196, "Join the hunt"), (216, 244, _CARD), (270, 297, "tonight"), (315, 343, "or else")]
+    assert subsplit.carve(_ctx(seg, lambda _im: spaced), (0, 500), None) is None, "no cut between 2 lines of 1 text"
+
+
+@budget(load="fs", seconds=1.0)
+def test_carve_does_not_take_a_site_stamp_for_a_card(tmp_path):
+    seg = _carve_seg(tmp_path)
+    known = _decisions(wordings=[("s1", "asurascans.com no way", 100)])
+    alone = [(60, 90, "Hello there"), (230, 260, "asurascans.com"), (400, 430, "Go away")]
+    assert subsplit.carve(_ctx(seg, lambda _im: alone, decisions=known), (0, 500), None) is None
+    beside = [*alone, (265, 290, "no way")]
+    assert subsplit.carve(_ctx(seg, lambda _im: beside, decisions=known), (0, 500), None) is None, (
+        "a short speech line beside a stamp is story, whatever wording the 2 make together"
+    )
+
+
+@budget(load="fs", seconds=1.0)
+def test_carve_asks_once_for_staff_credits_and_leaves_them(tmp_path):
+    seen: list[Sequence[tuple[int, int]]] = []
+
+    def credit(_cv, targets: Sequence[tuple[int, int]], _cache):
+        seen.append(targets)
+        return [staff_credits.CreditRun(220, 240, ("\uc6d0\uc791",))]
+
+    ctx = _ctx(_carve_seg(tmp_path), lambda _im: [(230, 260, _CARD)], staff_credits_fn=credit)
+    assert subsplit.carve(ctx, (0, 500), None) is None
+    assert len(seen) == 1
+
+
+@budget(load="fs", seconds=1.0)
+def test_a_remainder_is_clean_without_stamps_and_junk_words(tmp_path):
+    seg = _carve_seg(tmp_path)
+    texts = {"Hello there": True, "asurascans.com": False, "see mangadot.net/x": False, _CARD: False}
+    for text, clean in texts.items():
+        assert subsplit.is_clean(_ctx(seg, lambda _im, t=text: [(20, 40, t)]), (0, 200)) is clean, text

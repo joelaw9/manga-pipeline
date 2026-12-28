@@ -622,13 +622,13 @@ def _make_staff_credits_fn(cfg: config.Config) -> subsplit.StaffCreditsFn:
 
     def staff_credits_fn(
         cv: canvas.Canvas,
-        rows: tuple[int, int],
+        targets: Sequence[tuple[int, int]],
         cache: dict[str, Image.Image],
     ) -> list[staff_credits.CreditRun]:
         return staff_credits.runs_over(
             lambda a, b: canvas.render_rows(cv, a, b, cache),
             (cv.width, cv.height),
-            [rows],
+            targets,
             device,
         )
 

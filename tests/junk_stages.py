@@ -213,6 +213,7 @@ _WATCHED = (
     (determine, "apply_ml_keep"),
     (outcome, "resolve"),
     (subsplit, "find_subsplit"),
+    (subsplit, "carve"),
     (ocr_stamps, "find_stamps"),
     (cleanup, "clean"),
 )
@@ -384,6 +385,7 @@ class Report:
         self._reasons: dict[int, tuple[str, ...]] = {}
         self._unproposed: set[int] = set()
         self._cuts: list[subsplit.SubsplitCandidate] = []
+        self._carvings: list[tuple[tuple[int, int], subsplit.Carving]] = []  # with the rows of the block
         self._ml_held: dict[str, str] = {}  # what `apply_ml_junk` did with each junk answer it did not act on
         self._reported: set[str] = set()
         self._round = 0
@@ -425,7 +427,13 @@ class Report:
                 _within(self.units[uid]["rows"], part) for uid in shown for part in (c.banner_rows, c.remainder_rows)
             )
         ]
+        cuts += [
+            f"carved at strip rows {', '.join(map(str, c.cuts))}: junk {', '.join(f'{a}:{b}' for a, b in c.junk_rows)}"
+            for rows, c in self._carvings
+            if any(_within(self.units[uid]["rows"], rows) for uid in shown)
+        ]
         self._cuts = []
+        self._carvings = []
         self.last_ids = ids
         lines = [
             *cuts,
@@ -569,6 +577,8 @@ class Report:
                 self._outcome(ev.result)
             elif ev.name == "find_subsplit":
                 self._cuts += [] if ev.result is None else [ev.result]
+            elif ev.name == "carve":
+                self._carvings += [] if ev.result is None else [(ev.args[1], ev.result)]
             elif ev.name == "find_stamps":
                 self._stamps(ev)
             else:

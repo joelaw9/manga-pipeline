@@ -17,12 +17,14 @@ from manga_pipeline.junk import (
     marks,
     ml_scorer,
     ocr,
+    ocr_stamps,
     offer,
     propose,
     propose_lookup,
     runner,
     scan_store,
     segment,
+    subsplit,
 )
 
 from tests.timing import budget
@@ -1169,30 +1171,10 @@ def test_runner_subsplit_respects_max_rounds_and_max_subsplits_cap(tmp_path: Pat
 
 
 @budget(load="fs")
-def test_runner_subsplit_skips_body_straddle_and_decided_cj(tmp_path: Path):
+def test_runner_edge_split_skips_the_middle_zone(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
-    calls = 0
-
-    def ocr_lines_spy(_im: Image.Image) -> list[ocr.Line]:
-        nonlocal calls
-        calls += 1
-        return [(10, 20, "discord")]
-
-    # Already-decided `contains junk` block -> never sub-split.
-    seg = _subsplit_strip_seg(tmp_path)
-    orig_sig = seg.units[0]["signature"]
-    dec_cj = decision_store.Decisions.of_index(
-        decision_store.Index([_dec_row(10, "contains junk")], [(10, "signature", orig_sig, None)]), "s"
-    )
-    res_cj = runner.run_chapter(
-        seg,
-        dec_cj,
-        _opts(write_nothing=False)._replace(
-            words=words, ocr_fn=lambda ims: ["discord" for _ in ims], ocr_lines_fn=ocr_lines_spy
-        ),
-    )
-    assert res_cj.status == "done"
-    assert calls == 0
+    tried: list[tuple[int, int]] = []
+    monkeypatch.setattr(subsplit, "find_subsplit", lambda _ctx, rows, _ev: tried.append(rows))
 
     # Body-only block [850, 1150) separated by voids (width=100 -> first_end=800, last_start=1200) is zone='body'.
     # Propose it via Hamming-7 near match (undecided!) so _subsplit_target's zone == 'body' guard is truly exercised.
@@ -1220,12 +1202,12 @@ def test_runner_subsplit_skips_body_straddle_and_decided_cj(tmp_path: Path):
         _opts(write_nothing=False)._replace(
             words=words,
             ocr_fn=lambda ims: ["discord" if im.height == bh else "" for im in ims],
-            ocr_lines_fn=ocr_lines_spy,
+            ocr_lines_fn=lambda _im: [],
         ),
     )
     assert res_body.status == "waiting"
     assert any(q.rows == body_u["rows"] for q in res_body.questions)
-    assert calls == 0
+    assert tried == []
 
 
 @budget(load="fs", seconds=1.0)
@@ -1361,7 +1343,7 @@ def test_runner_subsplit_unsignable_child_keeps_original_and_no_oscillation(tmp_
         ),
     )
     assert res.status == "waiting"
-    assert calls == 1
+    assert calls == 2, "the edge split and the carve step each try the block once"
     assert len(res.questions) == 1
     assert res.questions[0].rows == orig_rows
 
@@ -1948,31 +1930,235 @@ def test_runner_pages_subsplit_cascading_top_and_bottom_clears_parent(tmp_path: 
     assert all(ju.resolution is None for ju in res_done.dossier.judged_units if ju.nature == "contains junk")
 
 
-@budget(load="fs")
-def test_runner_strip_subsplit_never_populates_clean_remainders(tmp_path: Path):
-    """Strip layout keeps subsplit_clean_remainders empty and never splits unresolved contains-junk blocks."""
-    a0 = _make_art(800, 500, seed=75)
-    a0[160:180] = 255
-    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
-    seg = segment.segment_chapter([p0], [n0], [s0], layout="strip")
-    blk = seg.units[0]
-    calls = 0
+_CARD = "please read our translation of this series on discord asuracomic.net"
+_CARD_WORDS: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
 
-    def _lines(_im: Image.Image) -> list[ocr.Line]:
-        nonlocal calls
-        calls += 1
-        return [(40, 80, "discord"), (350, 390, "story")]
 
-    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
-    dec_cj = decision_store.Decisions.of_index(
-        decision_store.Index([_dec_row(231, "contains junk")], [(231, "signature", blk["signature"], None)]), "s"
-    )
+def _bands(
+    tmp_path: Path,
+    bands: Sequence[tuple[int, str]],
+    *,
+    width: int = 500,
+    gaps: Sequence[int] = (),
+    tall: Sequence[str] = (),
+):
+    """Build a 1-page strip of art bands `(height, text)` with white rows between them, and its text readers.
+
+    Bands of the same text are the same picture. A reader finds the picture it is given in the page by its first row
+    of art, and returns the texts inside it: 1 line each, 10 rows high, or as high as its band for a text of `tall`.
+    """
+    gaps = gaps or (14,) * (len(bands) - 1)
+    arr = _make_art(sum(h for h, _ in bands) + sum(gaps), width, seed=91)
+    spans: list[tuple[int, int]] = []
+    top = 0
+    for (h, text), gap in zip(bands, (*gaps, 0), strict=True):
+        spans.append((top, top + h))
+        twin = next((i for i, (_, other) in enumerate(bands[: len(spans) - 1]) if text and other == text), None)
+        if twin is not None:
+            arr[top : top + h] = arr[slice(*spans[twin])]
+        arr[top + h : top + h + gap] = 255
+        top += h + gap
+    path, name, size = _save_page(tmp_path, "bands.png", arr)
+    seg = segment.segment_chapter([path], [name], [size], layout="strip")
+    texts = [
+        ((a + b) // 2, (b - a) // 2 - 10 if text in tall else 5, text)
+        for (a, b), (_, text) in zip(spans, bands, strict=True)
+        if text
+    ]
+
+    def lines(im: Image.Image) -> list[ocr.Line]:
+        got = np.asarray(im.convert("RGB"))
+        first = next((i for i, row in enumerate(got) if row.std() > 0), None)
+        if first is None:
+            return []
+        lo = int(np.flatnonzero((arr == got[first]).all(axis=(1, 2)))[0]) - first
+        return [(mid - half - lo, mid + half - lo, text) for mid, half, text in texts if lo <= mid < lo + im.height]
+
     opts = _opts(write_nothing=False)._replace(
-        words=words,
-        ocr_fn=lambda ims: ["discord\nstory" for _ in ims],
-        ocr_lines_fn=_lines,
+        words=_CARD_WORDS,
+        ocr_fn=lambda ims: ["\n".join(t for *_, t in lines(im)) for im in ims],
+        ocr_lines_fn=lines,
     )
-    res = runner.run_chapter(seg, dec_cj, opts)
-    assert res.status == "done"
-    assert calls == 0
-    assert res.kept_notes
+    return seg, spans, opts
+
+
+def _decided(*rows: tuple[str, str, str, int | None]) -> decision_store.Decisions:
+    """Return decisions of `(nature, key kind, key, height)`."""
+    index = decision_store.index_of(
+        [_dec_row(300 + i, nature) for i, (nature, *_) in enumerate(rows)],
+        [(300 + i, kind, key, height) for i, (_, kind, key, height) in enumerate(rows)],
+    )
+    return decision_store.Decisions.of_index(index, "s")
+
+
+_MIDDLE = [(130, "hello there"), (200, _CARD), (130, "go away")]
+
+
+@budget(load="fs", seconds=2.0)
+def test_a_card_inside_a_contains_junk_strip_block_is_carved_off_and_asked_about(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    seg, spans, opts = _bands(tmp_path, _MIDDLE)
+    block = seg.units[0]
+    mixed = ("contains junk", "signature", block["signature"], None)
+    certain = opts._replace(
+        ml_score_fn=lambda _inp: ml_scorer.Score(0.99, "junk"),
+        ml_auto_junk=True,
+    )
+    for run_opts in (opts, certain):
+        res = runner.run_chapter(seg, _decided(mixed), run_opts)
+        assert res.status == "waiting", "neither the domain rule nor the ML gate removes a split-off piece"
+        assert [q.rows for q in res.questions] == [spans[1]]
+        assert not res.ml_decisions
+    again = runner.run_chapter(seg, _decided(mixed), opts)
+    card = again.questions[0].key_value
+    assert again.waiting_keys == runner.run_chapter(seg, _decided(mixed), opts).waiting_keys
+
+    done = runner.run_chapter(seg, _decided(mixed, ("junk", "signature", card, None)), opts)
+    assert done.status == "done", done.reason
+    assert _removed(done, spans[1])
+    assert not _removed(done, spans[0])
+    assert not _removed(done, spans[2])
+    assert done.kept_notes == (), "the rest is clean, so nothing is left for the resolver"
+
+
+@budget(load="fs", seconds=1.0)
+@pytest.mark.parametrize("rest", ["asurascans.com", "see mangadot.net/x"])
+def test_a_carved_block_stays_kept_while_its_rest_holds_a_stamp_or_address(tmp_path: Path, rest: str):
+    seg, spans, opts = _bands(tmp_path, [(130, rest), *_MIDDLE[1:]])
+    mixed = ("contains junk", "signature", seg.units[0]["signature"], None)
+    card = runner.run_chapter(seg, _decided(mixed), opts).questions[0].key_value
+    done = runner.run_chapter(seg, _decided(mixed, ("junk", "signature", card, None)), opts)
+    assert done.status == "done", done.reason
+    assert _removed(done, spans[1])
+    assert done.kept_notes
+
+
+@budget(load="fs", seconds=2.0)
+def test_only_a_long_stored_wording_removes_a_split_off_piece(tmp_path: Path):
+    seg, spans, opts = _bands(tmp_path, _MIDDLE)
+    mixed = ("contains junk", "signature", seg.units[0]["signature"], None)
+    removed = runner.run_chapter(seg, _decided(mixed, ("junk", "wording", _CARD, 400)), opts)
+    assert removed.status == "done", removed.reason
+    assert _removed(removed, spans[1])
+
+    short = "read on discord.gg/abc"
+    seg, spans, opts = _bands(tmp_path, [_MIDDLE[0], (200, short), _MIDDLE[2]])
+    mixed = ("contains junk", "signature", seg.units[0]["signature"], None)
+    by_name = _decided(mixed, ("junk", "wording", short, 400))
+    res = runner.run_chapter(seg, by_name, opts)
+    assert res.status == "waiting"
+    question = res.questions[0]
+    assert (question.rows, question.wording, question.extra_keys) == (spans[1], None, ())
+    assert res.waiting_units
+    assert [unit.wording for unit in res.waiting_units] == [None], (
+        "a stored wording that ended the wait would have the chapter ask again without end"
+    )
+    answered = _decided(mixed, ("junk", "wording", short, 400), ("junk", "signature", question.key_value, None))
+    assert _removed(runner.run_chapter(seg, answered, opts), spans[1])
+
+
+@budget(load="fs", seconds=1.0)
+def test_thin_art_between_2_removed_cards_stays(tmp_path: Path):
+    bands = [(200, "hello there"), (100, _CARD), (30, ""), (100, _CARD), (200, "go away")]
+    seg, spans, opts = _bands(tmp_path, bands)
+    # `write_nothing` returns the edit so far while questions are open.
+    res = runner.run_chapter(seg, _decided(("junk", "wording", _CARD, 200)), opts._replace(write_nothing=True))
+    assert spans[2] in [q.rows for q in res.questions]
+    assert _removed(res, spans[1])
+    assert _removed(res, spans[3])
+    assert not _removed(res, spans[2]), "an open piece is not cleaned away as a sliver between 2 cuts"
+
+
+@budget(load="fs", seconds=2.0)
+def test_what_is_not_carved(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    seg, _, opts = _bands(tmp_path, _MIDDLE)
+    whole = seg.units[0]["rows"]
+    mixed = _decided(("contains junk", "signature", seg.units[0]["signature"], None))
+    late = runner.run_chapter(seg, mixed, opts._replace(max_rounds=2))
+    assert late.status == "done", "no split in the last 2 rounds"
+    assert late.kept_notes
+    empty = _decided()
+    held = offer.OfferRow(1, 1, None, "abc", 0, offer.WHOLE_PAGE, "2026-01-01T00:00:00Z")
+    assert [q.rows for q in runner.run_chapter(seg, empty, opts._replace(offers=(held,))).questions] == [whole]
+    monkeypatch.setattr(runner, "MAX_SUBSPLITS", 0)
+    assert [q.rows for q in runner.run_chapter(seg, empty, opts).questions] == [whole]
+
+
+@budget(load="fs", seconds=1.0)
+def test_the_carve_step_leaves_the_edge_splits_card_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    seg, spans, opts = _bands(tmp_path, [(100, _CARD), (60, "hot deals"), (100, _CARD), (400, "go away")])
+    tried: list[tuple[int, int]] = []
+    real = subsplit.carve
+
+    def spy(ctx, rows, ev):
+        tried.append(rows)
+        return real(ctx, rows, ev)
+
+    monkeypatch.setattr(subsplit, "carve", spy)
+    res = runner.run_chapter(seg, _decided(), opts)
+    assert [q.rows for q in res.questions] == [(0, spans[2][1])]
+    assert tried == []
+
+
+@budget(load="fs", seconds=1.0)
+def test_a_mid_chapter_block_is_carved(tmp_path: Path):
+    bands = [(900, ""), (90, "hello"), (90, _CARD), (90, "go"), (900, "")]
+    seg, spans, opts = _bands(tmp_path, bands, width=100, gaps=(30, 4, 4, 30))
+    body = [u for u in seg.units if u["zone"] == "body"]
+    mixed = _decided(*(("contains junk", "signature", u["signature"], None) for u in body))
+    res = runner.run_chapter(seg, mixed, opts)
+    assert [q.rows for q in res.questions] == [spans[2]]
+
+
+@budget(load="fs", seconds=2.0)
+def test_a_card_the_ml_gate_removed_elsewhere_is_still_asked_about_beside_art(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    card = "join our group on discord"
+    bands = [(200, card), (130, "hello there"), (200, card), (130, "go away")]
+    seg, spans, opts = _bands(tmp_path, bands, gaps=(100, 14, 14))
+    alone, block = sorted(seg.units, key=lambda u: u["rows"])
+    assert alone["rows"] == spans[0]
+    scored = opts._replace(ml_score_fn=lambda _inp: ml_scorer.Score(0.99, "junk"), ml_auto_junk=True)
+    res = runner.run_chapter(seg, _decided(("contains junk", "signature", block["signature"], None)), scored)
+    assert [d.rows for d in res.ml_decisions] == [spans[0]]
+    assert spans[2] in [q.rows for q in res.questions]
+
+
+@budget(load="fs", seconds=1.0)
+def test_the_edge_split_leaves_a_carved_piece_whole(tmp_path: Path):
+    stamp, more = "asurascans.com", "tonight only"
+    bands = [(130, stamp), (150, _CARD), (150, more), (130, stamp)]
+    seg, spans, opts = _bands(tmp_path, bands, tall=(_CARD, more))
+    mixed = _decided(("contains junk", "signature", seg.units[0]["signature"], None))
+    res = runner.run_chapter(seg, mixed, opts)
+    assert [q.rows for q in res.questions] == [(spans[1][0], spans[2][1])]
+
+
+@budget(load="fs", seconds=2.0)
+def test_a_carved_block_is_cleared_once_its_stamped_piece_is_painted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    seg, spans, opts = _bands(tmp_path, _MIDDLE)
+    mixed = ("contains junk", "signature", seg.units[0]["signature"], None)
+    card = runner.run_chapter(seg, _decided(mixed), opts).questions[0].key_value
+    decided = _decided(mixed, ("contains junk", "signature", card, None))
+    assert len(runner.run_chapter(seg, decided, opts).kept_notes) == 2, "the block and its piece"
+
+    box = (100, spans[1][0] + 50, 120, spans[1][0] + 60)
+    match = ocr_stamps.StampMatch("asura", 0, box, images.mask_text(np.ones((10, 20), dtype=bool)), spans[1])
+    found = ocr_stamps.StampResult((match,), None)
+    monkeypatch.setattr(ocr_stamps, "find_stamps", lambda *_: found)
+    done = runner.run_chapter(seg, decided, opts._replace(ocr_boxes_fn=lambda _im: [], write_nothing=True))
+    assert done.status == "done", done.reason
+    assert done.kept_notes == ()
+
+
+@budget(load="fs", seconds=1.0)
+def test_the_clean_half_of_a_card_split_again_is_not_asked_about(tmp_path: Path):
+    more = "tonight only"
+    bands = [(130, "hello there"), (150, _CARD), (150, more), (130, "go away")]
+    seg, spans, opts = _bands(tmp_path, bands, tall=(_CARD, more))
+    mixed = _decided(("contains junk", "signature", seg.units[0]["signature"], None))
+    assert [q.rows for q in runner.run_chapter(seg, mixed, opts).questions] == [spans[1]]
