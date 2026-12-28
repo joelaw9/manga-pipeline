@@ -2,9 +2,12 @@
 
 The clients' from_config return the world's fakes, rebuilt from the file (tests/world.py fakes_from), the metadata
 sources are empty fakes, and the image tools and scorer are fakes (tests/fakes/convert.py), so a part run as a real
-process reaches no network and no GPU.
+process reaches no network and no GPU. WORLD_HOST in the environment is this process's host name, so 2 of them run as 2
+machines.
 """
 
+import os
+import socket
 import sys
 from pathlib import Path
 
@@ -20,6 +23,8 @@ from tests.world import fakes_from
 
 if __name__ == "__main__":
     block_network(setattr)
+    if host := os.environ.get("WORLD_HOST"):
+        socket.gethostname = lambda: host
     fake_suwayomi, fake_kavita = fakes_from(Path(sys.argv[1]))
     suwayomi.from_config = lambda _cfg: fake_suwayomi
     kavita.from_config = lambda _cfg: fake_kavita

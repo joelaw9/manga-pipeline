@@ -722,7 +722,7 @@ def _run_part(cfg: config.Config, part_module: Any, fakes: _Fakes) -> None:
     """Run 1 pipeline part with a fresh `workflow.Context` (so `KavitaCache` never goes stale)."""
     part = part_module.__name__.rsplit(".", 1)[1]
     fakes.kavita.refused = None
-    with closing(db.connect(cfg)) as conn, lock.held(conn, cfg, [workflow.owner(part)], lock.SHARED):
+    with closing(db.connect(cfg)) as conn, lock.held(conn, [workflow.owner(part)], lock.SHARED):
         ctx = workflow.Context(
             cfg,
             conn,

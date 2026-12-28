@@ -38,7 +38,7 @@ class Fleet:
         cfg = cfg or self.cfg
         conn = db.connect(cfg)
         owner = f"process@{name}"
-        held = lock.held(conn, cfg, [owner], lock.SHARED)
+        held = lock.held(conn, [owner], lock.SHARED)
         held.__enter__()
         ctx = dataclasses.replace(workflow.context(cfg, conn, "process"), owner=owner)
         self.machines[name] = (ctx, held)
@@ -134,21 +134,10 @@ def test_a_dead_machines_claims_are_freed_by_another_machines_next_claim(fleet):
 
 
 @budget(load="db")
-def test_with_locks_off_no_claim_is_freed(fleet):
-    off = {**fleet.cfg, "lock": {"enabled": False}}
-    _, (c1,) = fleet.series("S", chapters=1)
-    a, b = fleet.machine("a", off), fleet.machine("b", off)
-    workflow.claim(a, ("junk",))
-    workflow.release_own_claims(a)
-    assert workflow.claim(b, ("junk",)) is None, "with no run locks every owner would look dead: nothing is freed"
-    assert fleet.row(c1)["claimed_by"] == "process@a", "with no run locks every owner would look dead: nothing is freed"
-
-
-@budget(load="db")
 def test_a_lock_held_in_another_database_keeps_no_claim_here(fleet, tmp_path):
     other_cfg = site_cfg(tmp_path / "other")
     _, (c1,) = fleet.series("S", chapters=1)
-    with closing(db.connect(other_cfg)) as other, lock.held(other, other_cfg, ["process@a"]):
+    with closing(db.connect(other_cfg)) as other, lock.held(other, ["process@a"]):
         with db.transaction(fleet.conn):
             fleet.conn.execute(
                 "UPDATE chapter SET status = 'claimed', claimed_by = 'process@a', claim_count = 1 WHERE id = %s", (c1,)
@@ -357,9 +346,9 @@ def test_a_second_process_on_1_host_exits_3_and_another_hosts_does_not_stop_it(t
     with closing(db.connect(cfg)) as conn:
         with db.transaction(conn):
             fleet_mod.store(conn, cfg)
-        with lock.held(conn, cfg, [workflow.owner("process")]):
+        with lock.held(conn, [workflow.owner("process")]):
             assert cli.main(argv(cfg, tmp_path, "process")) == 3
-        with lock.held(conn, cfg, ["process@another-host"]):
+        with lock.held(conn, ["process@another-host"]):
             assert cli.main(argv(cfg, tmp_path, "process")) == 0, "another machine's process blocks nothing here"
     assert "process" in capsys.readouterr().err
 
@@ -387,7 +376,7 @@ def test_state_reset_holds_its_lock_until_its_folders_are_emptied(tmp_path, monk
         real(cfg, conn)
         with closing(db.connect(cfg)) as other:
             try:
-                with lock.held(other, cfg, ["intake"], lock.SHARED):
+                with lock.held(other, ["intake"], lock.SHARED):
                     seen.append("a part could start")
             except lock.LockHeld:
                 seen.append("held")

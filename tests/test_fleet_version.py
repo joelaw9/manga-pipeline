@@ -70,7 +70,6 @@ def test_a_secret_in_a_shared_section_is_left_out(tmp_path, monkeypatch):
 
 # The settings every machine must agree on (SPEC "Config"): each is read by process or on both sides of a hand-off.
 SHARED = {
-    ("lock", "enabled"),
     ("workflow", "attempt_limit"),
     ("series", "only"),
     ("kavita", "library_id"),
@@ -120,7 +119,6 @@ def test_a_setting_only_1_machine_reads_is_machine_local(section, key):
     [
         ("workflow", "attempt_limit", 9),
         ("series", "only", ["X"]),
-        ("lock", "enabled", False),
         ("export", "retention_days", 99),
         ("junk", "keywords", ["x"]),
     ],

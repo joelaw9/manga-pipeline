@@ -11,7 +11,7 @@ run (cli --scheduled), which reads the automation's pause only once it holds it 
 from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 
-from manga_pipeline import config, db
+from manga_pipeline import db
 from manga_pipeline.db import sql
 
 NAMESPACE = 0x6D70  # "mp"
@@ -33,11 +33,11 @@ class LockHeld(RuntimeError):  # noqa: N818  # a signal, not an error (PEP 8: th
 
 @contextmanager
 def held(
-    conn: db.Connection, cfg: config.Config, names: Iterable[str], idle: str | None = None, *, automation: bool = False
+    conn: db.Connection, names: Iterable[str], idle: str | None = None, *, automation: bool = False
 ) -> Generator[None]:
-    """Hold the named locks, IDLE in mode idle (SHARED, EXCLUSIVE or None), and AUTOMATION shared when automation.
+    """Hold the named locks for the block, with IDLE in mode idle (SHARED, EXCLUSIVE or None).
 
-    For the block, when lock.enabled.
+    And AUTOMATION shared when automation.
 
     All or nothing: when another session holds one, the ones already taken are freed and LockHeld names the held
     one, at once.
@@ -45,9 +45,6 @@ def held(
     if idle not in (None, SHARED, EXCLUSIVE):
         msg = f"idle must be {SHARED!r}, {EXCLUSIVE!r} or None, got {idle!r}"
         raise ValueError(msg)
-    if not cfg["lock"]["enabled"]:
-        yield
-        return
     wanted = (
         [(name, False) for name in names]
         + ([(IDLE, idle == SHARED)] if idle else [])

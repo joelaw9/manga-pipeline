@@ -311,7 +311,7 @@ def test_each_command_runs_in_its_table_row(site, command, monkeypatch):
             tries |= {"idle": ([], lock.EXCLUSIVE), "idle exclusive": ([], lock.SHARED)}
             for what, (names, idle) in tries.items():
                 try:
-                    with lock.held(other, cfg, names, idle):
+                    with lock.held(other, names, idle):
                         pass
                 except lock.LockHeld:
                     held.add(what)

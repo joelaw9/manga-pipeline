@@ -4,7 +4,6 @@ Requests go through the handler in memory (test_human_review_server's exchange);
 """
 
 import json
-import re
 import shutil
 import subprocess
 import sys
@@ -85,7 +84,7 @@ def test_stop_runs_terminates_a_held_part_lock_and_records_it_stopped(site):
         workflow.set_meta(conn, "intake.last_start", "2026-01-01T00:00:00+00:00")
     other = db.open_database(cfg, builds=False)  # a stand-in intake run on its own session
     try:
-        with lock.held(other, cfg, ("intake",), lock.SHARED, automation=True):
+        with lock.held(other, ("intake",), lock.SHARED, automation=True):
             assert pause.waiting(conn) == 1, "set up: 1 scheduled run holds automation"
             status, reply = control(app, "stop")
             assert status == 200, reply
@@ -116,25 +115,10 @@ def test_resume_ends_the_pause_and_is_refused_as_state_resume_without_one(site):
 
 
 @budget(load="db", seconds=10)
-@pytest.mark.parametrize("action", ["pause", "stop"])
-def test_with_locks_off_pause_and_stop_are_refused_as_state_pause(site, action):
-    cfg, conn, app, _ = site
-    cfg["lock"]["enabled"] = False
-    status, reply = control(app, action)
-    assert status == 409, reply
-    assert reply["error"].startswith("lock.enabled is false"), "state pause's refusal"
-    assert pause.paused(conn) is None, "nothing written"
-
-
-@budget(load="db", seconds=10)
 def test_the_cli_and_the_tab_share_the_refusals(site, capsys):
     cfg, _, _, _ = site
     with pytest.raises(errors.Refused, match=r"^the automation is not paused$"):
         cli.state_resume(cfg, cli.argparse.Namespace())
-    cfg["lock"]["enabled"] = False
-    refusal = "lock.enabled is false: with no locks, state pause cannot tell when the scheduled runs have ended"
-    with pytest.raises(errors.Refused, match=f"^{re.escape(refusal)}$"):
-        cli.state_pause(cfg, cli.argparse.Namespace(stop_runs=False))
     assert capsys.readouterr().out == "", "refused before anything is printed"
 
 
@@ -143,7 +127,7 @@ def test_the_now_panel_counts_the_scheduled_runs_still_running(site):
     cfg, _, _, _ = site
     other = db.open_database(cfg, builds=False)
     try:
-        with lock.held(other, cfg, ("intake",), lock.SHARED, automation=True):
+        with lock.held(other, ("intake",), lock.SHARED, automation=True):
             assert dashboard.snapshot(cfg)["now"]["waiting"] == 1, "pause.waiting: the scheduled run holding automation"
     finally:
         other.close()

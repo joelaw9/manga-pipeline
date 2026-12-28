@@ -250,7 +250,6 @@ def state_pause(cfg: config.Config, args: argparse.Namespace) -> None:
 
     With `--stop-runs`, ends sessions holding a part's run lock and records each as stopped first.
     """
-    pause.check_locks(cfg)
     with closing(_unbuilt_refused(cfg, "pause")) as conn:
         print(f"automation paused since {pause.set_pause(conn)}")
         signalled: set[str] = set()
@@ -449,7 +448,7 @@ def series_rename(cfg: config.Config, args: argparse.Namespace, conn: db.Connect
         msg = "export.retention_days is 0: a rewritten file's original would not be kept"
         raise workflow.Refused(msg)
     ctx = workflow.context(cfg, conn, "export")
-    workflow.free_dead_claims(conn, cfg)
+    workflow.free_dead_claims(conn)
     planned = rename.check(ctx, rename.read_db(cfg, conn, None if args.all else args.series_ids))
     outcome = rename.Outcome()
     try:
@@ -1744,7 +1743,7 @@ def _scheduled(
     is (the command's connection, None for one without locks; the connection holding the lock).
     """
     conn, pause_conn = conns
-    with lock.held(pause_conn, cfg, (), automation=True):
+    with lock.held(pause_conn, (), automation=True):
         since = pause.paused(pause_conn)
         if since is not None:
             print(f"automation paused since {since}: nothing run")
@@ -1767,7 +1766,7 @@ def _under_locks(
     """
     names = tuple(workflow.owner(name) for name in command.locks)
     try:
-        with lock.held(locked_connection(conn), cfg, names, command.idle) if command.locked else nullcontext():
+        with lock.held(locked_connection(conn), names, command.idle) if command.locked else nullcontext():
             try:
                 logs.setup(cfg, command.log)
             except config.ConfigError as e:

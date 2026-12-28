@@ -410,7 +410,7 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None, *, 
     """
     stages = [s for s in stages if s not in ctx.unreachable]
     with db.transaction(ctx.conn):
-        free_dead_claims(ctx.conn, ctx.cfg, part=ctx.part, owner=ctx.owner)  # other owners' dead claims: ready again
+        free_dead_claims(ctx.conn, part=ctx.part, owner=ctx.owner)  # other owners' dead claims: ready again
         params = _params(
             ctx,
             stages=stages,
@@ -494,16 +494,12 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None, *, 
         ).fetchone()
 
 
-def free_dead_claims(
-    conn: db.Connection, cfg: config.Config, *, part: str | None = None, owner: str | None = None
-) -> int:
+def free_dead_claims(conn: db.Connection, *, part: str | None = None, owner: str | None = None) -> int:
     """Free claims whose owner holds no run lock; return how many were freed.
 
     With part set, restricts to that part's owners; with owner set, skips that owner. Safe inside or outside a
-    transaction; none with lock.enabled false (SPEC "State").
+    transaction (SPEC "State").
     """
-    if not cfg["lock"]["enabled"]:
-        return 0
     if db.in_transaction(conn):
         return _free_dead_claims_tx(conn, part=part, owner=owner)
     with db.transaction(conn):
@@ -772,11 +768,8 @@ def charge_waits(ctx: Context, on: str, reason: str, waited_since: str, at: str)
 def release_own_claims(ctx: Context) -> None:
     """Free the claims a killed run of this owner left, in scope or not.
 
-    They go back to ready at their stage, attempts unchanged (this run holds the owner's lock, so they are dead). Not
-    when lock.enabled is false: another live run of the owner may hold them.
+    They go back to ready at their stage, attempts unchanged (this run holds the owner's lock, so they are dead).
     """
-    if not ctx.cfg["lock"]["enabled"]:
-        return
     with db.transaction(ctx.conn):
         released = ctx.conn.execute(
             """UPDATE chapter SET status = 'ready', claimed_by = NULL, updated_at = %(now)s

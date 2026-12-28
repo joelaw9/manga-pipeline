@@ -271,7 +271,7 @@ def main(argv: list[str] | None = None) -> int:
             if args.dry_run:
                 report = _run_rollback(cfg, conn, args)
             else:
-                with lock.held(conn, cfg, (), idle=lock.EXCLUSIVE):
+                with lock.held(conn, (), idle=lock.EXCLUSIVE):
                     report = _run_rollback(cfg, conn, args)
     except (lock.LockHeld, cutover.CutoverRefusedError) as e:
         sys.stderr.write(f"rollback refused: {e}\n")

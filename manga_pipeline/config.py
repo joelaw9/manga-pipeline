@@ -68,12 +68,6 @@ class LoggingConfig(TypedDict):
     keep_days: int
 
 
-class LockConfig(TypedDict):
-    """The lock section (SPEC "Run lock")."""
-
-    enabled: bool
-
-
 class PreflightConfig(TypedDict):
     """The preflight section (SPEC "Preflight")."""
 
@@ -223,7 +217,6 @@ class Config(TypedDict):
     """A loaded config: every section of config.yaml.example (see the shape note above the sections)."""
 
     logging: LoggingConfig
-    lock: LockConfig
     preflight: PreflightConfig
     database: DatabaseConfig
     paths: PathsConfig

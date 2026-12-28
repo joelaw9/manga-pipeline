@@ -5,9 +5,6 @@ logging:
   level: "INFO"       # lowest level logged: DEBUG, INFO, WARNING, ERROR
   keep_days: 14       # rotated daily log files kept, per command
 
-lock:
-  enabled: true           # each command takes its run locks (database session locks); false lets runs overlap; shared: the same on every machine
-
 preflight:
   min_free_mb: 500   # warn when logging.dir's drive has less free space (MiB); 0 skips the check
   min_share_free_mb: 47684   # warn when paths.library's drive has less free space (MiB; 47684 = 50e9 bytes); 0 skips the check

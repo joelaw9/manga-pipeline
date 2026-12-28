@@ -319,14 +319,6 @@ def test_release_own_claims_frees_a_claim_on_a_series_now_out_of_scope(ctx: work
 
 
 @budget(load="db")
-def test_claims_are_kept_when_locks_are_off(ctx: workflow.Context):
-    row = claimed(ctx)
-    cfg: config.Config = {**ctx.cfg, "lock": {**ctx.cfg["lock"], "enabled": False}}
-    workflow.release_own_claims(workflow.context(cfg, ctx.conn, "process"))
-    assert chapter(ctx.conn, row["id"])["status"] == "claimed", "with locks off another live run may hold it"
-
-
-@budget(load="db")
 def test_end_waits_readies_a_chapter_whose_condition_holds(ctx):
     row = claimed(ctx)
     workflow.work(ctx, row, returns(Waiting("junk_decision")))
@@ -1040,7 +1032,7 @@ def test_free_dead_claims_without_part_frees_only_dead_owners(ctx):
         )
         ctx.conn.execute("UPDATE chapter SET status = 'claimed', claimed_by = 'intake' WHERE id = %s", (live,))
     with running(ctx.cfg, "intake"):
-        freed = workflow.free_dead_claims(ctx.conn, ctx.cfg)
+        freed = workflow.free_dead_claims(ctx.conn)
     assert freed == 1
     assert (chapter(ctx.conn, dead)["status"], chapter(ctx.conn, dead)["claimed_by"]) == ("ready", None)
     assert (chapter(ctx.conn, live)["status"], chapter(ctx.conn, live)["claimed_by"]) == ("claimed", "intake"), (

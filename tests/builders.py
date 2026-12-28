@@ -163,7 +163,6 @@ class ConfigChanges(TypedDict, total=False):
     """Whole config sections a test replaces (site_cfg's changes): any of config.Config's."""
 
     logging: config.LoggingConfig
-    lock: config.LockConfig
     preflight: config.PreflightConfig
     database: config.DatabaseConfig
     paths: config.PathsConfig
@@ -322,7 +321,7 @@ def settle(path):
 def run_part(cfg, part_module):
     """Run a part as cli.main does: its connection, its run lock and the shared idle lock, then part.run(cfg, conn)."""
     part = part_module.__name__.rsplit(".", 1)[1]
-    with closing(db.connect(cfg)) as conn, lock.held(conn, cfg, [workflow.owner(part)], lock.SHARED):
+    with closing(db.connect(cfg)) as conn, lock.held(conn, [workflow.owner(part)], lock.SHARED):
         part_module.run(cfg, conn)
 
 
@@ -347,7 +346,7 @@ def running(cfg, *names):
 
     Part names stand for workflow.owner of them. It is a part running, on this machine or another.
     """
-    with closing(db.connect(cfg)) as conn, lock.held(conn, cfg, [workflow.owner(n) for n in names], lock.SHARED):
+    with closing(db.connect(cfg)) as conn, lock.held(conn, [workflow.owner(n) for n in names], lock.SHARED):
         yield conn
 
 

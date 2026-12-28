@@ -141,7 +141,7 @@ def main(argv: list[str] | None = None) -> int:
         return 4
     with closing(db.open_database(cfg, builds=False)) as conn:
         try:
-            with lock.held(conn, cfg, (), lock.EXCLUSIVE), convert.encoder(cfg) as encoder:
+            with lock.held(conn, (), lock.EXCLUSIVE), convert.encoder(cfg) as encoder:
                 for line in run(cfg, conn, encoder, args.series, dry_run=args.dry_run):
                     sys.stdout.write(f"{line}\n")
                     sys.stdout.flush()

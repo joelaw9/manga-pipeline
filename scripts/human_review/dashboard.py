@@ -543,11 +543,7 @@ class Controls:
         self._rebuild = threading.Lock()  # held while a Rebuild chunk runs
 
     def pause(self, *, stop: bool) -> Paused:
-        """Pause the automation (`state pause`); with stop, end the runs holding a part's run lock once (--stop-runs).
-
-        errors.Refused when lock.enabled is false, as `state pause`.
-        """
-        pause.check_locks(self.cfg)
+        """Pause the automation (`state pause`); with stop, end the runs holding a run lock once (--stop-runs)."""
         with closing(self._writer()) as conn:
             since = pause.set_pause(conn)
             stopped = pause.stop_runs(conn) if stop else []
