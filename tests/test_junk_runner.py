@@ -2165,6 +2165,7 @@ def test_a_carved_block_is_cleared_once_its_stamped_piece_is_painted(tmp_path: P
     box = (100, spans[1][0] + 50, 120, spans[1][0] + 60)
     match = ocr_stamps.StampMatch("asura", 0, box, images.mask_text(np.ones((10, 20), dtype=bool)), spans[1])
     found = ocr_stamps.StampResult((match,), None)
+    monkeypatch.setattr(ocr_stamps, "might_contain_stamp", lambda text: _CARD in text)
     monkeypatch.setattr(ocr_stamps, "find_stamps", lambda *_: found)
     done = runner.run_chapter(seg, decided, opts._replace(ocr_boxes_fn=lambda _im: [], write_nothing=True))
     assert done.status == "done", done.reason
