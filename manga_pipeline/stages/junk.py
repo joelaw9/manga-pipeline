@@ -145,10 +145,17 @@ def _scratch(ctx: workflow.Context, chapter: db.Row) -> Path:
     return config.abs_path(ctx.cfg["paths"]["scratch"]) / workflow.claim_name(chapter) / "junk"
 
 
-def extract(
-    cbz: Path, known: Mapping[int, images.KnownPage], work: Path
-) -> tuple[list[Path], list[str], list[strip.Size], list[images.MeasuredPage]]:
-    """Write a CBZ's pages to `work` in archive order; return (paths, names, sizes, measurements).
+class PageFiles(NamedTuple):
+    """A CBZ's pages on local disk, in archive order: their files, member names, sizes and measurements."""
+
+    paths: list[Path]
+    names: list[str]
+    sizes: list[strip.Size]
+    measured: list[images.MeasuredPage]
+
+
+def extract(cbz: Path, known: Mapping[int, images.KnownPage], work: Path) -> PageFiles:
+    """Write a CBZ's pages to `work` in archive order.
 
     known: its page rows (page_store.load), so a page is measured only for what they lack.
     """
@@ -157,10 +164,8 @@ def extract(
     return write_pages(members, measured, work)
 
 
-def write_pages(
-    pages: Sequence[tuple[str, bytes]], measured: list[images.MeasuredPage], work: Path
-) -> tuple[list[Path], list[str], list[strip.Size], list[images.MeasuredPage]]:
-    """Write pages read from a CBZ (archive.pages) to `work`, emptied first; return extract's 4 lists."""
+def write_pages(pages: Sequence[tuple[str, bytes]], measured: list[images.MeasuredPage], work: Path) -> PageFiles:
+    """Write pages read from a CBZ (archive.pages) to `work`, emptied first."""
     if work.exists():
         shutil.rmtree(work)
     work.mkdir(parents=True)
@@ -173,7 +178,7 @@ def write_pages(
         paths.append(path)
         names.append(name)
     sizes = [(m["width"], m["height"]) for m in measured]
-    return paths, names, sizes, measured
+    return PageFiles(paths, names, sizes, measured)
 
 
 # ---------------------------------------------------------------- series layout & aspects
@@ -279,15 +284,24 @@ def page_aspects(conn: db.Connection, series_id: int, sizes: Sequence[strip.Size
     return strip.page_aspect([sizes]) or [], False
 
 
-def _aspects(ctx: workflow.Context, series: db.Row, sizes: Sequence[strip.Size]) -> list[float]:
-    """Return the series' page aspect candidates, computed again from every live chapter (SPEC "State", Layout)."""
-    aspects, stored = page_aspects(ctx.conn, series["id"], sizes)
-    row = db.one_row(ctx.conn, "SELECT aspect_origin FROM series_conversion WHERE series_id = %s", (series["id"],))
+def series_aspects(conn: db.Connection, series_id: int, sizes: Sequence[strip.Size]) -> tuple[list[float], bool]:
+    """Return the series' page aspect candidates, computed again from every live chapter, and whether they are stored.
+
+    SPEC "State", Layout; writes nothing.
+    """
+    aspects, stored = page_aspects(conn, series_id, sizes)
+    row = db.one_row(conn, "SELECT aspect_origin FROM series_conversion WHERE series_id = %s", (series_id,))
     whole = None
     if not (stored and row["aspect_origin"] == "record"):
-        whole = strip.page_aspect([workflow.live_page_sizes(ctx.conn, series["id"])])
+        whole = strip.page_aspect([workflow.live_page_sizes(conn, series_id)])
     if whole is not None and not (stored and strip.same_aspects(aspects, whole)):
-        aspects, stored = whole, False
+        return whole, False
+    return aspects, stored
+
+
+def _aspects(ctx: workflow.Context, series: db.Row, sizes: Sequence[strip.Size]) -> list[float]:
+    """Return `series_aspects`, stored as the series' own when they are not."""
+    aspects, stored = series_aspects(ctx.conn, series["id"], sizes)
     if aspects and not stored:
         with db.transaction(ctx.conn):
             ctx.conn.execute(
@@ -533,10 +547,14 @@ def _refill(conn: db.Connection, chapter: db.Row, key: str, waited_on: int) -> N
     )
 
 
-class _RunConfig(NamedTuple):
+class RunConfig(NamedTuple):
+    """The chapter a run is for (its `chapter` row), its series' key and page aspects, and the ML bundle's CLIP."""
+
+    chapter: db.Row
+    key: str
     aspects: list[float] | None
     emb_ver: str | None
-    audit_scratch_dir: Path | None
+    audit_scratch_dir: Path | None = None
 
 
 def _semantic_fn(
@@ -617,16 +635,11 @@ def _make_staff_credits_fn(cfg: config.Config) -> subsplit.StaffCreditsFn:
     return staff_credits_fn
 
 
-def _run_options(
-    ctx: workflow.Context,
-    chapter: db.Row,
-    key: str,
-    rcfg: _RunConfig,
-    *,
-    with_semantic: bool,
-) -> runner.RunOptions:
-    junk_cfg = ctx.cfg["junk"]
-    ocr_fn = _make_ocr_fn(ctx.cfg)
+def run_options(cfg: config.Config, conn: db.Connection, rcfg: RunConfig, *, with_semantic: bool) -> runner.RunOptions:
+    """Return the runner's options for 1 chapter; `with_semantic`: those of the decide pass. Writes nothing."""
+    chapter, key = rcfg.chapter, rcfg.key
+    junk_cfg = cfg["junk"]
+    ocr_fn = _make_ocr_fn(cfg)
 
     embed_fn: Callable[[Image.Image], NDArray[np.float32]] | None = None
     semantic_fn: Callable[[NDArray[np.float32], str], ml_scorer.SemanticHit | None] | None = None
@@ -638,23 +651,23 @@ def _run_options(
         emb_ver = rcfg.emb_ver
 
         def embed_fn_impl(im: Image.Image) -> NDArray[np.float32]:
-            raw = ml_scorer.embed_rgbs(ctx.cfg, [fit_unit_rgb(im)])[0]
+            raw = ml_scorer.embed_rgbs(cfg, [fit_unit_rgb(im)])[0]
             return np.frombuffer(raw, dtype=np.float16).astype(np.float32)
 
         embed_fn = embed_fn_impl
         if with_semantic:
-            semantic_fn = _semantic_fn(ctx.cfg, ctx.conn, key)
+            semantic_fn = _semantic_fn(cfg, conn, key)
             ml_state: list[tuple[decision_store.EmbeddingBank, decision_store.Index]] = []
 
             def ml_score_impl(inp: ml_scorer.ScoreInput) -> ml_scorer.Score:
                 if not ml_state:
-                    bank = decision_store.embeddings(ctx.conn, emb_ver)
-                    idx = decision_store.index(ctx.conn)
+                    bank = decision_store.embeddings(conn, emb_ver)
+                    idx = decision_store.index(conn)
                     ml_state.append((bank, idx))
-                return ml_scorer.score(ctx.cfg, ml_state[0][0], ml_state[0][1], words, inp)
+                return ml_scorer.score(cfg, ml_state[0][0], ml_state[0][1], words, inp)
 
             def ml_retired_impl(sig: images.Signature) -> bool:
-                return decision_store.ml_retired_matching(ctx.conn, key, sig)
+                return decision_store.ml_retired_matching(conn, key, sig)
 
             ml_score_fn = ml_score_impl
             ml_retired_fn = ml_retired_impl
@@ -662,23 +675,23 @@ def _run_options(
     if with_semantic:
 
         def has_open_question_impl(sig: str) -> bool:
-            return question_store.find_open(ctx.conn, key, "signature", sig) is not None
+            return question_store.find_open(conn, key, "signature", sig) is not None
 
         has_open_question_fn = has_open_question_impl
 
-    ocr_lines_fn = _make_ocr_lines_fn(ctx.cfg) if with_semantic else None
-    ocr_boxes_fn = _make_ocr_boxes_fn(ctx.cfg) if with_semantic else None
-    staff_credits_fn = _make_staff_credits_fn(ctx.cfg) if with_semantic else None
-    inpaint_fn = inpaint.for_config(ctx.cfg) if with_semantic else None
+    ocr_lines_fn = _make_ocr_lines_fn(cfg) if with_semantic else None
+    ocr_boxes_fn = _make_ocr_boxes_fn(cfg) if with_semantic else None
+    staff_credits_fn = _make_staff_credits_fn(cfg) if with_semantic else None
+    inpaint_fn = inpaint.for_config(cfg) if with_semantic else None
     return runner.RunOptions(
         series_key=key,
         chapter_id=chapter["id"],
         content_digest=chapter["content_digest"],
-        decided_at=db.now(ctx.conn),
+        decided_at=db.now(conn),
         words=words,
-        sightings=scan_store.SightingIndex.from_db(ctx.conn, key),
+        sightings=scan_store.SightingIndex.from_db(conn, key),
         current_identity=chapter["identity"],
-        known_repeating=scan_store.load_repeating_keys(ctx.conn, key),
+        known_repeating=scan_store.load_repeating_keys(conn, key),
         series_aspects=rcfg.aspects,
         ocr_fn=ocr_fn,
         embed_fn=embed_fn,
@@ -688,7 +701,7 @@ def _run_options(
         audit_folder_prefix=f"ch-{chapter['id']}-{chapter['claim_count']}"
         if rcfg.audit_scratch_dir is not None
         else None,
-        offers=offer.chapter_offers(ctx.conn, chapter["id"], chapter["content_digest"]),
+        offers=offer.chapter_offers(conn, chapter["id"], chapter["content_digest"]),
         ml_score_fn=ml_score_fn,
         ml_auto_junk=bool(junk_cfg["ml_auto_junk"]) if ml_score_fn is not None else False,
         ml_retired_fn=ml_retired_fn,
@@ -707,6 +720,78 @@ class _ScanInput(NamedTuple):
     override_layout: str | None
 
 
+class SegmentedPages(NamedTuple):
+    """A chapter's canvas and units, with the overlays and page measurements of the same decode."""
+
+    seg: segment.SegmentResult
+    extras: propose_lookup.PageScanExtras
+    logos: list[marks.Logo]
+    text_features: dict[int, propose_lookup.TextFeatures]
+
+
+def segment_pages(
+    pages: PageFiles,
+    layout: str,
+    aspects: Sequence[float] | None,
+    templates: Sequence[decision_store.SearchTemplate],
+    *,
+    modal_width: int | None = None,
+) -> SegmentedPages:
+    """Segment a chapter's pages and find the search `templates` and logo marks on them; reads no text."""
+    collector = propose_lookup.PageExtrasCollector(
+        templates,
+        modal_width=modal_width,
+        gray_mark_pages=frozenset(i for i, m in enumerate(pages.measured) if m["colour_class"] == images.GRAY_MARK),
+    )
+    cv = canvas.build_canvas(
+        pages.paths,
+        pages.names,
+        pages.sizes,
+        layout="strip" if layout == "strip" else "pages",
+        aspects=aspects,
+    )
+    seg = segment.segment_canvas(cv, on_page=collector.on_page)
+    extras = collector.finish(seg.cv, seg.units, next_id=runner.overlay_start_id(seg))
+    return SegmentedPages(seg, extras, collector.logos, collector.text_features)
+
+
+def scan_pages(
+    segmented: SegmentedPages, decisions: decision_store.Decisions, opts: runner.RunOptions, rcfg: RunConfig
+) -> tuple[scan_store.ScanRow, runner.ScanChapterResult]:
+    """Run `runner.scan_chapter`; return the `scan` row to store and the result. Writes nothing."""
+    seg = segmented.seg
+    scan_res = runner.scan_chapter(seg, decisions, opts, extras=segmented.extras)
+    base_ids = {u["id"] for u in seg.units}
+    ev_doc: dict[str, Json] = {
+        str(uid): _evidence_to_json(ev) for uid, ev in scan_res.evidence.items() if uid in base_ids
+    }
+    aspects_doc: Json = list(rcfg.aspects) if rcfg.aspects else None
+    doc: dict[str, Json] = {
+        "aspects": aspects_doc,
+        "segment": segment.serialize_segment(seg),
+        "logos": _logos_to_doc(segmented.logos),
+        "text_features": _text_features_to_doc(segmented.text_features),
+        "waiting_keys": [],
+        "waiting_units": [],
+        "evidence": ev_doc,
+        "repeating_keys": [[s.key_kind, s.key_value] for s in scan_res.repeating.repeating_keys],
+    }
+    scan_row = scan_store.ScanRow(
+        chapter_id=rcfg.chapter["id"],
+        series_id=rcfg.chapter["series_id"],
+        series_key=rcfg.key,
+        layout=seg.cv.layout,
+        content_digest=rcfg.chapter["content_digest"],
+        segment_version=segment.SEGMENT_VERSION,
+        ocr_version=ocr.OCR_VERSION,
+        embedding_version=rcfg.emb_ver,
+        scanned_at=opts.decided_at,
+        questions=(),
+        document=doc,
+    )
+    return scan_row, scan_res
+
+
 def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _ScanInput) -> workflow.OUTCOMES:
     """Pass 1 (scan-only): segment, run `runner.scan_chapter`, cache base-unit evidence in `scan`, return `Ready`."""
     key, emb_ver, override_layout = inp
@@ -714,71 +799,24 @@ def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _Sca
     pages_dir = work / "pages"
     try:
         cbz, known = _chapter_source(ctx.cfg, ctx.conn, chapter)
-        paths, names, sizes, measured = extract(cbz, known, pages_dir)
-        content = strip.content_indexes(names)
+        pages = extract(cbz, known, pages_dir)
+        content = strip.content_indexes(pages.names)
         try:
-            layout = _layout(ctx, chapter, series, [paths[i] for i in content], override_layout=override_layout)
+            layout = _layout(ctx, chapter, series, [pages.paths[i] for i in content], override_layout=override_layout)
         except volumes.VolumeError as e:
             return workflow.NeedsHuman(str(e), record=lambda conn: _delete_open_scans(conn, chapter["id"]))
-        aspects = (_aspects(ctx, series, sizes) or None) if layout == "pages" else None
+        aspects = (_aspects(ctx, series, pages.sizes) or None) if layout == "pages" else None
         decisions = decision_store.Decisions(ctx.conn, key)
-        opts = _run_options(
-            ctx,
-            chapter,
-            key,
-            _RunConfig(aspects=aspects, emb_ver=emb_ver, audit_scratch_dir=None),
-            with_semantic=False,
-        )
-        gray_mark_pages = frozenset(i for i, m in enumerate(measured) if m["colour_class"] == images.GRAY_MARK)
-        collector = propose_lookup.PageExtrasCollector(
-            list(decisions.search_templates().values()),
-            modal_width=opts.modal_width,
-            gray_mark_pages=gray_mark_pages,
-        )
-        cv = canvas.build_canvas(
-            paths,
-            names,
-            sizes,
-            layout="strip" if layout == "strip" else "pages",
-            aspects=aspects,
-        )
-        seg = segment.segment_canvas(cv, on_page=collector.on_page)
-        extras = collector.finish(seg.cv, seg.units, next_id=runner.overlay_start_id(seg))
+        rcfg = RunConfig(chapter, key, aspects, emb_ver)
+        opts = run_options(ctx.cfg, ctx.conn, rcfg, with_semantic=False)
+        templates = list(decisions.search_templates().values())
+        segmented = segment_pages(pages, layout, aspects, templates, modal_width=opts.modal_width)
         try:
-            scan_res = runner.scan_chapter(seg, decisions, opts, extras=extras)
+            scan_row, scan_res = scan_pages(segmented, decisions, opts, rcfg)
         except (propose.NonConvergenceError, propose.NeedsHumanError) as exc:
             return workflow.NeedsHuman(str(exc), record=lambda conn: _delete_open_scans(conn, chapter["id"]))
     finally:
         shutil.rmtree(work.parent, ignore_errors=True)
-
-    base_ids = {u["id"] for u in seg.units}
-    ev_doc: dict[str, Json] = {
-        str(uid): _evidence_to_json(ev) for uid, ev in scan_res.evidence.items() if uid in base_ids
-    }
-    aspects_doc: Json = list(aspects) if aspects else None
-    doc: dict[str, Json] = {
-        "aspects": aspects_doc,
-        "segment": segment.serialize_segment(seg),
-        "logos": _logos_to_doc(collector.logos),
-        "text_features": _text_features_to_doc(collector.text_features),
-        "waiting_keys": [],
-        "waiting_units": [],
-        "evidence": ev_doc,
-        "repeating_keys": [[s.key_kind, s.key_value] for s in scan_res.repeating.repeating_keys],
-    }
-    scan_row = scan_store.ScanRow(
-        chapter_id=chapter["id"],
-        series_id=chapter["series_id"],
-        series_key=key,
-        layout=layout,
-        content_digest=chapter["content_digest"],
-        segment_version=segment.SEGMENT_VERSION,
-        ocr_version=ocr.OCR_VERSION,
-        embedding_version=emb_ver,
-        scanned_at=opts.decided_at,
-        questions=(),
-        document=doc,
-    )
 
     def record(conn: db.Connection) -> None:
         scan_store.save_scan(conn, scan_row)
@@ -1241,6 +1279,24 @@ def _load_cached_scan(inp: _CachedScanInput) -> tuple[segment.SegmentResult, run
     return seg, scan_obj
 
 
+def decide_pages(
+    scan_row: scan_store.ScanRow, pages: PageFiles, decisions: decision_store.Decisions, opts: runner.RunOptions
+) -> tuple[segment.SegmentResult, runner.RunResult]:
+    """Run `runner.run_chapter` on a chapter's pages from its `scan` row; return its segment too. Writes no row."""
+    seg, scan_obj = _load_cached_scan(
+        _CachedScanInput(
+            scan_row,
+            pages.paths,
+            pages.names,
+            pages.sizes,
+            opts.series_aspects,
+            decisions,
+            modal_width=opts.modal_width,
+        )
+    )
+    return seg, runner.run_chapter(seg, decisions, opts, scan=scan_obj)
+
+
 def _decide_pass(
     ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _DecideInput
 ) -> workflow.OUTCOMES | Finished:
@@ -1258,20 +1314,12 @@ def _decide_pass(
     keep_claim_dir = False
     try:
         cbz, known = _chapter_source(ctx.cfg, ctx.conn, chapter)
-        paths, names, sizes, _ = extract(cbz, known, pages_dir)
-        opts = _run_options(
-            ctx,
-            chapter,
-            key,
-            _RunConfig(aspects=aspects, emb_ver=emb_ver, audit_scratch_dir=audit_scratch_dir),
-            with_semantic=True,
-        )
+        pages = extract(cbz, known, pages_dir)
+        rcfg = RunConfig(chapter, key, aspects, emb_ver, audit_scratch_dir)
+        opts = run_options(ctx.cfg, ctx.conn, rcfg, with_semantic=True)
         # After `opts`, whose `decided_at` the dossier keeps: `reach` looks back for the decisions stored since then.
         decisions = decision_store.Decisions(ctx.conn, key)
-        seg, scan_obj = _load_cached_scan(
-            _CachedScanInput(scan_row, paths, names, sizes, aspects, decisions, modal_width=opts.modal_width)
-        )
-        res = runner.run_chapter(seg, decisions, opts, scan=scan_obj)
+        seg, res = decide_pages(scan_row, pages, decisions, opts)
         outcome = _decide_outcome(ctx, chapter, _DecideTarget(key, scan_row, work.parent, seg), res)
         keep_claim_dir = (isinstance(outcome, Finished) and outcome.claim_dir is not None) or (
             isinstance(outcome, (workflow.Done, workflow.Waiting, workflow.NeedsHuman))
