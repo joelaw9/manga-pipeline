@@ -92,6 +92,9 @@ def _ctx(
         ),
         ("harimanga", [((300, 100, 520, 132), "harimanga.com"), ((320, 72, 410, 94), "READ AT")], False),
         ("likemanga", [((300, 100, 520, 132), "likemanga.io")], True),
+        ("lua", [((400, 110, 580, 140), "LUACOMIC.ORG")], True),
+        ("mangastic", [((300, 100, 520, 132), "mangastic9.com"), ((320, 72, 410, 94), "READ AT")], False),
+        ("mangastic", [((300, 100, 520, 132), "Read at MANGASTIC9COM")], True),
     ],
     ids=[
         "asura-flush-left",
@@ -105,12 +108,15 @@ def _ctx(
         "drake-lines",
         "harimanga-lines",
         "likemanga-lines",
+        "lua-org",
+        "mangastic-lines",
+        "mangastic-lost-dot",
     ],
 )
-def test_all_7_profiles_match_and_build_expected_mask(
+def test_every_profile_matches_and_builds_expected_mask(
     tmp_path: Path, profile: str, boxes: list[ocr.TextBox], *, mask_is_full: bool
 ):
-    """All 7 stamp profiles match anchored lines, join companions, and produce filled-pill or sparse masks."""
+    """Every stamp profile matches anchored lines, joins companions, and produces filled-pill or sparse masks."""
     seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
     res = ocr_stamps.find_stamps(seg.cv, seg.units[0], boxes, _ctx())
     assert res.refused is None
@@ -121,6 +127,22 @@ def test_all_7_profiles_match_and_build_expected_mask(
     mask = images.mask_of(m.mask, m.box)
     assert bool(mask.any())
     assert bool(mask.all()) is mask_is_full
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("text", "expect"),
+    [
+        ("What was that?\n  LIKEMANGA.IO \nRun!", True),
+        ("visit likemanga.io to read the latest updated manga", False),
+        ("sevenseasentertainment.com", False),
+        ("", False),
+    ],
+    ids=["own-line", "inside-a-sentence", "official-address", "no-text"],
+)
+def test_might_contain_stamp_needs_a_whole_stamp_line(text: str, *, expect: bool):
+    """Only a text with a line that is a profile's whole anchor might hold a stamp."""
+    assert ocr_stamps.might_contain_stamp(text) is expect
 
 
 @budget(load="fs")
