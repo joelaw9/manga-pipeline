@@ -61,8 +61,8 @@ class StampProfile:
     """1 full-line-anchored OCR stamp profile and its native mask padding rules.
 
     `seam_rows` (line mode): below a page seam the anchor's mask starts at this row of its page or lower, so the infill
-    has the page's own art above the stamp to join. It must end above the first row the site's lettering inks; None
-    refuses an anchor whose clearance crosses the seam.
+    has the page's own art above the stamp to join. Ink above that row stays, so it must end above the site's usual
+    lettering; None refuses an anchor whose clearance crosses the seam.
     """
 
     name: str

@@ -330,6 +330,17 @@ def test_likemanga_line_below_a_seam_is_painted_from_row_4(tmp_path: Path, gap: 
 
 
 @budget(load="fs")
+def test_likemanga_line_at_the_top_of_the_first_page_is_painted_from_row_0(tmp_path: Path):
+    """Row 4 is the first painted row only below a page seam: with no page above, the mask starts at row 0."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, 500))])
+    unit = seg.units[0]
+    unit["rows"] = (0, 1000)
+    res = ocr_stamps.find_stamps(seg.cv, unit, [((300, 3, 520, 33), "LIKEMANGA.IO")], _ctx())
+    assert res.refused is None
+    assert [(m.page, m.box) for m in res.matches] == [(0, (292, 0, 528, 41))]
+
+
+@budget(load="fs")
 @pytest.mark.parametrize(
     ("last_page_h", "box", "text", "reason"),
     [
