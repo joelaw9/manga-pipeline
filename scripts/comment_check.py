@@ -39,6 +39,7 @@ LEXERS = {  # the pygments lexer of each kind of file but Python and the plain l
     ".timer": "systemd",
     "pre-commit": "bash",
     "pre-merge-commit": "bash",
+    "quick-checks": "bash",
     "static-checks": "bash",
 }
 PYTHON = {".py", ".pyi"}

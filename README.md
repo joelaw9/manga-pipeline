@@ -68,11 +68,13 @@ To update a ruleset that already exists, send the file with a `PUT` on its id, w
 gh api --method PUT "repos/{owner}/{repo}/rulesets/RULESET_ID" --input .github/rulesets/main.json
 ```
 
-Locally, git hooks in `.githooks/` run the static checks (lint, format, types, import contracts, dead code) before every merge commit and squash commit; a failing check refuses the commit. A fast-forward creates no commit and runs no hook: `git merge --ff` / `--ff-only` and `git pull` (fast-forward only here) move a branch without them, so merge branches with a plain `git merge BRANCH`. The scaffold turns the hooks on; a fresh clone needs:
+Locally, git hooks in `.githooks/` check every commit: secrets (gitleaks), the staged files' comments, no tracked file that a `.gitignore` covers, lint, format, SPEC citations and the Layout table of `AGENTS.md`. A merge commit or squash commit also runs the types, import contracts, dead code and every file's comments. A failing check refuses the commit. A fast-forward creates no commit and runs no hook: `git merge --ff` / `--ff-only` and `git pull` (fast-forward only here) move a branch without them, so merge branches with a plain `git merge BRANCH`. The scaffold turns the hooks on; a fresh clone needs:
 
 ```bash
 git config core.hooksPath .githooks
 ```
+
+Keep that path relative: git then runs each worktree's own `.githooks`; an absolute path makes every worktree run the hooks of the checkout it names.
 
 ```bash
 git config merge.ff false
