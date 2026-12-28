@@ -2178,3 +2178,34 @@ def test_the_clean_half_of_a_card_split_again_is_not_asked_about(tmp_path: Path)
     seg, spans, opts = _bands(tmp_path, bands, tall=(_CARD, more))
     mixed = _decided(("contains junk", "signature", seg.units[0]["signature"], None))
     assert [q.rows for q in runner.run_chapter(seg, mixed, opts).questions] == [spans[1]]
+
+
+@budget(load="fs", seconds=2.0)
+def test_an_undecided_block_is_carved_only_when_its_rest_is_clean(tmp_path: Path):
+    seg, spans, opts = _bands(tmp_path, _MIDDLE)
+    assert [q.rows for q in runner.run_chapter(seg, _decided(), opts).questions] == [spans[1]]
+    for rest in ("asurascans.com", "see mangadot.net/x"):
+        seg, _, opts = _bands(tmp_path, [(130, rest), *_MIDDLE[1:]])
+        res = runner.run_chapter(seg, _decided(), opts)
+        assert [q.rows for q in res.questions] == [seg.units[0]["rows"]], "nobody would hear of the rest"
+
+
+@budget(load="fs", seconds=2.0)
+def test_a_junk_answer_never_takes_the_thin_art_beside_its_card(tmp_path: Path):
+    seg, spans, opts = _bands(tmp_path, [(700, "hello there"), (30, ""), (500, _CARD)], gaps=(100, 14))
+    block = (spans[1][0], spans[2][1])
+    question = next(q for q in runner.run_chapter(seg, _decided(), opts).questions if q.rows[1] == block[1])
+    assert question.rows == block, "the card's wording would match the block: the art is shown with it"
+
+
+@budget(load="fs", seconds=2.0)
+@pytest.mark.parametrize(("rest", "kept"), [("hello there", 0), ("asurascans.com", 1), ("hello raws", 1)])
+def test_a_contains_junk_block_split_at_its_edge_clears_only_with_a_clean_rest(tmp_path: Path, rest: str, kept: int):
+    seg, spans, opts = _bands(tmp_path, [(900, rest), (200, _CARD)])
+    opts = opts._replace(words={**_CARD_WORDS, "keywords": ["discord", "raws"], "weak": ["raws"]})
+    mixed = ("contains junk", "signature", seg.units[0]["signature"], None)
+    card = runner.run_chapter(seg, _decided(mixed), opts).questions[0]
+    assert card.rows == spans[1]
+    done = runner.run_chapter(seg, _decided(mixed, ("junk", "signature", card.key_value, None)), opts)
+    assert done.status == "done", done.reason
+    assert len(done.kept_notes) == kept

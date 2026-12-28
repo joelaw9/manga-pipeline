@@ -739,3 +739,44 @@ def test_a_stamp_read_twice_over_a_tile_overlap_counts_once(tmp_path):
     known = _decisions(wordings=[("s1", "thanks for reading it asurascans.com", 100)])
     got = subsplit.carve(_ctx(_carve_seg(tmp_path), lambda _im: lines, decisions=known), (0, 500), None)
     assert got == subsplit.Carving((206, 306), ((206, 306),))
+
+
+@budget(load="fs", seconds=1.0)
+def test_carve_cuts_at_a_border_inside_the_art(tmp_path):
+    arr = _textured(500, 1000)
+    arr[:200] //= 3
+    arr[200:300] = 200 + arr[200:300] // 6
+    arr[300:] //= 3
+    lines = [(60, 90, "Hello there"), (230, 260, _CARD), (400, 430, "Go away")]
+    got = subsplit.carve(_ctx(_make_strip(tmp_path, arr), lambda _im: lines), (0, 500), None)
+    assert got == subsplit.Carving((200, 300), ((200, 300),))
+
+
+@budget(load="fs", seconds=1.0)
+def test_carve_takes_the_first_of_2_near_gutters(tmp_path):
+    arr = _textured(500, 1000)
+    for a, b in ((180, 192), (204, 216), (330, 342)):
+        arr[a:b] = 255
+    lines = [(60, 90, "Hello there"), (240, 270, _CARD), (400, 430, "Go away")]
+    got = subsplit.carve(_ctx(_make_strip(tmp_path, arr), lambda _im: lines), (0, 500), None)
+    assert got == subsplit.Carving((186, 336), ((186, 336),))
+
+
+@budget(load="fs", seconds=1.0)
+def test_a_known_wording_marks_a_card_at_any_height_once_the_block_holds_a_junk_signal(tmp_path):
+    seg = _carve_seg(tmp_path)
+    known = _decisions(wordings=[("s1", "thanks for reading it all", 900)])
+    card = (230, 260, "thanks for reading it all")
+    stamped = [(60, 90, "asurascans.com"), card, (400, 430, "Go away")]
+    assert subsplit.carve(_ctx(seg, lambda _im: stamped, decisions=known), (0, 500), None) == subsplit.Carving(
+        (206, 306), ((206, 306),)
+    )
+    plain = [(60, 90, "Hello there"), card, (400, 430, "Go away")]
+    assert subsplit.carve(_ctx(seg, lambda _im: plain, decisions=known), (0, 500), None) is None
+
+
+@budget(load="fs", seconds=1.0)
+def test_carve_leaves_a_suppressed_text(tmp_path):
+    ctx = _ctx(_carve_seg(tmp_path), lambda _im: [(230, 260, "read the official one at asuracomic.net")])
+    ctx = ctx._replace(words={**ctx.words, "suppress": ["official"]})
+    assert subsplit.carve(ctx, (0, 500), _ev("join discord", 500)) is None

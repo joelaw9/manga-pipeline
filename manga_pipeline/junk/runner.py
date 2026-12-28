@@ -27,6 +27,7 @@ from manga_pipeline.junk import (
     determine,
     dossier_store,
     junk_domains,
+    keys,
     ml_features,
     ml_scorer,
     ocr,
@@ -2075,6 +2076,18 @@ def _maybe_subsplit(state: _LoopState) -> bool:
     return _finish_subsplits(state, work)
 
 
+def _answer_would_take_block(
+    width: int, rows: tuple[int, int], children: Sequence[segment.Unit], carving: subsplit.Carving
+) -> bool:
+    """Tell whether a junk piece is about as tall as its block, so its stored wording would match the block too."""
+    block = propose.norm_height(rows[1] - rows[0], width)
+    return any(
+        keys.height_within_share(propose.norm_height(c["rows"][1] - c["rows"][0], width), block)
+        for c in children
+        if propose.within_any(c["rows"], carving.junk_rows)
+    )
+
+
 def _carve_block(
     state: _LoopState,
     work: _SubsplitWork,
@@ -2101,12 +2114,17 @@ def _carve_block(
     )
     if len(children) < _MIN_SPLIT_CHILDREN:
         return
+    others = [c["rows"] for c in children if not propose.within_any(c["rows"], carving.junk_rows)]
+    clean = [r for r in others if subsplit.is_clean(sub_ctx, r)]
+    if not _is_unresolved_cj(state, uid) and (
+        len(clean) < len(others) or _answer_would_take_block(state.seg.cv.width, rows, children, carving)
+    ):
+        return
     state.extra_splits.extend(new_splits)
     _replace_with_children(state, work, _SubsplitTarget(uid, "block", rows, None, uid), children)
     state.carved.append(rows)
     _record_split_off(state, rows, children, carving.junk_rows)
-    others = [c["rows"] for c in children if not propose.within_any(c["rows"], carving.junk_rows)]
-    state.subsplit_clean_remainders.update(r for r in others if subsplit.is_clean(sub_ctx, r))
+    state.subsplit_clean_remainders.update(clean)
 
 
 def _maybe_carve(state: _LoopState) -> bool:
