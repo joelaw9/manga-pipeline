@@ -45,6 +45,7 @@ import argparse
 import os
 import shutil
 import sys
+from collections.abc import Mapping
 from pathlib import Path
 
 import yaml
@@ -319,8 +320,8 @@ def check_edit(
         raise CheckError(msg)
 
 
-def write(path: Path, text: str) -> None:
-    """Replace the file with the text through <file>.part, once config.load_machine takes it; else CheckError."""
+def write(path: Path, text: str, env: Mapping[str, str]) -> None:
+    """Replace the file with the text through <file>.part, if config.load_machine takes it with env; else CheckError."""
     part = path.with_name(f"{path.name}.part")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     if sys.platform == "win32":
@@ -334,7 +335,7 @@ def write(path: Path, text: str) -> None:
         if sys.platform != "win32":
             st = path.stat()
             os.chown(part, st.st_uid, st.st_gid)
-        config.load_machine(part)
+        config.load_machine(part, env)
         part.replace(path)
     except config.ConfigError as e:
         error = f"the config check fails: {str(e).replace(str(part), str(path))}"
@@ -401,7 +402,7 @@ def main(argv: list[str] | None = None) -> int:
         # every run: an `unchanged` 1st copy of a duplicate key is still refused
         check_edit(original, text, items, removals)
         if text != original:
-            write(path, text)
+            write(path, text, os.environ)
     except CheckError as e:
         sys.stderr.write(f"set_config: {e}; {path} untouched\n")
         return 1
