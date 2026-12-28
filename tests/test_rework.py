@@ -684,7 +684,15 @@ def test_rework_transfer_offers_dedupes_and_subsumes_rows(tmp_path: Path, monkey
 @budget(load="pure")
 @pytest.mark.parametrize(
     "change",
-    [{"pages_out": None}, {"dropped": ["1"]}, {"dropped_names": [1]}, {"format": {"AVIF": "2"}}, {"rework": False}],
+    [
+        {"pages_out": None},
+        {"pages_in": True},
+        {"dropped": [True]},
+        {"dropped": ["1"]},
+        {"dropped_names": [1]},
+        {"format": {"AVIF": "2"}},
+        {"rework": False},
+    ],
 )
 def test_a_stored_result_of_another_shape_is_refused(change):
     result = {

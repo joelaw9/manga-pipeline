@@ -82,14 +82,18 @@ def read_result(text: str) -> ReworkResult:
             "format": dict(formats),
             "junk": int(junk) | float(junk),
             "page0_changed": bool(page0_changed),
-        }:
+        } if not any(isinstance(n, bool) for n in (pages_in, pages_out, junk)):
             result: ReworkResult = {
                 "rework": True,
                 "pages_in": pages_in,
                 "pages_out": pages_out,
-                "dropped": [i for i in dropped if isinstance(i, int)],
+                "dropped": [i for i in dropped if isinstance(i, int) and not isinstance(i, bool)],
                 "dropped_names": [n for n in dropped_names if isinstance(n, str)],
-                "format": {name: count for name, count in formats.items() if isinstance(count, int)},
+                "format": {
+                    name: count
+                    for name, count in formats.items()
+                    if isinstance(count, int) and not isinstance(count, bool)
+                },
                 "junk": junk,
                 "page0_changed": page0_changed,
             }
