@@ -8,9 +8,9 @@ Pill profiles scale padding from anchor character width (`cw = (ax1 - ax0) / max
 minimum LaMa clearance floor; `asura` selects icon side from flush-left position or left/right Sobel gradient density
 on the native page. All-or-nothing refusal per unit: refuses the entire unit if any anchor splits across pages
 (including <20% slivers via `canvas.box_to_pages(..., min_share=0.0)`), any padded stamp crosses onto a neighboring
-page, any non-stamp OCR line hits a junk keyword (`ocr.text_hits(residual, 0, words)`) or pure-junk domain, any stamp
-overlaps a non-stamp OCR box within `STORY_OCR_MARGIN` px, exceeds its profile's size/area cap, or fails
-`outcome.infill_safety_for_size`.
+page (the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
+(`ocr.text_hits(residual, 0, words)`) or pure-junk domain, any stamp overlaps a non-stamp OCR box within
+`STORY_OCR_MARGIN` px, exceeds its profile's size/area cap, or fails `outcome.infill_safety_for_size`.
 """
 
 import math
@@ -58,7 +58,12 @@ _FAST_TOKENS = (
 
 @dataclass(frozen=True)
 class StampProfile:
-    """1 full-line-anchored OCR stamp profile and its native mask padding rules."""
+    """1 full-line-anchored OCR stamp profile and its native mask padding rules.
+
+    `seam_rows` (line mode): below a page seam the anchor's mask starts at this row of its page or lower, so the infill
+    has the page's own art above the stamp to join. It must end above the first row the site's lettering inks; None
+    refuses an anchor whose clearance crosses the seam.
+    """
 
     name: str
     anchor: re.Pattern[str]
@@ -69,6 +74,7 @@ class StampProfile:
     pad_t: float = 0.0
     pad_b: float = 0.0
     asura_icon_side: bool = False
+    seam_rows: int | None = None
     max_w_frac: float = MAX_STAMP_W_FRAC
     max_h_frac: float = MAX_STAMP_H_FRAC
     max_area_frac: float = MAX_STAMP_AREA_FRAC
@@ -145,6 +151,7 @@ PROFILES: tuple[StampProfile, ...] = (
         anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?likemanga\.io[\W_]*$", re.IGNORECASE),
         companions=(),
         mode="lines",
+        seam_rows=4,
     ),
 )
 
@@ -401,7 +408,9 @@ def _build_stamp_geometry(
     for line_item in (anchor, *companions):
         lx0, ly0, lx1, ly1 = line_item.box
         ry0, ry1 = ly0 - LINE_DILATE_PX, ly1 + LINE_DILATE_PX
-        if (ry0 < 0 and has_prev_page) or (ry1 > page_h and has_next_page):
+        if line_item is anchor and has_prev_page and profile.seam_rows is not None:
+            ry0 = max(ry0, profile.seam_rows)
+        if (ry0 < 0 and has_prev_page) or (ry1 > page_h and has_next_page) or min(page_h, ry1) <= ry0:
             return f"{profile.name} line box crosses page boundary"
         rects.append(
             (
