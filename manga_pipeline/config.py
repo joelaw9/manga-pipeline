@@ -508,7 +508,7 @@ def _read(path: Path, *, allow_empty: bool = False) -> dict[YamlKey, Yaml]:
     try:
         data: Yaml = yaml.safe_load(content)  # bytes: UTF-8, or UTF-16 by its mark, as Windows PowerShell's > writes
     except yaml.reader.ReaderError as e:
-        msg = f"{path}: not valid UTF-8 text at position {e.position}"
+        msg = f"{path}: not readable text at position {e.position}"
         raise ConfigError(msg) from None
     except yaml.YAMLError as e:
         # Never the parser's own message: it quotes the offending line, and the file may hold a secret.

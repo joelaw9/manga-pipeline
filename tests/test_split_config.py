@@ -129,6 +129,17 @@ def test_a_run_after_a_stop_before_the_rewrite_completes(path, cfg, monkeypatch)
     assert config.load_machine(path, env={}) == config.only_machine(cfg)
 
 
+@budget(load="db")
+def test_a_failed_backup_leaves_no_copy_of_the_secrets(path, monkeypatch, capsys):
+    def fail(*_):
+        msg = "disk full"
+        raise OSError(msg)
+
+    monkeypatch.setattr(Path, "replace", fail)
+    refused(path, capsys, "disk full", "--store")
+    assert list(kept(path).parent.iterdir()) == []
+
+
 def refused(path, capsys, message, *args):
     """Check that the run is refused with the message, no value shown and the file untouched."""
     before = path.read_bytes()

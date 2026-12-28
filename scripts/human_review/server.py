@@ -25,7 +25,7 @@ chosen files in chunks through `rewrite rebuild` (dashboard.Controls). A batch l
 names decision ids; POST /api/units resolves them, any state, to units, read only.
 
 Stale code or settings: at start it records the schema steps it was loaded with, the fleet version the database stores
-(the start is refused when that version is not this program's: fleet.problem) and a digest of the shared settings;
+(the start is refused when that version is not this program's: fleet.problem, or a shared setting changed meanwhile) and a digest of the shared settings;
 before each refresh and each act it reads them again and ends the process on any difference, the act not run: exit 1,
 so systemd (Restart=on-failure) starts the code now on disk with the settings now stored.
 
