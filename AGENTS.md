@@ -277,6 +277,21 @@ python -m manga_pipeline.cli --help
 - Local merge commits and squash commits run `.githooks/static-checks` instead of `quick-checks`: `quick-checks`, then the type check, the import contracts, the dead-code check and the comment check, not the tests (CI runs them). `.githooks/pre-merge-commit` runs it, and `.githooks/pre-commit` for a commit that concludes a merge or a squash.
 - A fast-forward runs no hook: merge with a plain `git merge BRANCH`, never `--ff` / `--ff-only` or `git pull` of another branch into it. Never skip the hooks with `--no-verify` (`-n`); fix the failing check instead. Keep `merge.ff` at `false` and `core.hooksPath` at the relative `.githooks`, which gives each worktree its own branch's hooks. Never `gh pr merge --auto`: it can merge before the checks end. A Claude Code hook refuses the commands that break these rules, and a text that only names one of the long flags: put it in a file, `git commit -F FILE` (`scripts/hooks/guard_git.py`).
 
+## Sending items to human review
+
+The human review tool (`scripts/human_review/`) runs at `http://192.168.210.39:8765/`; only the user decides in it. Send stored junk decisions there as a batch link, built from their `decision` ids:
+
+```text
+http://192.168.210.39:8765/#view=gallery&title=TITLE&ids=ID,ID,ID
+```
+
+- `TITLE` is URL-encoded and says what the user is asked or what you suggest ("Wrong junk: suggest content"); the cards show only the stored nature. 1 link per suggested verdict or question, at most 20000 ids each (`UNITS_MAX`).
+- The link shows only those decisions' units and changes nothing: the user's edits are staged until they press Apply. Never apply, flip or retire a decision for them.
+- First check read-only (`db.read_only`) that every id is active: `superseded_by IS NULL AND retired_by IS NULL`.
+- A decision without kept images (`decision.images` null) shows a picture only from its twin or from `<paths.review>/recovered/<unit id>/`. "Recover" on the card makes that folder; a picture recovered elsewhere goes there through `recover.Recoverer.write`, the unit id from `refresh.unit_id`. Never replace a folder that has a `unit.png`.
+- Open questions need no link: they are in the tool's Queue tab.
+- Tell the user how many items each link holds, what you suggest and why, and that nothing is changed.
+
 ## Known gotchas
 
 - `config.yaml` is gitignored and may hold secrets: never print, log, copy or commit it. A new per-machine key goes in `config.yaml.example`, `tests/test_config.yaml` and `config.yaml`; loading refuses a mismatch. A new shared key goes in `manga_pipeline/settings.yaml` and `tests/test_settings.yaml`, and each deploy that brings one stores it with `settings set`. A secret may instead come from its environment variable.
