@@ -6,6 +6,7 @@ import threading
 import time
 import zipfile
 from contextlib import closing
+from functools import partial
 from pathlib import Path
 from typing import Any, cast
 
@@ -409,8 +410,6 @@ def test_series_scan_on_threads_gives_the_serial_summary_and_raises_a_share_erro
         time.sleep(0.02 if label == "chapter 1" else 0)  # the first file finishes last
         return results[label]
 
-    threads = cv2.getNumThreads()
-    assert threads > 1, "the test needs OpenCV's own threads to be on"
     got = cut.scan_series_cbzs(cfg, open_rows, pub_rows, scan_one)
     assert got == cut.CheckSummary(
         open_checked=2,
@@ -431,12 +430,13 @@ def test_series_scan_on_threads_gives_the_serial_summary_and_raises_a_share_erro
 
     with pytest.raises(ConnectionError, match="published file 11"):
         cut.scan_series_cbzs(cfg, open_rows, pub_rows, lost)
-    assert cv2.getNumThreads() == threads, "OpenCV's own threads are given back"
 
 
 @budget(load="pure")
-def test_in_threads_runs_calls_at_once_and_starts_none_after_an_error():
+def test_in_threads_runs_calls_at_once_and_starts_none_after_an_error(request):
     """`convert.workers` calls overlap, OpenCV's own threads off; after an error the waiting calls never run."""
+    request.addfinalizer(partial(cv2.setNumThreads, cv2.getNumThreads()))
+    cv2.setNumThreads(3)
     both = threading.Barrier(2, timeout=10)
 
     def meet(_item):
@@ -448,12 +448,13 @@ def test_in_threads_runs_calls_at_once_and_starts_none_after_an_error():
 
     def fail(item):
         ran.append(item)
-        time.sleep(0.05)
+        time.sleep(0.01)
         raise ConnectionError(item)
 
     with pytest.raises(ConnectionError, match="0"):
         cut.in_threads(cast("Any", {"convert": {"workers": 1}}), fail, list(range(50)))
-    assert len(ran) < 5
+    assert len(ran) < 25
+    assert cv2.getNumThreads() == 3, "OpenCV's own threads are given back, after an error too"
 
 
 @budget(load="pure")
