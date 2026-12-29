@@ -32,6 +32,7 @@ from manga_pipeline.junk import (
     resolver_store,
     review_run,
     segment,
+    staff_credits,
 )
 
 from tests.builders import config_file
@@ -307,12 +308,13 @@ def test_file_fallback_resolver_sheets_guards_and_determiner(site, tmp_path, mon
                 ),
             )
 
-        # cut --file --apply-if-clean inherits determiner='claude' and records DecidedInfo(chapter=None, file=pf_id).
-        act_id, out_lines = cut.apply_if_clean(
-            site.cfg,
-            conn,
-            cut.parse(f"{pf_id}:0", "90:190", resolves=dec_claude, is_file=True),
-        )
+        # cut --file --apply-if-clean previews first, then records with determiner='claude' and
+        # DecidedInfo(chapter=None, file=pf_id).
+        cut_args = cut.parse(f"{pf_id}:0", "90:190", resolves=dec_claude, is_file=True)
+        first, preview = cut.apply_if_clean(site.cfg, conn, cut_args)
+        assert first is None
+        assert any(line.startswith("matches: ") for line in preview)
+        act_id, out_lines = cut.apply_if_clean(site.cfg, conn, cut_args)
         assert act_id is not None
         assert any("cut decision" in line for line in out_lines)
         dec_row = db.one_row(
@@ -409,8 +411,9 @@ def test_resolver_infill_preview_first_gate(site, monkeypatch, tmp_path):
         assert all("--record" not in line for line in out1)
         assert db.one_row(conn, "SELECT count(*) FROM decision WHERE found_by = 'search'")[0] == 0
         digest = next(line.split()[1] for line in out1 if line.startswith("digest: "))
-        marker = resolve_dir / f"infill-preview-{digest}.ok"
+        marker = resolve_dir / f"preview-{digest}.ok"
         assert marker.is_file()
+        assert scan_calls == [], "call 1 looks at the own file only"
 
         # State change between calls invalidates digest and forces a fresh preview.
         real_state = blank.state
@@ -420,12 +423,19 @@ def test_resolver_infill_preview_first_gate(site, monkeypatch, tmp_path):
         assert next(line.split()[1] for line in out_stale if line.startswith("digest: ")) != digest
         monkeypatch.setattr(blank, "state", real_state)
 
-        # Call 2 with original state + cache hit: 0 extra cut.read_cbz scans, records, and unlinks marker.
+        # `blank` without --apply-if-clean leaves no marker.
+        marker.unlink()
+        blank.propose(site.cfg, args)
+        assert not marker.exists()
+        marker.write_text("ok\n", encoding="utf-8")
+
+        # Call 2 with the original state: scans the series, records, and unlinks the marker.
         scan_calls.clear()
         inp_calls.clear()
         act2, out2 = blank.apply_if_clean(site.cfg, conn, args)
         assert act2 is not None
-        assert scan_calls == []
+        assert scan_calls, "call 2 checks the series"
+        assert any("published files: checked 1" in line for line in out2)
         assert len(inp_calls) == 1, "call 2 renders unit.png with inpainter and builds 0 matches-sheet tiles"
         assert not marker.exists()
         assert any("paint decision" in line and "recorded" in line for line in out2)
@@ -438,17 +448,111 @@ def test_resolver_infill_preview_first_gate(site, monkeypatch, tmp_path):
             "solid": True,
         }
 
-        # Cache-miss fallback on call 2 still works when proposal cache is absent.
+
+def _cut_session(site, monkeypatch, tmp_path, pages):
+    """Seed a series whose own file has `pages`, inside a `junk resolve` session."""
+    data = _cbz_bytes(pages)
+    sig = images.sig_to_str(images.signature(Image.fromarray(pages[0])))
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        _, pf_id, _ = _seed_series_and_file(conn, site.cfg, series_key="CutPrev", cbz_data=data)
+        dec = _seed_decision(conn, "CutPrev", sig, nature="junk", determiner="claude")
+        _seed_dossier_with_kept(conn, "CutPrev", pf_id, "signature", sig, chapter_id=None, decision_id=dec)
+    folder = tmp_path / "resolve_cut"
+    item = resolver_store.ScopeItem(1, "CutPrev", "signature", sig, dec)
+    resolver_store.write_scope(folder, "res-cut", ["CutPrev"], [item])
+    monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, "res-cut")
+    monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(folder))
+    return pf_id, folder
+
+
+def _cuts(conn):
+    return db.one_row(conn, "SELECT count(*) FROM decision WHERE found_by = 'search'")[0]
+
+
+@budget(load="db", seconds=20)
+def test_resolver_cut_previews_every_own_place_before_the_scan(site, monkeypatch, tmp_path):
+    """Inside junk resolve, a cut is shown at each place of its own file, unscanned, and recorded when given again."""
+    page = _banner_page()
+    pf_id, folder = _cut_session(site, monkeypatch, tmp_path, [page, page])
+    checks = []
+    real = cut.scan_series_cbzs
+    monkeypatch.setattr(cut, "scan_series_cbzs", lambda *a: checks.append(1) or real(*a))
+    args = cut.parse(f"{pf_id}:0", "90:190", is_file=True)
+    with closing(db.connect(site.cfg)) as conn:
+        act, out = cut.apply_if_clean(site.cfg, conn, args)
+        assert (act, checks, _cuts(conn)) == (None, [], 0)
+        assert all("--record" not in line for line in out)
+        sheets = [Path(line.removeprefix("matches: ")) for line in out if line.startswith("matches: ")]
+        assert [p.parent for p in sheets] == [folder]
+        with Image.open(sheets[0]) as im:
+            assert im.height > 2 * (100 + 90 + cut.PREVIEW_CONTEXT), "both pages' places are on the sheet"
+        act, _ = cut.apply_if_clean(site.cfg, conn, args)
+        assert act is not None
+        assert (checks, _cuts(conn)) == ([1], 1)
+        assert not list(folder.glob("*.ok"))
+
+
+@budget(load="db", seconds=20)
+def test_resolver_cut_is_shown_in_the_files_where_it_differs_before_it_is_recorded(site, monkeypatch, tmp_path):
+    """A file whose cut rows are over 5 % unlike stops the 2nd call once; the own file is no such file."""
+    page, other = _banner_page(), _banner_page()
+    other[124:156, 115:182] = 205  # the same banner with something else inside it
+    pf_id, folder = _cut_session(site, monkeypatch, tmp_path, [page, page])
+    seen = []
+    summary_lines = cut.summary_lines
+    monkeypatch.setattr(cut, "summary_lines", lambda s: seen.append(s) or summary_lines(s))
+    args = cut.parse(f"{pf_id}:0", "90:190", is_file=True)
+    path = config.abs_path(site.cfg["paths"]["library"]) / "CutPrev" / "ch002.cbz"
+    path.write_bytes(_cbz_bytes([page, other]))
+    with closing(db.connect(site.cfg)) as conn:
         with db.transaction(conn):
-            ret_act = decision_store.new_act(conn, "retire for cache-miss test", db.now(conn))
-            decision_store.retire(conn, [int(row["id"])], act_id=ret_act)
-        monkeypatch.setattr(cut, "load_proposal_cache", lambda *_a, **_kw: None)
-        marker.write_text("ok\n", encoding="utf-8")
-        scan_calls.clear()
-        act3, _ = blank.apply_if_clean(site.cfg, conn, args)
-        assert act3 is not None
-        assert scan_calls, "cache miss falls back to _run_paint_check"
-        assert not marker.exists()
+            second = db.one_row(
+                conn,
+                """INSERT INTO published_file (series_id, identity, library_path, state, origin)
+                   SELECT series_id, 'two', %s, 'confirmed', 'pipeline'
+                   FROM published_file WHERE id = %s RETURNING id""",
+                (config.to_stored(site.cfg, path), pf_id),
+            )[0]
+        cut.apply_if_clean(site.cfg, conn, args)
+        act, out = cut.apply_if_clean(site.cfg, conn, args)
+        assert (act, _cuts(conn)) == (None, 0)
+        assert any(f"most unlike the template's own rows: published file {second} page 1 (" in line for line in out)
+        assert len([line for line in out if line.startswith("matches: ")]) == 1
+        assert {look.label for look in seen[-1].looks} == {f"published file {second}"}
+        act, out = cut.apply_if_clean(site.cfg, conn, args)
+        assert act is not None
+        assert any("published files: checked 2" in line for line in out), "the 3rd call checks the series again"
+        assert _cuts(conn) == 1
+    assert not list(folder.glob("*.ok"))
+
+
+@budget(load="db", seconds=20)
+def test_resolver_cut_whose_template_misses_its_own_rows_is_refused(site, monkeypatch, tmp_path):
+    """A cut that would not be on its own preview is refused at the first call, and leaves no marker."""
+    pf_id, folder = _cut_session(site, monkeypatch, tmp_path, [_banner_page()])
+    monkeypatch.setattr(cut, "_page_places", lambda *_a: ([], 1))
+    with closing(db.connect(site.cfg)) as conn, pytest.raises(workflow.Refused, match="does not cut its own rows"):
+        cut.apply_if_clean(site.cfg, conn, cut.parse(f"{pf_id}:0", "90:190", is_file=True))
+    assert not list(folder.glob("*.ok"))
+
+
+@budget(load="db", seconds=20)
+def test_resolver_cut_that_is_not_clean_is_recorded_at_no_call(site, monkeypatch, tmp_path):
+    """A series check refusal and official staff credits hold however often the same command is given."""
+    pf_id, folder = _cut_session(site, monkeypatch, tmp_path, [_banner_page(height=100, y=0, banner_h=100)])
+    args = cut.parse(f"{pf_id}:0", "0:100", is_file=True)
+    with closing(db.connect(site.cfg)) as conn:
+        outs = [cut.apply_if_clean(site.cfg, conn, args) for _ in range(3)]
+        assert [act for act, _ in outs] == [None] * 3
+        assert all(any("would drop all" in line for line in out) for _, out in outs[1:])
+        for marker in folder.glob("*.ok"):
+            marker.unlink()
+        run = staff_credits.CreditRun(0, 50, ("원작", "작화"))
+        monkeypatch.setattr(staff_credits, "runs_over", lambda *_a: [run])
+        outs = [cut.apply_if_clean(site.cfg, conn, args) for _ in range(2)]
+        assert all(act is None and any("staff credits" in line for line in out) for act, out in outs)
+        assert _cuts(conn) == 0
+    assert not list(folder.glob("*.ok"))
 
 
 @budget(load="db")
@@ -510,8 +614,9 @@ def test_resolve_run_end_to_end_and_failure_never_sets_needs_human(site, tmp_pat
             "cli_base = [base[0], '-c', boot, *base[3:]]",
             f"cut_cmd = [*cli_base, 'cut', '--file', '{pf_id}:0', '90:190',",
             f"           '--resolves', '{dec_id}', '--apply-if-clean']",
-            "c1 = subprocess.run(cut_cmd, env=env, capture_output=True, text=True)",
-            "assert c1.returncode == 0, c1.stderr + c1.stdout",
+            "for _ in range(2):  # the preview, then the record",
+            "    c1 = subprocess.run(cut_cmd, env=env, capture_output=True, text=True)",
+            "    assert c1.returncode == 0, c1.stderr + c1.stdout",
             "rec_cmd = [*cli_base, 'resolve-record', '1', 'resolved']",
             "c2 = subprocess.run(rec_cmd, env=env, capture_output=True, text=True)",
             "assert c2.returncode == 0, c2.stderr + c2.stdout",

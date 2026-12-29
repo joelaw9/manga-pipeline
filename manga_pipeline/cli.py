@@ -140,9 +140,15 @@ RESOLVE_CHECKS = (
 )
 # junk cut reads downloads and retention originals on the share, extracts them into the scratch folder, and scans a
 # named chapter that holds no current scan again (OCR); it writes decisions, so it checks the fleet's version.
-CUT_CHECKS = (*LOCKED_CHECKS, preflight.FLEET_VERSION, preflight.SCRATCH_SPACE, preflight.OCR_DEVICE)
+CUT_CHECKS = (
+    *LOCKED_CHECKS,
+    preflight.WORKFLOW_SETTINGS,
+    preflight.FLEET_VERSION,
+    preflight.SCRATCH_SPACE,
+    preflight.OCR_DEVICE,
+)
 # junk blank reads a download or its kept copy on the share and writes a sheet and a decision's kept images.
-BLANK_CHECKS = (*LOCKED_CHECKS, preflight.FLEET_VERSION, preflight.SCRATCH_SPACE)
+BLANK_CHECKS = (*LOCKED_CHECKS, preflight.WORKFLOW_SETTINGS, preflight.FLEET_VERSION, preflight.SCRATCH_SPACE)
 REMOVE_CHECKS = (*LOCKED_CHECKS, preflight.WORKFLOW_SETTINGS, preflight.SHARE_OWNERSHIP)
 # junk inspect reads downloads and retention originals on the share and writes sheets (no OCR).
 INSPECT_CHECKS = (*LOCKED_CHECKS, preflight.SCRATCH_SPACE)

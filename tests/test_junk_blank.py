@@ -101,7 +101,7 @@ def test_fill_and_infill_together_are_refused():
 
 
 @budget(load="pure")
-def test_unit_pair_and_infill_matches_sheets_layout_and_pagination():
+def test_unit_pair_and_stacked_sheets_layout_and_pagination():
     """Infill previews stack vertically with 48 px pad and paginate within groups image caps."""
     rgb = np.full((300, 500, 3), 240, dtype=np.uint8)
     box = [100, 80, 260, 140]
@@ -131,7 +131,7 @@ def test_unit_pair_and_infill_matches_sheets_layout_and_pagination():
     assert infill_pair.size == (bw + 96, 2 * (bh + 96) + 4)
 
     tiles = [(f"match {i}", infill_pair) for i in range(10)]
-    sheets = blank.infill_matches_sheets(tiles)
+    sheets = cut.stacked_sheets(tiles)
     assert len(sheets) >= 2
     for sh in sheets:
         assert sh.height <= groups.SHEET_LONG_EDGE
@@ -139,18 +139,18 @@ def test_unit_pair_and_infill_matches_sheets_layout_and_pagination():
 
     # Exact-fit (+4 bottom margin) and single over-tall tiles must stay within groups image caps.
     edge_tiles = [(f"e{i}", Image.new("RGB", (492, 295), "white")) for i in range(5)]
-    edge_sheets = blank.infill_matches_sheets(edge_tiles)
+    edge_sheets = cut.stacked_sheets(edge_tiles)
     assert len(edge_sheets) == 2
     assert all(sh.height <= groups.SHEET_LONG_EDGE for sh in edge_sheets)
     assert all(sh.width * sh.height <= groups.SHEET_PIXELS for sh in edge_sheets)
 
     px_tiles = [(f"p{i}", Image.new("RGB", (960, 279), "white")) for i in range(4)]
-    px_sheets = blank.infill_matches_sheets(px_tiles)
+    px_sheets = cut.stacked_sheets(px_tiles)
     assert len(px_sheets) == 2
     assert all(sh.width * sh.height <= groups.SHEET_PIXELS for sh in px_sheets)
 
     for size in [(696, 1576), (960, 1296)]:
-        tall_sheets = blank.infill_matches_sheets([("tall", Image.new("RGB", size, "white"))])
+        tall_sheets = cut.stacked_sheets([("tall", Image.new("RGB", size, "white"))])
         assert len(tall_sheets) == 1
         assert tall_sheets[0].height <= groups.SHEET_LONG_EDGE
         assert tall_sheets[0].width * tall_sheets[0].height <= groups.SHEET_PIXELS

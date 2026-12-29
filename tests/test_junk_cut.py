@@ -2,10 +2,15 @@
 
 import io
 import json
+import threading
+import time
 import zipfile
 from contextlib import closing
+from functools import partial
 from pathlib import Path
+from typing import Any, cast
 
+import cv2
 import numpy as np
 import pytest
 from PIL import Image
@@ -383,6 +388,100 @@ def test_pre_store_check_scales_padding_to_target_file_width(site, run):
     code, out, err = run("junk", "cut", str(ch), "100:270")
     assert code == 0, err
     assert "published files: checked 2, 0 clean hit(s), 1 non-blank skipped" in out, out
+
+
+@budget(load="pure")
+def test_series_scan_on_threads_gives_the_serial_summary_and_raises_a_share_error(monkeypatch, tmp_path):
+    """The files are read several at once, yet counted in their own order; an error of 1 file ends the scan."""
+    cfg: Any = {"convert": {"workers": 4}}
+    results = {
+        "chapter 1": cut.Scan(1, 0, None),
+        "chapter 2": cut.Scan(0, 2, "chapter 2: would drop all 1 content pages"),
+        "published file 11": cut.Scan(2, 1, None),
+        "published file 12": None,
+        "published file 14": cut.Scan(1, 0, "published file 14: would leave 0 px"),
+    }
+    monkeypatch.setattr(cut, "_chapter_cbz", lambda _cfg, _row: tmp_path)
+    monkeypatch.setattr(cut, "published_cbz", lambda _cfg, row: None if row["id"] == 13 else tmp_path)
+    open_rows = [db.row(id=i) for i in (1, 2)]
+    pub_rows = [db.row(id=i) for i in (11, 12, 13, 14)]
+
+    def scan_one(label, _cbz):
+        time.sleep(0.02 if label == "chapter 1" else 0)  # the first file finishes last
+        return results[label]
+
+    got = cut.scan_series_cbzs(cfg, open_rows, pub_rows, scan_one)
+    assert got == cut.CheckSummary(
+        open_checked=2,
+        open_hits=1,
+        open_rejected=2,
+        pub_checked=2,
+        pub_hits=3,
+        pub_rejected=1,
+        matched_pub_ids=[11, 14],
+        stage2_failures=["chapter 2: would drop all 1 content pages", "published file 14: would leave 0 px"],
+        skipped=["published file 12 (unreadable)", "published file 13 (unavailable)"],
+    )
+
+    def lost(label, _cbz):
+        if label == "published file 11":
+            raise ConnectionError(label)
+        return results[label]
+
+    with pytest.raises(ConnectionError, match="published file 11"):
+        cut.scan_series_cbzs(cfg, open_rows, pub_rows, lost)
+
+
+@budget(load="pure")
+def test_in_threads_runs_calls_at_once_and_starts_none_after_an_error(request):
+    """`convert.workers` calls overlap, OpenCV's own threads off; after an error the waiting calls never run."""
+    request.addfinalizer(partial(cv2.setNumThreads, cv2.getNumThreads()))
+    cv2.setNumThreads(3)
+    both = threading.Barrier(2, timeout=10)
+
+    def meet(_item):
+        both.wait()
+        return cv2.getNumThreads()
+
+    assert cut.in_threads(cast("Any", {"convert": {"workers": 2}}), meet, [1, 2]) == [1, 1]
+    ran = []
+
+    def fail(item):
+        ran.append(item)
+        time.sleep(0.01)
+        raise ConnectionError(item)
+
+    with pytest.raises(ConnectionError, match="0"):
+        cut.in_threads(cast("Any", {"convert": {"workers": 1}}), fail, list(range(50)))
+    assert len(ran) < 25
+    assert cv2.getNumThreads() == 3, "OpenCV's own threads are given back, after an error too"
+
+
+@budget(load="pure")
+def test_unlike_lays_2_cuts_anchor_on_anchor_whatever_rows_are_clipped():
+    """The same banner is alike when a page edge clips its rows, and a cut a few rows high still has a share."""
+
+    def band(rgb, y0, y1, anchor):
+        return cut.band(rgb, cut.Place(0, y0, y1, (0, anchor, rgb.shape[1], y1)))
+
+    rng = np.random.default_rng(3)
+    page = np.repeat(rng.choice([0, 255], (1000, 1, 1)), 400, axis=1).repeat(3, axis=2).astype(np.uint8)
+    page = page.repeat(8, axis=0)[:1000]
+    whole = band(page, 200, 400, 300)
+    assert cut.unlike(whole, whole) == 0
+    assert cut.unlike(whole, band(page[260:], 0, 140, 40)) == 0, "60 rows above the anchor are cut off"
+    other = page.copy()
+    other[320:360, 200:] = 255 - other[320:360, 200:]
+    assert cut.unlike(whole, band(other, 200, 400, 300)) == pytest.approx(0.1, abs=0.02)
+    thin = band(page, 300, 308, 302)
+    assert len(thin.gray) == 4
+    assert cut.unlike(thin, thin) == 0
+    assert cut.unlike(thin, band(255 - page, 300, 308, 302)) > cut.UNLIKE_MAX
+    line = np.full((28, 800, 3), 255, np.uint8)  # 7 rows once small: blank, 5 of text, blank
+    line[4:24, 100:500] = 0
+    more = line.copy()
+    more[4:24, 600:700] = 0
+    assert cut.unlike(band(line, 0, 28, 0), band(more, 0, 28, 0)) > cut.UNLIKE_MAX, "a blank row must not stand for all"
 
 
 @budget(load="db", seconds=30)
