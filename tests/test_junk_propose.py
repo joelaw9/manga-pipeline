@@ -1647,3 +1647,131 @@ def test_subsplit_clean_remainders_suppresses_only_matching_rows_and_cj_near(tmp
     assert propose.REASON_MEMBER_OF_PROPOSED in res.proposals[2].reasons
     assert 3 in res.proposals
     assert propose.REASON_NEAR in res.proposals[3].reasons, "junk near must NOT be suppressed"
+
+
+@budget(load="fs", seconds=1.0)
+def test_split_protected_proposes_scrubs_wording_lifts_margined_leaf_and_spares_page_end(tmp_path: Path):
+    img = tmp_path / "p0.png"
+    Image.new("RGB", (500, 1000), (200, 200, 200)).save(img, "PNG")
+    img1 = tmp_path / "p1.png"
+    Image.new("RGB", (500, 1000), (200, 200, 200)).save(img1, "PNG")
+    cv = canvas.Canvas(
+        width=500,
+        height=2000,
+        pages=(
+            {"page": 0, "w": 500, "h": 1000, "top": 0, "th": 1000, "path": str(img)},
+            {"page": 1, "w": 500, "h": 1000, "top": 1000, "th": 1000, "path": str(img1)},
+        ),
+        layout="pages",
+        end_zones=canvas.EndZones(first_end=1000, last_start=1000, first_pages=(0,), last_pages=(1,)),
+        split=None,
+        page_shape=None,
+    )
+    leaf = _unit(0, "leaf", (0, 1000), _sig(11), members=[1])
+    sole = _unit(1, "block", (100, 900), _sig(12), parent=0, y0=100, y1=900)
+    pe = _unit(2, "block", (1000, 1150), _sig(13), page=1, parent=None, page_end="top", y0=0, y1=150)
+    units = [leaf, sole, pe]
+    dec = decision_store.Decisions.of_index(
+        decision_store.index_of(
+            [_drow(501, "s1", "junk")],
+            [(501, "wording", "asuracomic.net", 1600)],
+        ),
+        "s1",
+    )
+    cached_ev = {
+        1: propose.UnitEvidence(
+            ocr_text="asuracomic.net",
+            wording="asuracomic.net",
+            unit_height=1600,
+            text_hits=(),
+            domain_hit=True,
+            qr_urls=(),
+            qr_junk=False,
+            clip_b64=None,
+            semantic_hit=False,
+            semantic_reasons=(),
+            band_metrics=None,
+        ),
+        2: propose.UnitEvidence(
+            ocr_text="thanks for reading this chapter",
+            wording=None,
+            unit_height=300,
+            text_hits=(),
+            domain_hit=False,
+            qr_urls=(),
+            qr_junk=False,
+            clip_b64=None,
+            semantic_hit=False,
+            semantic_reasons=(),
+            band_metrics={"plain_frac": 0.2, "seam_ink": 0.9, "max_seam_ink": 0.9},
+        ),
+    }
+    res = propose.run(
+        cv,
+        units,
+        dec,
+        propose.ProposeOptions(
+            words=WORDS,
+            evidence_cache=cached_ev,
+            split_protected={(100, 900)},
+            split_junk=[(1000, 1150)],
+        ),
+    )
+    assert 1 in res.split_off_ids
+    assert 0 in res.split_off_ids, "margined leaf inherits sole block's split_protected"
+    assert res.evidence[1].wording is None, "stale cached wording must be scrubbed"
+    assert 1 not in res.lookup.judgements, "stored junk wording must not auto-decide split_protected"
+    assert 0 in res.proposals
+    assert propose.REASON_KEYWORD in res.proposals[0].reasons
+    assert 2 in res.proposals, "page_end split_junk banner must be spared by _filter_art_page_end"
+
+
+@budget(load="fs", seconds=1.0)
+def test_promo_phrase_proposes_end_zone_unless_suppressed_or_body(tmp_path: Path):
+    img = tmp_path / "p0.png"
+    Image.new("RGB", (500, 1000), (200, 200, 200)).save(img, "PNG")
+    cv = canvas.Canvas(
+        width=500,
+        height=1000,
+        pages=({"page": 0, "w": 500, "h": 1000, "top": 0, "th": 1000, "path": str(img)},),
+        layout="strip",
+        end_zones=canvas.EndZones(first_end=300, last_start=700, first_pages=(0,), last_pages=(0,)),
+        split=None,
+        page_shape=None,
+    )
+    end_ok = _unit(0, "block", (0, 200), _sig(21), zone="first")
+    end_sup = _unit(1, "block", (0, 200), _sig(22), zone="first")
+    body_u = _unit(2, "block", (400, 600), _sig(23), zone="body")
+
+    def _ev_for(text: str) -> propose.UnitEvidence:
+        return propose.UnitEvidence(
+            ocr_text=text,
+            wording=None,
+            unit_height=400,
+            text_hits=(),
+            domain_hit=False,
+            qr_urls=(),
+            qr_junk=False,
+            clip_b64=None,
+            semantic_hit=False,
+            semantic_reasons=(),
+            band_metrics=None,
+        )
+
+    res = propose.run(
+        cv,
+        [end_ok, end_sup, body_u],
+        decision_store.Decisions.of_index(decision_store.Index([], []), "s1"),
+        propose.ProposeOptions(
+            words=WORDS,
+            evidence_cache={
+                0: _ev_for("THANKS FOR READING THIS CHAPTER\nONOURWEBSITE"),
+                1: _ev_for("official release\nTHANKS FOR READING THIS CHAPTER"),
+                2: _ev_for("THANKS FOR READING THIS CHAPTER\nONOURWEBSITE"),
+            },
+        ),
+    )
+    assert 0 in res.proposals
+    assert propose.REASON_KEYWORD in res.proposals[0].reasons
+    assert 1 not in res.proposals, "suppressed promo phrase must not propose"
+    assert 2 not in res.proposals, "body-zone promo phrase must not propose"

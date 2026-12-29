@@ -1,16 +1,17 @@
 """Unit tests for `manga_pipeline.junk.runner` (2-pass scan + multi-round loop)."""
 
 import json
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 
 import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import images
+from manga_pipeline import edit, images
 from manga_pipeline.junk import (
     badges,
+    canvas,
     cleanup,
     decision_store,
     determine,
@@ -19,6 +20,7 @@ from manga_pipeline.junk import (
     ocr,
     ocr_stamps,
     offer,
+    outcome,
     propose,
     propose_lookup,
     runner,
@@ -1375,13 +1377,18 @@ def test_runner_subsplit_lone_junction_block_dedups_and_blocks_false_margined_le
                 out.append("story")
         return out
 
+    def _lines_realistic(im: Image.Image) -> list[ocr.Line]:
+        arr_im = np.asarray(im.convert("RGB"))
+        has_top = int(arr_im[45, 250, 0]) == int(a0[45, 250, 0])
+        return [(20, 40, "discord"), (200, 220, "story")] if has_top else [(200, 220, "story")]
+
     res = runner.run_chapter(
         seg,
         dec,
         _opts(write_nothing=False)._replace(
             words=words,
             ocr_fn=_ocr_realistic,
-            ocr_lines_fn=lambda _im: [(20, 40, "discord"), (200, 220, "story")],
+            ocr_lines_fn=_lines_realistic,
         ),
     )
     assert res.status == "waiting"
@@ -2348,7 +2355,7 @@ def test_runner_pages_subsplit_cj_clears_when_banner_removed_and_remainder_clean
 
 @budget(load="fs", seconds=1.5)
 def test_runner_pages_subsplit_cj_keeps_when_remainder_not_clean(tmp_path: Path):
-    """When remainder is outside the 1800 norm-px OCR band, remainder_clean=False keeps CJ parent kept."""
+    """Out-of-band remainders are classified; constant 'discord' mock marks (180, 1100) dirty and keeps CJ parent."""
     # Width=500, height=1100 -> 2200 norm-px (exceeds PAGES_EDGE_OCR_PX=1800).
     a0 = _make_art(1100, 500, seed=73)
     a0[160:180] = 255
@@ -2738,20 +2745,38 @@ def test_the_clean_half_of_a_card_split_again_is_not_asked_about(tmp_path: Path)
 def test_an_undecided_block_is_carved_only_when_its_rest_is_clean(tmp_path: Path):
     seg, spans, opts = _bands(tmp_path, _MIDDLE)
     assert [q.rows for q in runner.run_chapter(seg, _decided(), opts).questions] == [spans[1]]
-    for rest in ("asurascans.com", "see mangadot.net/x"):
-        seg, _, opts = _bands(tmp_path, [(130, rest), *_MIDDLE[1:]])
-        res = runner.run_chapter(seg, _decided(), opts)
-        assert [q.rows for q in res.questions] == [seg.units[0]["rows"]], "nobody would hear of the rest"
+    seg_dirty, _, opts_dirty = _bands(tmp_path, [(130, "see mangadot.net/x"), *_MIDDLE[1:]])
+    res_dirty = runner.run_chapter(seg_dirty, _decided(), opts_dirty)
+    assert [q.rows for q in res_dirty.questions] == [seg_dirty.units[0]["rows"]], "nobody would hear of the rest"
+    # A short stamped remainder (260 norm px < 800) stays whole so card headers are not shredded.
+    seg_st, _, opts_st = _bands(tmp_path, [(130, "asurascans.com"), *_MIDDLE[1:]])
+    res_st = runner.run_chapter(seg_st, _decided(), opts_st)
+    assert [q.rows for q in res_st.questions] == [seg_st.units[0]["rows"]]
 
 
 @budget(load="fs", seconds=2.0)
-def test_a_junk_answer_never_takes_the_thin_art_beside_its_card(tmp_path: Path):
-    for height, whole in ((500, False), (1600, True)):
-        seg, spans, opts = _bands(tmp_path, [(700, "hello there"), (20, ""), (height, _CARD)], gaps=(100, 14))
+def test_a_junk_answer_never_takes_the_thin_art_beside_its_card(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    carvings: list[subsplit.Carving | None] = []
+    real_carve = subsplit.carve
+
+    def spy(
+        ctx: subsplit.SubsplitContext,
+        rows: tuple[int, int],
+        ev: propose.UnitEvidence | None,
+    ) -> subsplit.Carving | None:
+        got = real_carve(ctx, rows, ev)
+        carvings.append(got)
+        return got
+
+    monkeypatch.setattr(subsplit, "carve", spy)
+    for height, whole in ((500, False), (900, True)):
+        seg, spans, opts = _bands(tmp_path, [(700, "hello there"), (10, ""), (height, _CARD)], gaps=(100, 8))
         rows = (spans[1][0], spans[2][1]) if whole else spans[2]
         assert rows in [q.rows for q in runner.run_chapter(seg, _decided(), opts).questions], (
             "only a card whose picture could match the block is shown with its art"
         )
+    assert len(carvings) == 2
+    assert all(c is not None for c in carvings)
 
 
 @budget(load="fs", seconds=2.0)
@@ -2765,3 +2790,347 @@ def test_a_contains_junk_block_split_at_its_edge_clears_only_with_a_clean_rest(t
     done = runner.run_chapter(seg, _decided(mixed, ("junk", "signature", card.key_value, None)), opts)
     assert done.status == "done", done.reason
     assert len(done.kept_notes) == kept
+
+
+@budget(load="fs", seconds=2.0)
+def test_stamped_remainder_under_800px_never_auto_deleted_by_rule1_wording_or_ml(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # On `pages`, a <800 norm px stamped remainder enters split_protected and is never auto-deleted.
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    a0 = _make_art(600, 1000, seed=90)
+    a0[:150] = 255
+    for y in range(0, 146, 16):
+        a0[y : min(y + 6, 150), 120:420] = 30
+    a0[144:150, 120:420] = 30
+    a0[150:170] = 255
+    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
+    seg = segment.segment_chapter([p0], [n0], [s0], layout="pages", aspects=(0.6,))
+    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
+
+    def _lines(im: Image.Image) -> list[ocr.Line]:
+        if im.height <= 160:
+            return [(30, 60, "JOIN OUR DISCORD")]
+        if im.height == 600:
+            return [(30, 60, "JOIN OUR DISCORD"), (350, 390, "ASURACOMIC.NET"), (410, 440, "Story")]
+        return [(150, 190, "ASURACOMIC.NET"), (210, 240, "Story")]
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        return ["\n".join(t for *_, t in _lines(im)) for im in ims]
+
+    dec = _decided(("junk", "wording", "asuracomic.net", 430))
+    run_opts = _opts(write_nothing=False)._replace(
+        words=words,
+        ocr_fn=_ocr,
+        ocr_lines_fn=_lines,
+        ml_score_fn=lambda _inp: ml_scorer.Score(0.99, "junk"),
+        ml_auto_junk=True,
+    )
+    res = runner.run_chapter(seg, dec, run_opts)
+    assert res.status == "waiting"
+    # On `pages`, the hard-seam banner (0, 150) may be auto-deleted by ML, while the <800 px
+    # stamped remainder (170, 600) is protected via split_protected (lifted onto leaf (0, 600)).
+    assert [m.rows for m in res.ml_decisions] == [(0, 150)]
+    assert [q.rows for q in res.questions] == [(0, 600)]
+
+
+@budget(load="fs", seconds=2.0)
+def test_stamped_remainder_over_800px_cleared_by_proactive_ocr_stamps(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # Width=500, height=450 -> 900 norm px (>= 800 px proactive ocr_stamps threshold).
+    seg, spans, opts = _bands(tmp_path, [(450, "ASURASCANS.COM"), (200, _CARD)])
+    box = (100, spans[0][0] + 50, 140, spans[0][0] + 70)
+    match = ocr_stamps.StampMatch("asura", 0, box, images.mask_text(np.ones((20, 40), dtype=bool)), spans[0])
+    monkeypatch.setattr(ocr_stamps, "might_contain_stamp", lambda text: "asura" in text.lower())
+    monkeypatch.setattr(ocr_stamps, "find_stamps", lambda *_: ocr_stamps.StampResult((match,), None))
+    res = runner.run_chapter(seg, _decided(), opts._replace(ocr_boxes_fn=lambda _im: [], write_nothing=True))
+    assert [q.rows for q in res.questions] == [spans[1]]
+
+
+@budget(load="fs", seconds=2.0)
+def test_dirty_split_protected_remainder_not_popped_by_proactive_ocr_stamps(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Two-ended tall pages (> 1800 norm px): top card peels off; out-of-band remainder holds promo phrase + stamp.
+    a0 = _make_art(1200, 500, seed=91)
+    a0[150:170] = 255
+    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
+    seg = segment.segment_chapter([p0], [n0], [s0], layout="pages", aspects=(2.4,))
+    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
+
+    def _lines(im: Image.Image) -> list[ocr.Line]:
+        if im.height <= 180:
+            return [(30, 60, "JOIN OUR DISCORD")]
+        if im.height == 1030:
+            return [(200, 230, "ASURASCANS.COM"), (400, 430, "thanks for reading this chapter")]
+        if im.height == 900:
+            return [(30, 60, "JOIN OUR DISCORD"), (400, 430, "Story")]
+        return [
+            (30, 60, "JOIN OUR DISCORD"),
+            (400, 430, "ASURASCANS.COM"),
+            (700, 730, "thanks for reading this chapter"),
+        ]
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        return ["\n".join(t for *_, t in _lines(im)) for im in ims]
+
+    match = ocr_stamps.StampMatch(
+        "asura", 0, (100, 200, 140, 220), images.mask_text(np.ones((20, 40), dtype=bool)), (170, 1200)
+    )
+    monkeypatch.setattr(ocr_stamps, "might_contain_stamp", lambda text: "asura" in text.lower())
+    monkeypatch.setattr(ocr_stamps, "find_stamps", lambda *_: ocr_stamps.StampResult((match,), None))
+    opts = _opts(write_nothing=True)._replace(
+        words=words, ocr_fn=_ocr, ocr_lines_fn=_lines, ocr_boxes_fn=lambda _im: []
+    )
+    res = runner.run_chapter(seg, _decided(), opts)
+    assert res.status == "waiting"
+    assert (170, 1200) in [q.rows for q in res.questions]
+
+
+@budget(load="fs", seconds=2.0)
+def test_pages_two_ended_over_1800px_and_stamp_header_footer_both_peel(tmp_path: Path):
+    # >1800 norm px undecided pages leaf with cards at BOTH ends peels both cards.
+    a0 = _make_art(1100, 500, seed=92)
+    a0[140:160] = 255
+    a0[940:960] = 255
+    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
+    seg = segment.segment_chapter([p0], [n0], [s0], layout="pages", aspects=(2.2,))
+    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
+
+    def _lines(im: Image.Image) -> list[ocr.Line]:
+        arr_im = np.asarray(im.convert("RGB"))
+        has_top = int(arr_im[45, 250, 0]) == int(a0[45, 250, 0])
+        if im.height <= 160:
+            return [(30, 60, "JOIN OUR DISCORD")]
+        if im.height == 1100:
+            return [(30, 60, "JOIN OUR DISCORD"), (500, 530, "Story"), (1000, 1030, "JOIN OUR DISCORD")]
+        if im.height == 940:
+            return [(300, 330, "Story"), (850, 880, "JOIN OUR DISCORD")]
+        if im.height == 900 and has_top:
+            return [(30, 60, "JOIN OUR DISCORD"), (400, 430, "Story")]
+        if im.height == 900:
+            return [(300, 330, "Story"), (800, 830, "JOIN OUR DISCORD")]
+        return [(300, 330, "Story")]
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        return ["\n".join(t for *_, t in _lines(im)) for im in ims]
+
+    res = runner.run_chapter(
+        seg, _decided(), _opts(write_nothing=False)._replace(words=words, ocr_fn=_ocr, ocr_lines_fn=_lines)
+    )
+    assert res.status == "waiting"
+    q_rows = sorted(q.rows for q in res.questions)
+    assert (0, 140) in q_rows
+    assert (960, 1100) in q_rows
+
+
+@budget(load="fs", seconds=2.0)
+def test_pages_paired_url_enters_split_off_and_is_not_auto_deleted(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    a0 = _make_art(600, 1000, seed=93)
+    a0[:180] = 255
+    for y in range(0, 176, 16):
+        a0[y : min(y + 6, 180), 120:420] = 30
+    a0[174:180, 120:420] = 30
+    a0[180:200] = 255
+    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
+    seg = segment.segment_chapter([p0], [n0], [s0], layout="pages", aspects=(0.6,))
+    words: ocr.WordLists = {
+        "keywords": ["discord", "support us", "*scans"],
+        "weak": ["*scans"],
+        "paired": ["support us"],
+        "suppress": [],
+    }
+
+    def _lines(im: Image.Image) -> list[ocr.Line]:
+        if im.height <= 200:
+            return [(30, 60, "READ AT VIOLETSCANS.ORG"), (70, 100, "TO SUPPORT US")]
+        if im.height == 600:
+            return [(30, 60, "READ AT VIOLETSCANS.ORG"), (70, 100, "TO SUPPORT US"), (350, 390, "Story")]
+        return [(150, 190, "Story")]
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        return ["\n".join(t for *_, t in _lines(im)) for im in ims]
+
+    opts = _opts(write_nothing=False)._replace(
+        words=words,
+        ocr_fn=_ocr,
+        ocr_lines_fn=_lines,
+        ml_score_fn=lambda _inp: ml_scorer.Score(0.99, "junk"),
+        ml_auto_junk=True,
+    )
+    res = runner.run_chapter(seg, _decided(), opts)
+    assert res.status == "waiting"
+    assert not res.ml_decisions
+    assert (0, 180) in [q.rows for q in res.questions]
+
+
+@budget(load="fs", seconds=2.0)
+def test_pages_in_band_weak_keyword_remainder_is_proposed_as_dirty(tmp_path: Path):
+    a0 = _make_art(600, 500, seed=94)
+    a0[140:160] = 255
+    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
+    seg = segment.segment_chapter([p0], [n0], [s0], layout="pages", aspects=(1.2,))
+    words: ocr.WordLists = {"keywords": ["discord", "*scans"], "weak": ["*scans"], "paired": [], "suppress": []}
+
+    def _lines(im: Image.Image) -> list[ocr.Line]:
+        if im.height <= 160:
+            return [(30, 60, "JOIN OUR DISCORD")]
+        if im.height == 600:
+            return [(30, 60, "JOIN OUR DISCORD"), (350, 390, "Brought by NightScans")]
+        return [(200, 240, "Brought by NightScans")]
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        return ["\n".join(t for *_, t in _lines(im)) for im in ims]
+
+    res = runner.run_chapter(
+        seg, _decided(), _opts(write_nothing=False)._replace(words=words, ocr_fn=_ocr, ocr_lines_fn=_lines)
+    )
+    assert res.status == "waiting"
+    assert (160, 600) in [q.rows for q in res.questions]
+
+
+@budget(load="fs", seconds=2.0)
+def test_retire_and_resegment_carries_split_protected_without_downgrading_dirty(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Top card peels off leaving (170, 1200) dirty; injected Round 2 removal of (1050, 1200)
+    # retires (170, 1200) and carries dirty onto (170, 1030) so proactive ocr_stamps cannot pop it.
+    a0 = _make_art(1200, 500, seed=95)
+    a0[150:170] = 255
+    a0[1030:1050] = 255
+    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
+    seg = segment.segment_chapter([p0], [n0], [s0], layout="pages", aspects=(2.4,))
+    luma = np.full((20, 40), 120, dtype=np.uint8)
+    luma[:10, :20] = 200
+    bmask = np.ones((20, 40), dtype=bool)
+    badge = badges.Badge(luma=luma, mask=bmask, width=200, fill=None, shape=False)
+    raw_kv = "|".join(badge.key_text().split("|")[:2])
+    cut_row = decision_store.DecisionRow(
+        id=99,
+        series_key="s",
+        nature="junk",
+        determiner="human",
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by="search",
+        resolves=None,
+        images=None,
+        decided_at="2026-01-01T00:00:00Z",
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=json.dumps({"kind": "cut", "pad_top": 0, "pad_bottom": 0}),
+    )
+    dec = decision_store.Decisions.of_index(
+        decision_store.Index([cut_row], [(99, "template", raw_kv, None)]),
+        "s",
+    )
+    tpl = next(iter(dec.search_templates().values()))
+    p_bot: propose_lookup.Placement = {
+        "id": 1_000_999,
+        "kind": "placement",
+        "template_id": tpl.template_id,
+        "decision_id": 99,
+        "key_value": raw_kv,
+        "page": 0,
+        "tight": (0, 1050, 500, 1200),
+        "box": (0, 1050, 500, 1200),
+        "rows": (1050, 1200),
+        "fill": (255, 255, 255),
+        "ring_frac": 1.0,
+        "ground": "own",
+        "tpl_kind": "cut",
+        "pad_top": 0,
+        "pad_bottom": 0,
+        "shape": False,
+        "mask": "",
+        "flat": True,
+        "infill": False,
+        "parent": None,
+    }
+    extras = propose_lookup.PageScanExtras((p_bot,), (), (), {})
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=extras,
+        evidence={},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
+
+    def _lines(im: Image.Image) -> list[ocr.Line]:
+        if im.height <= 160:
+            return [(30, 60, "JOIN OUR DISCORD")]
+        if im.height == 900:
+            return [(30, 60, "JOIN OUR DISCORD"), (400, 430, "Story")]
+        if im.height in (1030, 860):
+            return [(200, 230, "ASURASCANS.COM"), (400, 430, "thanks for reading this chapter")]
+        return [(30, 60, "JOIN OUR DISCORD"), (400, 430, "Story")]
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        return ["\n".join(t for *_, t in _lines(im)) for im in ims]
+
+    fired = False
+    real_resolve = outcome.resolve
+
+    def _wrapped_resolve(
+        cv: canvas.Canvas,
+        units: Sequence[segment.Unit],
+        ex: propose_lookup.PageScanExtras,
+        judgements: Mapping[int, propose_lookup.Judgement],
+        opts: outcome.ResolveOptions | None = None,
+    ) -> outcome.OutcomeResult:
+        nonlocal fired
+        res = real_resolve(cv, units, ex, judgements, opts)
+        if not fired and any(u["rows"] == (170, 1200) for u in units):
+            fired = True
+            op: edit.RemoveRowsOp = {
+                "op": "remove_rows",
+                "page": 0,
+                "rows": [1050, 1200],
+                "cause": {"kind": "unit", "unit": 1_000_999, "decision": 99, "rule": None},
+            }
+            inj = outcome.UnitResolution(
+                unit_id=1_000_999,
+                key_kind="template",
+                key_value=raw_kv,
+                nature="junk",
+                determiner="human",
+                decision_id=99,
+                rule=None,
+                resolution="removed",
+                note=None,
+                ops=(op,),
+            )
+            resolutions = {**res.resolutions, 1_000_999: inj}
+            return res._replace(
+                ops=[*res.ops, op],
+                resolutions=resolutions,
+                taken_ranges=[*res.taken_ranges, (1050, 1200)],
+                non_repeating_taken=[*res.non_repeating_taken, (1050, 1200)],
+            )
+        if not fired and 1_000_999 in res.resolutions:
+            return res._replace(
+                ops=[o for o in res.ops if not (o["cause"]["kind"] == "unit" and o["cause"]["unit"] == 1_000_999)],
+                resolutions={k: v for k, v in res.resolutions.items() if k != 1_000_999},
+                taken_ranges=[r for r in res.taken_ranges if r != (1050, 1200)],
+                non_repeating_taken=[r for r in res.non_repeating_taken if r != (1050, 1200)],
+            )
+        return res
+
+    monkeypatch.setattr(outcome, "resolve", _wrapped_resolve)
+    match = ocr_stamps.StampMatch(
+        "asura", 0, (100, 200, 140, 220), images.mask_text(np.ones((20, 40), dtype=bool)), (170, 1030)
+    )
+    monkeypatch.setattr(ocr_stamps, "might_contain_stamp", lambda text: "asura" in text.lower())
+    monkeypatch.setattr(ocr_stamps, "find_stamps", lambda *_: ocr_stamps.StampResult((match,), None))
+    opts = _opts(write_nothing=True)._replace(
+        words=words, ocr_fn=_ocr, ocr_lines_fn=_lines, ocr_boxes_fn=lambda _im: []
+    )
+    res = runner.run_chapter(seg, dec, opts, scan=scan)
+    assert fired
+    assert res.status == "waiting"
+    assert (170, 1030) in [q.rows for q in res.questions]
