@@ -391,7 +391,13 @@ def test_status_junk_dossiers_aggregates_current_confirmed_files_only(tmp_path):
                     resolutions={"infilled": 1, "kept": 1},
                     segment_version=1,
                     ocr_version=None,
-                    document={"edit": {"version": 1, "ops": []}},
+                    document={
+                        "edit": {"version": 1, "ops": []},
+                        "unpainted_stamps": [
+                            {"page": 1, "rows": [2, 9], "reason": "ink"},
+                            {"page": 2, "rows": [0, 5], "reason": "text"},
+                        ],
+                    },
                     judged_units=(
                         dossier_store.JudgedUnitDraft(
                             0, "signature", f"{TILES[0]}|0.7", "junk", "claude", dec.decision_id, None, "infilled"
@@ -421,7 +427,10 @@ def test_status_junk_dossiers_aggregates_current_confirmed_files_only(tmp_path):
                     resolutions={"removed": 99},
                     segment_version=1,
                     ocr_version=None,
-                    document={"edit": {"version": 1, "ops": []}},
+                    document={
+                        "edit": {"version": 1, "ops": []},
+                        "unpainted_stamps": [{"page": 1, "rows": [2, 9], "reason": "orphan"}],
+                    },
                     judged_units=(
                         dossier_store.JudgedUnitDraft(
                             0, "wording", "orphan kept unit", "junk", "human", None, None, "kept", "orphan_note"
@@ -443,12 +452,13 @@ def test_status_junk_dossiers_aggregates_current_confirmed_files_only(tmp_path):
         resolver_store.record_attempt(conn, "Alpha", "wording", "keep wording sample", "no_safe_geometry")
         lines = status.report(conn, base_cfg()["workflow"]["attempt_limit"])
     start = lines.index("Junk dossiers:")
-    block = lines[start : start + 6]
+    block = lines[start : start + 7]
     assert block == [
         "Junk dossiers:",
         "  dossiers: 1, units: 3, proposals: 2, rounds: 2",
         "  natures by determiner: content/rule=1, junk/claude=1, junk/ml=1",
         "  resolutions: infilled=1, kept=1",
         "  kept notes: no_safe_seam=1",
+        "  stamps found but not painted: 2 in 1 files",
         "  worklist: 0 unattempted (1 total), reach: 1, open infill audits: 1",
     ]

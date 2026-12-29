@@ -244,6 +244,7 @@ class _LoopState:
     split_off: list[tuple[int, int]] = field(default_factory=list)
     split_junk: list[tuple[int, int]] = field(default_factory=list)  # their junk pieces: always asked about
     stamp_rows: dict[int, tuple[int, int]] = field(default_factory=dict)
+    unpainted_stamps: list[Json] = field(default_factory=list)  # {page, rows, reason} of each, native page rows
     ml_kept_ids: set[int] = field(default_factory=set)
 
 
@@ -976,6 +977,8 @@ def _build_dossier(
     )
     opts = state.opts
     doc: dict[str, Json] = {"edit": _edit_to_json(ed), "rounds": rounds_run}
+    if state.unpainted_stamps:
+        doc["unpainted_stamps"] = state.unpainted_stamps
     dossier = dossier_store.DossierDraft(
         series_key=opts.series_key,
         chapter_id=opts.chapter_id,
@@ -1604,6 +1607,10 @@ def _existing_overlay_boxes(state: _LoopState) -> dict[int, list[images.Box]]:
     return out
 
 
+ML_STOP = "the ML gate did not clear the unit"
+OPEN_QUESTION = "a question on the unit is open"
+
+
 @dataclass
 class _StampPassState:
     boxes_fn: Callable[[Image.Image], list[ocr.TextBox]]
@@ -1616,6 +1623,17 @@ class _StampPassState:
     cleared_reactive: set[int] = field(default_factory=set)
     evaluated_proactive: set[int] = field(default_factory=set)
     chapter_triggered: bool = False
+    boxes: dict[tuple[int, int], list[ocr.TextBox]] = field(default_factory=dict)
+    stopped: dict[int, str] = field(default_factory=dict)
+    unpainted: list[tuple[str, tuple[tuple[int, int], ...]]] = field(default_factory=list)
+
+
+def _unit_boxes(state: _LoopState, pstate: _StampPassState, u: segment.Unit) -> list[ocr.TextBox]:
+    """Return the text boxes of `u`'s rows, read once per run."""
+    if u["rows"] not in pstate.boxes:
+        im = canvas.render_rows(state.seg.cv, u["rows"][0], u["rows"][1], state.render_cache)
+        pstate.boxes[u["rows"]] = pstate.boxes_fn(im)
+    return pstate.boxes[u["rows"]]
 
 
 def _chapter_stamp_triggered(state: _LoopState) -> bool:
@@ -1805,8 +1823,7 @@ def _check_cleared_margined_leaf(
         or (ev is not None and ev.qr_junk)
     ):
         return False, None
-    im = canvas.render_rows(state.seg.cv, u["rows"][0], u["rows"][1], state.render_cache)
-    boxes = pstate.boxes_fn(im)
+    boxes = _unit_boxes(state, pstate, u)
     res = ocr_stamps.find_stamps(state.seg.cv, u, boxes, pstate.stamp_ctx)
     if not res.matches and res.refused is None and ocr_stamps.residual_clean(state.seg.cv, u, boxes, pstate.stamp_ctx):
         state.final_proposals.pop(uid, None)
@@ -1843,15 +1860,60 @@ def _run_proactive_cached_stamp_pass(state: _LoopState, pstate: _StampPassState)
             continue
         pstate.evaluated_proactive.add(uid)
         if _leaf_or_sole_open_question(state, pstate, u, live_margined.get(uid)):
+            pstate.stopped[uid] = OPEN_QUESTION
             continue
         if not _proactive_ml_passes(pstate, state, u, ev):
+            pstate.stopped[uid] = ML_STOP
             continue
         if cached_res is None:
-            im = canvas.render_rows(state.seg.cv, u["rows"][0], u["rows"][1], state.render_cache)
-            cached_res = ocr_stamps.find_stamps(state.seg.cv, u, pstate.boxes_fn(im), pstate.stamp_ctx)
+            cached_res = ocr_stamps.find_stamps(state.seg.cv, u, _unit_boxes(state, pstate, u), pstate.stamp_ctx)
         if cached_res.matches:
             _record_stamp_matches(state, u, cached_res.matches, pstate.existing_boxes)
             state.final_proposals.pop(uid, None)
+
+
+def _unpainted_reason(
+    state: _LoopState,
+    pstate: _StampPassState,
+    u: segment.Unit,
+    res: ocr_stamps.StampResult,
+    ocr_text: str,
+) -> str | None:
+    """Return why the stamps found in a unit the body scan read stay unpainted, None when they may be painted."""
+    if res.refused is not None:
+        return res.refused
+    has_q = state.opts.has_open_question_fn
+    if has_q is not None and has_q(u["signature"]):
+        return OPEN_QUESTION
+    if res.matches and not _proactive_ml_passes(pstate, state, u, None, ocr_text=ocr_text):
+        return ML_STOP
+    return None
+
+
+def _note_unpainted_stamps(state: _LoopState, pstate: _StampPassState) -> None:
+    """List each address no pass painted on `state.unpainted_stamps`, once, unless it lies on a decided unit."""
+    cv = state.seg.cv
+    for u in sorted(state.active_units, key=lambda item: (item["id"] not in pstate.stopped, item["id"])):
+        ev = state.evidence_cache.get(u["id"])
+        if (
+            ev is None
+            or not ocr_stamps.might_contain_stamp(ev.ocr_text)
+            or u["id"] in state.all_resolutions
+            or _is_covered(u["rows"], pstate.merged_taken)
+        ):
+            continue
+        res = ocr_stamps.find_stamps(cv, u, _unit_boxes(state, pstate, u), pstate.stamp_ctx)
+        reason = res.refused or pstate.stopped.get(u["id"], "no stamp pass may paint in this unit")
+        pstate.unpainted.append((reason, res.lines))
+    known = [au["rows"] for au in state.active_units if au["id"] in state.all_resolutions]
+    for reason, lines in pstate.unpainted:
+        for rows in lines:
+            if any(_ranges_overlap(rows, k) for k in known):
+                continue
+            known.append(rows)
+            spans = canvas.box_to_pages(cv, (0, rows[0], cv.width, rows[1]))
+            at = max(spans, key=lambda sp: sp.box[3] - sp.box[1])
+            state.unpainted_stamps.append({"page": at.page, "rows": [at.box[1], at.box[3]], "reason": reason})
 
 
 def _run_body_pages_branch(state: _LoopState, pstate: _StampPassState) -> None:
@@ -1894,18 +1956,16 @@ def _run_body_pages_branch(state: _LoopState, pstate: _StampPassState) -> None:
             "page_end": None,
             "seams": [],
         }
-        if has_q is not None and has_q(page_unit["signature"]):
-            continue
         res = ocr_stamps.find_stamps(cv, page_unit, boxes, pstate.stamp_ctx)
-        if not res.matches:
-            continue
+        reason = _unpainted_reason(state, pstate, page_unit, res, "\n".join(t for _, t in boxes))
         if any(
             au["id"] in state.all_resolutions and _ranges_overlap(m.rows, au["rows"]) for m in res.matches for au in ov
         ):
-            continue
-        ocr_text = "\n".join(t for _, t in boxes)
-        if _proactive_ml_passes(pstate, state, page_unit, None, ocr_text=ocr_text):
+            reason = "a stamp of the page lies on a decided unit"
+        if reason is None:
             _record_stamp_matches(state, page_unit, res.matches, pstate.existing_boxes)
+        else:
+            pstate.unpainted.append((reason, res.lines))
 
 
 def _run_body_blocks_branch(state: _LoopState, pstate: _StampPassState) -> None:
@@ -1929,11 +1989,11 @@ def _run_body_blocks_branch(state: _LoopState, pstate: _StampPassState) -> None:
         if not any(ocr_stamps.might_contain_stamp(t) for _, t in boxes):
             continue
         res = ocr_stamps.find_stamps(cv, u, boxes, pstate.stamp_ctx)
-        if not res.matches:
-            continue
-        ocr_text = "\n".join(t for _, t in boxes)
-        if _proactive_ml_passes(pstate, state, u, None, ocr_text=ocr_text):
+        reason = _unpainted_reason(state, pstate, u, res, "\n".join(t for _, t in boxes))
+        if reason is None:
             _record_stamp_matches(state, u, res.matches, pstate.existing_boxes)
+        else:
+            pstate.unpainted.append((reason, res.lines))
 
 
 def _maybe_resolve_ocr_stamps(state: _LoopState) -> None:
@@ -1962,15 +2022,14 @@ def _maybe_resolve_ocr_stamps(state: _LoopState) -> None:
     )
     _run_reactive_stamp_pass(state, pstate)
     _run_proactive_cached_stamp_pass(state, pstate)
-    if (
-        (pstate.chapter_triggered or state.opts.series_has_ocr_stamp)
-        and not state.refused_offers
-        and not state.final_proposals
-    ):
+    if state.refused_offers or state.final_proposals:
+        return
+    if pstate.chapter_triggered or state.opts.series_has_ocr_stamp:
         if state.seg.cv.layout == "pages" and state.seg.cv.split is None:
             _run_body_pages_branch(state, pstate)
         else:
             _run_body_blocks_branch(state, pstate)
+    _note_unpainted_stamps(state, pstate)
 
 
 def _is_unresolved_cj(state: _LoopState, uid: int) -> bool:

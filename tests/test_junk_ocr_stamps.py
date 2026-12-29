@@ -390,7 +390,7 @@ def test_refuses_ink_crossing_the_mask_edge_on_plain_ground(
     """A dark stroke that crosses the mask's edge on a white page refuses the unit, though OCR reads no text there."""
     seg = _stroke_page(tmp_path, _thick_stroke(stroke_top))
     res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [line], _ctx())
-    assert res == ocr_stamps.StampResult((), f"{profile} stamp edge crosses ink on plain ground")
+    assert (res.matches, res.refused) == ((), f"{profile} stamp edge crosses ink on plain ground")
 
 
 @budget(load="fs")
@@ -458,7 +458,7 @@ def test_ink_in_the_gap_of_an_l_shaped_mask_refuses(tmp_path: Path):
     seg = _stroke_page(tmp_path, [((360, 114, 380, 119), 0)])
     l_shape: list[ocr.TextBox] = [((308, 128, 392, 132), "MangaStic.me"), ((308, 108, 342, 112), "READ AT")]
     res = ocr_stamps.find_stamps(seg.cv, seg.units[0], l_shape, _ctx())
-    assert res == ocr_stamps.StampResult((), "mangastic stamp edge crosses ink on plain ground")
+    assert (res.matches, res.refused) == ((), "mangastic stamp edge crosses ink on plain ground")
     full = ocr_stamps.find_stamps(seg.cv, seg.units[0], [_SMALL_LINE], _ctx())
     assert [m.box for m in full.matches] == [(300, 100, 400, 140)]
 

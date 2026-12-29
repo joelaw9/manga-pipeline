@@ -124,6 +124,7 @@ class DossierSummary(NamedTuple):
     by_nature_determiner: tuple[tuple[str, str, int], ...]
     by_resolution: tuple[tuple[str, int], ...]
     kept_notes: tuple[tuple[str, int], ...]
+    unpainted_stamps: tuple[int, int]  # stamps, files
 
 
 def parse_json_object(raw_text: str, label: str) -> dict[str, "Json"]:
@@ -465,6 +466,12 @@ def phase_summary(conn: db.Connection) -> DossierSummary:
             ORDER BY count(*) DESC, ju.note"""
         ).fetchall()
     )
+    unpainted = db.one_row(
+        conn,
+        """SELECT coalesce(sum(jsonb_array_length(d.document::jsonb -> 'unpainted_stamps')), 0),
+               count(d.document::jsonb -> 'unpainted_stamps')
+        FROM published_file pf JOIN dossier d ON d.id = pf.junk_dossier WHERE pf.state = 'confirmed'""",
+    )
     return DossierSummary(
         dossiers=int(totals[0]),
         units=int(totals[1]),
@@ -473,6 +480,7 @@ def phase_summary(conn: db.Connection) -> DossierSummary:
         by_nature_determiner=natures,
         by_resolution=resolutions,
         kept_notes=kept_notes,
+        unpainted_stamps=(int(unpainted[0]), int(unpainted[1])),
     )
 
 

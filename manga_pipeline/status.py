@@ -472,6 +472,9 @@ def junk_dossier_lines(
     )
     if summary.kept_notes:
         lines.append("  kept notes: " + ", ".join(f"{note}={fmt(c)}" for note, c in summary.kept_notes))
+    if summary.unpainted_stamps[0]:
+        stamps, files = summary.unpainted_stamps
+        lines.append(f"  stamps found but not painted: {fmt(stamps)} in {fmt(files)} files")
     lines.append(
         f"  worklist: {fmt(worklist_open)} unattempted ({fmt(worklist_total)} total),"
         f" reach: {fmt(reach_open)}, open infill audits: {fmt(audits_open)}"
