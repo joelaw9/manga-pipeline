@@ -10,12 +10,12 @@ the chapter's width over its own (1 scale per chapter), its tight box correlated
 smaller, each candidate placed again at full scale and kept when its mean |luma difference| over the mask is at most
 DELTA_MAX and its mask pixels stand out from the ring around it (CONTRAST_SHARE of them differ from the ring's median by
 more than MASK_TOL / 2: a flat patch of the mark's own colour is no match). A match never overlaps one found or
-skipped before it. A match's fill is the ring median around its tight box grown by PAD px, or the override, and its ring
-share that ring's. A box match paints only the mark (_mark_paint): its blank box is its tight box grown by GROW px,
-clamped to the page; its blank mask the pixels there agreeing with the template extended by its ground, grown by
-MARK_DILATE px, less those off the template by more than MARK_LINE (a line crossing the mark stays); it is filled flat
-with its fill under that mask. A match on art (no fill override, ring share under RING_MIN) is skipped (_on_art), a box
-match as a shape match.
+skipped before it; where several solid shape badges fit 1 mark, the best fitting takes it (find). A match's fill is the
+ring median around its tight box grown by PAD px, or the override, and its ring share that ring's. A box match paints
+only the mark (_mark_paint): its blank box is its tight box grown by GROW px, clamped to the page; its blank mask the
+pixels there agreeing with the template extended by its ground, grown by MARK_DILATE px, less those off the template by
+more than MARK_LINE (a line crossing the mark stays); it is filled flat with its fill under that mask. A match on art
+(no fill override, ring share under RING_MIN) is skipped (_on_art), a box match as a shape match.
 Pixels are uint8 arrays; boxes are (x0, y0, x1, y1), end-exclusive.
 """
 
@@ -71,6 +71,8 @@ SHAPE_CLOSE = 3  # px: the square that closes a shape's agreeing pixels (compres
 SHAPE_PAD = 6  # px a non-solid shape's paint and polygon grow (scale and antialiasing between chapters)
 SOLID_PAD = 8  # px a solid shape's polygon grows for full-enclosure LaMa infill clearance
 SOLID_GRAD_MIN = 0.25  # minimum Sobel gx and gy Pearson correlation over b.mask for solid=True shapes
+# decimals of a Sobel correlation that rank 2 sightings: templates cut from the same pixels score 1 but for rounding
+GRAD_PLACES = 6
 RING_MIN = 0.98  # a match (box or shape) whose ring share is under this is on art: skipped, never painted
 
 
@@ -444,7 +446,9 @@ class Finds(NamedTuple):
     skipped: list[Match]
 
 
-class _BoxSearch(NamedTuple):
+class _Search(NamedTuple):
+    """A page being searched: its pixels and luma, the pixels taken by a match, the matches found and skipped."""
+
     rgb: NDArray[np.uint8]
     page: NDArray[np.uint8]
     taken: NDArray[np.bool_]
@@ -452,7 +456,7 @@ class _BoxSearch(NamedTuple):
     skipped: list[Match]
 
 
-def _find_box(state: _BoxSearch, i: int, badge: Badge, b: Badge, *, is_cut: bool) -> None:
+def _find_box(state: _Search, i: int, badge: Badge, b: Badge, *, is_cut: bool) -> None:
     th, tw = b.luma.shape
     h, w = state.page.shape
     for x, y in _candidates(state.page, b):
@@ -481,6 +485,12 @@ def _find_box(state: _BoxSearch, i: int, badge: Badge, b: Badge, *, is_cut: bool
         state.taken[by : by + th, bx : bx + tw] = True
 
 
+def _fits(b: Badge, w: int, h: int) -> bool:
+    """Return whether a scaled badge's template fits inside a `w` x `h` page."""
+    th, tw = b.luma.shape
+    return th <= h and tw <= w
+
+
 def find(
     rgb: NDArray[np.uint8],
     badges: Sequence[Badge],
@@ -490,43 +500,29 @@ def find(
 ) -> Finds:
     """Return the badges found on a page (RGB) of a chapter `width` wide, best first.
 
-    Box badges are searched first, then shape badges, each group in the order given, each badge's candidates best
-    first. A box match never overlaps (tight boxes) a box match found or skipped before it; a shape match's mask never
-    shares a pixel with an earlier match's (a box match's tight box, a shape match's mask, a skipped one's too).
+    Box badges take their marks first, then the shape badges that are not solid, each group in the order given, each
+    badge's candidates best first. The solid shape badges' sightings follow together, the highest Sobel gradient
+    correlation first (of equal ones, to GRAD_PLACES decimals, the larger mask, then the order given): of 2 that fit 1
+    mark, the better one takes it. A box match never overlaps (tight boxes) a box match found or skipped before it; a
+    shape match's mask never shares a pixel with an earlier match's (a box match's tight box, a shape match's mask, a
+    skipped one's too).
     Indices in `cut_indices` (remembered cuts) bypass `_mark_paint` returning None so the placement is still returned.
     """
     page = luma(rgb)
     h, w = page.shape
-    found: list[Match] = []
-    skipped: list[Match] = []
-    taken = np.zeros((h, w), dtype=bool)
-    box_state = _BoxSearch(rgb, page, taken, found, skipped)
-    order = [i for i, b in enumerate(badges) if not b.shape] + [i for i, b in enumerate(badges) if b.shape]
-    for i in order:
-        badge = badges[i]
-        b = scaled(badge, width)
-        th, tw = b.luma.shape
-        if th > h or tw > w:
-            continue
-        if b.shape:
-            for s in _find_shape(rgb, page, b, taken, [*found, *skipped]):
-                m = Match(
-                    i,
-                    s.tight,
-                    s.box,
-                    badge.fill or s.fill,
-                    s.ring_frac,
-                    s.delta,
-                    s.corr,
-                    s.mask,
-                    flat=True,
-                    shape=True,
-                    polygon=b.mask,
-                )
-                (skipped if _on_art(badge, s.ring_frac) else found).append(m)
-            continue
-        _find_box(box_state, i, badge, b, is_cut=i in cut_indices)
-    return Finds(sorted(found, key=lambda m: m.delta), sorted(skipped, key=lambda m: m.delta))
+    state = _Search(rgb, page, np.zeros((h, w), dtype=bool), [], [])
+    fitting = [(i, b) for i, b in enumerate(scaled(badge, width) for badge in badges) if _fits(b, w, h)]
+    for i, b in fitting:
+        if not b.shape:
+            _find_box(state, i, badges[i], b, is_cut=i in cut_indices)
+    for i, b in fitting:
+        if b.shape and not b.solid:
+            for s in _sightings(page, i, b):
+                _claim(state, s)
+    solid = [s for i, b in fitting if b.solid for s in _sightings(page, i, b)]
+    for s in sorted(solid, key=lambda s: (-round(s.grad, GRAD_PLACES), -int(s.template.mask.sum()))):
+        _claim(state, s)
+    return Finds(sorted(state.found, key=lambda m: m.delta), sorted(state.skipped, key=lambda m: m.delta))
 
 
 def _masked_corr(area: NDArray[np.uint8], b: Badge) -> float:
@@ -559,52 +555,61 @@ def _solid_grad_corr(area: NDArray[np.uint8], mask: NDArray[np.bool_], grads: _S
     return min(_pearson(agx, grads.tgx), _pearson(agy, grads.tgy))
 
 
-class _Shaped(NamedTuple):
-    """A shape badge's sighting before it is a Match: its boxes, ring fill and share, score, and paint mask."""
+class _Sighting(NamedTuple):
+    """A place a scaled shape badge fits: its index, the badge, its tight box, scores and Sobel correlation."""
 
+    badge: int
+    template: Badge
     tight: images.Box
-    box: images.Box
-    fill: tuple[int, int, int]
-    ring_frac: float
     delta: float
     corr: float
-    mask: str
+    grad: float  # 0 for a badge that is not solid
 
 
-def _find_shape(
-    rgb: NDArray[np.uint8], page: NDArray[np.uint8], b: Badge, taken: NDArray[np.bool_], earlier: Sequence[Match]
-) -> list[_Shaped]:
-    """Return a scaled shape badge's sightings on a page, best candidate first; mark each one's mask in `taken`.
+def _sightings(page: NDArray[np.uint8], i: int, b: Badge) -> list[_Sighting]:
+    """Return the places scaled shape badge `b` (index `i`) fits on a page, best candidate first, taken or not.
 
-    A sighting's mask never shares a pixel with `taken` (earlier matches' tight boxes or masks); its ring leaves out
-    the blank boxes of `earlier` matches and of this badge's sightings before it. Solid shapes refine via `_place_corr`
-    and require 2D Sobel gradient correlation >= `SOLID_GRAD_MIN` over `b.mask`.
+    Solid shapes refine via `_place_corr` and require 2D Sobel gradient correlation >= `SOLID_GRAD_MIN` over `b.mask`.
     """
     grads = _solid_template_grads(b) if b.solid else None
     if b.solid and grads is None:
         return []
     th, tw = b.luma.shape
-    boxes = [m.box for m in earlier]
-    out: list[_Shaped] = []
+    out: list[_Sighting] = []
     for x, y in _candidates(page, b):
         bx, by, delta = _place_corr(page, b, x, y) if b.solid else _place(page, b, x, y)
-        if delta > SHAPE_DELTA_MAX or bool((taken[by : by + th, bx : bx + tw] & b.mask).any()):
+        if delta > SHAPE_DELTA_MAX:
             continue
         area = page[by : by + th, bx : bx + tw]
         corr = _masked_corr(area, b)
         if corr < CORR_MIN:
             continue
-        if grads is not None and _solid_grad_corr(area, b.mask, grads) < SOLID_GRAD_MIN:
+        grad = 0.0 if grads is None else _solid_grad_corr(area, b.mask, grads)
+        if grads is not None and grad < SOLID_GRAD_MIN:
             continue
-        tight = (bx, by, bx + tw, by + th)
-        ring = _shape_ring(rgb, b, tight, boxes)
-        paint = _shape_paint(page, b, tight)
-        if ring is None or paint is None:
-            continue
-        out.append(_Shaped(tight, paint[0], ring[0], ring[1], delta, corr, paint[1]))
-        boxes.append(paint[0])
-        taken[by : by + th, bx : bx + tw] |= b.mask
+        out.append(_Sighting(i, b, (bx, by, bx + tw, by + th), delta, corr, grad))
     return out
+
+
+def _claim(state: _Search, s: _Sighting) -> None:
+    """Make a sighting a match (found, or skipped on art) unless its mask shares a pixel with an earlier match.
+
+    An earlier match's pixels are its tight box or its mask (`state.taken`); the sighting's ring leaves out the blank
+    boxes of all earlier matches. A sighting with no ring pixel or nothing to paint is no match.
+    """
+    b = s.template
+    x0, y0, x1, y1 = s.tight
+    if bool((state.taken[y0:y1, x0:x1] & b.mask).any()):
+        return
+    ring = _shape_ring(state.rgb, b, s.tight, [m.box for m in [*state.found, *state.skipped]])
+    paint = _shape_paint(state.page, b, s.tight)
+    if ring is None or paint is None:
+        return
+    fill, frac = ring
+    box, mask = paint
+    m = Match(s.badge, s.tight, box, b.fill or fill, frac, s.delta, s.corr, mask, flat=True, shape=True, polygon=b.mask)
+    (state.skipped if _on_art(b, frac) else state.found).append(m)
+    state.taken[y0:y1, x0:x1] |= b.mask
 
 
 def _poly_pad(b: Badge) -> int:
