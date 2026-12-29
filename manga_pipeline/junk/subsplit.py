@@ -1,14 +1,17 @@
-"""Proposal-time edge sub-splitting of glued junk banners (SPEC "Junk decisions", Questions & proposals).
+"""Proposal-time splitting of junk glued to art (SPEC "Junk decisions", Questions & proposals).
 
 When deterministic rounds converge with undecided end-zone proposals still open (or, on `pages` layout, prefilter-
-passing end-zone units and unresolved `contains junk` units), `find_subsplit` checks whether a strong horizontal edge
-seam (`gutter`, `break+border`, or on `pages` pure `border` >= `MIN_PURE_BORDER_SCORE`) isolates a re-proposable junk
-signal strictly on the outer side of the seam (with no straddling OCR line, no junk signal in the remainder edge band,
-no Korean staff credit over the banner, and both sides remaining outside `zone == "body"`).
+passing end-zone units; on both layouts, unresolved `contains junk` units), `find_subsplit` checks whether a strong
+horizontal edge seam (`gutter`, `break+border`, or on `pages` pure `border` >= `MIN_PURE_BORDER_SCORE`) isolates a
+re-proposable junk signal strictly on the outer side of the seam (with no straddling OCR line, no junk signal in the
+remainder edge band, no Korean staff credit over the banner, and both sides remaining outside `zone == "body"`).
+
+`carve` parts 1 `strip` block at every hard edge in it, in any zone, and tells which parts are junk.
 """
 
 import re
 from collections.abc import Callable, Sequence
+from itertools import pairwise
 from typing import Literal, NamedTuple
 
 import numpy as np
@@ -46,6 +49,7 @@ MAX_COMPACT_STAMP_CHARS = 70  # max normalized length of a 1- or 2-line compact 
 STAMP_LINE_GAP_MIN = -4  # px: min vertical gap between prefix line bottom and stamp line top
 STAMP_LINE_GAP_RATIO = 1.2  # max vertical gap as a multiple of max line height
 DEDUP_OVERLAP_RATIO = 0.5  # vertical overlap ratio to treat equal normalized lines as tile duplicates
+MIN_CARVE_GAP_PX = 30  # px at ocr.WIDTH: of 2 carve edges closer than this only 1 is used
 
 # Single-word keywords that frequently occur in story dialogue (a keyword census: 30/64 strip/content hits).
 DIALOGUE_KEYWORDS: frozenset[str] = frozenset(
@@ -104,7 +108,7 @@ _STAMP_TARGET_SCANS_RE = re.compile(r"\b[a-z0-9-]+(?:\s+scans|scans)\b", re.IGNO
 
 type OcrLinesFn = Callable[[Image.Image], list[ocr.Line]]
 type StaffCreditsFn = Callable[
-    [canvas.Canvas, tuple[int, int], dict[str, Image.Image]],
+    [canvas.Canvas, Sequence[tuple[int, int]], dict[str, Image.Image]],
     list[staff_credits.CreditRun],
 ]
 
@@ -121,8 +125,15 @@ class SubsplitCandidate(NamedTuple):
     remainder_clean: bool
 
 
+class Carving(NamedTuple):
+    """Where 1 block is split, and the rows of its junk pieces, each reaching to the middle of the gutters around it."""
+
+    cuts: tuple[int, ...]
+    junk_rows: tuple[tuple[int, int], ...]
+
+
 class SubsplitContext(NamedTuple):
-    """Shared canvas, decision, OCR, and guard inputs passed to `find_subsplit`."""
+    """Shared canvas, decision, OCR, and guard inputs passed to `find_subsplit`, `carve` and `is_clean`."""
 
     cv: canvas.Canvas
     canvas_seams: seams.CanvasSeams
@@ -415,8 +426,13 @@ def _has_paired_in_text(text: str, words: ocr.WordLists) -> bool:
     return any(ocr.normalize(h) in paired_set for h in ocr.text_hits(text, ocr.MAX_WEAK_PX + 1, unpaired))
 
 
-def _stamp_only_banner_reason(ctx: SubsplitContext, cand: _SeamCandidate, banner_text: str) -> str | None:
-    if cand.banner_nh > PAGES_PURE_BANNER_MAX_PX or _plain_frac(ctx, cand.banner_rows) < auto_rules.BAND_JUNK_PLAIN_MIN:
+def _norm_rows(ctx: SubsplitContext, rows: tuple[int, int]) -> int:
+    return propose.norm_height(rows[1] - rows[0], ctx.cv.width)
+
+
+def _stamp_only_banner_reason(ctx: SubsplitContext, rows: tuple[int, int], banner_text: str) -> str | None:
+    banner_nh = _norm_rows(ctx, rows)
+    if banner_nh > PAGES_PURE_BANNER_MAX_PX or _plain_frac(ctx, rows) < auto_rules.BAND_JUNK_PLAIN_MIN:
         return None
     if strong_non_dialogue_keywords(banner_text, ctx.words):
         return "strong_keyword"
@@ -425,36 +441,40 @@ def _stamp_only_banner_reason(ctx: SubsplitContext, cand: _SeamCandidate, banner
     has_url_or_scans = has_non_safe_url(banner_text) or any(
         ocr.normalize(h) == "*scans" for h in ocr.text_hits(banner_text, ocr.MAX_WEAK_PX, ctx.words)
     )
-    if cand.banner_nh <= ocr.MAX_WEAK_PX and has_url_or_scans and ocr.text_hits(banner_text, cand.banner_nh, ctx.words):
+    if banner_nh <= ocr.MAX_WEAK_PX and has_url_or_scans and ocr.text_hits(banner_text, banner_nh, ctx.words):
         return "url_keyword"
-    return "known_wording" if _matches_known_wording(ctx, banner_text, cand.banner_nh) else None
+    return "known_wording" if _matches_known_wording(ctx, banner_text, banner_nh) else None
 
 
 def _pages_banner_reason(
     ctx: SubsplitContext,
-    cand: _SeamCandidate,
+    rows: tuple[int, int],
     banner_text: str,
     b_non_stamps: Sequence[ocr.Line],
 ) -> str | None:
     if not b_non_stamps:
-        return _stamp_only_banner_reason(ctx, cand, banner_text)
+        return _stamp_only_banner_reason(ctx, rows, banner_text)
+    banner_nh = _norm_rows(ctx, rows)
     non_stamp_text = "\n".join(txt for _, _, txt in b_non_stamps)
     if strong_non_dialogue_keywords(non_stamp_text, ctx.words):
         return "strong_keyword"
     if (
-        cand.banner_nh <= PAGES_PURE_BANNER_MAX_PX
+        banner_nh <= PAGES_PURE_BANNER_MAX_PX
         and strong_non_dialogue_keywords(banner_text, ctx.words)
         and _has_paired_in_text(non_stamp_text, ctx.words)
-        and _plain_frac(ctx, cand.banner_rows) >= auto_rules.BAND_JUNK_PLAIN_MIN
+        and _plain_frac(ctx, rows) >= auto_rules.BAND_JUNK_PLAIN_MIN
     ):
         return "strong_keyword"
     if auto_rules.matches_junk_domain(non_stamp_text, ctx.domains):
         return "junk_domain"
-    if _matches_known_wording(ctx, non_stamp_text, cand.banner_nh) or _matches_known_wording(
-        ctx, banner_text, cand.banner_nh
-    ):
+    if _matches_known_wording(ctx, non_stamp_text, banner_nh) or _matches_known_wording(ctx, banner_text, banner_nh):
         return "known_wording"
     return None
+
+
+def _known_at_any_height(ctx: SubsplitContext, text: str) -> bool:
+    wording = keys.wording_key(text)
+    return wording is not None and ctx.decisions.known_junk_wording_height(wording) is not None
 
 
 def _text_has_junk_signal(ctx: SubsplitContext, text: str) -> bool:
@@ -464,9 +484,8 @@ def _text_has_junk_signal(ctx: SubsplitContext, text: str) -> bool:
         or auto_rules.matches_junk_domain(text, ctx.domains)
     ):
         return True
-    rw = keys.wording_key(text)
     # Omit height tolerance on remainder rejection: refuse splitting if it resembles known junk at any height.
-    return rw is not None and ctx.decisions.known_junk_wording_height(rw) is not None
+    return _known_at_any_height(ctx, text)
 
 
 def _remainder_has_junk(ctx: SubsplitContext, lines: Sequence[str]) -> bool:
@@ -503,7 +522,7 @@ def _isolate_pages_candidate(
 ) -> tuple[str, bool] | None:
     banner_tuples, rem_tuples = parts
     _, b_non_stamps = split_compact_stamps(banner_tuples)
-    reason = _pages_banner_reason(ctx, cand, banner_text, b_non_stamps)
+    reason = _pages_banner_reason(ctx, cand.banner_rows, banner_text, b_non_stamps)
     if reason is None:
         return None
     r_stamps, r_non_stamps = split_compact_stamps(rem_tuples)
@@ -607,7 +626,117 @@ def find_subsplit(
         return None
     passing.sort(key=lambda item: item[0])
     for _, sub in passing:
-        if ctx.staff_credits_fn is not None and ctx.staff_credits_fn(ctx.cv, sub.banner_rows, ctx.render_cache):
+        if ctx.staff_credits_fn is not None and ctx.staff_credits_fn(ctx.cv, [sub.banner_rows], ctx.render_cache):
             continue
         return sub
     return None
+
+
+def is_clean(ctx: SubsplitContext, rows: tuple[int, int]) -> bool:
+    """Return True if the text of `rows`, read whole, holds no compact stamp, junk signal or weak junk word."""
+    stamps, others = split_compact_stamps(_read_band(ctx, *rows))
+    texts = [txt for _, _, txt in others]
+    return (
+        not stamps
+        and not _remainder_has_junk(ctx, texts)
+        and not _has_weak_non_dialogue_hit("\n".join(texts), ctx.words)
+    )
+
+
+def _lines_evidence(ctx: SubsplitContext, unit_nh: int, lines: Sequence[ocr.Line]) -> propose.UnitEvidence:
+    text = "\n".join(txt for _, _, txt in lines)
+    return propose.UnitEvidence(
+        ocr_text=text,
+        wording=keys.wording_key(text),
+        unit_height=unit_nh,
+        text_hits=(),
+        domain_hit=auto_rules.matches_junk_domain(text, ctx.domains),
+        qr_urls=(),
+        qr_junk=False,
+        clip_b64=None,
+        semantic_hit=False,
+        semantic_reasons=(),
+        band_metrics=None,
+    )
+
+
+def _splits_text(edge: tuple[int, int], lines: Sequence[ocr.Line]) -> bool:
+    """Return True if `edge` crosses a text line, or is a gutter no wider than the line spacing of 1 text."""
+    start, end = edge
+    if any(top + STRADDLE_PAD_PX < start and bot - STRADDLE_PAD_PX > end for top, bot, _ in lines):
+        return True
+    above = max((ln for ln in lines if (ln[0] + ln[1]) / 2 < start), key=lambda ln: ln[1], default=None)
+    below = min((ln for ln in lines if (ln[0] + ln[1]) / 2 > end), key=lambda ln: ln[0], default=None)
+    if start == end or above is None or below is None:
+        return False
+    return below[0] - above[1] <= min(above[1] - above[0], below[1] - below[0])
+
+
+def _hard_edges(ctx: SubsplitContext, rows: tuple[int, int]) -> list[tuple[int, int]]:
+    """Return the `(start, end)` rows of each hard edge in `rows`, in row order; only a gutter has a height."""
+    found = seams.interior_seams(ctx.cv, *rows, canvas_seams=ctx.canvas_seams, cache=ctx.render_cache)
+    gutters = [(s["start"], s["end"]) for s in found if "gutter" in s["kinds"]]
+    borders = [
+        (s["row"], s["row"])
+        for s in found
+        if "gutter" not in s["kinds"]
+        and "border" in s["kinds"]
+        and ("break" in s["kinds"] or s["score"] >= MIN_PURE_BORDER_SCORE)
+        and not any(start <= s["row"] <= end for start, end in gutters)  # a gutter's wall is no edge of its own
+    ]
+    return sorted([*gutters, *borders])
+
+
+def _spaced_edges(edges_in: Sequence[tuple[int, int]], min_gap: float) -> list[tuple[int, int]]:
+    out: list[tuple[int, int]] = []
+    for start, end in edges_in:
+        if out and start - out[-1][1] < min_gap:
+            if end > start and out[-1][0] == out[-1][1]:
+                out[-1] = (start, end)
+            continue
+        out.append((start, end))
+    return out
+
+
+def _is_junk_part(ctx: SubsplitContext, rows: tuple[int, int], lines: Sequence[ocr.Line]) -> bool:
+    part = _dedup_lines([ln for ln in lines if rows[0] <= (ln[0] + ln[1]) / 2 < rows[1]])
+    text = "\n".join(txt for _, _, txt in part)
+    others = split_compact_stamps(part)[1]
+    if not others or ocr.is_suppressed(text, ctx.words):
+        return False
+    other_text = "\n".join(txt for _, _, txt in others)
+    # A site's stamp beside a short speech line must not make the panel match a stored wording of the stamp.
+    judged = text if 2 * len(ocr.normalize(other_text)) >= len(ocr.normalize(text)) else other_text
+    return (
+        _pages_banner_reason(ctx, rows, judged, others) is not None
+        or _known_at_any_height(ctx, judged)
+        or _known_at_any_height(ctx, other_text)
+    )
+
+
+def carve(ctx: SubsplitContext, rows: tuple[int, int], ev: propose.UnitEvidence | None) -> Carving | None:
+    """Return how to split the block at `rows` between its junk and its other parts, or None to leave it whole."""
+    unit_nh = _norm_rows(ctx, rows)
+    if unit_nh < MIN_UNIT_PX or (ev is not None and not passes_prefilter(ctx, unit_nh, ev)[0]):
+        return None
+    hard = _hard_edges(ctx, rows)
+    if not hard:
+        return None
+    lines = _read_band(ctx, *rows)
+    if ev is None and not passes_prefilter(ctx, unit_nh, _lines_evidence(ctx, unit_nh, lines))[0]:
+        return None
+    min_gap = MIN_CARVE_GAP_PX * ctx.cv.width / ocr.WIDTH
+    inner = _spaced_edges([e for e in hard if not _splits_text(e, lines)], min_gap)
+    bounds = [(rows[0], rows[0]), *inner, (rows[1], rows[1])]
+    parts = [(a[1], b[0]) for a, b in pairwise(bounds)]
+    junk = [part for part in parts if _is_junk_part(ctx, part, lines)]
+    if junk and ctx.staff_credits_fn is not None:
+        credit = ctx.staff_credits_fn(ctx.cv, junk, ctx.render_cache)
+        junk = [p for p in junk if not any(p[0] < run.end and run.start < p[1] for run in credit)]
+    mids = [(a + b) // 2 for a, b in bounds]
+    is_junk = [part in junk for part in parts]
+    cuts = tuple(mids[i] for i in range(1, len(parts)) if is_junk[i - 1] != is_junk[i])
+    if not cuts:
+        return None
+    pieces = pairwise((rows[0], *cuts, rows[1]))
+    return Carving(cuts, tuple(piece for i, piece in enumerate(pieces) if (i % 2 == 0) == is_junk[0]))

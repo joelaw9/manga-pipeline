@@ -168,7 +168,7 @@ def _rule_for_block(
     target: segment.Unit,
     ev: propose.UnitEvidence,
 ) -> str | None:
-    if target["zone"] == "body" or target["kind"] != "block":
+    if target["zone"] == "body" or target["kind"] != "block" or target["id"] in ctx.propose_res.split_off_ids:
         return None
     has_members = bool(ctx.propose_res.lookup.members_of.get(target["id"]))
     in_rule1_scope = ctx.cv.layout == "strip" or target["page_end"] is not None
