@@ -106,7 +106,8 @@ PROFILES: tuple[StampProfile, ...] = (
     StampProfile(
         name="violet",
         anchor=re.compile(r"^[\W_]*(?:https?://)?(?:w{3,4}\.)?violetscans[.,:]?(?:org|com)[\W_]*$", re.IGNORECASE),
-        companions=(re.compile(r"^read\s+(?:this\s+series\s+)?(?:only\s+)?at:?$", re.IGNORECASE),),
+        # OCR reads the colon as a letter.
+        companions=(re.compile(r"^read\s+(?:this\s+series\s+)?(?:only\s+)?at[:!.il1]?$", re.IGNORECASE),),
         mode="pill",
         pad_l=8.5,
         pad_r=4.0,
@@ -194,7 +195,10 @@ PROFILES: tuple[StampProfile, ...] = (
     StampProfile(
         name="acloudmerge",
         anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?acloudmerge[.,:]?com[\W_]*$", re.IGNORECASE),
-        companions=(),
+        companions=(
+            re.compile(r"^colamanga(?:\s*[.,]?\s*com?)?$", re.IGNORECASE),
+            re.compile(r"^[.,]?\s?com$", re.IGNORECASE),
+        ),
         mode="lines",
     ),
     StampProfile(
@@ -359,12 +363,13 @@ def _project_unit_boxes(
         spans = canvas.box_to_pages(cv, cbox, min_share=0.0)
         if not spans:
             continue
-        if any(p.anchor.match(norm) for p in PROFILES) and len(spans) > 1:
-            return [], "stamp anchor spans multiple pages"
-        for sp in spans:
-            if any(_boxes_overlap(sp.box, ob) for ob in existing_overlays.get(sp.page, ())):
-                continue
-            items.append(_NativeBox(idx, sp.pos, sp.page, sp.box, raw_text, norm))
+        bare = [sp for sp in spans if not any(_boxes_overlap(sp.box, ob) for ob in existing_overlays.get(sp.page, ()))]
+        if _match_profile(norm) is not None:
+            if len(bare) < len(spans):
+                continue  # painted already; OCR may read its line a few rows over a page seam
+            if len(spans) > 1:
+                return [], "stamp anchor spans multiple pages"
+        items.extend(_NativeBox(idx, sp.pos, sp.page, sp.box, raw_text, norm) for sp in bare)
     return items, None
 
 
