@@ -635,6 +635,25 @@ def _make_staff_credits_fn(cfg: config.Config) -> subsplit.StaffCreditsFn:
     return staff_credits_fn
 
 
+def _series_has_ocr_stamp(conn: db.Connection, series_id: int) -> bool:
+    """Return whether any confirmed published file in `series_id` has a non-`bad`-audited `ocr_stamp:*` unit."""
+    row = conn.execute(
+        """SELECT 1
+        FROM published_file pf
+        JOIN judged_unit ju ON ju.dossier_id = pf.junk_dossier
+        LEFT JOIN infill_audit ia
+          ON ia.dossier_id = ju.dossier_id AND ia.unit_no = ju.unit_no
+        WHERE pf.series_id = %s
+          AND pf.state = 'confirmed'
+          AND pf.junk_dossier IS NOT NULL
+          AND ju.rule LIKE 'ocr_stamp:%%'
+          AND COALESCE(ia.answer, '') <> 'bad'
+        LIMIT 1""",
+        (series_id,),
+    ).fetchone()
+    return row is not None
+
+
 def run_options(cfg: config.Config, conn: db.Connection, rcfg: RunConfig, *, with_semantic: bool) -> runner.RunOptions:
     """Return the runner's options for 1 chapter; `with_semantic`: those of the decide pass. Writes nothing."""
     chapter, key = rcfg.chapter, rcfg.key
@@ -683,6 +702,7 @@ def run_options(cfg: config.Config, conn: db.Connection, rcfg: RunConfig, *, wit
     ocr_boxes_fn = _make_ocr_boxes_fn(cfg) if with_semantic else None
     staff_credits_fn = _make_staff_credits_fn(cfg) if with_semantic else None
     inpaint_fn = inpaint.for_config(cfg) if with_semantic else None
+    series_has_ocr_stamp = _series_has_ocr_stamp(conn, chapter["series_id"]) if with_semantic else False
     return runner.RunOptions(
         series_key=key,
         chapter_id=chapter["id"],
@@ -711,6 +731,7 @@ def run_options(cfg: config.Config, conn: db.Connection, rcfg: RunConfig, *, wit
         staff_credits_fn=staff_credits_fn,
         inpaint_fn=inpaint_fn,
         ocr_boxes_fn=ocr_boxes_fn,
+        series_has_ocr_stamp=series_has_ocr_stamp,
     )
 
 

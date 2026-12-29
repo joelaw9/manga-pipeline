@@ -90,14 +90,36 @@ def _ctx(
             ],
             False,
         ),
-        ("harimanga", [((300, 100, 520, 132), "harimanga.com"), ((320, 72, 410, 94), "READ AT")], False),
         ("likemanga", [((300, 100, 520, 132), "likemanga.io")], True),
+        ("likemanga", [((300, 100, 520, 132), "ljkemanga.jo")], True),
+        ("likemanga", [((300, 100, 520, 132), "likemanga ink")], True),
+        ("violet", [((380, 120, 580, 152), "wwww.violetscans.org")], True),
+        ("drake", [((260, 100, 520, 132), "website drakescans.com")], True),
+        ("drake", [((260, 100, 520, 132), "at drakescans,com")], True),
         ("lua", [((400, 110, 580, 140), "LUACOMIC.ORG")], True),
         ("mangastic", [((300, 100, 520, 132), "mangastic9.com"), ((320, 72, 410, 94), "READ AT")], False),
         ("mangastic", [((300, 100, 520, 132), "Read at MANGASTIC9COM")], True),
         ("mangastic", [((300, 100, 520, 132), "mangastic9,com")], True),
         ("mangastic", [((300, 100, 520, 132), "MangaStic.me")], True),
         ("mangastic", [((300, 100, 520, 132), "MangaStic.cc")], True),
+        ("mangayy", [((300, 100, 520, 132), "mangayy.org")], True),
+        ("mangayy", [((300, 100, 520, 132), "mangayy.com")], True),
+        ("1stkissmanga", [((300, 100, 540, 132), "1stkissmanga.io")], True),
+        ("1stkissmanga", [((300, 100, 540, 132), "1stkissmanga.me")], True),
+        (
+            "manhuaplus",
+            [((300, 100, 520, 132), "manhuaplus.com"), ((320, 72, 440, 94), "READ FIRST AT:")],
+            False,
+        ),
+        ("manhuaga", [((300, 100, 520, 132), "manhuaga.com"), ((320, 72, 410, 94), "READ AT")], False),
+        ("mgread", [((300, 100, 520, 132), "mgread.io")], True),
+        ("mgread", [((300, 100, 520, 132), "mgread.com")], True),
+        ("acloudmerge", [((300, 100, 520, 132), "acloudmerge.com")], True),
+        ("artlapsa", [((300, 100, 480, 126), "artlapsa.com")], True),
+        ("rinkocomics", [((300, 100, 480, 126), "rinkocomics.com")], True),
+        ("asmotoon", [((300, 100, 500, 128), "asmotoon.com"), ((320, 72, 410, 94), "READ AT:")], True),
+        ("nightscans", [((300, 100, 500, 128), "from: night-scans.org"), ((320, 72, 410, 94), "READ AT")], True),
+        ("bibimanga", [((380, 260, 484, 276), "bibimanga.com"), ((380, 222, 484, 238), "BiBiManga")], True),
     ],
     ids=[
         "asura-flush-left",
@@ -109,14 +131,32 @@ def _ctx(
         "madara",
         "madara-companion",
         "drake-lines",
-        "harimanga-lines",
         "likemanga-lines",
+        "likemanga-ocr-typo-jo",
+        "likemanga-space-ink",
+        "violet-wwww",
+        "drake-website",
+        "drake-at-comma",
         "lua-org",
         "mangastic-lines",
         "mangastic-lost-dot",
         "mangastic-misread-dot",
         "mangastic-me",
         "mangastic-cc",
+        "mangayy-org",
+        "mangayy-com",
+        "1stkissmanga-io",
+        "1stkissmanga-me",
+        "manhuaplus-lines",
+        "manhuaga-lines",
+        "mgread-io",
+        "mgread-com",
+        "acloudmerge-com",
+        "artlapsa-pill",
+        "rinkocomics-pill",
+        "asmotoon-pill",
+        "nightscans-pill",
+        "bibimanga-pill",
     ],
 )
 def test_every_profile_matches_and_builds_expected_mask(
@@ -375,7 +415,7 @@ def test_likemanga_line_at_the_top_of_the_first_page_is_painted_from_row_0(tmp_p
         (500, (300, 485, 520, 515), "likemanga.io", "multiple pages"),
         (500, (300, 465, 520, 495), "likemanga.io", "page boundary"),
         (4, (300, 500, 520, 504), "likemanga.io", "page boundary"),
-        (500, (300, 503, 520, 533), "harimanga.com", "page boundary"),
+        (500, (300, 503, 520, 533), "drakescans.com", "page boundary"),
     ],
     ids=["across-the-seam", "clearance-over-the-bottom-edge", "page-of-4-rows", "another-site-below-the-seam"],
 )
@@ -434,3 +474,72 @@ def test_dedups_tile_overlap_and_skips_taken_or_existing_overlays(tmp_path: Path
     )
     assert covered.matches == ()
     assert covered.refused is None
+
+
+@budget(load="fs")
+def test_companion_v_gap_override_for_bibimanga(tmp_path: Path):
+    """`bibimanga` accepts a companion at ~1.4*scale (below its 1.8 override) and skips one beyond 1.8*scale."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    anchor: ocr.TextBox = ((380, 260, 484, 276), "bibimanga.com")  # aw=104, cw=8.0, scale=16.0
+    # v_gap = 260 - 238 = 22 = 1.375 * scale -> joins with bibimanga's 1.8 override.
+    joined = ocr_stamps.find_stamps(seg.cv, seg.units[0], [anchor, ((380, 222, 484, 238), "BiBiManga")], _ctx())
+    assert joined.refused is None
+    assert len(joined.matches) == 1
+    assert joined.matches[0].box[1] <= 156
+
+    # v_gap = 260 - 126 = 134 >> 1.8 * scale (= 28.8) -> does not join into the stamp box.
+    far = ocr_stamps.find_stamps(seg.cv, seg.units[0], [anchor, ((380, 110, 484, 126), "BiBiManga")], _ctx())
+    assert far.refused is None
+    assert len(far.matches) == 1
+    assert far.matches[0].box[1] > 126
+
+
+@budget(load="fs")
+def test_rotated_pill_anchor_is_refused_before_opening_native_page(tmp_path: Path):
+    """A vertically rotated pill anchor (`bw < bh`) is refused before opening the native page."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    Path(seg.cv.pages[0]["path"]).unlink()
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [((100, 200, 132, 420), "asurascans.com")], _ctx())
+    assert res.matches == ()
+    assert res.refused == "asura anchor is rotated vertically"
+
+
+@budget(load="fs")
+def test_unprofiled_harimanga_is_ignored_and_refuses_co_stamped_units(tmp_path: Path):
+    """`harimanga.com` matches no profile alone and blocks co-stamped `likemanga.io` units as residual junk."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    alone = ocr_stamps.find_stamps(seg.cv, seg.units[0], [((300, 100, 520, 132), "harimanga.com")], _ctx())
+    assert alone.matches == ()
+    assert alone.refused is None
+
+    co = ocr_stamps.find_stamps(
+        seg.cv,
+        seg.units[0],
+        [((300, 100, 520, 132), "harimanga.com"), ((300, 400, 520, 432), "likemanga.io")],
+        _ctx(),
+    )
+    assert co.matches == ()
+    assert co.refused is not None
+    assert "residual" in co.refused
+
+
+@budget(load="fs")
+def test_residual_clean_checks_non_overlaid_boxes(tmp_path: Path):
+    """`residual_clean` rejects junk keywords/domains and ignores overlaid or taken boxes."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    u = seg.units[0]
+    assert ocr_stamps.residual_clean(seg.cv, u, [((100, 100, 260, 130), "Hello there!")], _ctx())
+    assert not ocr_stamps.residual_clean(seg.cv, u, [((100, 100, 260, 130), "join our discord")], _ctx())
+    assert not ocr_stamps.residual_clean(seg.cv, u, [((100, 100, 260, 130), "flamescans.org")], _ctx())
+    assert ocr_stamps.residual_clean(
+        seg.cv,
+        u,
+        [((100, 100, 260, 130), "join our discord")],
+        _ctx(existing_overlays={0: [(90, 90, 270, 140)]}),
+    )
+    assert ocr_stamps.residual_clean(
+        seg.cv,
+        u,
+        [((100, 100, 260, 130), "flamescans.org")],
+        _ctx(taken_ranges=((90, 140),)),
+    )
