@@ -287,10 +287,11 @@ class StampMatch(NamedTuple):
 
 
 class StampResult(NamedTuple):
-    """Outcome of `find_stamps` for 1 unit."""
+    """Outcome of `find_stamps` for 1 unit; `lines`: the canvas rows of each address not painted before."""
 
     matches: tuple[StampMatch, ...]
     refused: str | None = None
+    lines: tuple[tuple[int, int], ...] = ()
 
 
 class _NativeBox(NamedTuple):
@@ -354,8 +355,10 @@ def _project_unit_boxes(
     ocr_boxes: Sequence[ocr.TextBox],
     taken_ranges: Sequence[tuple[int, int]],
     existing_overlays: Mapping[int, Sequence[images.Box]],
-) -> tuple[list[_NativeBox], str | None]:
+) -> tuple[list[_NativeBox], tuple[tuple[int, int], ...], str | None]:
     items: list[_NativeBox] = []
+    lines: list[tuple[int, int]] = []
+    split = False
     for idx, (local_box, raw_text, norm) in enumerate(_dedup_boxes(ocr_boxes)):
         lx0, ly0, lx1, ly1 = local_box
         cbox: images.Box = (lx0, ly0 + top, lx1, ly1 + top)
@@ -368,10 +371,11 @@ def _project_unit_boxes(
         if _match_profile(norm) is not None:
             if len(bare) < len(spans):
                 continue  # painted already; OCR may read its line a few rows over a page seam
+            lines.append((cbox[1], cbox[3]))
             if len(spans) > 1:
-                return [], "stamp anchor spans multiple pages"
+                split = True
         items.extend(_NativeBox(idx, sp.pos, sp.page, sp.box, raw_text, norm) for sp in bare)
-    return items, None
+    return items, tuple(lines), "stamp anchor spans multiple pages" if split else None
 
 
 def _match_profile(norm: str) -> StampProfile | None:
@@ -648,7 +652,7 @@ def residual_clean(
     ctx: StampContext,
 ) -> bool:
     """Return whether `unit`'s non-taken, non-overlaid OCR boxes hold no junk keyword or pure-junk domain."""
-    items, proj_err = _project_unit_boxes(
+    items, _, proj_err = _project_unit_boxes(
         cv,
         unit["rows"][0],
         ocr_boxes,
@@ -665,7 +669,7 @@ def find_stamps(
     ctx: StampContext,
 ) -> StampResult:
     """Detect and validate all OCR-anchored stamps inside `unit`; refuses all-or-nothing on any hazard."""
-    items, proj_err = _project_unit_boxes(
+    items, lines, proj_err = _project_unit_boxes(
         cv,
         unit["rows"][0],
         ocr_boxes,
@@ -673,19 +677,19 @@ def find_stamps(
         ctx.existing_overlays or {},
     )
     if proj_err is not None:
-        return StampResult((), proj_err)
+        return StampResult((), proj_err, lines)
     clusters, used_indices = _cluster_anchors(items)
     if not clusters:
         return StampResult(())
     residual_err = _check_residual(items, used_indices, ctx.words, ctx.domains)
     if residual_err is not None:
-        return StampResult((), residual_err)
+        return StampResult((), residual_err, lines)
 
     build_ctx = _StampBuildCtx(cv, items, ctx.native_cache)
     matches: list[StampMatch] = []
     for anchor, prof, comps in clusters:
         built = _build_one_stamp(anchor, comps, prof, used_indices, build_ctx)
         if isinstance(built, str):
-            return StampResult((), built)
+            return StampResult((), built, lines)
         matches.append(built)
-    return StampResult(tuple(matches))
+    return StampResult(tuple(matches), None, lines)

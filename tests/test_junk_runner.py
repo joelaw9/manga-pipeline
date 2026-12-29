@@ -3,6 +3,7 @@
 import json
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Any, cast
 
 import numpy as np
 import pytest
@@ -2212,7 +2213,7 @@ def test_runner_ocr_stamps_pass3_strip_body_and_pass2_evaluated_guard(tmp_path: 
     assert 3 not in [op["page"] for op in res_gated.edit["ops"] if op["op"] == "infill"]
 
 
-def _run_stamp_on_page_3(tmp_path: Path, route: str, *, crossed: bool) -> runner.RunResult:
+def _run_stamp_on_page_3(tmp_path: Path, route: str, *, crossed: bool, asked: bool = False) -> runner.RunResult:
     """Run 8 pages with an asura line on plain ground in page 3; `crossed`: a dark stroke crosses its mask's edge."""
     pages = [_make_art(1000, 600, seed=150 + i) for i in range(8)]
     pages[3][:60] = pages[3][940:] = 255  # makes the art between them a body block of its own
@@ -2249,6 +2250,7 @@ def _run_stamp_on_page_3(tmp_path: Path, route: str, *, crossed: bool) -> runner
         series_has_ocr_stamp=True,
         ml_score_fn=lambda _inp: ml_scorer.Score(0.05, "keep"),
         ocr_boxes_fn=boxes,
+        has_open_question_fn=lambda _sig: asked,
     )
     return runner.run_chapter(seg, dec, opts, scan=scan)
 
@@ -2790,3 +2792,335 @@ def test_a_contains_junk_block_split_at_its_edge_clears_only_with_a_clean_rest(t
     done = runner.run_chapter(seg, _decided(mixed, ("junk", "signature", card.key_value, None)), opts)
     assert done.status == "done", done.reason
     assert len(done.kept_notes) == kept
+
+
+def _run_two_stamped_pages(
+    tmp_path: Path, *, crossed: bool = False, decided: bool = False, asked: bool = False, prob: float = 0.05
+) -> runner.RunResult:
+    """Run 8 pages where 1 block spans pages 3 and 4, each with a stamp; a content block fills the rest of page 4."""
+    pages = [_make_art(1000, 600, seed=170 + i) for i in range(8)]
+    pages[3][:60] = 255
+    pages[4][600:660] = pages[4][960:] = 255
+    pages[3][340:520, 150:510] = pages[4][340:520, 150:510] = 255
+    if crossed:
+        pages[3][436:500, 300:340] = 20
+    specs = [_save_page(tmp_path, f"two{i}.png", arr) for i, arr in enumerate(pages)]
+    seg = segment.segment_chapter([x[0] for x in specs], [x[1] for x in specs], [x[2] for x in specs], layout="pages")
+    assert {(3060, 4600), (4660, 4960)} <= {u["rows"] for u in seg.units}
+    dec = decision_store.Decisions.of_index(
+        decision_store.index_of(
+            [_dec_row(81, "content")] if decided else [],
+            [(81, "signature", next(u for u in seg.units if u["rows"] == (4660, 4960))["signature"], None)]
+            if decided
+            else [],
+        ),
+        "s",
+    )
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    page_sigs = [images.sig_to_str(images.signature(Image.fromarray(pages[i]))) for i in (3, 4)]
+    line: ocr.TextBox = ((260, 400, 400, 430), "asurascans.com")
+    low: ocr.TextBox = ((260, 750, 400, 780), "asurascans.com")
+
+    def boxes(im: Image.Image) -> list[ocr.TextBox]:
+        rgb = np.asarray(im)
+        if np.array_equal(rgb, pages[4]):
+            return [line, low] if decided else [line]
+        return [line] if np.array_equal(rgb, pages[3]) else []
+
+    opts = _opts(write_nothing=True)._replace(
+        words=_stamp_words(),
+        series_has_ocr_stamp=True,
+        ml_score_fn=lambda _inp: ml_scorer.Score(prob, "keep"),
+        ocr_boxes_fn=boxes,
+        has_open_question_fn=lambda sig: asked and sig in page_sigs,
+    )
+    return runner.run_chapter(seg, dec, opts, scan=scan)
+
+
+def _unpainted(res: runner.RunResult) -> list[dict[str, Any]]:
+    assert res.dossier is not None
+    assert not [j for j in res.dossier.judged_units if j.resolution == "kept" and j.determiner == "rule"]
+    return cast("list[dict[str, Any]]", res.dossier.document.get("unpainted_stamps", []))
+
+
+@budget(load="fs", seconds=5.0)
+def test_runner_records_a_refused_stamp_after_painting_the_blocks_other_page(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """A block over 2 pages is recorded for page 3's refused stamp and page 4's clean one is painted all the same."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    res = _run_two_stamped_pages(tmp_path, crossed=True)
+    assert _infilled_pages(res) == [4]
+    assert _unpainted(res) == [
+        {"page": 3, "rows": [400, 430], "reason": "asura stamp edge crosses ink on plain ground"}
+    ]
+    assert res.kept_notes == ()
+
+
+@budget(load="fs", seconds=5.0)
+def test_runner_records_a_stamp_the_ml_gate_stops(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """The stamp of each page the ML gate does not clear is listed once."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    res = _run_two_stamped_pages(tmp_path, prob=0.5)
+    assert _infilled_pages(res) == []
+    assert [(x["page"], x["reason"]) for x in _unpainted(res)] == [
+        (3, "the ML gate did not clear the unit"),
+        (4, "the ML gate did not clear the unit"),
+    ]
+
+
+@budget(load="fs", seconds=5.0)
+def test_runner_records_the_stamps_of_a_page_left_for_its_decided_unit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Page 4 is not painted because 1 of its stamps lies on a decided block: only its other stamp is listed."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    scored: list[str] = []
+
+    def passes(*_args: object, ocr_text: str) -> bool:
+        scored.append(ocr_text)
+        return True
+
+    monkeypatch.setattr(runner, "_proactive_ml_passes", passes)
+    res = _run_two_stamped_pages(tmp_path, decided=True)
+    assert scored == ["asurascans.com"], "page 4 is left before the ML gate"
+    assert _infilled_pages(res) == [3]
+    assert _unpainted(res) == [{"page": 4, "rows": [400, 430], "reason": "a stamp of the page lies on a decided unit"}]
+
+
+@budget(load="fs", seconds=5.0)
+def test_runner_names_a_refusal_before_an_open_question_on_the_page(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Both pages have an open question: page 3's stamp is listed as refused, page 4's for the question."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    res = _run_two_stamped_pages(tmp_path, crossed=True, asked=True)
+    assert _infilled_pages(res) == []
+    assert [(x["page"], x["reason"]) for x in _unpainted(res)] == [
+        (3, "asura stamp edge crosses ink on plain ground"),
+        (4, "a question on the unit is open"),
+    ]
+
+
+@budget(load="fs", seconds=5.0)
+@pytest.mark.parametrize(
+    ("route", "expected"),
+    [
+        ("cached", ["asura stamp edge crosses ink on plain ground"]),
+        ("body", ["asura stamp edge crosses ink on plain ground"]),
+        ("kept", []),
+        ("proposed", None),
+    ],
+)
+def test_runner_lists_a_refused_stamp_unless_its_unit_is_decided_or_proposed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, expected: list[str] | None
+):
+    """A refused stamp is listed for the cached and the body route; a kept unit's is its own record."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    res = _run_stamp_on_page_3(tmp_path, route, crossed=True)
+    if expected is None:
+        assert res.dossier is None, "the chapter waits for its question"
+        return
+    assert res.dossier is not None
+    listed = cast("list[dict[str, Any]]", res.dossier.document.get("unpainted_stamps", []))
+    assert [x["reason"] for x in listed] == expected
+    assert all(x["page"] == 3 and x["rows"] == [400, 430] for x in listed)
+
+
+@budget(load="fs", seconds=5.0)
+@pytest.mark.parametrize("covered", [False, True], ids=["bare", "painted-by-a-template"])
+def test_runner_lists_a_stamp_the_ml_gate_stops_in_a_cached_unit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, covered: bool
+):
+    """A cached stamp the ML gate stops is listed; one that a remembered template painted before is not."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    monkeypatch.setattr(runner, "_proactive_ml_passes", lambda *_, **_k: False)
+    if covered:
+        monkeypatch.setattr(runner, "_existing_overlay_boxes", lambda _state: {3: [(250, 390, 410, 440)]})
+    res = _run_stamp_on_page_3(tmp_path, "cached", crossed=False)
+    assert _infilled_pages(res) == []
+    assert [x["reason"] for x in _unpainted(res)] == ([] if covered else ["the ML gate did not clear the unit"])
+
+
+@budget(load="fs", seconds=5.0)
+def test_runner_lists_a_stamp_in_a_cached_unit_no_pass_may_paint(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A cached stamp in a unit every pass skips is listed after 1 reading of the unit."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    monkeypatch.setattr(runner, "PROACTIVE_MIN_NORM_HEIGHT", 5000)
+    res = _run_stamp_on_page_3(tmp_path, "cached", crossed=False)
+    assert [x["reason"] for x in _unpainted(res)] == ["no stamp pass may paint in this unit"]
+
+
+@budget(load="fs", seconds=5.0)
+def test_runner_lists_a_refused_stamp_of_a_strip_body_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A strip's body block whose stamp touches other text is not painted: the stamp is listed by its page's rows."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    arr = np.full((12000, 600, 3), 255, dtype=np.uint8)
+    arr[0:4000] = _make_art(4000, 600, seed=131)
+    arr[4900:5600] = _make_art(700, 600, seed=132)
+    arr[6000:12000] = _make_art(6000, 600, seed=133)
+    path, name, size = _save_page(tmp_path, "strip_refused.png", arr)
+    seg = segment.segment_chapter([path], [name], [size], layout="strip")
+    assert [u["rows"] for u in seg.units if u["zone"] == "body"] == [(4900, 5600)]
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    lines: list[ocr.TextBox] = [((260, 80, 400, 110), "asurascans.com"), ((300, 112, 420, 140), "dialogue")]
+    opts = _opts(write_nothing=True)._replace(
+        words=_stamp_words(),
+        series_has_ocr_stamp=True,
+        ml_score_fn=lambda _inp: ml_scorer.Score(0.05, "keep"),
+        ocr_boxes_fn=lambda im: lines if im.height == 700 else [],
+    )
+    res = runner.run_chapter(
+        seg, decision_store.Decisions.of_index(decision_store.index_of([], []), "s"), opts, scan=scan
+    )
+    assert _infilled_pages(res) == []
+    assert _unpainted(res) == [{"page": 0, "rows": [4980, 5010], "reason": "asura stamp overlaps non-stamp OCR text"}]
+
+
+@budget(load="fs", seconds=5.0)
+def test_runner_leaves_out_a_leafs_stamp_that_lies_on_a_decided_block(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """An undecided leaf holds 2 stamps, 1 on a block decided `content`: only the other is listed."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    pages = [_make_art(1000, 600, seed=150 + i) for i in range(8)]
+    pages[1][:60] = pages[1][340:420] = pages[1][940:] = 255  # 2 blocks inside the page's leaf
+    specs = [_save_page(tmp_path, f"leaf{i}.png", arr) for i, arr in enumerate(pages)]
+    seg = segment.segment_chapter([x[0] for x in specs], [x[1] for x in specs], [x[2] for x in specs], layout="pages")
+    leaf = next(u for u in seg.units if u["rows"] == (1000, 2000))
+    block = next(u for u in seg.units if u["rows"] == (1060, 1340))
+    assert block["id"] in leaf["members"]
+    dec = decision_store.Decisions.of_index(
+        decision_store.index_of([_dec_row(82, "content")], [(82, "signature", block["signature"], None)]), "s"
+    )
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={leaf["id"]: _stamp_ev("asurascans.com", 1000)._replace(text_hits=(), domain_hit=False)},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    lines: list[ocr.TextBox] = [((260, 160, 400, 190), "asurascans.com"), ((260, 600, 400, 630), "asurascans.com")]
+    opts = _opts(write_nothing=True)._replace(
+        words=_stamp_words(),
+        series_has_ocr_stamp=True,
+        ml_score_fn=lambda _inp: ml_scorer.Score(0.05, "keep"),
+        ocr_boxes_fn=lambda im: lines if np.array_equal(np.asarray(im), pages[1]) else [],
+    )
+    res = runner.run_chapter(seg, dec, opts, scan=scan)
+    assert _infilled_pages(res) == []
+    assert [(x["page"], x["rows"]) for x in _unpainted(res)] == [(1, [600, 630])]
+
+
+@budget(load="fs", seconds=5.0)
+def test_runner_lists_a_stamp_in_a_cached_unit_with_an_open_question(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A cached stamp left for the question on its unit is listed with that reason."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    res = _run_stamp_on_page_3(tmp_path, "cached", crossed=False, asked=True)
+    assert _infilled_pages(res) == []
+    assert [x["reason"] for x in _unpainted(res)] == ["a question on the unit is open"]
+
+
+@budget(load="fs", seconds=5.0)
+def test_runner_lists_a_stamp_of_a_leaf_and_its_block_once(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A leaf and the block in it both hold the stamp in cached text: it is listed once, as the block's refusal."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    pages = [_make_art(1000, 600, seed=150 + i) for i in range(8)]
+    pages[1][:60] = pages[1][620:680] = pages[1][940:] = 255
+    specs = [_save_page(tmp_path, f"both{i}.png", arr) for i, arr in enumerate(pages)]
+    seg = segment.segment_chapter([x[0] for x in specs], [x[1] for x in specs], [x[2] for x in specs], layout="pages")
+    leaf = next(u for u in seg.units if u["rows"] == (1000, 2000))
+    block = next(u for u in seg.units if u["rows"] == (1060, 1620))
+    assert block["id"] in leaf["members"]
+    ev = _stamp_ev("asurascans.com", 933)._replace(text_hits=(), domain_hit=False)
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={leaf["id"]: ev, block["id"]: ev},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+
+    def boxes(im: Image.Image) -> list[ocr.TextBox]:
+        rgb = np.asarray(im)
+        if np.array_equal(rgb, pages[1]):
+            return [((260, 160, 400, 190), "asurascans.com")]
+        if np.array_equal(rgb, pages[1][60:620]):
+            return [((260, 100, 400, 130), "asurascans.com"), ((300, 132, 420, 160), "dialogue")]
+        return []
+
+    opts = _opts(write_nothing=True)._replace(
+        words=_stamp_words(),
+        series_has_ocr_stamp=True,
+        ml_score_fn=lambda _inp: ml_scorer.Score(0.05, "keep"),
+        ocr_boxes_fn=boxes,
+    )
+    dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s")
+    res = runner.run_chapter(seg, dec, opts, scan=scan)
+    assert _infilled_pages(res) == []
+    assert _unpainted(res) == [{"page": 1, "rows": [160, 190], "reason": "asura stamp overlaps non-stamp OCR text"}]
+
+
+def _run_line_over_a_seam(
+    tmp_path: Path, middle: list[np.ndarray], rows: tuple[int, int], *, cover: bool
+) -> runner.RunResult:
+    """Run 4 pages, `middle` and 4 more pages with an asura line at canvas `rows`, read in 1 cached block."""
+    pages = [_make_art(1000, 600, seed=190 + i) for i in range(8)]
+    pages[3][:60] = 255
+    pages[4:4] = middle
+    names = [f"seam{i:02}.png" for i in range(len(pages))]
+    if cover:
+        pages.insert(0, _make_art(1000, 600, seed=199))
+        names.insert(0, "000_cover.png")
+    specs = [_save_page(tmp_path, name, arr) for name, arr in zip(names, pages, strict=True)]
+    seg = segment.segment_chapter([x[0] for x in specs], [x[1] for x in specs], [x[2] for x in specs], layout="pages")
+    block = next(u for u in seg.units if u["kind"] == "block" and u["rows"][0] == 3060 and u["rows"][1] >= rows[1])
+    top, end = block["rows"]
+    line: ocr.TextBox = ((260, rows[0] - top, 400, rows[1] - top), "asurascans.com")
+    ev = _stamp_ev("asurascans.com", end - top)._replace(text_hits=(), domain_hit=False)
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={block["id"]: ev},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    opts = _opts(write_nothing=True)._replace(
+        words=_stamp_words(),
+        series_has_ocr_stamp=True,
+        ml_score_fn=lambda _inp: ml_scorer.Score(0.05, "keep"),
+        ocr_boxes_fn=lambda im: [line] if im.height == end - top else [],
+    )
+    dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s")
+    return runner.run_chapter(seg, dec, opts, scan=scan)
+
+
+@budget(load="fs", seconds=5.0)
+@pytest.mark.parametrize("cover", [False, True], ids=["pages", "cover-first"])
+def test_runner_lists_a_line_over_a_seam_on_the_page_that_holds_more_of_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, cover: bool
+):
+    """20 of the line's 32 rows lie on the 4th page and 12 on the next: the 4th is named, by its archive index."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    res = _run_line_over_a_seam(tmp_path, [], (3980, 4012), cover=cover)
+    assert _unpainted(res) == [{"page": 3 + cover, "rows": [980, 1000], "reason": "stamp anchor spans multiple pages"}]
+
+
+@budget(load="fs", seconds=5.0)
+def test_runner_lists_a_line_no_page_holds_a_fifth_of(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """A line over 8 slices of 5 rows each is listed on the first of them."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    slices = [_make_art(5, 600, seed=200 + i) for i in range(8)]
+    res = _run_line_over_a_seam(tmp_path, slices, (4000, 4040), cover=False)
+    assert _unpainted(res) == [{"page": 4, "rows": [0, 5], "reason": "stamp anchor spans multiple pages"}]
