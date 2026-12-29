@@ -239,8 +239,8 @@ class _LoopState:
     carve_attempted: set[tuple[int, int]] = field(default_factory=set)
     carved: list[tuple[int, int]] = field(default_factory=list)
     subsplit_banners: list[tuple[int, int]] = field(default_factory=list)
-    # On `strip`: the rows of each carved block and of each `contains junk` block an edge split divided. Whatever unit
-    # lies inside is removed only by a stored decision or an answer.
+    # On `strip`: the rows of each carved block, of each `contains junk` block an edge split divided, and of each banner
+    # it cut off. Whatever unit lies inside is removed only by a decision stored for its picture or by an answer.
     split_off: list[tuple[int, int]] = field(default_factory=list)
     split_junk: list[tuple[int, int]] = field(default_factory=list)  # their junk pieces: always asked about
     stamp_rows: dict[int, tuple[int, int]] = field(default_factory=dict)
@@ -2169,18 +2169,17 @@ def _replace_with_children(
 
 
 def _makes_split_off(state: _LoopState, target: _SubsplitTarget) -> bool:
-    """Tell whether the pieces of a split `strip` target are split-off pieces."""
+    """Tell whether every piece of a split `strip` target is a split-off piece, and not its banner alone."""
     return _is_unresolved_cj(state, target.uid) or propose.within_any(target.scan_rows, state.split_off)
 
 
 def _record_split_off(
     state: _LoopState, rows: tuple[int, int], children: Sequence[segment.Unit], junk: Sequence[tuple[int, int]]
 ) -> None:
-    """Record that the block at `rows` was split into `children`, of which those inside `junk` are junk."""
+    """Record the split-off pieces at `rows`, and which of the split's `children` are junk: those inside `junk`."""
     state.split_off.append(rows)
-    # A junk piece that is split again is junk only where its own junk pieces are.
-    kept = [r for r in state.split_junk if not propose.within_any(r, [rows])]
-    state.split_junk = [*kept, *(c["rows"] for c in children if propose.within_any(c["rows"], junk))]
+    # The rows of a junk piece that is split again stay listed: each of its parts may be the rest of the ad.
+    state.split_junk.extend(c["rows"] for c in children if propose.within_any(c["rows"], junk))
 
 
 def _commit_subsplit(
@@ -2194,8 +2193,8 @@ def _commit_subsplit(
         state.extra_splits.append(cand.split_row)
     if state.seg.cv.layout == "strip":
         state.subsplit_banners.append(cand.banner_rows)
-        if _makes_split_off(state, target):
-            _record_split_off(state, target.scan_rows, children, [cand.banner_rows])
+        rows = target.scan_rows if _makes_split_off(state, target) else cand.banner_rows
+        _record_split_off(state, rows, children, [cand.banner_rows])
     _replace_with_children(state, work, target, children)
     if cand.remainder_clean:
         state.subsplit_clean_remainders.update(
