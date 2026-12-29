@@ -10,10 +10,11 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import archive, config, db, images, intake, process, workflow
-from manga_pipeline.junk import badges, blank, cut, decision_store, groups, ocr, outcome, question_store
+from manga_pipeline.junk import badges, blank, cut, decision_store, groups, ocr, outcome, question_store, resolver_store
 
 from tests.builders import run_part
 from tests.pages import manga_page
+from tests.test_junk_badges import icon_stamp
 from tests.test_junk_stage import INK_AT, INK_BOX, Site, inked_cbz
 from tests.timing import budget
 
@@ -509,8 +510,8 @@ def test_blank_checks_all_published_files_caches_scan_and_populates_reach(site, 
 
 
 @budget(load="db", seconds=20)
-def test_paint_overlap_distinguishes_covered_partial_and_skipped_on_art(site, monkeypatch):
-    """Overlap checks report covered (incl. shifted-ground multi-word box), partial, and skipped-on-art."""
+def test_paint_overlap_distinguishes_covered_and_skipped_on_art(site, monkeypatch):
+    """Overlap checks report covered (incl. shifted-ground multi-word box) and skipped-on-art."""
     ch = chapter_id(site)
     bx0, by0, bx1, by1 = map(int, BOX.split(","))
 
@@ -538,7 +539,7 @@ def test_paint_overlap_distinguishes_covered_partial_and_skipped_on_art(site, mo
     with pytest.raises(workflow.Refused, match="already blanks this mark"):
         blank.propose(site.cfg, blank.parse(f"{ch}:1", mw_box, None, None))
 
-    # 2. Wider box over a smaller recorded box reports partial overlap with m.box.
+    # 2. A template on plain ground, then on art.
     small_box = f"{bx0 + 4},{by0 + 4},{bx1 - 4},{by1 - 4}"
     p_plain = np.full((1200, 900, 3), 255, np.uint8)
     _draw_mark(p_plain, (bx0 + 8, by0 + 8, bx1 - 8, by1 - 8))
@@ -562,7 +563,7 @@ def test_paint_overlap_distinguishes_covered_partial_and_skipped_on_art(site, mo
     with pytest.raises(workflow.Refused, match="matches this mark but skips it on art"):
         blank.propose(site.cfg, blank.parse(f"{ch}:1", small_box, None, None, blank.BlankOptions(infill=True)))
 
-    # Valid non-ML infill on art -> covered (same box) and partial (wider box).
+    # Valid non-ML infill on art -> covered (same box).
     monkeypatch.setattr(outcome, "infill_safety", lambda *_a, **_kw: (True, None))
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
         conn.execute("UPDATE decision SET active = FALSE, retired_by = 1 WHERE found_by = 'search'")
@@ -571,9 +572,6 @@ def test_paint_overlap_distinguishes_covered_partial_and_skipped_on_art(site, mo
         blank.record(site.cfg, conn, inf_args, digest_of(blank.propose(site.cfg, inf_args)))
     with pytest.raises(workflow.Refused, match="already blanks this mark"):
         blank.propose(site.cfg, inf_args)
-    wider_box = f"{bx0 - 20},{by0 - 20},{bx1 + 20},{by1 + 20}"
-    with pytest.raises(workflow.Refused, match=r"overlaps this mark only partially \(covers "):
-        blank.propose(site.cfg, blank.parse(f"{ch}:1", wider_box, None, None, blank.BlankOptions(infill=True)))
 
     # ML determiner on infill template -> matches but skips it on art.
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
@@ -615,6 +613,120 @@ def test_plain_apply_if_clean_prints_skipped_on_art_lines(site, monkeypatch):
     assert "found 2 times in the chapter: page 0 (1), page 1 (1)" in joined_inf, joined_inf
     assert not any(ln.startswith("skipped on art ") for ln in out_inf), joined_inf
     assert "0 skipped on art" in joined_inf, joined_inf
+
+
+WHITE = "255,255,255"
+SOLID = blank.BlankOptions(solid=True)
+
+
+def _speckled(patch: np.ndarray) -> np.ndarray:
+    """Return a patch up to 12 levels darker, pixel by pixel: the same mark after another compression."""
+    return patch - np.random.default_rng(4).integers(0, 13, (*patch.shape[:2], 1), dtype=np.uint8) * (patch > 12)
+
+
+def _stamped(patch: np.ndarray, at: tuple[int, int]) -> np.ndarray:
+    """Return an 800x1000 white page with `patch` at `at` (x, y)."""
+    page = np.full((1000, 800, 3), 255, np.uint8)
+    x, y = at
+    page[y : y + patch.shape[0], x : x + patch.shape[1]] = patch
+    return page
+
+
+def _write_pages(site, *pages: np.ndarray) -> int:
+    """Write the site's 1 chapter's download anew with `pages`; return the chapter's id."""
+    ch = chapter_id(site)
+    with closing(db.connect(site.cfg)) as conn:
+        stored = db.one_row(conn, "SELECT download_path FROM chapter WHERE id = %s", (ch,))[0]
+    members = [(f"{n:03}.png", _png_bytes(p)) for n, p in enumerate(pages, 1)]
+    archive.write(config.to_local(site.cfg, stored), members)
+    return ch
+
+
+def _record(site, args: blank.BlankArgs) -> tuple[int, str]:
+    """Propose and record a paint template; return its decision id and the proposal's text."""
+    lines = blank.propose(site.cfg, args)
+    with closing(db.connect(site.cfg)) as conn:
+        blank.record(site.cfg, conn, args, digest_of(lines))
+        newest = db.one_row(conn, "SELECT max(id) FROM decision WHERE found_by = 'search'")[0]
+    return int(newest), "\n".join(lines)
+
+
+def _clean_and_speckled_stamps(site) -> int:
+    """Write the icon stamp clean at (100, 100) of page 0 and speckled at (300, 500) of page 1; return the chapter."""
+    stamp = icon_stamp(mirrored=False)
+    return _write_pages(site, _stamped(stamp, (100, 100)), _stamped(_speckled(stamp), (300, 500)))
+
+
+LEFT_CLEAN = "100,100,209,140"  # the stamp's icon and first letters on page 0
+RIGHT_CLEAN = "209,100,291,140"  # its last letters there
+LEFT_SPECKLED = "300,500,409,540"
+WHOLE_SPECKLED = "300,500,490,540"  # the whole stamp on page 1
+
+
+@budget(load="db", seconds=20)
+def test_a_solid_template_is_recorded_beside_a_solid_one_that_covers_its_mark_partly(site):
+    ch = _clean_and_speckled_stamps(site)
+    old, _ = _record(site, blank.parse(f"{ch}:0", LEFT_CLEAN, None, WHITE, SOLID))
+    new, text = _record(site, blank.parse(f"{ch}:1", WHOLE_SPECKLED, None, WHITE, SOLID))
+    active = [r[0] for r in site.rows("SELECT id FROM decision WHERE found_by = 'search' AND active ORDER BY id")]
+    assert active == [old, new], "both templates stand side by side"
+    assert "found 1 times in the chapter: page 1 (1)" in text, "page 0, which the old template wins, is not counted"
+
+
+@budget(load="db", seconds=20)
+def test_a_solid_template_over_a_partly_covering_one_is_refused_inside_junk_resolve(site, tmp_path, monkeypatch):
+    ch = _clean_and_speckled_stamps(site)
+    old, _ = _record(site, blank.parse(f"{ch}:0", LEFT_CLEAN, None, WHITE, SOLID))
+    resolve_dir = tmp_path / "resolve"
+    resolver_store.write_scope(resolve_dir, "r1", ["Alpha"], [])
+    monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, "r1")
+    monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(resolve_dir))
+    args = blank.parse(f"{ch}:1", WHOLE_SPECKLED, None, None, blank.BlankOptions(infill=True))
+    with pytest.raises(workflow.Refused, match=rf"decision {old} overlaps this mark only partially \(covers [\d,]+\)$"):
+        blank.propose(site.cfg, args)
+
+
+@budget(load="db", seconds=20)
+def test_a_solid_template_over_a_box_template_is_refused_past_a_partly_covering_solid_one(site):
+    """An old solid template on the mark's left half (listed first: its exact pixels) and a box one on the right."""
+    ch = _clean_and_speckled_stamps(site)
+    _record(site, blank.parse(f"{ch}:1", LEFT_SPECKLED, None, WHITE, SOLID))
+    box, _ = _record(site, blank.parse(f"{ch}:0", RIGHT_CLEAN, None, WHITE))
+    with pytest.raises(workflow.Refused, match=rf"decision {box} overlaps this mark only partially"):
+        blank.propose(site.cfg, blank.parse(f"{ch}:1", WHOLE_SPECKLED, None, WHITE, SOLID))
+
+
+@budget(load="db", seconds=20)
+def test_a_solid_template_that_loses_its_own_mark_to_a_recorded_one_is_refused(site, monkeypatch):
+    """2 templates cut from the same pixels score the same: `_won` is stubbed to give the mark to the old one."""
+    ch = _clean_and_speckled_stamps(site)
+    old, _ = _record(site, blank.parse(f"{ch}:1", LEFT_SPECKLED, None, WHITE, SOLID))
+    monkeypatch.setattr(blank, "_won", lambda *_a: badges.Finds([], []))
+    args = blank.parse(f"{ch}:1", WHOLE_SPECKLED, None, WHITE, SOLID)
+    with pytest.raises(workflow.Refused, match=rf"decision {old} overlaps this mark only partially"):
+        blank.propose(site.cfg, args)
+
+
+@budget(load="db", seconds=20)
+def test_a_published_file_whose_stamp_the_old_template_wins_is_not_counted_or_reached(site):
+    stamp = icon_stamp(mirrored=False)
+    stamp[:, :34] = 0  # a large black icon: the old template does not fit the letters alone
+    letters = _speckled(stamp[:, 36:])
+    ch = _write_pages(site, _stamped(stamp, (100, 100)), _stamped(letters, (300, 500)))
+    path = config.abs_path(site.cfg["paths"]["library"]) / "Alpha" / "ch001.cbz"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    archive.write(path, [("001.png", _png_bytes(_stamped(stamp, (200, 300))))])
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute(
+            """INSERT INTO published_file (series_id, library_path, identity, state, origin)
+            SELECT id, %s, %s, 'confirmed', 'pipeline' FROM series WHERE rules_key = 'Alpha'""",
+            (config.to_stored(site.cfg, path), json.dumps(["", None, None, "1", ""])),
+        )
+    old, _ = _record(site, blank.parse(f"{ch}:0", "100,100,290,140", None, WHITE, SOLID))
+    _, text = _record(site, blank.parse(f"{ch}:1", "300,500,454,540", None, WHITE, SOLID))
+    assert "published files: checked 2, 0 clean hit(s)" in text, "the old template wins the file's only stamp"
+    reached = [r[0] for r in site.rows("SELECT decision_id FROM reach")]
+    assert reached == [old], "only the template that paints the file puts it on the reach list"
 
 
 def _draw_mark(page: np.ndarray, box: tuple[int, int, int, int]) -> None:
