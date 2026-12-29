@@ -1302,7 +1302,10 @@ class _Band(NamedTuple):
 
 
 class _Cutter(NamedTuple):
-    """A cut template as the series is checked with: its badge and pads, its target's label and cut rows."""
+    """A cut template as the series is checked with: its badge and pads, its target's label and cut rows.
+
+    Without `bands` no file's rows are compared.
+    """
 
     badge: badges.Badge
     pads: tuple[int, int]
@@ -1322,14 +1325,15 @@ def band(rgb: np.ndarray, place: Place) -> _Band:
 def unlike(a: _Band, b: _Band) -> float:
     """Return the share of pixels over `UNLIKE_LEVELS` apart where 2 cuts' rows fit best, anchor on anchor.
 
-    Only rows both have are compared, and no shift may leave out more rows than it moves.
+    Only rows both have are compared, and a shift moves a quarter of them at most: a thin cut keeps rows to compare.
     """
     best, level = 1.0, a.anchor - b.anchor
     shared = min(len(a.gray), len(b.gray) + level) - max(0, level)
-    for shift in range(-UNLIKE_SHIFT, UNLIKE_SHIFT + 1):
+    most = min(UNLIKE_SHIFT, max(0, shared) // 4)
+    for shift in range(-most, most + 1):
         off = level + shift
         top, bottom = max(0, off), min(len(a.gray), len(b.gray) + off)
-        if bottom <= top or bottom - top < shared - UNLIKE_SHIFT:
+        if bottom <= top:
             continue
         apart = np.abs(a.gray[top:bottom] - b.gray[top - off : bottom - off]) > UNLIKE_LEVELS
         best = min(best, float(apart.mean()))
@@ -1388,7 +1392,7 @@ def _scan_one_cbz(
         rejected += skipped
         if places:
             removed_by_page[i] = [(p.y0, p.y1) for p in places]
-        if label != cutter.own:
+        if cutter.bands and label != cutter.own:
             looks.extend(
                 Look(label, cbz, p, min(unlike(rows, own) for own in cutter.bands))
                 for p in places
@@ -1513,7 +1517,7 @@ def _place_tiles(label: str, rgb: np.ndarray, place: Place) -> list[tuple[str, I
     if im.width > TILE_W:
         im = im.resize((TILE_W, max(1, round(im.height * TILE_W / im.width))))
     name = f"{label} page {place.page}: rows {place.y0}:{place.y1} go (grey)"
-    step = _tile_max_h(max(200, im.width + 8))
+    step = _tile_max_h(TILE_W + 8)
     return [
         (name if top == 0 else f"{name}, continued", im.crop((0, top, im.width, min(im.height, top + step))))
         for top in range(0, im.height, step)
@@ -1539,29 +1543,6 @@ class _Plan(NamedTuple):
     @property
     def clean(self) -> bool:
         return self.summary is not None and not self.summary.stage2_failures and not self.credits
-
-
-def _own_places[R](
-    cfg: config.Config,
-    args: CutArgs,
-    pages: CbzPages,
-    template: tuple[badges.Badge, tuple[int, int]],
-    use: Callable[[np.ndarray, Place], R],
-) -> list[R]:
-    """Return `use` of each place the template (badge, pads) cuts in its own target, over all its pages."""
-    label = target_label(args.chapter, is_file=args.is_file)
-
-    def on_page(at: tuple[int, bytes]) -> list[R]:
-        rgb = decode_page(label, at[1])
-        return [use(rgb, p) for p in _page_places(rgb, at[0], pages.width, *template)[0]]
-
-    found = in_threads(cfg, on_page, list(zip(pages.indexes, pages.raws, strict=True)))
-    return [r for on in found for r in on]
-
-
-def _cutter(cfg: config.Config, args: CutArgs, pages: CbzPages, badge: badges.Badge, pads: tuple[int, int]) -> _Cutter:
-    own = f"published file {args.chapter}" if args.is_file else f"chapter {args.chapter}"
-    return _Cutter(badge, pads, own, _own_places(cfg, args, pages, (badge, pads), band))
 
 
 def _credits(
@@ -1624,9 +1605,7 @@ def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan
         )
         _check_dossier_removed(args, refusal_ctx)
         summary = (
-            _run_two_stage_check(
-                cfg, open_rows, pub_rows, inp.layout, _cutter(cfg, args, pages, badge, (pad_top, pad_bottom))
-            )
+            _run_two_stage_check(cfg, open_rows, pub_rows, inp.layout, _Cutter(badge, (pad_top, pad_bottom), label, []))
             if run_check
             else None
         )
@@ -1784,11 +1763,15 @@ def _write_cut(
     ]
 
 
-def _series_check(cfg: config.Config, args: CutArgs, plan: _Plan) -> CheckSummary:
-    """Check a planned cut against the series' open chapters and confirmed files as they are now."""
+def _series_check(cfg: config.Config, args: CutArgs, plan: _Plan, bands: list[_Band]) -> CheckSummary:
+    """Check a planned cut against the series' open chapters and confirmed files as they are now.
+
+    `bands` are the target's own cut rows, which the other files' are compared with.
+    """
     with db.read_only_snapshot(cfg) as ro:
         open_rows, pub_rows = load_series_chapters(ro, plan.inputs.series["id"])
-    cutter = _cutter(cfg, args, plan.pages, plan.badge, (plan.pad_top, plan.pad_bottom))
+    own = f"published file {args.chapter}" if args.is_file else f"chapter {args.chapter}"
+    cutter = _Cutter(plan.badge, (plan.pad_top, plan.pad_bottom), own, bands)
     return _run_two_stage_check(cfg, open_rows, pub_rows, plan.inputs.layout, cutter)
 
 
@@ -1808,15 +1791,34 @@ def record(
         raise workflow.Refused(msg)
     matched = load_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state)
     if matched is None:
-        matched = _series_check(cfg, args, plan).matched_pub_ids
+        matched = _series_check(cfg, args, plan, []).matched_pub_ids
     return _write_cut(cfg, conn, args, plan, matched)
+
+
+def _own_places[R](cfg: config.Config, args: CutArgs, plan: _Plan, use: Callable[[np.ndarray, Place], R]) -> list[R]:
+    """Return `use` of each place a planned cut's template cuts in its own target, over all its pages.
+
+    Refused when the rows the cut names are not among them.
+    """
+    label = target_label(args.chapter, is_file=args.is_file)
+    pads = (plan.pad_top, plan.pad_bottom)
+
+    def on_page(at: tuple[int, bytes]) -> list[R]:
+        rgb = decode_page(label, at[1])
+        places = _page_places(rgb, at[0], plan.pages.width, plan.badge, pads)[0]
+        if at[0] == plan.page and not any(p.y0 < plan.y1 and plan.y0 < p.y1 for p in places):
+            msg = f"{label}: the template does not cut its own rows {plan.y0}:{plan.y1}: change the rows"
+            raise workflow.Refused(msg)
+        return [use(rgb, p) for p in places]
+
+    found = in_threads(cfg, on_page, list(zip(plan.pages.indexes, plan.pages.raws, strict=True)))
+    return [r for on in found for r in on]
 
 
 def _own_tiles(cfg: config.Config, args: CutArgs, plan: _Plan) -> list[tuple[str, Image.Image]]:
     """Return the tiles of every place the template cuts in its own target."""
     label = target_label(args.chapter, is_file=args.is_file)
-    pads = (plan.pad_top, plan.pad_bottom)
-    found = _own_places(cfg, args, plan.pages, (plan.badge, pads), lambda rgb, p: _place_tiles(label, rgb, p))
+    found = _own_places(cfg, args, plan, lambda rgb, p: _place_tiles(label, rgb, p))
     return [t for tiles in found for t in tiles]
 
 
@@ -1863,7 +1865,7 @@ def _apply_previewed(
                 " exact same command to check the series and record, else change the rows or record no_safe_geometry"
             )
         return None, [*_summary_lines(plan, args), *sheets, tail, f"digest: {plan.digest}"]
-    summary = _series_check(cfg, args, plan)
+    summary = _series_check(cfg, args, plan, _own_places(cfg, args, plan, band))
     plan = plan._replace(summary=summary)
     if not plan.clean:
         return None, [
@@ -1874,7 +1876,9 @@ def _apply_previewed(
     shown = marker_path(folder, plan.digest, "others")
     differing = sorted((k for k in summary.looks if k.unlike > UNLIKE_MAX), key=lambda k: -k.unlike)[:LOOKS_MAX]
     if differing and not shown.is_file():
-        sheets = _save_previews(args, plan, folder, "others", [t for k in differing for t in _look_tiles(k)])
+        sheets = _save_previews(
+            args, plan, folder, "others", [t for tiles in in_threads(cfg, _look_tiles, differing) for t in tiles]
+        )
         shown.write_text("ok\n", encoding="utf-8")
         return None, [
             *_summary_lines(plan, args),

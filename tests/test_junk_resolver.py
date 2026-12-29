@@ -494,10 +494,13 @@ def test_resolver_cut_previews_every_own_place_before_the_scan(site, monkeypatch
 
 @budget(load="db", seconds=20)
 def test_resolver_cut_is_shown_in_the_files_where_it_differs_before_it_is_recorded(site, monkeypatch, tmp_path):
-    """A file whose cut rows are over 5 % unlike stops the 2nd call once; the own file's other places never do."""
+    """A file whose cut rows are over 5 % unlike stops the 2nd call once; the own file is no such file."""
     page, other = _banner_page(), _banner_page()
     other[124:156, 115:182] = 205  # the same banner with something else inside it
     pf_id, folder = _cut_session(site, monkeypatch, tmp_path, [page, page])
+    seen = []
+    summary_lines = cut.summary_lines
+    monkeypatch.setattr(cut, "summary_lines", lambda s: seen.append(s) or summary_lines(s))
     args = cut.parse(f"{pf_id}:0", "90:190", is_file=True)
     path = config.abs_path(site.cfg["paths"]["library"]) / "CutPrev" / "ch002.cbz"
     path.write_bytes(_cbz_bytes([page, other]))
@@ -515,10 +518,21 @@ def test_resolver_cut_is_shown_in_the_files_where_it_differs_before_it_is_record
         assert (act, _cuts(conn)) == (None, 0)
         assert any(f"most unlike the template's own rows: published file {second} page 1 (" in line for line in out)
         assert len([line for line in out if line.startswith("matches: ")]) == 1
+        assert {look.label for look in seen[-1].looks} == {f"published file {second}"}
         act, out = cut.apply_if_clean(site.cfg, conn, args)
         assert act is not None
         assert any("published files: checked 2" in line for line in out), "the 3rd call checks the series again"
         assert _cuts(conn) == 1
+    assert not list(folder.glob("*.ok"))
+
+
+@budget(load="db", seconds=20)
+def test_resolver_cut_whose_template_misses_its_own_rows_is_refused(site, monkeypatch, tmp_path):
+    """A cut that would not be on its own preview is refused at the first call, and leaves no marker."""
+    pf_id, folder = _cut_session(site, monkeypatch, tmp_path, [_banner_page()])
+    monkeypatch.setattr(cut, "_page_places", lambda *_a: ([], 1))
+    with closing(db.connect(site.cfg)) as conn, pytest.raises(workflow.Refused, match="does not cut its own rows"):
+        cut.apply_if_clean(site.cfg, conn, cut.parse(f"{pf_id}:0", "90:190", is_file=True))
     assert not list(folder.glob("*.ok"))
 
 

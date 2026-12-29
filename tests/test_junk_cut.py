@@ -2,11 +2,12 @@
 
 import io
 import json
+import threading
 import time
 import zipfile
 from contextlib import closing
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import cv2
 import numpy as np
@@ -409,6 +410,7 @@ def test_series_scan_on_threads_gives_the_serial_summary_and_raises_a_share_erro
         return results[label]
 
     threads = cv2.getNumThreads()
+    assert threads > 1, "the test needs OpenCV's own threads to be on"
     got = cut.scan_series_cbzs(cfg, open_rows, pub_rows, scan_one)
     assert got == cut.CheckSummary(
         open_checked=2,
@@ -433,6 +435,28 @@ def test_series_scan_on_threads_gives_the_serial_summary_and_raises_a_share_erro
 
 
 @budget(load="pure")
+def test_in_threads_runs_calls_at_once_and_starts_none_after_an_error():
+    """`convert.workers` calls overlap, OpenCV's own threads off; after an error the waiting calls never run."""
+    both = threading.Barrier(2, timeout=10)
+
+    def meet(_item):
+        both.wait()
+        return cv2.getNumThreads()
+
+    assert cut.in_threads(cast("Any", {"convert": {"workers": 2}}), meet, [1, 2]) == [1, 1]
+    ran = []
+
+    def fail(item):
+        ran.append(item)
+        time.sleep(0.05)
+        raise ConnectionError(item)
+
+    with pytest.raises(ConnectionError, match="0"):
+        cut.in_threads(cast("Any", {"convert": {"workers": 1}}), fail, list(range(50)))
+    assert len(ran) < 5
+
+
+@budget(load="pure")
 def test_unlike_lays_2_cuts_anchor_on_anchor_whatever_rows_are_clipped():
     """The same banner is alike when a page edge clips its rows, and a cut a few rows high still has a share."""
 
@@ -452,6 +476,11 @@ def test_unlike_lays_2_cuts_anchor_on_anchor_whatever_rows_are_clipped():
     assert len(thin.gray) == 4
     assert cut.unlike(thin, thin) == 0
     assert cut.unlike(thin, band(255 - page, 300, 308, 302)) > cut.UNLIKE_MAX
+    line = np.full((28, 800, 3), 255, np.uint8)  # 7 rows once small: blank, 5 of text, blank
+    line[4:24, 100:500] = 0
+    more = line.copy()
+    more[4:24, 600:700] = 0
+    assert cut.unlike(band(line, 0, 28, 0), band(more, 0, 28, 0)) > cut.UNLIKE_MAX, "a blank row must not stand for all"
 
 
 @budget(load="db", seconds=30)
