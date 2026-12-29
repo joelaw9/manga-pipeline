@@ -242,7 +242,6 @@ class _LoopState:
     # On `strip`: the rows of each carved block, of each `contains junk` block an edge split divided, and of each banner
     # it cut off. Whatever unit lies inside is removed only by a decision stored for its picture or by an answer.
     split_off: list[tuple[int, int]] = field(default_factory=list)
-    left_whole: list[tuple[int, int]] = field(default_factory=list)  # undecided `strip` blocks with an unclean rest
     split_junk: list[tuple[int, int]] = field(default_factory=list)  # their junk pieces: always asked about
     stamp_rows: dict[int, tuple[int, int]] = field(default_factory=dict)
     ml_kept_ids: set[int] = field(default_factory=set)
@@ -1100,11 +1099,6 @@ def _propagate_ml_to_children(
         stack.extend(members_of.get(mid, ()))
 
 
-def _ml_may_not_remove(state: _LoopState, rows: tuple[int, int]) -> bool:
-    """Tell whether `rows` lie in a split-off piece or hold a block the edge split left whole."""
-    return propose.within_any(rows, state.split_off) or any(propose.within_any(r, [rows]) for r in state.left_whole)
-
-
 def _apply_acted_ml_sigs(
     state: _LoopState,
     det: determine.DetermineResult,
@@ -1116,7 +1110,11 @@ def _apply_acted_ml_sigs(
     by_id = {u["id"]: u for u in state.active_units}
     for u in state.active_units:
         uid = u["id"]
-        if uid not in det.remaining_proposals or uid in det.judgements or _ml_may_not_remove(state, u["rows"]):
+        if (
+            uid not in det.remaining_proposals
+            or uid in det.judgements
+            or propose.within_any(u["rows"], state.split_off)
+        ):
             continue
         pid = determine.match_acted_ml_sig(u["signature"], _sole_block_sig(state, u), state.acted_ml_sigs)
         if pid is None:
@@ -1238,7 +1236,7 @@ def _score_proposals_for_ml(
                 chapters=chapters,
                 semantic_own_series=sem_ev.semantic_own_series if sem_ev is not None else False,
                 sole_block_sig=_sole_block_sig(state, u),
-                unsafe_junk=_ml_may_not_remove(state, u["rows"])
+                unsafe_junk=propose.within_any(u["rows"], state.split_off)
                 or determine.is_unsafe_junk(
                     u,
                     prop,
@@ -2233,12 +2231,8 @@ def _try_subsplit_unit(
     if target.retire_id is None and any(c["rows"] in existing_rows for c in children):
         return
     new_children = [c for c in children if c["rows"] not in existing_rows]
-    if state.seg.cv.layout == "strip":
-        clean = subsplit.is_clean(sub_ctx, cand.remainder_rows)
-        if not clean and not _is_unresolved_cj(state, target.uid):
-            state.left_whole.append(target.scan_rows)  # nobody would hear of the rest: the block is asked about whole
-            return
-        cand = cand._replace(remainder_clean=clean and _makes_split_off(state, target))
+    if state.seg.cv.layout == "strip" and _makes_split_off(state, target):
+        cand = cand._replace(remainder_clean=subsplit.is_clean(sub_ctx, cand.remainder_rows))
     _commit_subsplit(state, work, target, cand, new_children)
 
 

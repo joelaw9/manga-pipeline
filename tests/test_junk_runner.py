@@ -2750,28 +2750,6 @@ def test_both_parts_of_a_known_edge_card_are_asked_about(tmp_path: Path):
 
 
 @budget(load="fs", seconds=3.0)
-def test_the_edge_split_leaves_an_undecided_block_with_an_unclean_rest_whole(tmp_path: Path):
-    known = "thank you all for coming back to us every week"
-    opts_words = {**_CARD_WORDS, "keywords": ["discord", "raws"], "weak": ["raws"]}
-    for rest, stored in (("hello raws", ()), (known, (("junk", "wording", known, 900),))):
-        seg, _, opts = _bands(tmp_path, [(200, _CARD), (1700, rest)])
-        res = runner.run_chapter(seg, _decided(*stored), opts._replace(words=opts_words))
-        assert [q.rows for q in res.questions] == [seg.units[0]["rows"]], "nobody would hear of the rest"
-
-
-@budget(load="fs", seconds=2.0)
-def test_ml_never_removes_a_block_the_edge_split_left_whole(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
-    seg, spans, opts = _bands(tmp_path, [(100, _CARD), (200, "asurascans")])
-    words = {**_CARD_WORDS, "keywords": ["discord", "asura"], "weak": ["asura"]}
-    certain = opts._replace(
-        words=words, ml_score_fn=lambda _inp: ml_scorer.Score(0.99, "junk"), ml_auto_junk=True, write_nothing=False
-    )
-    res = runner.run_chapter(seg, _decided(), certain)
-    assert [q.rows for q in res.questions] == [(0, spans[1][1])], "its art would go with the card, unasked"
-
-
-@budget(load="fs", seconds=3.0)
 def test_what_the_edge_split_leaves_of_an_undecided_block_is_proposed_as_any_unit(tmp_path: Path):
     seg, spans, opts = _bands(tmp_path, [(200, _CARD), (1200, "hello there")])
     im = canvas.render_rows(seg.cv, *spans[1])
