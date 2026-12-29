@@ -2,10 +2,13 @@
 
 import io
 import json
+import time
 import zipfile
 from contextlib import closing
 from pathlib import Path
+from typing import Any
 
+import cv2
 import numpy as np
 import pytest
 from PIL import Image
@@ -383,6 +386,50 @@ def test_pre_store_check_scales_padding_to_target_file_width(site, run):
     code, out, err = run("junk", "cut", str(ch), "100:270")
     assert code == 0, err
     assert "published files: checked 2, 0 clean hit(s), 1 non-blank skipped" in out, out
+
+
+@budget(load="pure")
+def test_series_scan_on_threads_gives_the_serial_summary_and_raises_a_share_error(monkeypatch, tmp_path):
+    """The files are read several at once, yet counted in their own order; an error of 1 file ends the scan."""
+    cfg: Any = {"convert": {"workers": 4}}
+    results = {
+        "chapter 1": (1, 0, None),
+        "chapter 2": (0, 2, "chapter 2: would drop all 1 content pages"),
+        "published file 11": (2, 1, None),
+        "published file 12": None,
+        "published file 14": (1, 0, "published file 14: would leave 0 px"),
+    }
+    monkeypatch.setattr(cut, "_chapter_cbz", lambda _cfg, _row: tmp_path)
+    monkeypatch.setattr(cut, "published_cbz", lambda _cfg, row: None if row["id"] == 13 else tmp_path)
+    open_rows = [db.row(id=i) for i in (1, 2)]
+    pub_rows = [db.row(id=i) for i in (11, 12, 13, 14)]
+
+    def scan_one(label, _cbz):
+        time.sleep(0.02 if label == "chapter 1" else 0)  # the first file finishes last
+        return results[label]
+
+    threads = cv2.getNumThreads()
+    got = cut.scan_series_cbzs(cfg, open_rows, pub_rows, scan_one)
+    assert got == cut.CheckSummary(
+        open_checked=2,
+        open_hits=1,
+        open_rejected=2,
+        pub_checked=2,
+        pub_hits=3,
+        pub_rejected=1,
+        matched_pub_ids=[11, 14],
+        stage2_failures=["chapter 2: would drop all 1 content pages", "published file 14: would leave 0 px"],
+        skipped=["published file 12 (unreadable)", "published file 13 (unavailable)"],
+    )
+
+    def lost(label, _cbz):
+        if label == "published file 11":
+            raise ConnectionError(label)
+        return results[label]
+
+    with pytest.raises(ConnectionError, match="published file 11"):
+        cut.scan_series_cbzs(cfg, open_rows, pub_rows, lost)
+    assert cv2.getNumThreads() == threads, "OpenCV's own threads are given back"
 
 
 @budget(load="db", seconds=30)

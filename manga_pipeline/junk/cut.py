@@ -21,10 +21,12 @@ import time
 import uuid
 import zipfile
 from collections.abc import Callable, Generator, Mapping, Sequence
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from pathlib import Path
 from types import MappingProxyType
 from typing import NamedTuple
 
+import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
@@ -1089,6 +1091,9 @@ def load_series_chapters(conn: db.Connection, series_id: int) -> tuple[list[db.R
     return open_rows, pub_rows
 
 
+type _Scanned = tuple[int, int, str | None] | str  # hits, rejected and violation, or why the file was skipped
+
+
 class CheckSummary(NamedTuple):
     """Counts and matched published file ids from a pre-store series geometry check."""
 
@@ -1121,27 +1126,63 @@ def summary_lines(summary: CheckSummary, *, rejected_label: str = "non-blank ski
     return lines
 
 
+def in_threads[T, R](cfg: config.Config, fn: Callable[[T], R], items: Sequence[T]) -> list[R]:
+    """Return `fn` of each item, in input order, run on `convert.workers` threads at once.
+
+    Once a call fails (or the wait is interrupted), the calls not started are cancelled; the first failed item's error
+    is raised. OpenCV's own threads are off meanwhile: each worker's core is its own.
+    """
+    own_threads = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    try:
+        with ThreadPoolExecutor(cfg["convert"]["workers"]) as pool:
+            futures = [pool.submit(fn, item) for item in items]
+            try:
+                wait(futures, return_when=FIRST_EXCEPTION)
+            finally:
+                for f in futures:
+                    f.cancel()  # only calls not started: a done or running one stays as it is
+        for f in futures:
+            if not f.cancelled() and (e := f.exception()) is not None:
+                raise e
+        return [f.result() for f in futures]
+    finally:
+        cv2.setNumThreads(own_threads)
+
+
 def scan_series_cbzs(
     cfg: config.Config,
     open_rows: Sequence[db.Row],
     pub_rows: Sequence[db.Row],
     scan_one: Callable[[str, Path], tuple[int, int, str | None] | None],
 ) -> CheckSummary:
-    """Scan all open chapters and confirmed published files of a series via `scan_one`."""
+    """Scan all open chapters and confirmed published files of a series via `scan_one`, several at once."""
+
+    def scan(find: Callable[[config.Config, db.Row], Path | None], noun: str, row: db.Row) -> _Scanned:
+        label = f"{noun} {row['id']}"
+        cbz = find(cfg, row)
+        if cbz is None:
+            return f"{label} (unavailable)"
+        res = scan_one(label, cbz)
+        return f"{label} (unreadable)" if res is None else res
+
+    scanned = in_threads(
+        cfg,
+        lambda job: scan(*job),
+        [
+            *((_chapter_cbz, "chapter", row) for row in open_rows),
+            *((published_cbz, "published file", row) for row in pub_rows),
+        ],
+    )
     open_checked = open_hits = open_rejected = 0
     pub_checked = pub_hits = pub_rejected = 0
     matched_pub_ids: list[int] = []
     stage2_failures: list[str] = []
     skipped: list[str] = []
 
-    for row in open_rows:
-        cbz = _chapter_cbz(cfg, row)
-        if cbz is None:
-            skipped.append(f"chapter {row['id']} (unavailable)")
-            continue
-        res = scan_one(f"chapter {row['id']}", cbz)
-        if res is None:
-            skipped.append(f"chapter {row['id']} (unreadable)")
+    for res in scanned[: len(open_rows)]:
+        if isinstance(res, str):
+            skipped.append(res)
             continue
         hits, rej, violation = res
         open_checked += 1
@@ -1150,14 +1191,9 @@ def scan_series_cbzs(
         if violation is not None:
             stage2_failures.append(violation)
 
-    for row in pub_rows:
-        cbz = published_cbz(cfg, row)
-        if cbz is None:
-            skipped.append(f"published file {row['id']} (unavailable)")
-            continue
-        res = scan_one(f"published file {row['id']}", cbz)
-        if res is None:
-            skipped.append(f"published file {row['id']} (unreadable)")
+    for row, res in zip(pub_rows, scanned[len(open_rows) :], strict=True):
+        if isinstance(res, str):
+            skipped.append(res)
             continue
         hits, rej, violation = res
         pub_checked += 1

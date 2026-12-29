@@ -576,10 +576,7 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
     own = _pick_own_match(args, rgb, box, badge, badges.find(rgb, [badge], pages.width))
     new = _proposed(badge, list(inp.paints.values()), infill=args.infill)
     _check_paint_overlap(args, inp, rgb, new, own)
-    found: list[badges.Finds] = []
-    for i, r in enumerate(pages.raws):
-        page_rgb = rgb if i == n else _decode(label, r)
-        found.append(_won(page_rgb, new, pages.width))
+    found = cut.in_threads(cfg, lambda raw: _won(_decode(label, raw), new, pages.width), pages.raws)
     summary = _run_paint_check(cfg, open_rows, pub_rows, new) if run_check else None
     form = _plan_form(args, pages.indexes[n], box, points, badge)
     value: Json = [form, inp.state, [args.chapter, content_digest]]
@@ -840,6 +837,8 @@ def _save_sheets(cfg: config.Config, args: BlankArgs, plan: _Plan, pages: _Pages
     preview = InfillPreview(inpaint.for_config(cfg), plan.new.badge) if args.infill else None
     tiles_list: list[tuple[str, Image.Image]] = []
     for i, r in enumerate(pages.raws):
+        if not (plan.found[i].matches or plan.found[i].skipped):
+            continue
         page_rgb = plan.rgb if i == n else _decode(label, r)
         own_page = pages.indexes[i]
         tiles_list.extend(
