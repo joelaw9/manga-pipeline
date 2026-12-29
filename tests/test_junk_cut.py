@@ -393,11 +393,11 @@ def test_series_scan_on_threads_gives_the_serial_summary_and_raises_a_share_erro
     """The files are read several at once, yet counted in their own order; an error of 1 file ends the scan."""
     cfg: Any = {"convert": {"workers": 4}}
     results = {
-        "chapter 1": (1, 0, None),
-        "chapter 2": (0, 2, "chapter 2: would drop all 1 content pages"),
-        "published file 11": (2, 1, None),
+        "chapter 1": cut.Scan(1, 0, None),
+        "chapter 2": cut.Scan(0, 2, "chapter 2: would drop all 1 content pages"),
+        "published file 11": cut.Scan(2, 1, None),
         "published file 12": None,
-        "published file 14": (1, 0, "published file 14: would leave 0 px"),
+        "published file 14": cut.Scan(1, 0, "published file 14: would leave 0 px"),
     }
     monkeypatch.setattr(cut, "_chapter_cbz", lambda _cfg, _row: tmp_path)
     monkeypatch.setattr(cut, "published_cbz", lambda _cfg, row: None if row["id"] == 13 else tmp_path)
@@ -430,6 +430,28 @@ def test_series_scan_on_threads_gives_the_serial_summary_and_raises_a_share_erro
     with pytest.raises(ConnectionError, match="published file 11"):
         cut.scan_series_cbzs(cfg, open_rows, pub_rows, lost)
     assert cv2.getNumThreads() == threads, "OpenCV's own threads are given back"
+
+
+@budget(load="pure")
+def test_unlike_lays_2_cuts_anchor_on_anchor_whatever_rows_are_clipped():
+    """The same banner is alike when a page edge clips its rows, and a cut a few rows high still has a share."""
+
+    def band(rgb, y0, y1, anchor):
+        return cut.band(rgb, cut.Place(0, y0, y1, (0, anchor, rgb.shape[1], y1)))
+
+    rng = np.random.default_rng(3)
+    page = np.repeat(rng.choice([0, 255], (1000, 1, 1)), 400, axis=1).repeat(3, axis=2).astype(np.uint8)
+    page = page.repeat(8, axis=0)[:1000]
+    whole = band(page, 200, 400, 300)
+    assert cut.unlike(whole, whole) == 0
+    assert cut.unlike(whole, band(page[260:], 0, 140, 40)) == 0, "60 rows above the anchor are cut off"
+    other = page.copy()
+    other[320:360, 200:] = 255 - other[320:360, 200:]
+    assert cut.unlike(whole, band(other, 200, 400, 300)) == pytest.approx(0.1, abs=0.02)
+    thin = band(page, 300, 308, 302)
+    assert len(thin.gray) == 4
+    assert cut.unlike(thin, thin) == 0
+    assert cut.unlike(thin, band(255 - page, 300, 308, 302)) > cut.UNLIKE_MAX
 
 
 @budget(load="db", seconds=30)

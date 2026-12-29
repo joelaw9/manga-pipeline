@@ -29,7 +29,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from manga_pipeline import archive, config, db, errors, images, inpaint, strip, workflow
-from manga_pipeline.junk import badges, cut, decision_store, groups, outcome, question_store, reach, resolver_store
+from manga_pipeline.junk import badges, cut, decision_store, outcome, question_store, reach, resolver_store
 from manga_pipeline.replies import Json
 
 FORM_PARTS = 2  # CHAPTER:PAGE
@@ -42,8 +42,6 @@ SKIPPED = (255, 140, 0)  # a skipped match's outline
 TILE_W = 480  # a flat matches sheet's tile width at most (px)
 TILE_COLUMNS = 3  # a flat matches sheet's tiles per row
 INFILL_PREVIEW_PAD = 48  # px surrounding page context around infill previews
-INFILL_TILE_W = 960  # px: infill matches sheets keep 1:1 native scale up to this width
-LABEL_H = 18  # px above each tile for its label
 SOURCE = "junk blank"
 
 type Points = tuple[tuple[int, int], ...]
@@ -233,17 +231,6 @@ class _Pages(NamedTuple):
     raws: list[bytes]
     width: int
     laid: list[strip.LaidPage]
-
-
-def _decode(label: str, raw: bytes) -> np.ndarray:
-    """Return a page decoded as the scan decodes it (RGB, composited onto white); Refused when it cannot be."""
-    try:
-        return np.asarray(images.open_flat(raw)[0].convert("RGB"))
-    except images.DECODE_ERRORS as e:
-        if errors.is_share_error(e):
-            raise
-        msg = f"{label}: cannot decode a page ({e})"
-        raise workflow.Refused(msg) from None
 
 
 def _pages(cfg: config.Config, target: db.Row, pub_fallback: db.Row | None, *, is_file: bool) -> tuple[Path, _Pages]:
@@ -463,7 +450,7 @@ def _check_paint_overlap(args: BlankArgs, inp: _Inputs, rgb: np.ndarray, new: _P
 def _scan_one_paint_cbz(
     cbz: Path,
     new: _Proposed,
-) -> tuple[int, int, str | None] | None:
+) -> cut.Scan | None:
     pages = cut.read_cbz(cbz)
     if pages is None:
         return None
@@ -489,7 +476,7 @@ def _scan_one_paint_cbz(
                     rejected += 1
         else:
             rejected += len(finds.skipped)
-    return hits, rejected, None
+    return cut.Scan(hits, rejected)
 
 
 def _run_paint_check(
@@ -567,7 +554,7 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
     with workflow.share_errors():
         content_digest = db_digest if db_digest is not None else (archive.pages_digest(cbz_path) or "")
     n, box, points = _on_page(args, pages)
-    rgb = _decode(label, pages.raws[n])
+    rgb = cut.decode_page(label, pages.raws[n])
     try:
         badge = _make_badge(args, rgb, box, points, pages.width)
     except ValueError as e:
@@ -576,7 +563,7 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
     own = _pick_own_match(args, rgb, box, badge, badges.find(rgb, [badge], pages.width))
     new = _proposed(badge, list(inp.paints.values()), infill=args.infill)
     _check_paint_overlap(args, inp, rgb, new, own)
-    found = cut.in_threads(cfg, lambda raw: _won(_decode(label, raw), new, pages.width), pages.raws)
+    found = cut.in_threads(cfg, lambda raw: _won(cut.decode_page(label, raw), new, pages.width), pages.raws)
     summary = _run_paint_check(cfg, open_rows, pub_rows, new) if run_check else None
     form = _plan_form(args, pages.indexes[n], box, points, badge)
     value: Json = [form, inp.state, [args.chapter, content_digest]]
@@ -704,7 +691,7 @@ def matches_sheet(tiles: Sequence[tuple[str, Image.Image]]) -> Image.Image:
         for label, im in tiles
     ]
     rows = [scaled[i : i + TILE_COLUMNS] for i in range(0, len(scaled), TILE_COLUMNS)] or [[]]
-    heights = [LABEL_H + max((im.height for _, im in row), default=0) for row in rows]
+    heights = [cut.LABEL_H + max((im.height for _, im in row), default=0) for row in rows]
     sheet = Image.new("RGB", (TILE_COLUMNS * (TILE_W + 8), sum(heights) + 4), "white")
     draw = ImageDraw.Draw(sheet)
     y = 0
@@ -712,7 +699,7 @@ def matches_sheet(tiles: Sequence[tuple[str, Image.Image]]) -> Image.Image:
         for c, (label, im) in enumerate(row):
             x = c * (TILE_W + 8)
             draw.text((x + 2, y + 2), label, fill=(0, 0, 0))
-            sheet.paste(im, (x, y + LABEL_H))
+            sheet.paste(im, (x, y + cut.LABEL_H))
         y += rh
     return sheet
 
@@ -774,63 +761,6 @@ def _lines(args: BlankArgs, plan: _Plan, pages: _Pages) -> list[str]:
     return lines
 
 
-def infill_matches_sheets(tiles: Sequence[tuple[str, Image.Image]]) -> list[Image.Image]:
-    """Pack infill preview tiles 1 per row at 1:1 scale up to `INFILL_TILE_W`, split within `groups` image caps."""
-    if not tiles:
-        return [Image.new("RGB", (INFILL_TILE_W, LABEL_H + 4), "white")]
-    width_scaled = [
-        (
-            label,
-            im.resize((round(im.width * s), max(1, round(im.height * s))))
-            if (s := min(1.0, INFILL_TILE_W / im.width)) < 1
-            else im,
-        )
-        for label, im in tiles
-    ]
-    sheet_w = max(200, max(im.width for _, im in width_scaled) + 8)
-    max_h = max(LABEL_H + 1, min(groups.SHEET_LONG_EDGE, groups.SHEET_PIXELS // sheet_w) - 4)
-    tile_max_h = max(1, max_h - LABEL_H)
-    scaled = [
-        (
-            label,
-            im.resize((max(1, round(im.width * (tile_max_h / im.height))), tile_max_h))
-            if im.height > tile_max_h
-            else im,
-        )
-        for label, im in width_scaled
-    ]
-    pages: list[list[tuple[str, Image.Image]]] = []
-    cur: list[tuple[str, Image.Image]] = []
-    cur_h = 0
-    for item in scaled:
-        tile_h = LABEL_H + item[1].height
-        if cur and cur_h + tile_h > max_h:
-            pages.append(cur)
-            cur = []
-            cur_h = 0
-        cur.append(item)
-        cur_h += tile_h
-    if cur:
-        pages.append(cur)
-    out: list[Image.Image] = []
-    for page in pages:
-        total_h = sum(LABEL_H + im.height for _, im in page) + 4
-        sheet = Image.new("RGB", (sheet_w, total_h), "white")
-        draw = ImageDraw.Draw(sheet)
-        y = 0
-        for label, im in page:
-            draw.text((2, y + 2), label, fill=(0, 0, 0))
-            sheet.paste(im, (4, y + LABEL_H))
-            y += LABEL_H + im.height
-        out.append(sheet)
-    return out
-
-
-def _resolve_preview_marker(digest: str) -> Path | None:
-    active = resolver_store.active_resolve()
-    return None if active is None else active[1] / f"infill-preview-{digest}.ok"
-
-
 def _save_sheets(cfg: config.Config, args: BlankArgs, plan: _Plan, pages: _Pages) -> tuple[Path, list[Path]]:
     label = cut.target_label(args.chapter, is_file=args.is_file)
     n = pages.indexes.index(plan.page)
@@ -839,7 +769,7 @@ def _save_sheets(cfg: config.Config, args: BlankArgs, plan: _Plan, pages: _Pages
     for i, r in enumerate(pages.raws):
         if not (plan.found[i].matches or plan.found[i].skipped):
             continue
-        page_rgb = plan.rgb if i == n else _decode(label, r)
+        page_rgb = plan.rgb if i == n else cut.decode_page(label, r)
         own_page = pages.indexes[i]
         tiles_list.extend(
             page_tiles(
@@ -857,7 +787,7 @@ def _save_sheets(cfg: config.Config, args: BlankArgs, plan: _Plan, pages: _Pages
         _sheet(plan.rgb, plan.box, plan.points, plan.found[n]).save(path)
         tile_paths: list[Path] = []
         if args.infill:
-            for idx, sheet_im in enumerate(infill_matches_sheets(tiles_list), 1):
+            for idx, sheet_im in enumerate(cut.stacked_sheets(tiles_list), 1):
                 suffix = "" if idx == 1 else f"-{idx}"
                 tp = dest / f"blank-{tag}-{plan.page}-matches{suffix}.png"
                 sheet_im.save(tp)
@@ -875,8 +805,6 @@ def propose(cfg: config.Config, args: BlankArgs) -> list[str]:
     if plan.summary is not None:
         cut.save_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state, plan.summary.matched_pub_ids)
     path, tile_paths = _save_sheets(cfg, args, plan, pages)
-    if args.infill and (marker := _resolve_preview_marker(plan.digest)) is not None:
-        marker.write_text("ok\n", encoding="utf-8")
     return [
         *_lines(args, plan, pages),
         f"sheet: {path}",
@@ -1029,29 +957,20 @@ def record(cfg: config.Config, conn: db.Connection, args: BlankArgs, given: str)
     return _write_blank(cfg, conn, args, _WriteCtx(plan, pages, matched))
 
 
-def _apply_infill_preview_gate(
-    cfg: config.Config,
-    conn: db.Connection,
-    args: BlankArgs,
-    resolve_dir: Path,
+def _apply_previewed(
+    cfg: config.Config, conn: db.Connection, args: BlankArgs, folder: Path
 ) -> tuple[int | None, list[str]]:
+    """Preview an infill on its own target first; given again, check the series and record."""
     plan, pages = _plan(cfg, args, run_check=False)
-    inp = plan.inputs
-    marker = resolve_dir / f"infill-preview-{plan.digest}.ok"
+    marker = cut.marker_path(folder, plan.digest, "preview")
     if marker.is_file():
-        matched = cut.load_proposal_cache(cfg, plan.digest, inp.key, inp.state)
-        if matched is None:
-            with db.read_only_snapshot(cfg) as ro:
-                open_rows, pub_rows = cut.load_series_chapters(ro, inp.chapter["series_id"])
-            matched = _run_paint_check(cfg, open_rows, pub_rows, plan.new).matched_pub_ids
-        act, out = _write_blank(cfg, conn, args, _WriteCtx(plan, pages, matched))
+        with db.read_only_snapshot(cfg) as ro:
+            open_rows, pub_rows = cut.load_series_chapters(ro, plan.inputs.chapter["series_id"])
+        summary = _run_paint_check(cfg, open_rows, pub_rows, plan.new)
+        ctx = _WriteCtx(plan._replace(summary=summary), pages, summary.matched_pub_ids)
+        act, out = _write_blank(cfg, conn, args, ctx)
         marker.unlink(missing_ok=True)
         return act, out
-    with db.read_only_snapshot(cfg) as ro:
-        open_rows, pub_rows = cut.load_series_chapters(ro, inp.chapter["series_id"])
-    summary = _run_paint_check(cfg, open_rows, pub_rows, plan.new)
-    plan = plan._replace(summary=summary)
-    cut.save_proposal_cache(cfg, plan.digest, inp.key, inp.state, summary.matched_pub_ids)
     path, tile_paths = _save_sheets(cfg, args, plan, pages)
     marker.write_text("ok\n", encoding="utf-8")
     return None, [
@@ -1060,7 +979,8 @@ def _apply_infill_preview_gate(
         *(f"matches: {tp}" for tp in tile_paths),
         (
             "infill preview written (nothing recorded): Read the matches sheet above; if spotless, re-run the"
-            " exact same command with --apply-if-clean, else adjust the box/shape or record no_safe_geometry"
+            " exact same command with --apply-if-clean to check the series and record, else adjust the box/shape or"
+            " record no_safe_geometry"
         ),
         f"digest: {plan.digest}",
     ]
@@ -1069,7 +989,7 @@ def _apply_infill_preview_gate(
 def apply_if_clean(cfg: config.Config, conn: db.Connection, args: BlankArgs) -> tuple[int | None, list[str]]:
     """Check and record immediately when clean; inside `junk resolve`, `--infill` requires a prior preview sheet."""
     if args.infill and (active := resolver_store.active_resolve()) is not None:
-        return _apply_infill_preview_gate(cfg, conn, args, active[1])
+        return _apply_previewed(cfg, conn, args, active[1])
     plan, pages = _plan(cfg, args, run_check=True)
     matched = plan.summary.matched_pub_ids if plan.summary is not None else []
     if plan.summary is None or plan.summary.stage2_failures:
