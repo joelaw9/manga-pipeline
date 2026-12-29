@@ -1645,7 +1645,7 @@ def test_runner_ocr_stamps_proactive_blocks_short_recurring_offered_and_protects
     # once reactive contains-junk clears its parent resolution=None unless state.stamp_rows protects it.
     arr = np.full((2200, 600, 3), 255, dtype=np.uint8)
     arr[0:200] = _make_art(200, 600, seed=81)
-    arr[230:245] = _make_art(15, 600, seed=82)
+    arr[230:245, 290:580] = _make_art(15, 290, seed=82)  # inside the stamp's mask: no ink crosses its edge
     arr[275:475] = _make_art(200, 600, seed=83)
     arr[600:2200] = _make_art(1600, 600, seed=84)
     p_st, n_st, s_st = _save_page(tmp_path, "strip_guard.png", arr)

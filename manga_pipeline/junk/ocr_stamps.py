@@ -9,7 +9,8 @@ on the native page. All-or-nothing refusal per unit: refuses the entire unit if 
 (including <20% slivers via `canvas.box_to_pages(..., min_share=0.0)`), any padded stamp crosses onto a neighboring
 page (the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
 (`ocr.text_hits(residual, 0, words)`) or pure-junk domain, any stamp overlaps a non-stamp OCR box within
-`STORY_OCR_MARGIN` px, exceeds its profile's size/area cap, or fails `outcome.infill_safety_for_size`.
+`STORY_OCR_MARGIN` px, exceeds its profile's size/area cap, fails `outcome.infill_safety_for_size`, or has drawn ink
+crossing its mask's edge on plain ground (`_ink_crosses_edge`).
 """
 
 import math
@@ -30,6 +31,11 @@ DEDUP_IOU_MIN = 0.5
 LINE_DILATE_PX = 8
 MIN_PAD_PX = 8
 STORY_OCR_MARGIN = 4
+_EDGE_RING_PX = 6
+_EDGE_PLAIN_DELTA = 24
+_EDGE_PLAIN_MIN = 0.89
+_EDGE_INK_DELTA = 60
+_EDGE_INK_MIN = 0.025
 COMPANION_H_GAP = 0.5
 COMPANION_V_GAP = 1.2
 _COMPANION_CW_FACTOR = 2.0
@@ -397,6 +403,15 @@ def _grad_density(gray: NDArray[np.float32], x0: int, x1: int) -> float:
     return float((np.hypot(gx, gy) > _ASURA_GRAD_THRESHOLD).sum()) / float(patch.shape[0])
 
 
+def _native_page(lp: canvas.CanvasPage, native_cache: dict[str, Image.Image] | None) -> Image.Image:
+    if native_cache is not None and lp["path"] in native_cache:
+        return native_cache[lp["path"]]
+    im = strip.open_page(lp["path"])
+    if native_cache is not None:
+        native_cache[lp["path"]] = im
+    return im
+
+
 def _detect_asura_side(
     lp: canvas.CanvasPage,
     box: images.Box,
@@ -406,12 +421,7 @@ def _detect_asura_side(
     ax0, ay0, ax1, ay1 = box
     if ax0 < _ASURA_FLUSH_CW * cw:
         return "right"
-    if native_cache is not None and lp["path"] in native_cache:
-        im = native_cache[lp["path"]]
-    else:
-        im = strip.open_page(lp["path"])
-        if native_cache is not None:
-            native_cache[lp["path"]] = im
+    im = _native_page(lp, native_cache)
     by0 = max(0, math.floor(ay0 - _ASURA_BAND_PAD_CW * cw))
     by1 = min(im.height, math.ceil(ay1 + _ASURA_BAND_PAD_CW * cw))
     if by1 - by0 < _ASURA_MIN_ZONE_PX:
@@ -554,6 +564,26 @@ def _stamp_cap_error(profile: StampProfile, lp: canvas.CanvasPage, box: images.B
     return None
 
 
+def _ink_crosses_edge(page: Image.Image, box: images.Box, mask: str) -> bool:
+    """Return whether drawn ink crosses the paint mask's edge on plain ground.
+
+    Lettering that touches a stamp and that OCR does not read shows only here: the ring just outside the mask is nearly
+    all 1 colour, with a share strongly off it. On art a line crossing the edge is normal and LaMa continues it.
+    """
+    x0, y0, x1, y1 = box
+    cx0, cy0 = max(0, x0 - _EDGE_RING_PX), max(0, y0 - _EDGE_RING_PX)
+    cx1, cy1 = min(page.width, x1 + _EDGE_RING_PX), min(page.height, y1 + _EDGE_RING_PX)
+    rgb = np.asarray(page.crop((cx0, cy0, cx1, cy1)).convert("RGB"), dtype=np.int16)
+    painted = np.zeros(rgb.shape[:2], dtype=np.uint8)
+    painted[y0 - cy0 : y1 - cy0, x0 - cx0 : x1 - cx0] = images.mask_of(mask, box)
+    side = 2 * _EDGE_RING_PX + 1
+    ring = rgb[(cv2.dilate(painted, np.ones((side, side), dtype=np.uint8)) > 0) & (painted == 0)]
+    off = np.abs(ring - np.median(ring, axis=0)).max(axis=1)
+    plain = float((off <= _EDGE_PLAIN_DELTA).mean())
+    ink = float((off > _EDGE_INK_DELTA).mean())
+    return plain >= _EDGE_PLAIN_MIN and ink >= _EDGE_INK_MIN
+
+
 def _build_one_stamp(
     anchor: _NativeBox,
     companions: Sequence[_NativeBox],
@@ -581,6 +611,8 @@ def _build_one_stamp(
     ok, why = outcome.infill_safety_for_size(lp["w"], lp["h"], box, mask_str)
     if not ok:
         return why or "infill safety check failed"
+    if _ink_crosses_edge(_native_page(lp, ctx.native_cache), box, mask_str):
+        return f"{profile.name} stamp edge crosses ink on plain ground"
     sy = lp["th"] / lp["h"]
     c0 = lp["top"] + math.floor(box[1] * sy)
     c1 = lp["top"] + min(lp["th"], math.ceil(box[3] * sy))
