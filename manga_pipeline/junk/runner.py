@@ -242,7 +242,9 @@ class _LoopState:
     # The rows of each carved `strip` block, each `contains junk` `strip` sub-split, and each `lone_junction` or
     # `paired_url` `pages` sub-split. Whatever unit lies inside is removed only by a stored decision or an answer.
     split_off: list[tuple[int, int]] = field(default_factory=list)
-    split_junk: list[tuple[int, int]] = field(default_factory=list)  # their junk pieces: always asked about
+    # Split-off junk pieces plus hard-seam `pages` sub-split banners (proposed and guarded from `ocr_stamps` /
+    # `_filter_art_page_end`; hard-seam `pages` banners are not in `split_off`).
+    split_junk: list[tuple[int, int]] = field(default_factory=list)
     # Non-clean remainders of `pages` sub-splits and undecided non-CJ stamped `carve`s: proposed and split-protected.
     split_protected: dict[tuple[int, int], Literal["stamped", "dirty"]] = field(default_factory=dict)
     stamp_rows: dict[int, tuple[int, int]] = field(default_factory=dict)
@@ -343,6 +345,15 @@ def _pop_retired_protected(
     ]
 
 
+def _mark_split_protected(
+    state: _LoopState,
+    rows: tuple[int, int],
+    kind: Literal["stamped", "dirty"],
+) -> None:
+    if state.split_protected.get(rows) != "dirty":
+        state.split_protected[rows] = kind
+
+
 def _carry_over_protected(
     state: _LoopState,
     rem_rows: tuple[int, int],
@@ -354,8 +365,7 @@ def _carry_over_protected(
     if not matched:
         return
     carried: Literal["stamped", "dirty"] = "dirty" if "dirty" in matched else "stamped"
-    if state.split_protected.get(rem_rows) != "dirty":
-        state.split_protected[rem_rows] = carried
+    _mark_split_protected(state, rem_rows, carried)
 
 
 def _retire_and_resegment(state: _LoopState, new_taken: Sequence[tuple[int, int]]) -> None:
@@ -2227,6 +2237,13 @@ def _from_cj(
 ) -> bool:
     if _is_unresolved_cj(state, uid) or (retire_id is not None and _is_unresolved_cj(state, retire_id)):
         return True
+    target_unit = state.all_units_by_id.get(retire_id if retire_id is not None else uid)
+    if (
+        target_unit is not None
+        and (parent_id := target_unit["parent"]) is not None
+        and _is_unresolved_cj(state, parent_id)
+    ):
+        return True
     cj_spans = [
         state.all_units_by_id[cj_id]["rows"] for cj_id in state.subsplit_cj_uids if cj_id in state.all_units_by_id
     ]
@@ -2271,27 +2288,27 @@ def _plan_subsplit_commit(
     sub_ctx: subsplit.SubsplitContext,
     split: _SplitResult,
 ) -> _SubsplitCommit:
-    cand, children, new_children = split
+    cand, _, new_children = split
     if state.seg.cv.layout != "pages":
         will_split_off = _makes_split_off(state, target)
         clean: list[tuple[int, int]] = []
-        if will_split_off and subsplit.classify_remainder(sub_ctx, cand.remainder_rows, extended=False) == "clean":
+        if will_split_off and subsplit.classify_remainder(sub_ctx, cand.remainder_rows) == "clean":
             clean = [c["rows"] for c in new_children if propose.within_any(c["rows"], [cand.remainder_rows])]
         return _SubsplitCommit(cand, new_children, [], will_split_off, clean, {})
 
-    banner_children = [c["rows"] for c in children if propose.within_any(c["rows"], [cand.banner_rows])]
-    rem_children = [c["rows"] for c in children if propose.within_any(c["rows"], [cand.remainder_rows])]
+    banner_children = [c["rows"] for c in new_children if propose.within_any(c["rows"], [cand.banner_rows])]
+    rem_children = [c["rows"] for c in new_children if propose.within_any(c["rows"], [cand.remainder_rows])]
     from_cj = _from_cj(state, target.uid, target.retire_id, target.scan_rows)
     will_split_off = cand.seam_kind == "lone_junction" or cand.reason == "paired_url"
     skip_protect = from_cj and will_split_off
-    if cand.remainder_in_band:
-        clean = rem_children if cand.remainder_clean else []
-        rem_kind: Literal["stamped", "dirty"] = "dirty" if cand.remainder_kind == "dirty" else "stamped"
-        protected: dict[tuple[int, int], Literal["stamped", "dirty"]] = (
-            {} if (skip_protect or cand.remainder_kind == "clean") else dict.fromkeys(rem_children, rem_kind)
-        )
+    if cand.remainder_kind is not None:
+        clean = rem_children if cand.remainder_kind == "clean" else []
+        protected: dict[tuple[int, int], Literal["stamped", "dirty"]] = {}
+        if not skip_protect and cand.remainder_kind != "clean":
+            rem_kind: Literal["stamped", "dirty"] = "dirty" if cand.remainder_kind == "dirty" else "stamped"
+            protected = dict.fromkeys(rem_children, rem_kind)
     else:
-        classed = [(r, subsplit.classify_remainder(sub_ctx, r, extended=True)) for r in rem_children]
+        classed = [(r, subsplit.classify_remainder(sub_ctx, r)) for r in rem_children]
         clean = [r for r, cls in classed if cls == "clean"]
         protected = (
             {}
@@ -2317,7 +2334,8 @@ def _commit_subsplit(
     for span in commit.banner_children:
         if span not in state.split_junk:
             state.split_junk.append(span)
-    state.split_protected.update(commit.protected_remainders)
+    for span, kind in commit.protected_remainders.items():
+        _mark_split_protected(state, span, kind)
     state.subsplit_clean_remainders.update(commit.clean_remainders)
 
 
@@ -2520,7 +2538,7 @@ def _carve_block(
     if undecided and _answer_would_take_block(rows, children, carving):
         return
     others = [c["rows"] for c in children if not propose.within_any(c["rows"], carving.junk_rows)]
-    classed = [(r, subsplit.classify_remainder(sub_ctx, r, extended=True)) for r in others]
+    classed = [(r, subsplit.classify_remainder(sub_ctx, r)) for r in others]
     clean = [r for r, cls in classed if cls == "clean"]
     stamped = [r for r, cls in classed if cls == "stamped"]
     dirty = [r for r, cls in classed if cls == "dirty"]
@@ -2534,8 +2552,9 @@ def _carve_block(
     state.carved.append(rows)
     _record_split_off(state, rows, children, carving.junk_rows)
     state.subsplit_clean_remainders.update(clean)
-    if not from_cj and stamped:
-        state.split_protected.update(dict.fromkeys(stamped, "stamped"))
+    if not from_cj:
+        for span in stamped:
+            _mark_split_protected(state, span, "stamped")
 
 
 def _maybe_carve(state: _LoopState) -> bool:

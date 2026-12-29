@@ -195,7 +195,7 @@ def test_top_and_bottom_gutter_and_break_border_splits(tmp_path):
         _ev("join our discord\nhello there", 800),
     )
     assert got_top == subsplit.SubsplitCandidate(
-        192, "top", (0, 180), "strong_keyword", "gutter", (204, 800), remainder_clean=False
+        192, "top", (0, 180), "strong_keyword", "gutter", (204, 800), remainder_kind=None
     )
 
     # Bottom gutter at [596, 620) -> split_row 608.
@@ -208,7 +208,7 @@ def test_top_and_bottom_gutter_and_break_border_splits(tmp_path):
         _ev("chapter ends\njoin our discord", 800),
     )
     assert got_bot == subsplit.SubsplitCandidate(
-        608, "bottom", (620, 800), "strong_keyword", "gutter", (0, 596), remainder_clean=False
+        608, "bottom", (620, 800), "strong_keyword", "gutter", (0, 596), remainder_kind=None
     )
 
     # Break + horizontal border (solid dark banner meeting solid bright panel at row 200).
@@ -441,7 +441,7 @@ def test_pages_stamp_only_banner_gates_on_height_and_plainness(tmp_path):
         is None
     )
 
-    # Plain white 180 px stamp-only header (plain_frac >= 0.75) -> splits cleanly with remainder_clean=True.
+    # Plain white 180 px stamp-only header (plain_frac >= 0.75) -> splits cleanly with remainder_kind="clean".
     arr_plain = _textured(1000, 1000)
     arr_plain[:180] = 255
     arr_plain[180:200] = 255
@@ -457,7 +457,7 @@ def test_pages_stamp_only_banner_gates_on_height_and_plainness(tmp_path):
         _ev("LIKEMANGA.NET\nDialogue", 1000),
     )
     assert got is not None
-    assert (got.side, got.reason, got.remainder_clean) == ("top", "url_keyword", True)
+    assert (got.side, got.reason, got.remainder_kind) == ("top", "url_keyword", "clean")
 
 
 @budget(load="pure")
@@ -477,7 +477,7 @@ def test_split_compact_stamps_handles_dedup_interleaved_two_line_and_excludes_di
 
 @budget(load="fs")
 def test_pages_remainder_outside_ocr_band_marks_remainder_not_clean(tmp_path):
-    """A >1800 px page whose remainder extends past the read band gets remainder_clean=False."""
+    """A >1800 px page whose remainder extends past the read band gets remainder_kind=None."""
     arr = _textured(2200, 1000)
     arr[400:424] = 255
     seg = _make_strip(tmp_path, arr, "tall.png", layout="pages")
@@ -490,7 +490,7 @@ def test_pages_remainder_outside_ocr_band_marks_remainder_not_clean(tmp_path):
         _ev("join our discord\nhello", 2200),
     )
     assert got is not None
-    assert (got.side, got.split_row, got.remainder_rows, got.remainder_clean) == ("top", 412, (424, 2200), False)
+    assert (got.side, got.split_row, got.remainder_rows, got.remainder_kind) == ("top", 412, (424, 2200), None)
 
 
 @budget(load="fs")
@@ -656,7 +656,7 @@ def test_pages_weak_prefilter_excludes_safe_tlds_and_remainder_guards_scans_and_
         )
         is None
     )
-    # Longer *scans sentence in remainder marks remainder_clean=False.
+    # Longer *scans sentence in remainder marks remainder_kind="dirty".
     got_rem = subsplit.find_subsplit(
         _ctx(
             seg,
@@ -670,7 +670,7 @@ def test_pages_weak_prefilter_excludes_safe_tlds_and_remainder_guards_scans_and_
         _ev("JOIN OUR DISCORD\nChapter brought to you by NightScans", 1000),
     )
     assert got_rem is not None
-    assert got_rem.remainder_clean is False
+    assert got_rem.remainder_kind == "dirty"
 
 
 _CARD = "JOIN OUR DISCORD FOR MORE"
@@ -886,7 +886,7 @@ def test_pages_body_remainder_accepted_while_body_banner_rejected(tmp_path):
         _ev("join our discord\nstory", 6000),
     )
     assert got is not None
-    assert (got.side, got.split_row, got.remainder_rows, got.remainder_in_band) == ("top", 160, (170, 3000), False)
+    assert (got.side, got.split_row, got.remainder_rows, got.remainder_kind) == ("top", 160, (170, 3000), None)
     calls = 0
 
     def ocr_never(_im: Image.Image) -> list[ocr.Line]:
@@ -963,17 +963,19 @@ def test_split_tlds_promo_phrases_and_paired_url(tmp_path):
         return [(20, 50, "JOIN OUR DISCORD"), (300, 320, "FOO"), (330, 350, ".NET")]
 
     assert subsplit.find_subsplit(_ctx(seg_s, strip_tld), (0, 600), _ev("JOIN OUR DISCORD\nFOO\n.NET", 600)) is not None
-    # `classify_remainder` distinguishes clean, stamped, and dirty (including extended=False split-TLD stamp).
+    # `classify_remainder` distinguishes clean, stamped, and dirty uniformly across layouts.
     assert subsplit.classify_remainder(_ctx(seg_p, lambda _im: [(20, 40, "Hello there")]), (0, 200)) == "clean"
     assert (
         subsplit.classify_remainder(_ctx(seg_p, lambda _im: [(20, 40, "ASURACOMIC"), (44, 64, ".NET")]), (0, 200))
         == "stamped"
     )
     assert (
-        subsplit.classify_remainder(
-            _ctx(seg_s, lambda _im: [(20, 40, "ASURACOMIC"), (44, 64, ".NET")]), (0, 200), extended=False
-        )
+        subsplit.classify_remainder(_ctx(seg_s, lambda _im: [(20, 40, "ASURACOMIC"), (44, 64, ".NET")]), (0, 200))
         == "stamped"
+    )
+    assert (
+        subsplit.classify_remainder(_ctx(seg_s, lambda _im: [(20, 40, "VISIT FOOMANGA"), (44, 64, ".NET")]), (0, 200))
+        == "dirty"
     )
     assert (
         subsplit.classify_remainder(_ctx(seg_p, lambda _im: [(20, 40, "THANKS FOR READING THIS CHAPTER")]), (0, 200))
@@ -1065,3 +1067,66 @@ def test_carve_bridge_guards(tmp_path):
     got_tex = subsplit.carve(_ctx(seg_tex, lambda _im: lines_tex), (0, 1200), None)
     assert got_tex is not None
     assert got_tex.cuts == (210, 470, 710)
+
+
+@budget(load="fs", seconds=1.0)
+def test_banner_url_plus_paired_routes_to_paired_url_uniformly(tmp_path):
+    words_paired: ocr.WordLists = {**WORDS, "keywords": [*WORDS["keywords"], "join us"], "paired": ["join us"]}
+    # Tall (300 px > 250 px) banner with `foo.com` + paired word must NOT bypass paired_url guards via url_keyword.
+    arr_tall = np.full((900, 1000, 3), 240, dtype=np.uint8)
+    arr_tall[300:320] = 255
+    arr_tall[320:] = _textured(580, 1000)
+    seg_tall = _make_strip(tmp_path, arr_tall, "paired_tall.png", layout="pages")
+    assert (
+        subsplit.find_subsplit(
+            _ctx(seg_tall, lambda _im: [(40, 70, "foo.com join us"), (500, 540, "Story")], words=words_paired),
+            (0, 900),
+            _ev("foo.com join us\nStory", 900),
+        )
+        is None
+    )
+
+    # Textured <= 250 px banner with `foo.com` + paired word must NOT bypass plain_frac guard.
+    arr_tex = _textured(700, 1000)
+    arr_tex[180:200] = 255
+    seg_tex = _make_strip(tmp_path, arr_tex, "paired_tex.png", layout="pages")
+    assert (
+        subsplit.find_subsplit(
+            _ctx(seg_tex, lambda _im: [(40, 70, "foo.com join us"), (400, 440, "Story")], words=words_paired),
+            (0, 700),
+            _ev("foo.com join us\nStory", 700),
+        )
+        is None
+    )
+
+    # Plain <= 250 px banner with `foo.com` + paired word returns `paired_url` (matching `foo.gg`).
+    arr_plain = np.full((700, 1000, 3), 240, dtype=np.uint8)
+    arr_plain[180:200] = 255
+    arr_plain[200:] = _textured(500, 1000)
+    seg_plain = _make_strip(tmp_path, arr_plain, "paired_plain.png", layout="pages")
+    for dom in ("foo.com", "foo.gg"):
+        got = subsplit.find_subsplit(
+            _ctx(
+                seg_plain,
+                lambda _im, d=dom: [(40, 70, f"{d} join us"), (400, 440, "Story")],
+                words=words_paired,
+            ),
+            (0, 700),
+            _ev(f"{dom} join us\nStory", 700),
+        )
+        assert got is not None, dom
+        assert got.reason == "paired_url", dom
+
+
+@budget(load="pure")
+def test_split_tld_gap_scales_with_line_height():
+    # Line height 50 px -> max gap 60 px: 48 px raw gap pairs even though > old 40 px raw cap.
+    stamps_wide, non_wide = subsplit.split_compact_stamps(
+        [(10, 60, "ASURACOMIC"), (108, 158, ".NET"), (300, 340, "Hello")]
+    )
+    assert [t for _, _, t in stamps_wide] == ["ASURACOMIC", ".NET"]
+    assert [t for _, _, t in non_wide] == ["Hello"]
+
+    # Line height 12 px -> max gap 14.4 px: 30 px raw gap does NOT pair even though < old 40 px raw cap.
+    stamps_small, _ = subsplit.split_compact_stamps([(10, 22, "ASURACOMIC"), (52, 64, ".NET")])
+    assert stamps_small == []

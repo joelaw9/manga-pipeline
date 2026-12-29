@@ -2,6 +2,7 @@
 
 import json
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 
 import numpy as np
@@ -3134,3 +3135,203 @@ def test_retire_and_resegment_carries_split_protected_without_downgrading_dirty(
     assert fired
     assert res.status == "waiting"
     assert (170, 1030) in [q.rows for q in res.questions]
+
+
+@budget(load="fs", seconds=2.0)
+def test_proactive_ocr_stamps_does_not_pop_promo_phrase_proposal(tmp_path: Path):
+    a0 = _make_art(1000, 500, seed=96)
+    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
+    seg = segment.segment_chapter([p0], [n0], [s0], layout="pages", aspects=(2.0,))
+    words: ocr.WordLists = {"keywords": ["discord", ".com"], "weak": [".com"], "paired": [], "suppress": []}
+    promo_text = "ASURASCANS.COM\nTHANKS FOR READING THIS CHAPTER"
+    opts = _opts(write_nothing=True)._replace(
+        words=words,
+        ocr_fn=lambda ims: [promo_text for _ in ims],
+        ocr_boxes_fn=lambda _im: [
+            ((20, 40, 220, 70), "ASURASCANS.COM"),
+            ((20, 800, 460, 840), "THANKS FOR READING THIS CHAPTER"),
+        ],
+    )
+    res = runner.run_chapter(seg, _decided(), opts)
+    assert res.status == "waiting"
+    assert any(q.rows == (0, 1000) for q in res.questions)
+    assert not any(
+        r.rule is not None and r.rule.startswith("ocr_stamp:")
+        for r in (res.dossier.judged_units if res.dossier is not None else ())
+    )
+
+
+@budget(load="fs", seconds=2.0)
+def test_stitched_pages_lone_junction_split_off_and_body_remainder(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    # Two stitched pages stacked with an identical-color junction (lone_junction) separating a 160 px junk header
+    # from a tall remainder that extends into zone="body".
+    p0_arr = _make_art(1000, 500, seed=97)
+    p0_arr[:160] = 200
+    p0_arr[160:180] = 40
+    p1_arr = _make_art(1000, 500, seed=98)
+    p1_arr[:1000] = 40
+    p1_arr[200:900, 40:460] = _make_art(700, 420, seed=99)
+    p0, n0, s0 = _save_page(tmp_path, "001.png", p0_arr)
+    p1, n1, s1 = _save_page(tmp_path, "002.png", p1_arr)
+    base_seg = segment.segment_chapter([p0, p1], [n0, n1], [s0, s1], layout="pages", aspects=(2.0, 2.0))
+    # Force a stitched canvas whose end zone covers only the top banner (so the remainder lies in zone="body")
+    # and mark row 160 as a lone_junction seam.
+    cv = replace(
+        base_seg.cv,
+        split=canvas.Split("stitched", 2),
+        end_zones=canvas.EndZones(first_end=160, last_start=1950, first_pages=(0,), last_pages=(1,)),
+    )
+    junction_seam: dict[str, object] = {
+        "row": 160,
+        "start": 160,
+        "end": 160,
+        "kinds": frozenset({"lone_junction"}),
+        "score": 0.1,
+    }
+    monkeypatch.setattr(
+        subsplit.seams,
+        "interior_seams",
+        lambda *_args, **_kw: [junction_seam],
+    )
+    # Build a single outer block spanning [0, 1800) with zone="first" so it is eligible and its remainder enters body.
+    blk: segment.Unit = {
+        "id": 0,
+        "kind": "block",
+        "page_index": 0,
+        "pages": [{"page": 0, "y0": 0, "y1": 1000}, {"page": 1, "y0": 0, "y1": 800}],
+        "rows": (0, 1800),
+        "box": (0, 0, 500, 1800),
+        "zone": "first",
+        "page_end": None,
+        "ground": "own",
+        "parent": None,
+        "members": [],
+        "seams": [],
+        "signature": images.sig_to_str(images.signature(Image.fromarray(p0_arr[:200]))),
+    }
+    seg = replace(base_seg, cv=cv, units=[blk])
+    words: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
+
+    def _lines(im: Image.Image) -> list[ocr.Line]:
+        if im.height <= 180:
+            return [(30, 60, "JOIN OUR DISCORD")]
+        if im.height in (900, 1800):
+            return [(30, 60, "JOIN OUR DISCORD"), (500, 540, "Story line")]
+        return [(300, 340, "Story line")]
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        return ["\n".join(t for *_, t in _lines(im)) for im in ims]
+
+    real_reseg = segment.resegment_range
+
+    def _fake_reseg(
+        s: segment.SegmentResult,
+        rng: tuple[int, int],
+        *,
+        next_id: int,
+        taken: Sequence[tuple[int, int]] = (),
+        cache: dict[str, Image.Image] | None = None,
+    ) -> list[segment.Unit]:
+        if rng == (0, 1800) and 160 in s.extra_splits:
+            top: segment.Unit = {
+                **blk,
+                "id": next_id,
+                "pages": [{"page": 0, "y0": 0, "y1": 160}],
+                "rows": (0, 160),
+                "zone": "first",
+                "signature": images.sig_to_str(images.signature(Image.fromarray(p0_arr[:160]))),
+            }
+            rem: segment.Unit = {
+                **blk,
+                "id": next_id + 1,
+                "pages": [{"page": 0, "y0": 160, "y1": 1000}, {"page": 1, "y0": 0, "y1": 800}],
+                "rows": (160, 1800),
+                "zone": "body",
+                "signature": images.sig_to_str(images.signature(Image.fromarray(p1_arr[200:900]))),
+            }
+            return [top, rem]
+        return real_reseg(s, rng, next_id=next_id, taken=taken, cache=cache)
+
+    monkeypatch.setattr(segment, "resegment_range", _fake_reseg)
+    opts = _opts(write_nothing=False)._replace(
+        words=words,
+        ocr_fn=_ocr,
+        ocr_lines_fn=_lines,
+        ml_score_fn=lambda _inp: ml_scorer.Score(0.99, "junk"),
+        ml_auto_junk=True,
+    )
+    res = runner.run_chapter(seg, _decided(), opts)
+    assert res.status == "waiting"
+    assert not res.ml_decisions, "lone_junction banner must enter split_off and resist ML Auto-JUNK"
+    assert (0, 160) in [q.rows for q in res.questions]
+    assert (0, 1800) not in [q.rows for q in res.questions], "body remainder must not fail bad_zone"
+
+
+@budget(load="fs", seconds=2.0)
+def test_strip_undecided_carve_long_stamped_remainder_stays_protected(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    # Strip block: top card [0, 160), gutter [160, 180), >= 800 px stamped remainder [180, 1100).
+    a0 = _make_art(1100, 1000, seed=101)
+    a0[160:180] = 255
+    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
+    seg = segment.segment_chapter([p0], [n0], [s0], layout="strip")
+    words: ocr.WordLists = {"keywords": ["discord", ".net"], "weak": [".net"], "paired": [], "suppress": []}
+    junk_row = decision_store.DecisionRow(
+        id=701,
+        series_key="s",
+        nature="junk",
+        determiner="human",
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by=None,
+        resolves=None,
+        images=None,
+        decided_at="2026-01-01T00:00:00Z",
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=None,
+    )
+    dec = decision_store.Decisions.of_index(
+        decision_store.index_of(
+            [junk_row],
+            [(701, "wording", "asuracomic.net", 920)],
+        ),
+        "s",
+    )
+
+    def _lines(im: Image.Image) -> list[ocr.Line]:
+        if im.height <= 180:
+            return [(30, 60, "JOIN OUR DISCORD FOR MORE")]
+        if im.height == 1100:
+            return [(30, 60, "JOIN OUR DISCORD FOR MORE"), (400, 440, "ASURACOMIC.NET"), (600, 640, "Story")]
+        return [(200, 240, "ASURACOMIC.NET"), (400, 440, "Story")]
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        return ["\n".join(t for *_, t in _lines(im)) for im in ims]
+
+    scores = iter([0.99, 0.01])
+
+    def _score(_inp: ml_scorer.ScoreInput) -> ml_scorer.Score:
+        prob = next(scores, 0.01)
+        return ml_scorer.Score(prob, "junk" if prob > 0.5 else "keep")
+
+    opts = _opts(write_nothing=False)._replace(
+        words=words,
+        ocr_fn=_ocr,
+        ocr_lines_fn=_lines,
+        ocr_boxes_fn=None,
+        ml_score_fn=_score,
+        ml_auto_junk=True,
+    )
+    res = runner.run_chapter(seg, dec, opts)
+    assert res.status == "waiting"
+    q_by_rows = {q.rows: q for q in res.questions}
+    assert (180, 1100) in q_by_rows, "long stamped carved remainder must stay proposed and resist ML Auto-JUNK/KEEP"
+    assert not any(k.key_kind == "wording" for k in q_by_rows[(180, 1100)].extra_keys), (
+        "stamped carved remainder wording must be scrubbed"
+    )
+    assert not res.ml_decisions

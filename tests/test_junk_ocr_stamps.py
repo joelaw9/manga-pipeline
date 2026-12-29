@@ -644,3 +644,31 @@ def test_residual_clean_checks_non_overlaid_boxes(tmp_path: Path):
         [((100, 100, 260, 130), "flamescans.org")],
         _ctx(taken_ranges=((90, 140),)),
     )
+
+
+@budget(load="fs")
+def test_promo_phrase_blocks_find_stamps_and_residual_clean_unless_suppressed(tmp_path: Path):
+    """Unsuppressed promo phrases refuse `find_stamps` and `residual_clean`; suppressed ones pass."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    u = seg.units[0]
+    for phrase in ("THANKS FOR READING THIS CHAPTER", "ON OUR WEBSITE"):
+        assert not ocr_stamps.residual_clean(seg.cv, u, [((100, 100, 400, 130), phrase)], _ctx()), phrase
+        res = ocr_stamps.find_stamps(
+            seg.cv,
+            u,
+            [((300, 400, 520, 432), "likemanga.io"), ((100, 100, 400, 130), phrase)],
+            _ctx(),
+        )
+        assert res.matches == ()
+        assert res.refused == "residual junk promo phrase"
+
+    sup_ctx = ocr_stamps.StampContext(
+        words={**_WORDS, "suppress": ["official release"]},
+        domains=junk_domains.PURE_JUNK_DOMAINS,
+    )
+    boxes: list[ocr.TextBox] = [
+        ((300, 400, 520, 432), "likemanga.io"),
+        ((100, 100, 400, 130), "official release THANKS FOR READING THIS CHAPTER"),
+    ]
+    assert ocr_stamps.residual_clean(seg.cv, u, boxes[1:], sup_ctx)
+    assert ocr_stamps.find_stamps(seg.cv, u, boxes, sup_ctx).refused is None

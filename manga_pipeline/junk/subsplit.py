@@ -46,13 +46,12 @@ PAGES_PURE_BANNER_MAX_PX = 250  # px at ocr.WIDTH: max stamp-only banner height 
 MIN_PURE_BORDER_SCORE = 0.60  # minimum `edges` border score accepted as a pure `border` seam on `pages`
 PLAIN_REMAINDER_MAX = 0.94  # reject textless remainders at or above this plain fraction on `pages`
 STRADDLE_PAD_PX = 2  # px tolerance on a line straddling the seam row
-MAX_COMPACT_STAMP_CHARS = 70  # max normalized length of a 1- or 2-line compact watermark stamp
+MAX_COMPACT_STAMP_CHARS = 70  # max normalized length of a 1- to 3-line compact watermark stamp
 STAMP_LINE_GAP_MIN = -4  # px: min vertical gap between prefix line bottom and stamp line top
 STAMP_LINE_GAP_RATIO = 1.2  # max vertical gap as a multiple of max line height
 DEDUP_OVERLAP_RATIO = 0.5  # vertical overlap ratio to treat equal normalized lines as tile duplicates
 MIN_CARVE_GAP_PX = 30  # px at ocr.WIDTH: of 2 carve edges closer than this only 1 is used
 BREAK_BORDER_REACH = 3  # px: max distance to merge a non-gutter break and border inside subsplit
-SPLIT_TLD_MAX_GAP_PX = 40  # px: max vertical gap between a line and its standalone .<tld> continuation
 BRIDGE_INNER_MAX_PX = 400  # px at ocr.WIDTH: max plain positive-evidence part bridged between 2 junk parts
 BRIDGE_EDGE_MAX_PX = 250  # px at ocr.WIDTH: max plain positive-evidence part bridged next to a junk part
 
@@ -130,9 +129,7 @@ class SubsplitCandidate(NamedTuple):
     reason: str
     seam_kind: str
     remainder_rows: tuple[int, int]
-    remainder_clean: bool
-    remainder_kind: RemainderKind = "clean"
-    remainder_in_band: bool = False
+    remainder_kind: RemainderKind | None = None
 
 
 class _BannerSlice(NamedTuple):
@@ -206,15 +203,8 @@ def _has_url_or_scans(text: str, words: ocr.WordLists) -> bool:
     )
 
 
-def _non_tld_non_dialogue_hits(
-    text: str,
-    words: ocr.WordLists,
-    *,
-    allow_paired: bool = True,
-) -> list[str]:
-    excluded = set(DIALOGUE_KEYWORDS)
-    if not allow_paired:
-        excluded |= {ocr.normalize(p) for p in words["paired"]}
+def _non_tld_non_dialogue_hits(text: str, words: ocr.WordLists) -> list[str]:
+    excluded = DIALOGUE_KEYWORDS | {ocr.normalize(p) for p in words["paired"]}
     hits = ocr.text_hits(text, ocr.MAX_WEAK_PX, words)
     return [h for h in hits if not (nh := ocr.normalize(h)).startswith(".") and nh not in excluded]
 
@@ -281,7 +271,8 @@ def _stamp_targets(deduped: Sequence[ocr.Line], norms: Sequence[str]) -> list[tu
         if not norms[k] or _STAMP_PREFIX_ONLY_RE.match(norms[k]) or not _STANDALONE_TLD_RE.match(norms[k + 1]):
             continue
         gap = deduped[k + 1][0] - deduped[k][1]
-        if STAMP_LINE_GAP_MIN <= gap <= SPLIT_TLD_MAX_GAP_PX:
+        max_h = max(1, deduped[k][1] - deduped[k][0], deduped[k + 1][1] - deduped[k + 1][0])
+        if STAMP_LINE_GAP_MIN <= gap <= max_h * STAMP_LINE_GAP_RATIO:
             paired_tld[k] = k + 1
     used_as_tld = set(paired_tld.values())
     targets: list[tuple[tuple[int, ...], str, int, int]] = []
@@ -574,16 +565,22 @@ def _norm_rows(ctx: SubsplitContext, rows: tuple[int, int]) -> int:
     return propose.norm_height(rows[1] - rows[0], ctx.cv.width)
 
 
+def _common_banner_reason(ctx: SubsplitContext, text: str) -> str | None:
+    if strong_non_dialogue_keywords(text, ctx.words):
+        return "strong_keyword"
+    if auto_rules.matches_junk_domain(text, ctx.domains):
+        return "junk_domain"
+    if propose.has_promo_phrase(text):
+        return "promo_phrase"
+    return None
+
+
 def _stamp_only_banner_reason(ctx: SubsplitContext, rows: tuple[int, int], banner_text: str) -> str | None:
     banner_nh = _norm_rows(ctx, rows)
     if banner_nh > PAGES_PURE_BANNER_MAX_PX or _plain_frac(ctx, rows) < auto_rules.BAND_JUNK_PLAIN_MIN:
         return None
-    if strong_non_dialogue_keywords(banner_text, ctx.words):
-        return "strong_keyword"
-    if auto_rules.matches_junk_domain(banner_text, ctx.domains):
-        return "junk_domain"
-    if propose.has_promo_phrase(banner_text):
-        return "promo_phrase"
+    if (hit := _common_banner_reason(ctx, banner_text)) is not None:
+        return hit
     if (
         banner_nh <= ocr.MAX_WEAK_PX
         and _has_url_or_scans(banner_text, ctx.words)
@@ -594,12 +591,8 @@ def _stamp_only_banner_reason(ctx: SubsplitContext, rows: tuple[int, int], banne
 
 
 def _banner_text_reason(ctx: SubsplitContext, non_stamp: str) -> str | None:
-    if strong_non_dialogue_keywords(non_stamp, ctx.words):
-        return "strong_keyword"
-    if auto_rules.matches_junk_domain(non_stamp, ctx.domains):
-        return "junk_domain"
-    if propose.has_promo_phrase(non_stamp):
-        return "promo_phrase"
+    if (hit := _common_banner_reason(ctx, non_stamp)) is not None:
+        return hit
     if has_non_safe_url(non_stamp) and _non_tld_non_dialogue_hits(non_stamp, ctx.words):
         return "url_keyword"
     return None
@@ -682,7 +675,7 @@ def _isolate_pages_candidate(
     parts: tuple[list[ocr.Line], list[ocr.Line]],
     banner_text: str,
     band_span: tuple[int, int],
-) -> tuple[str, bool, RemainderKind, bool] | None:
+) -> tuple[str, RemainderKind | None] | None:
     banner_tuples, rem_tuples = parts
     _, b_non_stamps = split_compact_stamps(banner_tuples)
     sl = _BannerSlice(cand.banner_rows, banner_text, b_non_stamps, cand.banner_nh)
@@ -696,12 +689,11 @@ def _isolate_pages_candidate(
     if not r_non_stamps and (r_stamps or _plain_frac(ctx, cand.rem_rows) >= PLAIN_REMAINDER_MAX):
         return None
     band_lo, band_hi = band_span
-    in_band = band_lo <= cand.rem_rows[0] and band_hi >= cand.rem_rows[1]
+    if not (band_lo <= cand.rem_rows[0] and band_hi >= cand.rem_rows[1]):
+        return reason, None
     has_weak_rem = _has_weak_non_dialogue_hit(propose.join_split_tlds("\n".join(r_non_stamp_lines)), ctx.words)
-    rem_kind: RemainderKind = (
-        "dirty" if (has_weak_rem and in_band) else ("stamped" if (r_stamps and in_band) else "clean")
-    )
-    return reason, (not r_stamps) and (not has_weak_rem) and in_band, rem_kind, in_band
+    rem_kind: RemainderKind = "dirty" if has_weak_rem else ("stamped" if r_stamps else "clean")
+    return reason, rem_kind
 
 
 def _isolate_candidate(
@@ -709,7 +701,7 @@ def _isolate_candidate(
     cand: _SeamCandidate,
     band_lines: Sequence[ocr.Line],
     band_span: tuple[int, int],
-) -> tuple[str, bool, RemainderKind, bool] | None:
+) -> tuple[str, RemainderKind | None] | None:
     parts = _partition_band_lines(cand, band_lines)
     if parts is None:
         return None
@@ -722,7 +714,7 @@ def _isolate_candidate(
     reason = _banner_reason(ctx, banner_text, cand.banner_nh)
     if reason is None or _remainder_has_junk(ctx, [txt for _, _, txt in rem_tuples], extended=False):
         return None
-    return reason, False, "clean", False
+    return reason, None
 
 
 def _rank_key(
@@ -782,7 +774,7 @@ def find_subsplit(
         isolated = _isolate_candidate(ctx, cand, lines_for_side, span_for_side)
         if isolated is None:
             continue
-        reason, remainder_clean, remainder_kind, remainder_in_band = isolated
+        reason, remainder_kind = isolated
         passing.append(
             (
                 _rank_key(cand, known_h),
@@ -793,9 +785,7 @@ def find_subsplit(
                     reason,
                     cand.seam_kind,
                     cand.rem_rows,
-                    remainder_clean,
                     remainder_kind,
-                    remainder_in_band,
                 ),
             )
         )
@@ -809,17 +799,12 @@ def find_subsplit(
     return None
 
 
-def classify_remainder(
-    ctx: SubsplitContext,
-    rows: tuple[int, int],
-    *,
-    extended: bool = True,
-) -> RemainderKind:
+def classify_remainder(ctx: SubsplitContext, rows: tuple[int, int]) -> RemainderKind:
     """Classify `rows` read whole as `clean`, `stamped` (compact stamps only), or `dirty` (junk or weak words)."""
     stamps, others = split_compact_stamps(_read_band(ctx, *rows))
     texts = [txt for _, _, txt in others]
-    joined = propose.join_split_tlds("\n".join(texts)) if extended else "\n".join(texts)
-    if _remainder_has_junk(ctx, texts, extended=extended) or _has_weak_non_dialogue_hit(joined, ctx.words):
+    joined = propose.join_split_tlds("\n".join(texts))
+    if _remainder_has_junk(ctx, texts, extended=True) or _has_weak_non_dialogue_hit(joined, ctx.words):
         return "dirty"
     return "stamped" if stamps else "clean"
 
@@ -885,9 +870,8 @@ def _part_lines(rows: tuple[int, int], lines: Sequence[ocr.Line]) -> list[ocr.Li
     return _dedup_lines([ln for ln in lines if rows[0] <= (ln[0] + ln[1]) / 2 < rows[1]])
 
 
-def _is_junk_part(ctx: SubsplitContext, rows: tuple[int, int], lines: Sequence[ocr.Line]) -> bool:
+def _is_junk_part(ctx: SubsplitContext, rows: tuple[int, int], part: Sequence[ocr.Line]) -> bool:
     part_nh = _norm_rows(ctx, rows)
-    part = _part_lines(rows, lines)
     text = "\n".join(txt for _, _, txt in part)
     others = split_compact_stamps(part)[1]
     if not others or ocr.is_suppressed(text, ctx.words):
@@ -917,8 +901,7 @@ def _has_positive_card_evidence(ctx: SubsplitContext, part_lines: Sequence[ocr.L
         ln for ln in propose.join_split_tlds("\n".join(txt for _, _, txt in non_stamps)).splitlines() if ln.strip()
     ]
     return bool(joined_lines) and all(
-        has_non_safe_url(ln) or bool(_non_tld_non_dialogue_hits(ln, ctx.words, allow_paired=False))
-        for ln in joined_lines
+        has_non_safe_url(ln) or bool(_non_tld_non_dialogue_hits(ln, ctx.words)) for ln in joined_lines
     )
 
 
@@ -960,7 +943,7 @@ def _select_carve_junk(
     lines: Sequence[ocr.Line],
 ) -> list[bool]:
     line_groups = [_part_lines(part, lines) for part in parts]
-    is_junk = [_is_junk_part(ctx, part, lines) for part in parts]
+    is_junk = [_is_junk_part(ctx, p, lg) for p, lg in zip(parts, line_groups, strict=True)]
     vetoed = _veto_credits(ctx, [p for p, flag in zip(parts, is_junk, strict=True) if flag])
     if vetoed:
         is_junk = [flag and p not in vetoed for p, flag in zip(parts, is_junk, strict=True)]

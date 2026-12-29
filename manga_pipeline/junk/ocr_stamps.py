@@ -8,9 +8,9 @@ minimum LaMa clearance floor; `asura` selects icon side from left/right Sobel gr
 on the native page. All-or-nothing refusal per unit: refuses the entire unit if any anchor splits across pages
 (including <20% slivers via `canvas.box_to_pages(..., min_share=0.0)`), any padded stamp crosses onto a neighboring
 page (the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
-(`ocr.text_hits(residual, 0, words)`) or pure-junk domain, any stamp overlaps a non-stamp OCR box within
-`STORY_OCR_MARGIN` px, exceeds its profile's size/area cap, fails `outcome.infill_safety_for_size`, or has drawn ink
-crossing its mask's edge on plain ground (`_ink_crosses_edge`).
+(`ocr.text_hits(residual, 0, words)`), pure-junk domain, or unsuppressed promo phrase, any stamp overlaps a non-stamp
+OCR box within `STORY_OCR_MARGIN` px, exceeds its profile's size/area cap, fails `outcome.infill_safety_for_size`, or
+has drawn ink crossing its mask's edge on plain ground (`_ink_crosses_edge`).
 """
 
 import math
@@ -25,7 +25,7 @@ from numpy.typing import NDArray
 from PIL import Image
 
 from manga_pipeline import images, strip
-from manga_pipeline.junk import auto_rules, canvas, ocr, outcome, segment
+from manga_pipeline.junk import auto_rules, canvas, ocr, outcome, propose, segment
 
 DEDUP_IOU_MIN = 0.5
 LINE_DILATE_PX = 8
@@ -547,6 +547,8 @@ def _check_residual(
     dom_rule = auto_rules.domain_or_qr_junk(residual_text, (), words, domains=domains)
     if dom_rule is not None:
         return f"residual junk domain: {dom_rule}"
+    if not ocr.is_suppressed(residual_text, words) and propose.has_promo_phrase(propose.join_split_tlds(residual_text)):
+        return "residual junk promo phrase"
     return None
 
 
@@ -641,7 +643,7 @@ def residual_clean(
     ocr_boxes: Sequence[ocr.TextBox],
     ctx: StampContext,
 ) -> bool:
-    """Return whether `unit`'s non-taken, non-overlaid OCR boxes hold no junk keyword or pure-junk domain."""
+    """Return whether `unit`'s non-taken, non-overlaid OCR boxes hold no junk keyword, domain, or promo phrase."""
     items, proj_err = _project_unit_boxes(
         cv,
         unit["rows"][0],

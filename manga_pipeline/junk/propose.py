@@ -167,6 +167,7 @@ REASON_PAGE_END_TEXT = "page_end_text"
 REASON_OFFERED = "offered"
 
 STAMP_TLDS = r"(?:com|net|org|io|ink|top|me|xyz|gg|to|site|co)"
+_DOTLESS_STAMP_TLDS = r"(?:com|net|org|io|ink|xyz|gg)"
 _SPLIT_TLD_RE = re.compile(rf"(?i)([a-z0-9-])\s*\n\s*\.({STAMP_TLDS})\b")
 _PROMO_PHRASE_RE = re.compile(
     rf"(?i)(?:(?<![a-z])(?:on\s*)?our\s*website(?![a-z])"
@@ -174,7 +175,7 @@ _PROMO_PHRASE_RE = re.compile(
     rf"|thanks?\s+for\s+reading\s+this\s+chapter"
     rf"|dsc\.gg\.?/[a-z0-9-]+"
     rf"|paypal\.?me/[a-z0-9-]+"
-    rf"|visit\s*[a-z0-9-]+\s*{STAMP_TLDS}\s*to\s*read)"
+    rf"|(?<![a-z])visit\s+[a-z0-9-]+(?:\.{STAMP_TLDS}|\s+{_DOTLESS_STAMP_TLDS})\s+to\s+read(?![a-z]))"
 )
 
 
@@ -266,7 +267,9 @@ class ProposeResult(NamedTuple):
     evidence: dict[int, UnitEvidence]
     sightings: tuple[scan_store.Sighting, ...]
     skipped_ocr_ids: frozenset[int]
-    split_off_ids: frozenset[int] = frozenset()  # units inside the rows of `ProposeOptions.split_off`
+    split_off_ids: frozenset[int] = (
+        frozenset()
+    )  # units protected by `split_off` or `split_protected` (including lifted margined leaves)
 
 
 def norm_height(rows_h: int, width: int) -> int:
@@ -1002,6 +1005,15 @@ def _finish_spot(ctx: _EvidenceContext, item: _PendingSpot, raw_text: str) -> Un
     )
 
 
+def _has_promo_hit(u: segment.Unit, ev: UnitEvidence, words: ocr.WordLists) -> bool:
+    return (
+        bool(ev.ocr_text)
+        and u["zone"] != "body"
+        and not ocr.is_suppressed(ev.ocr_text, words)
+        and has_promo_phrase(join_split_tlds(ev.ocr_text))
+    )
+
+
 def _unit_evidence_reasons(
     u: segment.Unit,
     ev: UnitEvidence,
@@ -1013,13 +1025,7 @@ def _unit_evidence_reasons(
         found.append(REASON_DOMAIN)
     if ev.qr_junk:
         found.append(REASON_QR)
-    has_promo = (
-        bool(ev.ocr_text)
-        and u["zone"] != "body"
-        and not ocr.is_suppressed(ev.ocr_text, opts.words)
-        and has_promo_phrase(join_split_tlds(ev.ocr_text))
-    )
-    if ev.text_hits or has_promo:
+    if ev.text_hits or _has_promo_hit(u, ev, opts.words):
         found.append(REASON_PAGE_END_TEXT if u["page_end"] is not None else REASON_KEYWORD)
     if ev.semantic_hit:
         found.append(REASON_SEMANTIC)
@@ -1105,15 +1111,10 @@ def _filter_art_page_end(
         ev = evidence.get(uid)
         if ev is None or ev.band_metrics is None:
             continue
-        has_promo = (
-            bool(ev.ocr_text)
-            and not ocr.is_suppressed(ev.ocr_text, opts.words)
-            and has_promo_phrase(join_split_tlds(ev.ocr_text))
-        )
         if (
             ev.band_metrics["seam_ink"] > auto_rules.BAND_KEEP_SEAM_MIN
             and not ev.text_hits
-            and not has_promo
+            and not _has_promo_hit(u, ev, opts.words)
             and not ev.domain_hit
             and not ev.qr_junk
         ):
