@@ -168,11 +168,6 @@ REASON_OFFERED = "offered"
 _DEFAULT_FILL = (255, 255, 255)
 
 
-# A shorter text is often a site's name alone, which also stands beside art: 16 and 22 characters where that was seen,
-# 47 and more on whole cards.
-SPLIT_OFF_WORDING_MIN_CHARS = 40
-
-
 class NeedsHumanError(Exception):
     """Raised when RapidOCR emits a NUL byte (chr 0) on a unit."""
 
@@ -903,9 +898,8 @@ def _finish_unit(ctx: _EvidenceContext, item: _PendingUnit, raw_text: str) -> Un
         msg = f"RapidOCR returned NUL byte on unit {uid}"
         raise NeedsHumanError(msg)
 
-    wording = keys.wording_key(raw_text)
-    if wording is not None and len(wording) < SPLIT_OFF_WORDING_MIN_CHARS and within_any(u["rows"], opts.split_off):
-        wording = None
+    # A site's text also stands over art, which a wording match says nothing of: a split-off piece goes by its picture.
+    wording = None if within_any(u["rows"], opts.split_off) else keys.wording_key(raw_text)
     hits = tuple(ocr.text_hits(raw_text, item.nh, opts.words)) if raw_text else ()
     suppressed = bool(raw_text) and ocr.is_suppressed(raw_text, opts.words)
     domain_hit = bool(raw_text) and not suppressed and auto_rules.matches_junk_domain(raw_text, opts.domains)

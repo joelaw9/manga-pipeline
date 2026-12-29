@@ -2036,18 +2036,11 @@ def test_a_carved_block_stays_kept_while_its_rest_holds_a_stamp_or_address(tmp_p
 
 
 @budget(load="fs", seconds=2.0)
-def test_only_a_long_stored_wording_removes_a_split_off_piece(tmp_path: Path):
+def test_no_stored_wording_removes_a_split_off_piece(tmp_path: Path):
     seg, spans, opts = _bands(tmp_path, _MIDDLE)
     mixed = ("contains junk", "signature", seg.units[0]["signature"], None)
-    removed = runner.run_chapter(seg, _decided(mixed, ("junk", "wording", _CARD, 400)), opts)
-    assert removed.status == "done", removed.reason
-    assert _removed(removed, spans[1])
-
-    short = "read on discord.gg/abc"
-    seg, spans, opts = _bands(tmp_path, [_MIDDLE[0], (200, short), _MIDDLE[2]])
-    mixed = ("contains junk", "signature", seg.units[0]["signature"], None)
-    by_name = _decided(mixed, ("junk", "wording", short, 400))
-    res = runner.run_chapter(seg, by_name, opts)
+    wording = ("junk", "wording", _CARD, 400)
+    res = runner.run_chapter(seg, _decided(mixed, wording), opts)
     assert res.status == "waiting"
     question = res.questions[0]
     assert (question.rows, question.wording, question.extra_keys) == (spans[1], None, ())
@@ -2055,7 +2048,7 @@ def test_only_a_long_stored_wording_removes_a_split_off_piece(tmp_path: Path):
     assert [unit.wording for unit in res.waiting_units] == [None], (
         "a stored wording that ended the wait would have the chapter ask again without end"
     )
-    answered = _decided(mixed, ("junk", "wording", short, 400), ("junk", "signature", question.key_value, None))
+    answered = _decided(mixed, wording, ("junk", "signature", question.key_value, None))
     assert _removed(runner.run_chapter(seg, answered, opts), spans[1])
 
 
@@ -2064,7 +2057,10 @@ def test_thin_art_between_2_removed_cards_stays(tmp_path: Path):
     bands = [(200, "hello there"), (100, _CARD), (30, ""), (100, _CARD), (200, "go away")]
     seg, spans, opts = _bands(tmp_path, bands)
     # `write_nothing` returns the edit so far while questions are open.
-    res = runner.run_chapter(seg, _decided(("junk", "wording", _CARD, 200)), opts._replace(write_nothing=True))
+    cards = [q.key_value for q in runner.run_chapter(seg, _decided(), opts).questions]
+    assert len(cards) == 2
+    decided = _decided(*(("junk", "signature", card, None) for card in cards))
+    res = runner.run_chapter(seg, decided, opts._replace(write_nothing=True))
     assert spans[2] in [q.rows for q in res.questions]
     assert _removed(res, spans[1])
     assert _removed(res, spans[3])
@@ -2196,7 +2192,7 @@ def test_a_junk_answer_never_takes_the_thin_art_beside_its_card(tmp_path: Path):
     seg, spans, opts = _bands(tmp_path, [(700, "hello there"), (30, ""), (500, _CARD)], gaps=(100, 14))
     block = (spans[1][0], spans[2][1])
     question = next(q for q in runner.run_chapter(seg, _decided(), opts).questions if q.rows[1] == block[1])
-    assert question.rows == block, "the card's wording would match the block: the art is shown with it"
+    assert question.rows == block, "the card's picture could match the block: the art is shown with it"
 
 
 @budget(load="fs", seconds=2.0)

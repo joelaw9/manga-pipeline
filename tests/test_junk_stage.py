@@ -1489,13 +1489,13 @@ def test_a_remembered_cut_with_non_blank_outside_mask_is_kept(site, monkeypatch)
 
 @budget(load="db", seconds=30)
 def test_a_card_cut_out_of_strip_art_is_asked_about_once_and_removed_by_its_answer(site, monkeypatch):
-    short = "read on discord.gg/abc"
+    card = "please read our translation of this series on discord asuracomic.net"
     arr = np.random.default_rng(7).integers(30, 200, (2400, 500, 3), dtype=np.uint8)
     arr[700:714] = arr[914:928] = 255
-    whole = [(300, 320, "hello there"), (800, 820, short), (1500, 1520, "go away")]
+    whole = [(300, 320, "hello there"), (800, 820, card), (1500, 1520, "go away")]
 
     def lines(im):
-        return [(90, 110, short)] if im.height < 300 else whole if im.height > 2000 else []
+        return [(90, 110, card)] if im.height < 300 else whole if im.height > 2000 else []
 
     monkeypatch.setattr(ocr, "text", lambda im, _device, _model_dir: "\n".join(t for *_, t in lines(im)))
     monkeypatch.setattr(junk_stage, "_make_ocr_lines_fn", lambda _cfg: lines)
@@ -1504,7 +1504,7 @@ def test_a_card_cut_out_of_strip_art_is_asked_about_once_and_removed_by_its_answ
         act = decision_store.new_act(conn, "test", at)
         other = images.signature(Image.open(io.BytesIO(noise("elsewhere", (500, 200)))))
         elsewhere = decision_store.KeySpec("signature", images.sig_to_str(other))
-        wording = decision_store.KeySpec("wording", present(keys.wording_key(short)), 400)
+        wording = decision_store.KeySpec("wording", present(keys.wording_key(card)), 400)
         write = decision_store.DecisionWrite(
             series_key="Long",
             nature="junk",
@@ -1519,7 +1519,7 @@ def test_a_card_cut_out_of_strip_art_is_asked_about_once_and_removed_by_its_answ
     site.download("Long", 2, _single_png_cbz(arr))
     site.parts()
     for _ in range(2):
-        assert site.chapters() == [("junk", "waiting", "junk_decision")], "a stored short wording ends no wait"
+        assert site.chapters() == [("junk", "waiting", "junk_decision")], "a stored wording ends no wait"
         (question,) = open_questions(site)
         assert "wording" not in {k.key_kind for k in question.meta.extra_keys}
         run_part(site.cfg, process)

@@ -2079,7 +2079,7 @@ def _maybe_subsplit(state: _LoopState) -> bool:
 def _answer_would_take_block(
     width: int, rows: tuple[int, int], children: Sequence[segment.Unit], carving: subsplit.Carving
 ) -> bool:
-    """Tell whether a junk piece is about as tall as its block, so its stored wording would match the block too."""
+    """Tell whether a junk piece is about as tall as its block, whose picture its answer could then match too."""
     block = propose.norm_height(rows[1] - rows[0], width)
     return any(
         keys.height_within_share(propose.norm_height(c["rows"][1] - c["rows"][0], width), block)
