@@ -95,6 +95,7 @@ class RunOptions(NamedTuple):
     staff_credits_fn: subsplit.StaffCreditsFn | None = None
     inpaint_fn: images.Inpainter | None = None
     ocr_boxes_fn: Callable[[Image.Image], list[ocr.TextBox]] | None = None
+    series_has_ocr_stamp: bool = False
 
 
 class MlDecisionDraft(NamedTuple):
@@ -1129,6 +1130,53 @@ def _note_ml_prediction(
         preds[key] = draft
 
 
+class _MlScoreTarget(NamedTuple):
+    score_fn: Callable[[ml_scorer.ScoreInput], ml_scorer.Score]
+    removed_ranges: tuple[question_store.QuestionRemovedRange, ...]
+    removed_spans: tuple[tuple[int, int], ...]
+    ocr_text: str | None = None
+
+
+def _score_unit_for_ml(
+    state: _LoopState,
+    target: _MlScoreTarget,
+    u: segment.Unit,
+    v3_kind: str,
+    ev: propose.UnitEvidence | None,
+) -> tuple[ml_scorer.Score, int]:
+    wording = ev.wording if ev is not None else None
+    chapters = _sighting_chapters(state.opts, "signature", u["signature"], wording=wording)
+    cache_key = (u["id"], target.removed_spans)
+    cached = state.ml_score_cache.get(cache_key)
+    if cached is None:
+        page_idx = u["page_index"] if u["page_index"] is not None else (u["pages"][0]["page"] if u["pages"] else 0)
+        unit_im = render_unit_image(
+            state.opts.chapter_id,
+            state.seg.cv,
+            UnitRenderTarget(u["kind"], page_idx, u["rows"], None, target.removed_ranges),
+        )
+        rgb = np.asarray(question_store.fit_unit(unit_im).convert("RGB"), dtype=np.uint8)
+        emb = ml_scorer.decode_embedding(ev.clip_b64) if (ev is not None and ev.clip_b64 is not None) else None
+        text = target.ocr_text if target.ocr_text is not None else (ev.ocr_text if ev is not None else "")
+        inp = ml_scorer.ScoreInput(
+            unit_kind=v3_kind,
+            key=u["signature"],
+            series_key=state.opts.series_key,
+            rgb=rgb,
+            zone=u["zone"],
+            page_end=u["page_end"],
+            text=text,
+            rows=u["rows"] if v3_kind == "block" else None,
+            height=state.seg.cv.height if v3_kind == "block" else None,
+            removed=target.removed_spans,
+            chapters=chapters,
+            emb=emb,
+        )
+        cached = target.score_fn(inp)
+        state.ml_score_cache[cache_key] = cached
+    return cached, chapters
+
+
 def _score_proposals_for_ml(
     state: _LoopState,
     removed_ranges: tuple[question_store.QuestionRemovedRange, ...],
@@ -1138,6 +1186,7 @@ def _score_proposals_for_ml(
         return []
     by_id = {u["id"]: u for u in state.active_units}
     removed_spans = tuple((r["start"], r["end"]) for r in removed_ranges)
+    ml_target = _MlScoreTarget(score_fn, removed_ranges, removed_spans)
     uctx = determine.UnsafeJunkContext(
         state.all_units_by_id,
         state.last_members_of,
@@ -1160,35 +1209,7 @@ def _score_proposals_for_ml(
         )
         if v3_kind is None:
             continue
-        wording = ev.wording if ev is not None else None
-        chapters = _sighting_chapters(state.opts, "signature", u["signature"], wording=wording)
-        cache_key = (uid, removed_spans)
-        cached = state.ml_score_cache.get(cache_key)
-        if cached is None:
-            page_idx = u["page_index"] if u["page_index"] is not None else (u["pages"][0]["page"] if u["pages"] else 0)
-            unit_im = render_unit_image(
-                state.opts.chapter_id,
-                state.seg.cv,
-                UnitRenderTarget(u["kind"], page_idx, u["rows"], None, removed_ranges),
-            )
-            rgb = np.asarray(question_store.fit_unit(unit_im).convert("RGB"), dtype=np.uint8)
-            emb = ml_scorer.decode_embedding(ev.clip_b64) if (ev is not None and ev.clip_b64 is not None) else None
-            inp = ml_scorer.ScoreInput(
-                unit_kind=v3_kind,
-                key=u["signature"],
-                series_key=state.opts.series_key,
-                rgb=rgb,
-                zone=u["zone"],
-                page_end=u["page_end"],
-                text=ev.ocr_text if ev is not None else "",
-                rows=u["rows"] if v3_kind == "block" else None,
-                height=state.seg.cv.height if v3_kind == "block" else None,
-                removed=removed_spans,
-                chapters=chapters,
-                emb=emb,
-            )
-            cached = score_fn(inp)
-            state.ml_score_cache[cache_key] = cached
+        cached, chapters = _score_unit_for_ml(state, ml_target, u, v3_kind, ev)
         sem_ev = _question_semantic_ev(state, uid, u, prop.reasons, ev)
         texts = [ev.ocr_text] if ev is not None else []
         block_id = state.margined_leaves.get(uid)
@@ -1554,26 +1575,61 @@ def _existing_overlay_boxes(state: _LoopState) -> dict[int, list[images.Box]]:
     return out
 
 
-def _proactive_stamp_allowed(
+@dataclass
+class _StampPassState:
+    boxes_fn: Callable[[Image.Image], list[ocr.TextBox]]
+    stamp_ctx: ocr_stamps.StampContext
+    merged_taken: list[tuple[int, int]]
+    existing_boxes: dict[int, list[images.Box]]
+    removed_ranges: tuple[question_store.QuestionRemovedRange, ...]
+    removed_spans: tuple[tuple[int, int], ...]
+    by_id: dict[int, segment.Unit]
+    cleared_reactive: set[int] = field(default_factory=set)
+    evaluated_proactive: set[int] = field(default_factory=set)
+    chapter_triggered: bool = False
+
+
+def _chapter_stamp_triggered(state: _LoopState) -> bool:
+    for u in state.active_units:
+        uid = u["id"]
+        ev = state.evidence_cache.get(uid)
+        if ev is None or ev.qr_junk:
+            continue
+        res = state.all_resolutions.get(uid)
+        if res is not None and res.nature == "junk":
+            continue
+        if ocr_stamps.might_contain_stamp(ev.ocr_text):
+            return True
+    return False
+
+
+def _has_content_descendant(state: _LoopState, u: segment.Unit, by_id: Mapping[int, segment.Unit]) -> bool:
+    stack = list(u["members"])
+    seen: set[int] = set()
+    while stack:
+        mid = stack.pop()
+        if mid in seen:
+            continue
+        seen.add(mid)
+        res = state.all_resolutions.get(mid)
+        if res is not None and res.nature == "content":
+            return True
+        child = by_id.get(mid) or state.all_units_by_id.get(mid)
+        if child is not None:
+            stack.extend(child["members"])
+    return False
+
+
+def _proactive_ml_passes(
+    pstate: _StampPassState,
     state: _LoopState,
     u: segment.Unit,
-    prop: propose.Proposal,
-    removed_spans: tuple[tuple[int, int], ...],
+    ev: propose.UnitEvidence | None,
+    *,
+    ocr_text: str | None = None,
 ) -> bool:
-    uid = u["id"]
-    if (
-        u["kind"] not in ("block", "leaf")
-        or uid in state.offered_by_id
-        or propose.REASON_OFFERED in prop.reasons
-        or propose.REASON_RECURRING in prop.reasons
-        or (state.opts.has_open_question_fn is not None and state.opts.has_open_question_fn(u["signature"]))
-    ):
-        return False
-    ev = state.evidence_cache.get(uid)
-    norm_h = determine.unit_norm_height(state.seg.cv, u, ev) if ev is not None else 0
-    if ev is None or not ocr_stamps.might_contain_stamp(ev.ocr_text) or norm_h < PROACTIVE_MIN_NORM_HEIGHT:
-        return False
-    if state.opts.ml_score_fn is None:
+    score_fn = state.opts.ml_score_fn
+    if score_fn is None:
         return True
     v3_kind = determine.ml_eligible(
         state.seg.cv,
@@ -1583,8 +1639,10 @@ def _proactive_stamp_allowed(
         has_open_question=state.opts.has_open_question_fn,
     )
     if v3_kind is not None:
-        cached = state.ml_score_cache.get((uid, removed_spans))
-        return cached is not None and cached.prob < PROACTIVE_MAX_ML_PROB
+        ml_target = _MlScoreTarget(score_fn, pstate.removed_ranges, pstate.removed_spans, ocr_text)
+        scored, _ = _score_unit_for_ml(state, ml_target, u, v3_kind, ev)
+        return scored.prob < PROACTIVE_MAX_ML_PROB
+    norm_h = determine.unit_norm_height(state.seg.cv, u, ev)
     return u["kind"] == "block" and u["page_end"] is None and norm_h > ml_features.MAX_BLOCK_PX
 
 
@@ -1615,51 +1673,275 @@ def _record_stamp_matches(
         existing_boxes.setdefault(m.page, []).append(m.box)
 
 
+def _run_reactive_stamp_pass(state: _LoopState, pstate: _StampPassState) -> None:
+    reactive_ids = sorted(
+        (
+            uid
+            for uid, res in state.all_resolutions.items()
+            if res.nature == "contains junk" and res.resolution == "kept" and uid in pstate.by_id
+        ),
+        key=lambda uid: (0 if pstate.by_id[uid]["kind"] == "block" else 1, uid),
+    )
+    for uid in reactive_ids:
+        u = pstate.by_id[uid]
+        ev = state.evidence_cache.get(uid)
+        has_cleared_child = u["kind"] == "leaf" and any(mid in pstate.cleared_reactive for mid in u["members"])
+        if ev is not None and (
+            ev.qr_junk or (not has_cleared_child and not ocr_stamps.might_contain_stamp(ev.ocr_text))
+        ):
+            continue
+        im = canvas.render_rows(state.seg.cv, u["rows"][0], u["rows"][1], state.render_cache)
+        boxes = pstate.boxes_fn(im)
+        res = ocr_stamps.find_stamps(state.seg.cv, u, boxes, pstate.stamp_ctx)
+        if res.matches:
+            _record_stamp_matches(state, u, res.matches, pstate.existing_boxes)
+            old = state.all_resolutions[uid]
+            state.all_resolutions[uid] = old._replace(resolution=None, note=None)
+            pstate.cleared_reactive.add(uid)
+            pstate.chapter_triggered = True
+            continue
+        if (
+            u["kind"] == "leaf"
+            and res.refused is None
+            and any(mid in pstate.cleared_reactive for mid in u["members"])
+            and not any(_is_unresolved_cj(state, mid) or mid in state.final_proposals for mid in u["members"])
+            and ocr_stamps.residual_clean(state.seg.cv, u, boxes, pstate.stamp_ctx)
+        ):
+            old = state.all_resolutions[uid]
+            state.all_resolutions[uid] = old._replace(resolution=None, note=None)
+            pstate.cleared_reactive.add(uid)
+
+
+def _cached_unit_blocked(
+    state: _LoopState,
+    pstate: _StampPassState,
+    u: segment.Unit,
+    live_margined: Mapping[int, int],
+    margined_blocks: frozenset[int],
+) -> bool:
+    uid = u["id"]
+    if uid in state.all_resolutions or u["kind"] not in ("block", "leaf"):
+        return True
+    if _is_covered(u["rows"], pstate.merged_taken) or uid in margined_blocks:
+        return True
+    if (
+        u["kind"] == "leaf"
+        and u["members"]
+        and uid not in live_margined
+        and (uid not in state.final_proposals or _has_content_descendant(state, u, pstate.by_id))
+    ):
+        return True
+    parent_id = u["parent"]
+    return parent_id is not None and (parent_id in state.offered_by_id or _is_unresolved_cj(state, parent_id))
+
+
+def _leaf_or_sole_open_question(
+    state: _LoopState,
+    pstate: _StampPassState,
+    u: segment.Unit,
+    sole_id: int | None,
+) -> bool:
+    has_q = state.opts.has_open_question_fn
+    if has_q is None:
+        return False
+    if has_q(u["signature"]):
+        return True
+    if sole_id is not None and (sole := pstate.by_id.get(sole_id)) is not None:
+        return has_q(sole["signature"])
+    return False
+
+
+def _unit_proposal_guarded(state: _LoopState, uid: int) -> bool:
+    if uid in state.offered_by_id:
+        return True
+    prop = state.final_proposals.get(uid)
+    return prop is not None and (propose.REASON_OFFERED in prop.reasons or propose.REASON_RECURRING in prop.reasons)
+
+
+def _check_cleared_margined_leaf(
+    state: _LoopState,
+    pstate: _StampPassState,
+    u: segment.Unit,
+    sole_id: int,
+) -> tuple[bool, ocr_stamps.StampResult | None]:
+    if _is_unresolved_cj(state, sole_id):
+        return True, None
+    uid = u["id"]
+    if sole_id not in pstate.cleared_reactive or uid not in state.final_proposals:
+        return False, None
+    ev = state.evidence_cache.get(uid)
+    if (
+        _unit_proposal_guarded(state, uid)
+        or _leaf_or_sole_open_question(state, pstate, u, sole_id)
+        or (ev is not None and ev.qr_junk)
+    ):
+        return False, None
+    im = canvas.render_rows(state.seg.cv, u["rows"][0], u["rows"][1], state.render_cache)
+    boxes = pstate.boxes_fn(im)
+    res = ocr_stamps.find_stamps(state.seg.cv, u, boxes, pstate.stamp_ctx)
+    if not res.matches and res.refused is None and ocr_stamps.residual_clean(state.seg.cv, u, boxes, pstate.stamp_ctx):
+        state.final_proposals.pop(uid, None)
+        return True, None
+    return False, res
+
+
+def _cached_unit_proactive_eligible(
+    state: _LoopState,
+    u: segment.Unit,
+    ev: propose.UnitEvidence | None,
+) -> bool:
+    if ev is None or ev.qr_junk or not ocr_stamps.might_contain_stamp(ev.ocr_text):
+        return False
+    if _unit_proposal_guarded(state, u["id"]):
+        return False
+    return determine.unit_norm_height(state.seg.cv, u, ev) >= PROACTIVE_MIN_NORM_HEIGHT
+
+
+def _run_proactive_cached_stamp_pass(state: _LoopState, pstate: _StampPassState) -> None:
+    live_margined = propose_lookup.find_margined_leaves(state.active_units)
+    margined_blocks = frozenset(live_margined.values())
+    for u in sorted(state.active_units, key=lambda item: item["id"]):
+        uid = u["id"]
+        if _cached_unit_blocked(state, pstate, u, live_margined, margined_blocks):
+            continue
+        cached_res: ocr_stamps.StampResult | None = None
+        if uid in live_margined:
+            skip, cached_res = _check_cleared_margined_leaf(state, pstate, u, live_margined[uid])
+            if skip:
+                continue
+        ev = state.evidence_cache.get(uid)
+        if not _cached_unit_proactive_eligible(state, u, ev):
+            continue
+        pstate.evaluated_proactive.add(uid)
+        if _leaf_or_sole_open_question(state, pstate, u, live_margined.get(uid)):
+            continue
+        if not _proactive_ml_passes(pstate, state, u, ev):
+            continue
+        if cached_res is None:
+            im = canvas.render_rows(state.seg.cv, u["rows"][0], u["rows"][1], state.render_cache)
+            cached_res = ocr_stamps.find_stamps(state.seg.cv, u, pstate.boxes_fn(im), pstate.stamp_ctx)
+        if cached_res.matches:
+            _record_stamp_matches(state, u, cached_res.matches, pstate.existing_boxes)
+            state.final_proposals.pop(uid, None)
+
+
+def _run_body_pages_branch(state: _LoopState, pstate: _StampPassState) -> None:
+    cv = state.seg.cv
+    ez_set = frozenset((*cv.end_zones.first_pages, *cv.end_zones.last_pages))
+    has_q = state.opts.has_open_question_fn
+    for pos, lp in enumerate(cv.pages):
+        if pos in ez_set or lp["th"] <= 0:
+            continue
+        page_rows = (lp["top"], lp["top"] + lp["th"])
+        if propose.norm_height(lp["th"], cv.width) < PROACTIVE_MIN_NORM_HEIGHT or _is_covered(
+            page_rows, pstate.merged_taken
+        ):
+            continue
+        ov = [au for au in state.active_units if _ranges_overlap(au["rows"], page_rows)]
+        if any(
+            au["id"] in state.offered_by_id
+            or au["id"] in pstate.evaluated_proactive
+            or (has_q is not None and has_q(au["signature"]))
+            or ((ev := state.evidence_cache.get(au["id"])) is not None and ev.qr_junk)
+            for au in ov
+        ):
+            continue
+        im = canvas.render_rows(cv, page_rows[0], page_rows[1], state.render_cache)
+        boxes = pstate.boxes_fn(im)
+        if not any(ocr_stamps.might_contain_stamp(t) for _, t in boxes):
+            continue
+        page_unit: segment.Unit = {
+            "id": -(pos + 1),
+            "kind": "leaf",
+            "rows": page_rows,
+            "box": (0, page_rows[0], cv.width, page_rows[1]),
+            "pages": [{"page": lp["page"], "y0": 0, "y1": lp["h"]}],
+            "zone": "body",
+            "ground": "own",
+            "signature": images.sig_to_str(images.signature(im)),
+            "parent": None,
+            "members": [],
+            "page_index": lp["page"],
+            "page_end": None,
+            "seams": [],
+        }
+        if has_q is not None and has_q(page_unit["signature"]):
+            continue
+        res = ocr_stamps.find_stamps(cv, page_unit, boxes, pstate.stamp_ctx)
+        if not res.matches:
+            continue
+        if any(
+            au["id"] in state.all_resolutions and _ranges_overlap(m.rows, au["rows"]) for m in res.matches for au in ov
+        ):
+            continue
+        ocr_text = "\n".join(t for _, t in boxes)
+        if _proactive_ml_passes(pstate, state, page_unit, None, ocr_text=ocr_text):
+            _record_stamp_matches(state, page_unit, res.matches, pstate.existing_boxes)
+
+
+def _run_body_blocks_branch(state: _LoopState, pstate: _StampPassState) -> None:
+    cv = state.seg.cv
+    has_q = state.opts.has_open_question_fn
+    for u in sorted(state.active_units, key=lambda item: item["id"]):
+        uid = u["id"]
+        if (
+            u["zone"] != "body"
+            or u["kind"] != "block"
+            or uid in state.all_resolutions
+            or uid in state.offered_by_id
+            or uid in state.evidence_cache
+            or _is_covered(u["rows"], pstate.merged_taken)
+            or propose.norm_height(u["rows"][1] - u["rows"][0], cv.width) < PROACTIVE_MIN_NORM_HEIGHT
+            or (has_q is not None and has_q(u["signature"]))
+        ):
+            continue
+        im = canvas.render_rows(cv, u["rows"][0], u["rows"][1], state.render_cache)
+        boxes = pstate.boxes_fn(im)
+        if not any(ocr_stamps.might_contain_stamp(t) for _, t in boxes):
+            continue
+        res = ocr_stamps.find_stamps(cv, u, boxes, pstate.stamp_ctx)
+        if not res.matches:
+            continue
+        ocr_text = "\n".join(t for _, t in boxes)
+        if _proactive_ml_passes(pstate, state, u, None, ocr_text=ocr_text):
+            _record_stamp_matches(state, u, res.matches, pstate.existing_boxes)
+
+
 def _maybe_resolve_ocr_stamps(state: _LoopState) -> None:
-    """Resolve profiled compact site stamps reactively (`contains junk` `kept`) and proactively on proposals."""
+    """Resolve profiled compact site stamps reactively, proactively on cached units, and on triggered body units."""
     boxes_fn = state.opts.ocr_boxes_fn
     if boxes_fn is None:
         return
     merged_taken = _merge_taken(state.all_taken)
     existing_boxes = _existing_overlay_boxes(state)
-    removed_spans = tuple((r["start"], r["end"]) for r in _removed_ranges_for_context(state))
-    stamp_ctx = ocr_stamps.StampContext(
-        words=state.opts.words,
-        domains=state.opts.domains,
-        taken_ranges=merged_taken,
-        existing_overlays=existing_boxes,
-        native_cache=state.native_cache,
+    removed_ranges = _removed_ranges_for_context(state)
+    pstate = _StampPassState(
+        boxes_fn=boxes_fn,
+        stamp_ctx=ocr_stamps.StampContext(
+            words=state.opts.words,
+            domains=state.opts.domains,
+            taken_ranges=merged_taken,
+            existing_overlays=existing_boxes,
+            native_cache=state.native_cache,
+        ),
+        merged_taken=merged_taken,
+        existing_boxes=existing_boxes,
+        removed_ranges=removed_ranges,
+        removed_spans=tuple((r["start"], r["end"]) for r in removed_ranges),
+        by_id={u["id"]: u for u in state.active_units},
+        chapter_triggered=_chapter_stamp_triggered(state),
     )
-    by_id = {u["id"]: u for u in state.active_units}
-
-    reactive_ids = [
-        uid
-        for uid, res in sorted(state.all_resolutions.items())
-        if res.nature == "contains junk" and res.resolution == "kept" and uid in by_id
-    ]
-    for uid in reactive_ids:
-        u = by_id[uid]
-        ev = state.evidence_cache.get(uid)
-        if ev is not None and (ev.qr_junk or not ocr_stamps.might_contain_stamp(ev.ocr_text)):
-            continue
-        im = canvas.render_rows(state.seg.cv, u["rows"][0], u["rows"][1], state.render_cache)
-        res = ocr_stamps.find_stamps(state.seg.cv, u, boxes_fn(im), stamp_ctx)
-        if not res.matches:
-            continue
-        _record_stamp_matches(state, u, res.matches, existing_boxes)
-        old = state.all_resolutions[uid]
-        state.all_resolutions[uid] = old._replace(resolution=None, note=None)
-
-    for uid in sorted(state.final_proposals):
-        u = by_id.get(uid)
-        if u is None or not _proactive_stamp_allowed(state, u, state.final_proposals[uid], removed_spans):
-            continue
-        im = canvas.render_rows(state.seg.cv, u["rows"][0], u["rows"][1], state.render_cache)
-        res = ocr_stamps.find_stamps(state.seg.cv, u, boxes_fn(im), stamp_ctx)
-        if not res.matches:
-            continue
-        _record_stamp_matches(state, u, res.matches, existing_boxes)
-        state.final_proposals.pop(uid, None)
+    _run_reactive_stamp_pass(state, pstate)
+    _run_proactive_cached_stamp_pass(state, pstate)
+    if (
+        (pstate.chapter_triggered or state.opts.series_has_ocr_stamp)
+        and not state.refused_offers
+        and not state.final_proposals
+    ):
+        if state.seg.cv.layout == "pages" and state.seg.cv.split is None:
+            _run_body_pages_branch(state, pstate)
+        else:
+            _run_body_blocks_branch(state, pstate)
 
 
 def _is_unresolved_cj(state: _LoopState, uid: int) -> bool:

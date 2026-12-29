@@ -2218,3 +2218,55 @@ def test_run_options_wires_subsplit_callbacks_independent_of_emb_ver(tmp_path, m
     assert len(seen_pass2) == before_predict + 1
     assert seen_pass2[-1].ocr_lines_fn is None
     assert seen_pass2[-1].staff_credits_fn is None
+
+
+@budget(load="db", seconds=5.0)
+def test_run_options_series_has_ocr_stamp_excludes_bad_audit(tmp_path, monkeypatch):
+    """`series_has_ocr_stamp` is True only for non-`bad`-audited `ocr_stamp:*` rules when `with_semantic=True`."""
+    site = Site(tmp_path, monkeypatch)
+    site.download("Alpha", 1, cbz(2, credit=True))
+    run_part(site.cfg, intake)
+    with closing(db.connect(site.cfg)) as conn:
+        ch = db.one_row(conn, "SELECT * FROM chapter")
+        series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (ch["series_id"],))
+        rcfg = junk_stage.RunConfig(ch, decision_store.series_key(series), None, None)
+        assert not junk_stage.run_options(site.cfg, conn, rcfg, with_semantic=True).series_has_ocr_stamp
+
+        with db.transaction(conn):
+            did_row = conn.execute(
+                """INSERT INTO dossier (
+                    series_key, chapter_id, content_digest, decided_at, rounds, units, proposals,
+                    natures, resolutions, segment_version, ocr_version, document
+                ) VALUES ('Alpha', %s, %s, '2026-01-01T00:00:00Z', 1, 1, 0, '{}', '{}', 5, 'v1', '{}')
+                RETURNING id""",
+                (ch["id"], ch["content_digest"]),
+            ).fetchone()
+            assert did_row is not None
+            did = did_row[0]
+            conn.execute(
+                """INSERT INTO judged_unit (
+                    dossier_id, unit_no, series_key, key_kind, key_value, nature, determiner, rule, resolution
+                ) VALUES (%s, 0, 'Alpha', 'signature', 'sig', 'junk', 'rule', 'ocr_stamp:asura', 'infilled')""",
+                (did,),
+            )
+            conn.execute(
+                """INSERT INTO published_file (library_path, series_id, identity, state, origin, junk_dossier)
+                VALUES ('library/Alpha/a.cbz', %s, '["",null,null,"1",""]', 'unconfirmed', 'pipeline', %s)""",
+                (series["id"], did),
+            )
+
+        assert not junk_stage.run_options(site.cfg, conn, rcfg, with_semantic=True).series_has_ocr_stamp
+
+        with db.transaction(conn):
+            conn.execute("UPDATE published_file SET state = 'confirmed'")
+
+        assert junk_stage.run_options(site.cfg, conn, rcfg, with_semantic=True).series_has_ocr_stamp
+        assert not junk_stage.run_options(site.cfg, conn, rcfg, with_semantic=False).series_has_ocr_stamp
+
+        with db.transaction(conn):
+            conn.execute(
+                """INSERT INTO infill_audit (dossier_id, unit_no, decision_id, images, answer, audited_at)
+                VALUES (%s, 0, NULL, 'infill-audit/x', 'bad', '2026-01-02T00:00:00Z')""",
+                (did,),
+            )
+        assert not junk_stage.run_options(site.cfg, conn, rcfg, with_semantic=True).series_has_ocr_stamp
