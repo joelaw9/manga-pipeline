@@ -4,7 +4,7 @@ Matches 18 compact scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes 
 building either filled-pill or sparse per-line dilated masks ready for LaMa ONNX inpainting.
 
 Pill profiles scale padding from anchor character width (`cw = (ax1 - ax0) / max(1, len(norm))`) with an 8 px
-minimum LaMa clearance floor; `asura` selects icon side from flush-left position or left/right Sobel gradient density
+minimum LaMa clearance floor; `asura` selects icon side from left/right Sobel gradient density
 on the native page. All-or-nothing refusal per unit: refuses the entire unit if any anchor splits across pages
 (including <20% slivers via `canvas.box_to_pages(..., min_share=0.0)`), any padded stamp crosses onto a neighboring
 page (the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
@@ -39,7 +39,6 @@ _EDGE_INK_MIN = 0.025
 COMPANION_H_GAP = 0.5
 COMPANION_V_GAP = 1.2
 _COMPANION_CW_FACTOR = 2.0
-_ASURA_FLUSH_CW = 1.5
 _ASURA_ZONE_INNER_CW = 1.6
 _ASURA_ZONE_OUTER_CW = 5.0
 _ASURA_BAND_PAD_CW = 0.8
@@ -419,8 +418,6 @@ def _detect_asura_side(
     native_cache: dict[str, Image.Image] | None,
 ) -> Literal["left", "right", "both"]:
     ax0, ay0, ax1, ay1 = box
-    if ax0 < _ASURA_FLUSH_CW * cw:
-        return "right"
     im = _native_page(lp, native_cache)
     by0 = max(0, math.floor(ay0 - _ASURA_BAND_PAD_CW * cw))
     by1 = min(im.height, math.ceil(ay1 + _ASURA_BAND_PAD_CW * cw))

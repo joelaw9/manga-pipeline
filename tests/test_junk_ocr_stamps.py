@@ -195,14 +195,14 @@ def test_might_contain_stamp_needs_a_whole_stamp_line(text: str, *, expect: bool
 @pytest.mark.parametrize(
     ("anchor_box", "stripe_side", "expect"),
     [
-        ((4, 100, 180, 134), "none", "right"),
+        ((4, 100, 180, 134), "none", "flush"),
         ((80, 100, 260, 134), "right", "right"),
         ((400, 100, 580, 134), "left", "left"),
         ((400, 100, 580, 134), "both", "both"),
         ((400, 100, 580, 134), "none", "both"),
     ],
     ids=[
-        "flush-left-icon-right",
+        "flush-left",
         "margined-icon-right",
         "icon-left",
         "ambiguous-busy-both-sides",
@@ -212,7 +212,7 @@ def test_might_contain_stamp_needs_a_whole_stamp_line(text: str, *, expect: bool
 def test_asura_icon_side_detection_and_symmetric_fallback(
     tmp_path: Path, anchor_box: images.Box, stripe_side: str, expect: str
 ):
-    """Asura picks icon side from flush-left position or Sobel stroke density, falling back to symmetric on ties."""
+    """Asura picks icon side from Sobel stroke density, falling back to symmetric on ties."""
     arr = np.full((600, 800, 3), 255, dtype=np.uint8)
     # Draw a textured panel well below the anchor band so segment_chapter emits a unit on pages layout.
     rng = np.random.default_rng(7)
@@ -231,15 +231,15 @@ def test_asura_icon_side_detection_and_symmetric_fallback(
     m = res.matches[0]
     pad_l = ax0 - m.box[0]
     pad_r = m.box[2] - ax1
-    if expect == "right":
+    if expect == "flush":
+        assert m.box == (0, 79, 258, 155), "the left pad stops at the page's edge, the right one holds an icon"
+    elif expect == "right":
         assert pad_r > pad_l
-        assert seg.cv.pages[0]["path"] in cache
     elif expect == "left":
         assert pad_l > pad_r
-        assert seg.cv.pages[0]["path"] in cache
     else:
         assert abs(pad_l - pad_r) <= 1
-        assert seg.cv.pages[0]["path"] in cache
+    assert seg.cv.pages[0]["path"] in cache
 
 
 @budget(load="fs")
@@ -359,15 +359,22 @@ def test_refuses_story_overlap_and_full_promo_sentence(tmp_path: Path):
     assert promo.matches == ()
 
 
-def _stroke_page(tmp_path: Path, stroke_top: int, *, textured: bool) -> segment.SegmentResult:
-    """Build 1 page of 800x1200, white over an art panel or all art, with a dark 40x70 px stroke from `stroke_top`."""
+def _stroke_page(
+    tmp_path: Path, strokes: list[tuple[images.Box, int]], *, textured: bool = False
+) -> segment.SegmentResult:
+    """Build 1 page of 800x1200, white over an art panel or all art, with a gray stroke for each (box, level)."""
     arr = np.full((1200, 800, 3), 255, dtype=np.uint8)
     art_top = 0 if textured else 900
     arr[art_top:] = np.random.default_rng(9).integers(40, 200, size=(1200 - art_top, 800, 3), dtype=np.uint8)
-    arr[stroke_top : stroke_top + 70, 400:440] = 20
+    for (x0, y0, x1, y1), level in strokes:
+        arr[y0:y1, x0:x1] = level
     seg = _make_seg_arr(tmp_path, arr)
     seg.units[0]["rows"] = (0, 1200)
     return seg
+
+
+def _thick_stroke(top: int) -> list[tuple[images.Box, int]]:
+    return [((400, top, 440, top + 70), 20)]
 
 
 # Each stamp's line, and a stroke start 10 rows above its mask's lower edge.
@@ -381,7 +388,7 @@ def test_refuses_ink_crossing_the_mask_edge_on_plain_ground(
     tmp_path: Path, profile: str, line: ocr.TextBox, stroke_top: int
 ):
     """A dark stroke that crosses the mask's edge on a white page refuses the unit, though OCR reads no text there."""
-    seg = _stroke_page(tmp_path, stroke_top, textured=False)
+    seg = _stroke_page(tmp_path, _thick_stroke(stroke_top))
     res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [line], _ctx())
     assert res == ocr_stamps.StampResult((), f"{profile} stamp edge crosses ink on plain ground")
 
@@ -390,7 +397,7 @@ def test_refuses_ink_crossing_the_mask_edge_on_plain_ground(
 @pytest.mark.parametrize(("profile", "line", "stroke_top"), [_LIKEMANGA_STROKE, _VIOLET_STROKE])
 def test_ink_20px_clear_of_the_mask_does_not_refuse(tmp_path: Path, profile: str, line: ocr.TextBox, stroke_top: int):
     """The same stroke starting 20 px below the mask leaves the stamp painted."""
-    seg = _stroke_page(tmp_path, stroke_top + 30, textured=False)
+    seg = _stroke_page(tmp_path, _thick_stroke(stroke_top + 30))
     res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [line], _ctx())
     assert res.refused is None
     assert [m.profile for m in res.matches] == [profile]
@@ -402,10 +409,58 @@ def test_ink_crossing_the_mask_edge_on_art_does_not_refuse(
     tmp_path: Path, profile: str, line: ocr.TextBox, stroke_top: int
 ):
     """The same stroke crossing the mask's edge on textured art, where lines cross it anyway, leaves it painted."""
-    seg = _stroke_page(tmp_path, stroke_top, textured=True)
+    seg = _stroke_page(tmp_path, _thick_stroke(stroke_top), textured=True)
     res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [line], _ctx())
     assert res.refused is None
     assert [m.profile for m in res.matches] == [profile]
+
+
+# Its mask is (300, 100, 400, 140), so the 6 px ring around it is 1,824 px.
+_SMALL_LINE: ocr.TextBox = ((308, 108, 392, 132), "likemanga.io")
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("strokes", "refused"),
+    [
+        ([((300, 94, 340, 99), 0)], True),
+        ([((300, 94, 340, 99), 0), ((340, 94, 341, 95), 0)], False),
+        ([((300, 94, 323, 96), 0)], True),
+        ([((300, 94, 309, 99), 0)], False),
+        ([((300, 94, 320, 99), 194)], True),
+        ([((300, 94, 320, 99), 195)], False),
+        ([((294, 94, 406, 95), 0)], True),
+        ([((294, 90, 406, 94), 0)], False),
+    ],
+    ids=[
+        "200px-off-is-89.04%-plain",
+        "201px-off-is-88.98%-plain",
+        "46px-is-2.52%-ink",
+        "45px-is-2.47%-ink",
+        "61-levels-off-is-ink",
+        "60-levels-off-is-no-ink",
+        "stroke-6px-outside-the-mask",
+        "stroke-7px-outside-the-mask",
+    ],
+)
+def test_ink_at_the_mask_edge_refuses_from_each_limit_on(
+    tmp_path: Path, strokes: list[tuple[images.Box, int]], *, refused: bool
+):
+    """Of the 6 px outside the mask, 89 % plain with 2.5 % more than 60 levels off it refuses the stamp."""
+    seg = _stroke_page(tmp_path, strokes)
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [_SMALL_LINE], _ctx())
+    assert res.refused == ("likemanga stamp edge crosses ink on plain ground" if refused else None)
+
+
+@budget(load="fs")
+def test_ink_in_the_gap_of_an_l_shaped_mask_refuses(tmp_path: Path):
+    """The ring follows the mask, not its box: ink beside a short companion line refuses, under a full mask not."""
+    seg = _stroke_page(tmp_path, [((360, 114, 380, 119), 0)])
+    l_shape: list[ocr.TextBox] = [((308, 128, 392, 132), "MangaStic.me"), ((308, 108, 342, 112), "READ AT")]
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], l_shape, _ctx())
+    assert res == ocr_stamps.StampResult((), "mangastic stamp edge crosses ink on plain ground")
+    full = ocr_stamps.find_stamps(seg.cv, seg.units[0], [_SMALL_LINE], _ctx())
+    assert [m.box for m in full.matches] == [(300, 100, 400, 140)]
 
 
 @budget(load="fs")
