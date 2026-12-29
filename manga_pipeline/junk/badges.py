@@ -71,6 +71,8 @@ SHAPE_CLOSE = 3  # px: the square that closes a shape's agreeing pixels (compres
 SHAPE_PAD = 6  # px a non-solid shape's paint and polygon grow (scale and antialiasing between chapters)
 SOLID_PAD = 8  # px a solid shape's polygon grows for full-enclosure LaMa infill clearance
 SOLID_GRAD_MIN = 0.25  # minimum Sobel gx and gy Pearson correlation over b.mask for solid=True shapes
+# decimals of a Sobel correlation that rank 2 sightings: templates cut from the same pixels score 1 but for rounding
+GRAD_PLACES = 6
 RING_MIN = 0.98  # a match (box or shape) whose ring share is under this is on art: skipped, never painted
 
 
@@ -500,9 +502,10 @@ def find(
 
     Box badges take their marks first, then the shape badges that are not solid, each group in the order given, each
     badge's candidates best first. The solid shape badges' sightings follow together, the highest Sobel gradient
-    correlation first (equal ones in the order given): of 2 that fit 1 mark, the better one takes it. A box match never
-    overlaps (tight boxes) a box match found or skipped before it; a shape match's mask never shares a pixel with an
-    earlier match's (a box match's tight box, a shape match's mask, a skipped one's too).
+    correlation first (of equal ones, to GRAD_PLACES decimals, the larger mask, then the order given): of 2 that fit 1
+    mark, the better one takes it. A box match never overlaps (tight boxes) a box match found or skipped before it; a
+    shape match's mask never shares a pixel with an earlier match's (a box match's tight box, a shape match's mask, a
+    skipped one's too).
     Indices in `cut_indices` (remembered cuts) bypass `_mark_paint` returning None so the placement is still returned.
     """
     page = luma(rgb)
@@ -517,7 +520,7 @@ def find(
             for s in _sightings(page, i, b):
                 _claim(state, s)
     solid = [s for i, b in fitting if b.solid for s in _sightings(page, i, b)]
-    for s in sorted(solid, key=lambda s: -s.grad):
+    for s in sorted(solid, key=lambda s: (-round(s.grad, GRAD_PLACES), -int(s.template.mask.sum()))):
         _claim(state, s)
     return Finds(sorted(state.found, key=lambda m: m.delta), sorted(state.skipped, key=lambda m: m.delta))
 

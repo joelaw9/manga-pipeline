@@ -696,14 +696,25 @@ def test_a_solid_template_over_a_box_template_is_refused_past_a_partly_covering_
         blank.propose(site.cfg, blank.parse(f"{ch}:1", WHOLE_SPECKLED, None, WHITE, SOLID))
 
 
-@budget(load="db", seconds=20)
-def test_a_solid_template_that_loses_its_own_mark_to_a_recorded_one_is_refused(site, monkeypatch):
-    """2 templates cut from the same pixels score the same: `_won` is stubbed to give the mark to the old one."""
+@budget(load="db", seconds=30)
+@pytest.mark.parametrize("narrow", ["300,500,409,540", "304,504,420,536", "310,502,440,538", "330,500,430,540"])
+def test_a_wider_solid_template_cut_from_the_old_ones_own_page_is_recorded(site, narrow):
+    """Both score the same on that page: the larger one takes the mark."""
     ch = _clean_and_speckled_stamps(site)
-    old, _ = _record(site, blank.parse(f"{ch}:1", LEFT_SPECKLED, None, WHITE, SOLID))
-    monkeypatch.setattr(blank, "_won", lambda *_a: badges.Finds([], []))
-    args = blank.parse(f"{ch}:1", WHOLE_SPECKLED, None, WHITE, SOLID)
-    with pytest.raises(workflow.Refused, match=rf"decision {old} overlaps this mark only partially"):
+    old, _ = _record(site, blank.parse(f"{ch}:1", narrow, None, WHITE, SOLID))
+    new, text = _record(site, blank.parse(f"{ch}:1", WHOLE_SPECKLED, None, WHITE, SOLID))
+    assert new > old, "a decision of its own"
+    assert "page 1 (1)" in text, "it wins its own mark"
+
+
+@budget(load="db", seconds=20)
+def test_a_smaller_solid_template_crossing_one_from_its_own_page_is_refused(site):
+    """Both score the same there, so the larger old one would take the mark: the new one would never paint."""
+    ch = _clean_and_speckled_stamps(site)
+    old, _ = _record(site, blank.parse(f"{ch}:1", "300,500,430,540", None, WHITE, SOLID))
+    args = blank.parse(f"{ch}:1", "400,500,490,540", None, WHITE, SOLID)
+    why = rf"decision {old} .*undo its act first, or cut the template from another page"
+    with pytest.raises(workflow.Refused, match=why):
         blank.propose(site.cfg, args)
 
 

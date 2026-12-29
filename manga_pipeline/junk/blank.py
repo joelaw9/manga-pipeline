@@ -311,11 +311,24 @@ class InfillPreview(NamedTuple):
     badge: badges.Badge
 
 
+class _Proposed(NamedTuple):
+    """A proposed badge among the series' paint templates, as a scan lists them once it is recorded.
+
+    listed: all their badges and the proposed one, in template-id order; place: its index there; infill: whether it
+    infills on art.
+    """
+
+    badge: badges.Badge
+    listed: list[badges.Badge]
+    place: int
+    infill: bool
+
+
 class _Plan(NamedTuple):
-    """A proposal: inputs, badge, named page, box, shape, matches by content page, and digest."""
+    """A proposal: inputs, badge (new), named page, box, shape, matches by content page, and digest."""
 
     inputs: _Inputs
-    badge: badges.Badge
+    new: _Proposed
     rgb: np.ndarray
     page: int
     box: images.Box
@@ -363,50 +376,40 @@ def _pick_own_match(
     raise workflow.Refused(msg)
 
 
-class _Proposed(NamedTuple):
-    """A proposed badge, the series' paint templates it is searched beside, and whether it infills on art."""
-
-    badge: badges.Badge
-    held: list[decision_store.SearchTemplate]
-    infill: bool
-
-
 def _proposed(args: BlankArgs, inp: _Inputs, badge: badges.Badge) -> _Proposed:
-    return _Proposed(badge, list(inp.paints.values()), args.infill)
+    new_id = decision_store.search_template_id(badges.search_key(badge))
+    place = sum(tid < new_id for tid in inp.paints)
+    held = [t.badge for t in inp.paints.values()]
+    return _Proposed(badge, [*held[:place], badge, *held[place:]], place, args.infill)
 
 
 def _won(rgb: np.ndarray, new: _Proposed, width: int) -> badges.Finds:
     """Return the proposed badge's matches on a page that it wins against the series' other paint templates."""
     alone = badges.find(rgb, [new.badge], width)
-    if not new.held or not (alone.matches or alone.skipped):
+    if len(new.listed) == 1 or not (alone.matches or alone.skipped):
         return alone
-    new_id = decision_store.search_template_id(badges.search_key(new.badge))
-    n = sum(t.template_id < new_id for t in new.held)
-    listed = [t.badge for t in new.held]
-    beside = badges.find(rgb, [*listed[:n], new.badge, *listed[n:]], width)
+    beside = badges.find(rgb, new.listed, width)
     return badges.Finds(
-        [m for m in beside.matches if m.badge == n],
-        [m for m in beside.skipped if m.badge == n],
+        [m for m in beside.matches if m.badge == new.place],
+        [m for m in beside.skipped if m.badge == new.place],
     )
 
 
-def _check_paint_overlap(
-    args: BlankArgs, inp: _Inputs, rgb: np.ndarray, badge: badges.Badge, own: badges.Match
-) -> None:
+def _check_paint_overlap(args: BlankArgs, inp: _Inputs, rgb: np.ndarray, new: _Proposed, own: badges.Match) -> None:
     """Refuse a badge whose own match a paint template of the series already covers, covers partly or skips on art.
 
     Outside `junk resolve`, a solid badge may stand beside solid templates that cover its mark only partly, when it
     wins the mark against them (`_won`).
     """
-    new = _proposed(args, inp, badge)
-    held = new.held
+    badge = new.badge
+    held = list(inp.paints.values())
     if not held:
         return
     label = cut.target_label(args.chapter, is_file=args.is_file)
     in_resolve = resolver_store.active_resolve() is not None
     old = badges.find(rgb, [t.badge for t in held], badge.width)
     candidates = [*((m, True) for m in old.matches), *((m, False) for m in old.skipped)]
-    partial: str | None = None
+    partial: list[int] = []
     for m, is_match in candidates:
         if not badges.footprint_overlaps(m, own):
             continue
@@ -431,16 +434,21 @@ def _check_paint_overlap(
                 f" (covers {bx0},{by0},{bx1},{by1}){tail}"
             )
             if tpl.badge.solid and badge.solid and not in_resolve:
-                partial = partial or msg
+                partial.append(tpl.decision.id)
                 continue
         else:
             tail = "" if in_resolve else ": undo its act first to replace it"
             msg = f"{label}: paint decision {tpl.decision.id} matches this mark but skips it on art{tail}"
         raise workflow.Refused(msg)
-    if partial is not None:
+    if partial:
         won = _won(rgb, new, badge.width)
         if not any(badges.footprint_overlaps(m, own) for m in [*won.matches, *won.skipped]):
-            raise workflow.Refused(partial)
+            ids = ", ".join(map(str, partial))
+            msg = (
+                f"{label}: paint decision {ids} covers this mark only partially and would still take it before this"
+                " template: undo its act first, or cut the template from another page"
+            )
+            raise workflow.Refused(msg)
 
 
 def _scan_one_paint_cbz(
@@ -557,8 +565,8 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
         msg = f"{label}: {e}"
         raise workflow.Refused(msg) from None
     own = _pick_own_match(args, rgb, box, badge, badges.find(rgb, [badge], pages.width))
-    _check_paint_overlap(args, inp, rgb, badge, own)
     new = _proposed(args, inp, badge)
+    _check_paint_overlap(args, inp, rgb, new, own)
     found: list[badges.Finds] = []
     for i, r in enumerate(pages.raws):
         page_rgb = rgb if i == n else _decode(label, r)
@@ -567,7 +575,7 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
     form = _plan_form(args, pages.indexes[n], box, points, badge)
     value: Json = [form, inp.state, [args.chapter, content_digest]]
     digest = hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()[: cut.DIGEST_HEX]
-    return _Plan(inp, badge, rgb, pages.indexes[n], box, points, found, digest, summary), pages
+    return _Plan(inp, new, rgb, pages.indexes[n], box, points, found, digest, summary), pages
 
 
 def _outline(draw: ImageDraw.ImageDraw, m: badges.Match, colour: tuple[int, int, int]) -> None:
@@ -723,7 +731,9 @@ def _classify_page_hits(
 
 
 def _lines(args: BlankArgs, plan: _Plan, pages: _Pages) -> list[str]:
-    classified = [_classify_page_hits(args, plan.badge, f, lp) for f, lp in zip(plan.found, pages.laid, strict=True)]
+    classified = [
+        _classify_page_hits(args, plan.new.badge, f, lp) for f, lp in zip(plan.found, pages.laid, strict=True)
+    ]
     total = sum(len(kept) for kept, _ in classified)
     skipped = sum(len(off_list) for _, off_list in classified)
     on = (
@@ -739,13 +749,13 @@ def _lines(args: BlankArgs, plan: _Plan, pages: _Pages) -> list[str]:
         f"box {','.join(map(str, m.box))} {badges.paint_text(m.fill, shape=m.shape)} ring {round(100 * m.ring_frac)}%"
         for m in hits_on_page
     )
-    th, tw = plan.badge.luma.shape
+    th, tw = plan.new.badge.luma.shape
     kind = "shape" if plan.points else "badge"
     fill = "the ring around each match" if args.fill is None else ",".join(map(str, args.fill))
     extra = " (infill enabled)" if args.infill else ""
     named = (
         f"{cut.target_label(args.chapter, is_file=args.is_file)} page {plan.page}:"
-        f" {kind} {tw}x{th} px at chapter width {plan.badge.width}"
+        f" {kind} {tw}x{th} px at chapter width {plan.new.badge.width}"
     )
     lines = [
         f"{named}, fill {fill}{extra}",
@@ -818,7 +828,7 @@ def _resolve_preview_marker(digest: str) -> Path | None:
 def _save_sheets(cfg: config.Config, args: BlankArgs, plan: _Plan, pages: _Pages) -> tuple[Path, list[Path]]:
     label = cut.target_label(args.chapter, is_file=args.is_file)
     n = pages.indexes.index(plan.page)
-    preview = InfillPreview(inpaint.for_config(cfg), plan.badge) if args.infill else None
+    preview = InfillPreview(inpaint.for_config(cfg), plan.new.badge) if args.infill else None
     tiles_list: list[tuple[str, Image.Image]] = []
     for i, r in enumerate(pages.raws):
         page_rgb = plan.rgb if i == n else _decode(label, r)
@@ -914,7 +924,7 @@ def _write_blank(
 ) -> tuple[int, list[str]]:
     plan, pages, matched = ctx.plan, ctx.pages, ctx.matched
     inp = plan.inputs
-    key = badges.search_key(plan.badge)
+    key = badges.search_key(plan.new.badge)
     n = pages.indexes.index(plan.page)
     matched_hit = next((m for m in plan.found[n].matches if badges.overlaps(m.tight, plan.box)), None)
     if matched_hit is not None:
@@ -1006,7 +1016,7 @@ def record(cfg: config.Config, conn: db.Connection, args: BlankArgs, given: str)
     if matched is None:
         with db.read_only_snapshot(cfg) as ro:
             open_rows, pub_rows = cut.load_series_chapters(ro, inp.chapter["series_id"])
-        summary = _run_paint_check(cfg, open_rows, pub_rows, _proposed(args, inp, plan.badge))
+        summary = _run_paint_check(cfg, open_rows, pub_rows, plan.new)
         matched = summary.matched_pub_ids
     return _write_blank(cfg, conn, args, _WriteCtx(plan, pages, matched))
 
@@ -1025,13 +1035,13 @@ def _apply_infill_preview_gate(
         if matched is None:
             with db.read_only_snapshot(cfg) as ro:
                 open_rows, pub_rows = cut.load_series_chapters(ro, inp.chapter["series_id"])
-            matched = _run_paint_check(cfg, open_rows, pub_rows, _proposed(args, inp, plan.badge)).matched_pub_ids
+            matched = _run_paint_check(cfg, open_rows, pub_rows, plan.new).matched_pub_ids
         act, out = _write_blank(cfg, conn, args, _WriteCtx(plan, pages, matched))
         marker.unlink(missing_ok=True)
         return act, out
     with db.read_only_snapshot(cfg) as ro:
         open_rows, pub_rows = cut.load_series_chapters(ro, inp.chapter["series_id"])
-    summary = _run_paint_check(cfg, open_rows, pub_rows, _proposed(args, inp, plan.badge))
+    summary = _run_paint_check(cfg, open_rows, pub_rows, plan.new)
     plan = plan._replace(summary=summary)
     cut.save_proposal_cache(cfg, plan.digest, inp.key, inp.state, summary.matched_pub_ids)
     path, tile_paths = _save_sheets(cfg, args, plan, pages)
