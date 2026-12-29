@@ -1892,9 +1892,8 @@ def _record_split_off(
 ) -> None:
     """Record that the block at `rows` was split into `children`, of which those inside `junk` are junk."""
     state.split_off.append(rows)
-    # A junk piece that is split again is junk only where its own junk pieces are.
-    kept = [r for r in state.split_junk if not propose.within_any(r, [rows])]
-    state.split_junk = [*kept, *(c["rows"] for c in children if propose.within_any(c["rows"], junk))]
+    # The rows of a junk piece that is split again stay listed: each of its parts may be the rest of the ad.
+    state.split_junk.extend(c["rows"] for c in children if propose.within_any(c["rows"], junk))
 
 
 def _commit_subsplit(
@@ -1946,7 +1945,10 @@ def _try_subsplit_unit(
         return
     new_children = [c for c in children if c["rows"] not in existing_rows]
     if state.seg.cv.layout == "strip":
-        cand = cand._replace(remainder_clean=subsplit.is_clean(sub_ctx, cand.remainder_rows))
+        clean = subsplit.is_clean(sub_ctx, cand.remainder_rows)
+        if not clean and not _is_unresolved_cj(state, target.uid):
+            return  # nobody would hear of the rest: the block is asked about whole
+        cand = cand._replace(remainder_clean=clean)
     _commit_subsplit(state, work, target, cand, new_children)
 
 

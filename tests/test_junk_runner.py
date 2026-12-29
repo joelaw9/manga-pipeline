@@ -1,7 +1,7 @@
 """Unit tests for `manga_pipeline.junk.runner` (2-pass scan + multi-round loop)."""
 
 import json
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 import numpy as np
@@ -1039,6 +1039,11 @@ def _subsplit_strip_seg(tmp_path: Path, name: str = "001.png") -> segment.Segmen
     return segment.segment_chapter([p], [n], [s], layout="strip")
 
 
+def _banner_lines(banner: str) -> Callable[[Image.Image], list[ocr.Line]]:
+    """Return a reader of `_subsplit_strip_seg`'s block, or of what lies below its banner."""
+    return lambda im: [(20, 40, banner), (200, 220, "story")] if im.height >= 350 else [(100, 120, "story")]
+
+
 @budget(load="fs")
 def test_runner_subsplit_disabled_when_ocr_lines_fn_none(tmp_path: Path):
     seg = _subsplit_strip_seg(tmp_path)
@@ -1068,7 +1073,7 @@ def test_runner_subsplit_strip_asks_about_a_banner_and_handles_claude_junk_or_co
     opts = _opts(write_nothing=False)._replace(
         words=words,
         ocr_fn=_domain_ocr,
-        ocr_lines_fn=lambda _im: [(20, 40, "asuracomic.net"), (200, 220, "story")],
+        ocr_lines_fn=_banner_lines("asuracomic.net"),
     )
     for known in (dec, _decided(("junk", "wording", "asuracomic.net", 180))):
         res_domain = runner.run_chapter(seg, known, opts)
@@ -1084,7 +1089,7 @@ def test_runner_subsplit_strip_asks_about_a_banner_and_handles_claude_junk_or_co
     opts_kw = _opts(write_nothing=False)._replace(
         words=words_kw,
         ocr_fn=_kw_ocr,
-        ocr_lines_fn=lambda _im: [(20, 40, "discord"), (200, 220, "story")],
+        ocr_lines_fn=_banner_lines("discord"),
     )
     run1 = runner.run_chapter(seg, dec, opts_kw)
     assert run1.status == "waiting"
@@ -1126,7 +1131,7 @@ def test_runner_subsplit_respects_max_rounds_and_max_subsplits_cap(tmp_path: Pat
     opts = _opts(write_nothing=False, max_rounds=2)._replace(
         words=words,
         ocr_fn=_domain_ocr,
-        ocr_lines_fn=lambda _im: [(20, 40, "asuracomic.net"), (200, 220, "story")],
+        ocr_lines_fn=_banner_lines("asuracomic.net"),
     )
     # max_rounds=2: round_no=1 > max_rounds - 2 (0) -> skips split cleanly, waits on whole block.
     res_r2 = runner.run_chapter(seg, dec, opts)
@@ -1135,6 +1140,7 @@ def test_runner_subsplit_respects_max_rounds_and_max_subsplits_cap(tmp_path: Pat
 
     # max_rounds=3: splits on round 1 and asks about the banner alone.
     res_r3 = runner.run_chapter(seg, dec, opts._replace(max_rounds=3))
+    assert res_r3.status == "waiting"
     assert [q.rows for q in res_r3.questions] == [(0, 90)]
 
     # MAX_SUBSPLITS cap: build 13 disjoint end-zone blocks with gutters; only MAX_SUBSPLITS (12) split.
@@ -1149,8 +1155,8 @@ def test_runner_subsplit_respects_max_rounds_and_max_subsplits_cap(tmp_path: Pat
     bp, bn, bs = _save_page(tmp_path, "many.png", big_arr)
     seg_many = segment.segment_chapter([bp], [bn], [bs], layout="strip")
 
-    def _many_lines(_im: Image.Image) -> list[ocr.Line]:
-        return [(10, 25, "asuracomic.net"), (120, 140, "story")]
+    def _many_lines(im: Image.Image) -> list[ocr.Line]:
+        return [(10, 25, "asuracomic.net"), (120, 140, "story")] if im.height > 160 else [(60, 80, "story")]
 
     def _many_ocr(ims: Sequence[Image.Image]) -> list[str]:
         return [
@@ -2178,12 +2184,32 @@ def test_a_painted_stamp_never_replaces_the_question_on_a_junk_piece(tmp_path: P
 
 
 @budget(load="fs", seconds=1.0)
-def test_the_clean_half_of_a_card_split_again_is_not_asked_about(tmp_path: Path):
+def test_each_part_of_a_card_split_again_is_asked_about(tmp_path: Path):
     more = "tonight only"
     bands = [(130, "hello there"), (150, _CARD), (150, more), (130, "go away")]
     seg, spans, opts = _bands(tmp_path, bands, tall=(_CARD, more))
     mixed = _decided(("contains junk", "signature", seg.units[0]["signature"], None))
-    assert [q.rows for q in runner.run_chapter(seg, mixed, opts).questions] == [spans[1]]
+    asked = [q.rows for q in runner.run_chapter(seg, mixed, opts).questions]
+    assert asked == [spans[0], spans[1]], "a part without a junk word may be the rest of the ad"
+
+
+@budget(load="fs", seconds=2.0)
+def test_both_parts_of_a_known_edge_card_are_asked_about(tmp_path: Path):
+    more = "tonight only"
+    seg, spans, opts = _bands(tmp_path, [(150, _CARD), (150, more), (900, "hello there")])
+    known = ("junk", "wording", f"{_CARD} {more}", 2 * spans[1][1])
+    asked = [q.rows for q in runner.run_chapter(seg, _decided(known), opts).questions]
+    assert asked == [spans[0], spans[1]], "the part without a junk word would be published"
+
+
+@budget(load="fs", seconds=3.0)
+def test_the_edge_split_leaves_an_undecided_block_with_an_unclean_rest_whole(tmp_path: Path):
+    known = "thank you all for coming back to us every week"
+    opts_words = {**_CARD_WORDS, "keywords": ["discord", "raws"], "weak": ["raws"]}
+    for rest, stored in (("hello raws", ()), (known, (("junk", "wording", known, 900),))):
+        seg, _, opts = _bands(tmp_path, [(200, _CARD), (1700, rest)])
+        res = runner.run_chapter(seg, _decided(*stored), opts._replace(words=opts_words))
+        assert [q.rows for q in res.questions] == [seg.units[0]["rows"]], "nobody would hear of the rest"
 
 
 @budget(load="fs", seconds=2.0)
