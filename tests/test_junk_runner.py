@@ -2225,6 +2225,80 @@ def test_runner_ocr_stamps_pass3_strip_body_and_pass2_evaluated_guard(tmp_path: 
     assert 3 not in [op["page"] for op in res_gated.edit["ops"] if op["op"] == "infill"]
 
 
+def _run_stamp_on_page_3(tmp_path: Path, route: str, *, crossed: bool) -> runner.RunResult:
+    """Run 8 pages with an asura line on plain ground in page 3; `crossed`: a dark stroke crosses its mask's edge."""
+    pages = [_make_art(1000, 600, seed=150 + i) for i in range(8)]
+    pages[3][:60] = pages[3][940:] = 255  # makes the art between them a body block of its own
+    pages[3][340:520, 150:510] = 255
+    if crossed:
+        pages[3][436:500, 300:340] = 20
+    specs = [_save_page(tmp_path, f"edge{i}.png", arr) for i, arr in enumerate(pages)]
+    seg = segment.segment_chapter([x[0] for x in specs], [x[1] for x in specs], [x[2] for x in specs], layout="pages")
+    unit = next(u for u in seg.units if u["rows"] == (3060, 3940))
+    evidence = _stamp_ev("asurascans.com", 880)
+    if route == "cached":
+        evidence = evidence._replace(text_hits=(), domain_hit=False)
+    decided = [(80, "signature", unit["signature"], None)] if route == "kept" else []
+    dec = decision_store.Decisions.of_index(
+        decision_store.index_of([_dec_row(80, "contains junk")] if route == "kept" else [], decided), "s"
+    )
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={} if route == "body" else {unit["id"]: evidence},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+
+    def boxes(im: Image.Image) -> list[ocr.TextBox]:
+        rgb = np.asarray(im)
+        if np.array_equal(rgb, pages[3]):
+            return [((260, 400, 400, 430), "asurascans.com")]
+        return [((260, 340, 400, 370), "asurascans.com")] if np.array_equal(rgb, pages[3][60:940]) else []
+
+    opts = _opts(write_nothing=True)._replace(
+        words=_stamp_words(),
+        series_has_ocr_stamp=True,
+        ml_score_fn=lambda _inp: ml_scorer.Score(0.05, "keep"),
+        ocr_boxes_fn=boxes,
+    )
+    return runner.run_chapter(seg, dec, opts, scan=scan)
+
+
+def _infilled_pages(res: runner.RunResult) -> list[int]:
+    assert res.edit is not None
+    return [op["page"] for op in res.edit["ops"] if op["op"] == "infill"]
+
+
+@budget(load="fs", seconds=5.0)
+@pytest.mark.parametrize("route", ["kept", "cached", "proposed", "body"])
+def test_runner_paints_a_stamp_with_a_clean_mask_edge_by_each_route(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str
+):
+    """The kept, cached, proposed and body-scan routes each paint page 3's stamp when no ink crosses its mask's edge."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    assert _infilled_pages(_run_stamp_on_page_3(tmp_path, route, crossed=False)) == [3]
+
+
+@budget(load="fs", seconds=5.0)
+@pytest.mark.parametrize(
+    ("route", "status", "kept"),
+    [("kept", "done", 1), ("cached", "done", 0), ("proposed", "waiting", 0), ("body", "done", 0)],
+    ids=["kept", "cached", "proposed", "body"],
+)
+def test_runner_no_pass_paints_a_stamp_refused_for_its_mask_edge(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, route: str, status: str, kept: int
+):
+    """A stamp refused for ink across its mask's edge is painted by no pass: `kept` stays, a proposal stays open."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    res = _run_stamp_on_page_3(tmp_path, route, crossed=True)
+    assert _infilled_pages(res) == []
+    assert res.status == status, res.reason
+    judged = res.dossier.judged_units if res.dossier is not None else ()
+    assert sum(j.resolution == "kept" for j in judged) == kept
+
+
 @budget(load="fs")
 def test_runner_pages_subsplit_runs_with_empty_final_proposals(tmp_path: Path):
     """On pages, an undecided glued-card leaf with weak-only OCR splits even when final_proposals is empty."""
