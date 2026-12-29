@@ -5,9 +5,10 @@ building either filled-pill or sparse per-line dilated masks ready for LaMa ONNX
 
 Pill profiles scale padding from anchor character width (`cw = (ax1 - ax0) / max(1, len(norm))`) with an 8 px
 minimum LaMa clearance floor; `asura` selects icon side from left/right Sobel gradient density
-on the native page. All-or-nothing refusal per unit: refuses the entire unit if any anchor splits across pages
-(including <20% slivers via `canvas.box_to_pages(..., min_share=0.0)`), any padded stamp crosses onto a neighboring
-page (the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
+on the native page. An anchor touching an existing overlay is painted already and skipped. All-or-nothing refusal per
+unit: refuses the entire unit if any other anchor splits across pages (including <20% slivers via
+`canvas.box_to_pages(..., min_share=0.0)`), any padded stamp crosses onto a neighboring page
+(the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
 (`ocr.text_hits(residual, 0, words)`) or pure-junk domain, any stamp overlaps a non-stamp OCR box within
 `STORY_OCR_MARGIN` px, exceeds its profile's size/area cap, fails `outcome.infill_safety_for_size`, or has drawn ink
 crossing its mask's edge on plain ground (`_ink_crosses_edge`).
