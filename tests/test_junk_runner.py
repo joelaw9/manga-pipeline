@@ -3143,14 +3143,18 @@ def test_proactive_ocr_stamps_does_not_pop_promo_phrase_proposal(tmp_path: Path)
     p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
     seg = segment.segment_chapter([p0], [n0], [s0], layout="pages", aspects=(2.0,))
     words: ocr.WordLists = {"keywords": ["discord", ".com"], "weak": [".com"], "paired": [], "suppress": []}
+    stamp_box: ocr.TextBox = ((200, 300, 320, 320), "ASURASCANS.COM")
+    promo_box: ocr.TextBox = ((20, 800, 460, 840), "THANKS FOR READING THIS CHAPTER")
+    # Control: without the promo box, the exact same stamp box matches cleanly.
+    ctrl = ocr_stamps.find_stamps(seg.cv, seg.units[0], [stamp_box], ocr_stamps.StampContext(words=words, domains=()))
+    assert len(ctrl.matches) == 1
+    assert ctrl.refused is None
+
     promo_text = "ASURASCANS.COM\nTHANKS FOR READING THIS CHAPTER"
     opts = _opts(write_nothing=True)._replace(
         words=words,
         ocr_fn=lambda ims: [promo_text for _ in ims],
-        ocr_boxes_fn=lambda _im: [
-            ((20, 40, 220, 70), "ASURASCANS.COM"),
-            ((20, 800, 460, 840), "THANKS FOR READING THIS CHAPTER"),
-        ],
+        ocr_boxes_fn=lambda _im: [stamp_box, promo_box],
     )
     res = runner.run_chapter(seg, _decided(), opts)
     assert res.status == "waiting"
@@ -3298,7 +3302,7 @@ def test_strip_undecided_carve_long_stamped_remainder_stays_protected(tmp_path: 
     dec = decision_store.Decisions.of_index(
         decision_store.index_of(
             [junk_row],
-            [(701, "wording", "asuracomic.net", 920)],
+            [(701, "wording", "fooscans.net", 920)],
         ),
         "s",
     )
@@ -3307,8 +3311,8 @@ def test_strip_undecided_carve_long_stamped_remainder_stays_protected(tmp_path: 
         if im.height <= 180:
             return [(30, 60, "JOIN OUR DISCORD FOR MORE")]
         if im.height == 1100:
-            return [(30, 60, "JOIN OUR DISCORD FOR MORE"), (400, 440, "ASURACOMIC.NET"), (600, 640, "Story")]
-        return [(200, 240, "ASURACOMIC.NET"), (400, 440, "Story")]
+            return [(30, 60, "JOIN OUR DISCORD FOR MORE"), (400, 440, "FOOSCANS.NET"), (600, 640, "Story")]
+        return [(200, 240, "FOOSCANS.NET"), (400, 440, "Story")]
 
     def _ocr(ims: Sequence[Image.Image]) -> list[str]:
         return ["\n".join(t for *_, t in _lines(im)) for im in ims]
@@ -3335,3 +3339,197 @@ def test_strip_undecided_carve_long_stamped_remainder_stays_protected(tmp_path: 
         "stamped carved remainder wording must be scrubbed"
     )
     assert not res.ml_decisions
+
+
+@budget(load="fs", seconds=2.0)
+def test_pages_paired_url_under_cj_parent_leaf_skips_split_protected(tmp_path: Path):
+    # 2-block `pages` leaf decided `contains junk` (`kept`); child block 0 splits via `paired_url`, leaving a
+    # >= 800 norm px non-PURE_JUNK_DOMAINS stamped remainder (so weak `.net` does not propose it either).
+    # On that first split, `_from_cj` must see the parent leaf and set `skip_protect = True`.
+    a0 = _make_art(1400, 1000, seed=102)
+    a0[:180] = 255
+    for y in range(0, 180, 18):
+        a0[y : y + 3, 80:720] = 160
+    a0[20:160, 120:260] = 20
+    a0[180:200] = 255
+    a0[1050:1070] = 255
+    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
+    base_seg = segment.segment_chapter([p0], [n0], [s0], layout="pages", aspects=(1.4,))
+    leaf = next(u for u in base_seg.units if u["kind"] == "leaf")
+    blk0: segment.Unit = {
+        **leaf,
+        "id": 10,
+        "kind": "block",
+        "rows": (0, 1050),
+        "box": (0, 0, 1000, 1050),
+        "pages": [{"page": 0, "y0": 0, "y1": 1050}],
+        "parent": leaf["id"],
+        "members": [],
+        "signature": images.sig_to_str(images.signature(Image.fromarray(a0[:1050]))),
+    }
+    blk1: segment.Unit = {
+        **leaf,
+        "id": 11,
+        "kind": "block",
+        "rows": (1070, 1400),
+        "box": (0, 1070, 1000, 1400),
+        "pages": [{"page": 0, "y0": 1070, "y1": 1400}],
+        "parent": leaf["id"],
+        "members": [],
+        "signature": images.sig_to_str(images.signature(Image.fromarray(a0[1070:1400]))),
+    }
+    leaf_u: segment.Unit = {**leaf, "members": [10, 11]}
+    seg = replace(base_seg, units=[leaf_u, blk0, blk1])
+    cj_row = decision_store.DecisionRow(
+        id=801,
+        series_key="s",
+        nature="contains junk",
+        determiner="human",
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by=None,
+        resolves=None,
+        images=None,
+        decided_at="2026-01-01T00:00:00Z",
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=None,
+    )
+    dec = decision_store.Decisions.of_index(
+        decision_store.Index([cj_row], [(801, "signature", leaf_u["signature"], None)]),
+        "s",
+    )
+    words: ocr.WordLists = {
+        "keywords": ["support us", ".net", "*scans"],
+        "weak": [".net", "*scans"],
+        "paired": ["support us"],
+        "suppress": [],
+    }
+
+    def _lines(im: Image.Image) -> list[ocr.Line]:
+        if im.height <= 200:
+            return [(30, 60, "READ AT FOOSCANS.NET"), (70, 100, "TO SUPPORT US")]
+        if im.height == 1050:
+            return [
+                (30, 60, "READ AT FOOSCANS.NET"),
+                (70, 100, "TO SUPPORT US"),
+                (500, 540, "FOOSCANS.NET"),
+                (700, 740, "Story"),
+            ]
+        if im.height in (850, 888):
+            return [(300, 340, "FOOSCANS.NET"), (500, 540, "Story")]
+        return [(100, 140, "Story")]
+
+    def _ocr(ims: Sequence[Image.Image]) -> list[str]:
+        return ["\n".join(t for *_, t in _lines(im)) for im in ims]
+
+    res = runner.run_chapter(
+        seg, dec, _opts(write_nothing=False)._replace(words=words, ocr_fn=_ocr, ocr_lines_fn=_lines)
+    )
+    assert res.status == "waiting"
+    q_by_rows = {q.rows: q for q in res.questions}
+    assert (0, 160) in q_by_rows
+    assert (162, 1050) in q_by_rows
+    assert propose.REASON_KEYWORD not in q_by_rows[(162, 1050)].reasons, (
+        "stamped remainder under CJ parent leaf must skip split_protected on first split"
+    )
+
+
+def _dirty_sibling_lines(im: Image.Image) -> list[ocr.Line]:
+    if im.height <= 160:
+        return [(30, 60, "JOIN OUR DISCORD")]
+    if im.height == 900:
+        arr_im = np.asarray(im.convert("RGB"))
+        if int(arr_im[155, 250, 0]) == 255:
+            return [(30, 60, "JOIN OUR DISCORD"), (400, 430, "Brought by NightScans")]
+        return [(200, 230, "ASURASCANS.COM"), (400, 430, "Story"), (780, 810, "JOIN OUR DISCORD")]
+    by_h: dict[int, list[ocr.Line]] = {
+        1050: [(30, 60, "JOIN OUR DISCORD"), (400, 430, "Brought by NightScans")],
+        1000: [(200, 230, "ASURASCANS.COM"), (400, 430, "Story"), (860, 885, "JOIN OUR DISCORD")],
+        830: [(200, 230, "ASURASCANS.COM"), (400, 430, "Brought by NightScans")],
+    }
+    return by_h.get(im.height, [(400, 430, "Story")])
+
+
+@budget(load="fs", seconds=2.0)
+def test_pages_subsplit_does_not_downgrade_existing_dirty_sibling(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    # Split 1 on block 10 marks overlapping sibling (200, 1030) "dirty" in split_protected;
+    # split 2 on block 11 yields (200, 1030) again among `children` as "stamped".
+    # `new_children` + `_mark_split_protected` must preserve "dirty" so proactive ocr_stamps cannot pop (200, 1030).
+    a0 = _make_art(1200, 500, seed=103)
+    a0[150:170] = 255
+    a0[1030:1050] = 255
+    p0, n0, s0 = _save_page(tmp_path, "001.png", a0)
+    base_seg = segment.segment_chapter([p0], [n0], [s0], layout="pages", aspects=(2.4,))
+    leaf = next(u for u in base_seg.units if u["kind"] == "leaf")
+    blk10: segment.Unit = {
+        **leaf,
+        "id": 10,
+        "kind": "block",
+        "rows": (0, 1050),
+        "box": (0, 0, 500, 1050),
+        "pages": [{"page": 0, "y0": 0, "y1": 1050}],
+        "parent": leaf["id"],
+        "members": [],
+        "signature": images.sig_to_str(images.signature(Image.fromarray(a0[:1050]))),
+    }
+    blk11: segment.Unit = {
+        **leaf,
+        "id": 11,
+        "kind": "block",
+        "rows": (200, 1200),
+        "box": (0, 200, 500, 1200),
+        "pages": [{"page": 0, "y0": 200, "y1": 1200}],
+        "parent": leaf["id"],
+        "members": [],
+        "signature": images.sig_to_str(images.signature(Image.fromarray(a0[200:1200]))),
+    }
+    seg = replace(base_seg, units=[{**leaf, "members": [10, 11]}, blk10, blk11])
+    words: ocr.WordLists = {"keywords": ["discord", "*scans"], "weak": ["*scans"], "paired": [], "suppress": []}
+    real_reseg = segment.resegment_range
+
+    def _unit(base: segment.Unit, uid: int, y0: int, y1: int) -> segment.Unit:
+        return {
+            **base,
+            "id": uid,
+            "rows": (y0, y1),
+            "box": (0, y0, 500, y1),
+            "pages": [{"page": 0, "y0": y0, "y1": y1}],
+            "signature": images.sig_to_str(images.signature(Image.fromarray(a0[y0:y1]))),
+        }
+
+    def _fake_reseg(
+        s: segment.SegmentResult,
+        rng: tuple[int, int],
+        *,
+        next_id: int,
+        taken: Sequence[tuple[int, int]] = (),
+        cache: dict[str, Image.Image] | None = None,
+    ) -> list[segment.Unit]:
+        if rng == (0, 1050):
+            return [_unit(blk10, next_id, 0, 150), _unit(blk10, next_id + 1, 200, 1030)]
+        if rng == (200, 1200):
+            return [_unit(blk11, next_id, 200, 1030), _unit(blk11, next_id + 1, 1050, 1200)]
+        return real_reseg(s, rng, next_id=next_id, taken=taken, cache=cache)
+
+    monkeypatch.setattr(segment, "resegment_range", _fake_reseg)
+    match = ocr_stamps.StampMatch(
+        "asura", 0, (100, 200, 140, 220), images.mask_text(np.ones((20, 40), dtype=bool)), (200, 1030)
+    )
+    monkeypatch.setattr(ocr_stamps, "might_contain_stamp", lambda text: "asura" in text.lower())
+    monkeypatch.setattr(ocr_stamps, "find_stamps", lambda *_: ocr_stamps.StampResult((match,), None))
+    opts = _opts(write_nothing=True)._replace(
+        words=words,
+        ocr_fn=lambda ims: ["\n".join(t for *_, t in _dirty_sibling_lines(im)) for im in ims],
+        ocr_lines_fn=_dirty_sibling_lines,
+        ocr_boxes_fn=lambda _im: [],
+    )
+    res = runner.run_chapter(seg, _decided(), opts)
+    assert res.status == "waiting"
+    q_rows = [q.rows for q in res.questions]
+    assert (0, 150) in q_rows
+    assert (1050, 1200) in q_rows, "second split on blk11 must execute"
+    assert (200, 1030) in q_rows, "dirty sibling must not be downgraded to stamped"

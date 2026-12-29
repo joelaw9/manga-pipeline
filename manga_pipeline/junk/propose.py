@@ -175,7 +175,8 @@ _PROMO_PHRASE_RE = re.compile(
     rf"|thanks?\s+for\s+reading\s+this\s+chapter"
     rf"|dsc\.gg\.?/[a-z0-9-]+"
     rf"|paypal\.?me/[a-z0-9-]+"
-    rf"|(?<![a-z])visit\s+[a-z0-9-]+(?:\.{STAMP_TLDS}|\s+{_DOTLESS_STAMP_TLDS})\s+to\s+read(?![a-z]))"
+    rf"|(?<![a-z])visit\s+[a-z0-9-]+(?:\.{STAMP_TLDS}|\.in|\s+{_DOTLESS_STAMP_TLDS})\s+to\s+read(?![a-z])"
+    rf"|(?<![a-z])visit\s*[a-z0-9-]*(?:manga|scans|comic|toon)[a-z0-9-]*\s*to\s*read(?![a-z]))"
 )
 
 

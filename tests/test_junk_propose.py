@@ -1685,7 +1685,7 @@ def test_split_protected_proposes_scrubs_wording_lifts_margined_leaf_and_spares_
         "s1",
     )
 
-    def _pe_ev(text: str) -> propose.UnitEvidence:
+    def _pe_ev(text: str, *, semantic_hit: bool = False) -> propose.UnitEvidence:
         return propose.UnitEvidence(
             ocr_text=text,
             wording=None,
@@ -1695,7 +1695,7 @@ def test_split_protected_proposes_scrubs_wording_lifts_margined_leaf_and_spares_
             qr_urls=(),
             qr_junk=False,
             clip_b64=None,
-            semantic_hit=False,
+            semantic_hit=semantic_hit,
             semantic_reasons=(),
             band_metrics={"plain_frac": 0.2, "seam_ink": 0.9, "max_seam_ink": 0.9},
         )
@@ -1717,8 +1717,8 @@ def test_split_protected_proposes_scrubs_wording_lifts_margined_leaf_and_spares_
         2: _pe_ev("ordinary dialogue line"),
         3: _pe_ev("ordinary dialogue line"),
         4: _pe_ev("thanks for reading this chapter"),
-        5: _pe_ev("ordinary dialogue line"),
-        6: _pe_ev("thanks for reading this chapter"),
+        5: _pe_ev("ordinary dialogue line", semantic_hit=True),
+        6: _pe_ev("thanks for reading this chapter", semantic_hit=True),
     }
     res = propose.run(
         cv,
@@ -1805,6 +1805,10 @@ def test_visit_to_read_promo_matches_domains_and_rejects_plain_words():
         propose.join_split_tlds("visit foomanga\n.net to read"),
         "visit asurascans com to read",
         "visit fooscans gg to read",
+        "visit likemanga.in to read",
+        "VISITLKEMANGALIOTOREAD",
+        "VISITLIKEMANGAJINKTOREAD",
+        "VISIT LIKEMANGALINK TO READ",
     ):
         assert propose.has_promo_phrase(positive), positive
     for benign in (

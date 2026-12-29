@@ -2259,7 +2259,6 @@ def _makes_split_off(state: _LoopState, target: _SubsplitTarget) -> bool:
 
 class _SplitResult(NamedTuple):
     cand: subsplit.SubsplitCandidate
-    children: Sequence[segment.Unit]
     new_children: Sequence[segment.Unit]
 
 
@@ -2288,7 +2287,7 @@ def _plan_subsplit_commit(
     sub_ctx: subsplit.SubsplitContext,
     split: _SplitResult,
 ) -> _SubsplitCommit:
-    cand, _, new_children = split
+    cand, new_children = split
     if state.seg.cv.layout != "pages":
         will_split_off = _makes_split_off(state, target)
         clean: list[tuple[int, int]] = []
@@ -2373,7 +2372,7 @@ def _try_subsplit_unit(
     if target.retire_id is None and any(c["rows"] in existing_rows for c in children):
         return
     new_children = [c for c in children if c["rows"] not in existing_rows]
-    commit = _plan_subsplit_commit(state, target, sub_ctx, _SplitResult(cand, children, new_children))
+    commit = _plan_subsplit_commit(state, target, sub_ctx, _SplitResult(cand, new_children))
     _commit_subsplit(state, work, target, commit)
 
 

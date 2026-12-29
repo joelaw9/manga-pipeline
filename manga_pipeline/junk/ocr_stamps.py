@@ -328,15 +328,16 @@ def _box_area(box: images.Box) -> int:
 
 
 def _dedup_boxes(boxes: Sequence[ocr.TextBox]) -> list[tuple[images.Box, str, str]]:
-    kept: list[tuple[images.Box, str, str]] = []
-    for box, text in sorted(boxes, key=lambda item: -_box_area(item[0])):
+    kept: list[tuple[int, images.Box, str, str]] = []
+    for orig_idx, (box, text) in sorted(enumerate(boxes), key=lambda item: -_box_area(item[1][0])):
         norm = ocr.normalize(text)
         if not norm:
             continue
-        if any(kn == norm and _iou(kb, box) > DEDUP_IOU_MIN for kb, _, kn in kept):
+        if any(kn == norm and _iou(kb, box) > DEDUP_IOU_MIN for _, kb, _, kn in kept):
             continue
-        kept.append((box, text, norm))
-    return kept
+        kept.append((orig_idx, box, text, norm))
+    kept.sort(key=lambda item: item[0])
+    return [(box, text, norm) for _, box, text, norm in kept]
 
 
 def _row_overlaps(y0: int, y1: int, ranges: Sequence[tuple[int, int]]) -> bool:
