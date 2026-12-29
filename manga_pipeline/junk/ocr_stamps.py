@@ -1,8 +1,7 @@
 """Deterministic cross-series OCR-anchored stamp inpainting (SPEC "Junk decisions").
 
-Matches 8 compact scanlator/aggregator stamp profiles (`asura`, `lua`, `violet`, `madara`, `drake`, `harimanga`,
-`likemanga`, `mangastic`) from 2D `PP-OCRv6` boxes projected to native page coordinates, building either filled-pill or
-sparse per-line dilated masks ready for LaMa ONNX inpainting.
+Matches 18 compact scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
+building either filled-pill or sparse per-line dilated masks ready for LaMa ONNX inpainting.
 
 Pill profiles scale padding from anchor character width (`cw = (ax1 - ax0) / max(1, len(norm))`) with an 8 px
 minimum LaMa clearance floor; `asura` selects icon side from flush-left position or left/right Sobel gradient density
@@ -65,6 +64,7 @@ class StampProfile:
     pad_b: float = 0.0
     asura_icon_side: bool = False
     seam_rows: int | None = None
+    companion_v_gap: float = COMPANION_V_GAP
     max_w_frac: float = MAX_STAMP_W_FRAC
     max_h_frac: float = MAX_STAMP_H_FRAC
     max_area_frac: float = MAX_STAMP_AREA_FRAC
@@ -100,7 +100,7 @@ PROFILES: tuple[StampProfile, ...] = (
     ),
     StampProfile(
         name="violet",
-        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?violetscans\.(?:org|com)[\W_]*$", re.IGNORECASE),
+        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:w{3,4}\.)?violetscans[.,:]?(?:org|com)[\W_]*$", re.IGNORECASE),
         companions=(re.compile(r"^read\s+(?:this\s+series\s+)?(?:only\s+)?at:?$", re.IGNORECASE),),
         mode="pill",
         pad_l=8.5,
@@ -121,7 +121,7 @@ PROFILES: tuple[StampProfile, ...] = (
     StampProfile(
         name="drake",
         anchor=re.compile(
-            r"^[\W_]*(?:read\s+at\s+)?(?:https?://)?(?:www\.)?drakescans\.com[\W_]*$",
+            r"^[\W_]*(?:(?:read\s+at|at|website)\s*)?(?:https?://)?(?:www\.)?drakescans[.,:]?com[\W_]*$",
             re.IGNORECASE,
         ),
         companions=(
@@ -131,17 +131,11 @@ PROFILES: tuple[StampProfile, ...] = (
         mode="lines",
     ),
     StampProfile(
-        name="harimanga",
+        name="likemanga",
         anchor=re.compile(
-            r"^[\W_]*(?:read\s+at\s+)?(?:https?://)?(?:www\.)?harimanga\.(?:com|me)[\W_]*$",
+            r"^[\W_]*(?:https?://)?(?:www\.)?l[ij]kemanga[.,:\s]?(?:io|jo|ink)[\W_]*$",
             re.IGNORECASE,
         ),
-        companions=(re.compile(r"^read\s+at:?$", re.IGNORECASE),),
-        mode="lines",
-    ),
-    StampProfile(
-        name="likemanga",
-        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?likemanga\.io[\W_]*$", re.IGNORECASE),
         companions=(),
         mode="lines",
         seam_rows=4,
@@ -155,6 +149,102 @@ PROFILES: tuple[StampProfile, ...] = (
         ),
         companions=(re.compile(r"^read\s+at:?$", re.IGNORECASE),),
         mode="lines",
+    ),
+    StampProfile(
+        name="mangayy",
+        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?mangayy[.,:]?(?:org|com)[\W_]*$", re.IGNORECASE),
+        companions=(),
+        mode="lines",
+    ),
+    StampProfile(
+        name="1stkissmanga",
+        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?1stkissmanga[.,:]?(?:io|me|com)[\W_]*$", re.IGNORECASE),
+        companions=(),
+        mode="lines",
+    ),
+    StampProfile(
+        name="manhuaplus",
+        anchor=re.compile(
+            r"^[\W_]*(?:read\s+(?:first\s+)?at\s+)?(?:https?://)?(?:www\.)?manhuaplus[.,:]?com[\W_]*$",
+            re.IGNORECASE,
+        ),
+        companions=(re.compile(r"^read\s+(?:first\s+)?at:?$", re.IGNORECASE),),
+        mode="lines",
+    ),
+    StampProfile(
+        name="manhuaga",
+        anchor=re.compile(
+            r"^[\W_]*(?:read\s+at\s+)?(?:https?://)?(?:www\.)?manhuaga[.,:]?com[\W_]*$",
+            re.IGNORECASE,
+        ),
+        companions=(re.compile(r"^read\s+at:?$", re.IGNORECASE),),
+        mode="lines",
+    ),
+    StampProfile(
+        name="mgread",
+        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?mgread[.,:]?(?:io|com)[\W_]*$", re.IGNORECASE),
+        companions=(),
+        mode="lines",
+    ),
+    StampProfile(
+        name="acloudmerge",
+        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?acloudmerge[.,:]?com[\W_]*$", re.IGNORECASE),
+        companions=(),
+        mode="lines",
+    ),
+    StampProfile(
+        name="artlapsa",
+        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?artlapsa[.,:]?com[\W_]*$", re.IGNORECASE),
+        companions=(),
+        mode="pill",
+        pad_l=5.2,
+        pad_r=0.8,
+        pad_t=2.0,
+        pad_b=1.5,
+    ),
+    StampProfile(
+        name="rinkocomics",
+        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?rinkocomics[.,:]?com[\W_]*$", re.IGNORECASE),
+        companions=(),
+        mode="pill",
+        pad_l=7.4,
+        pad_r=2.0,
+        pad_t=3.8,
+        pad_b=1.8,
+    ),
+    StampProfile(
+        name="asmotoon",
+        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?asmotoon[.,:]?com[\W_]*$", re.IGNORECASE),
+        companions=(re.compile(r"^read\s+at:?$", re.IGNORECASE),),
+        mode="pill",
+        pad_l=2.2,
+        pad_r=2.2,
+        pad_t=1.6,
+        pad_b=1.2,
+    ),
+    StampProfile(
+        name="nightscans",
+        anchor=re.compile(
+            r"^[\W_]*(?:(?:read\s+at|from)[:\s]+)?(?:https?://)?(?:www\.)?night-?scans[.,:]?(?:org|com|net)[\W_]*$",
+            re.IGNORECASE,
+        ),
+        companions=(re.compile(r"^read\s+at:?$", re.IGNORECASE),),
+        mode="pill",
+        pad_l=5.8,
+        pad_r=2.5,
+        pad_t=2.5,
+        pad_b=1.6,
+    ),
+    StampProfile(
+        name="bibimanga",
+        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?bibimanga[.,:]?com[\W_]*$", re.IGNORECASE),
+        companions=(re.compile(r"^bibimanga$", re.IGNORECASE),),
+        mode="pill",
+        pad_l=15.0,
+        pad_r=1.8,
+        pad_t=13.0,
+        pad_b=6.5,
+        companion_v_gap=1.8,
     ),
 )
 
@@ -294,7 +384,7 @@ def _is_companion(anchor: _NativeBox, cand: _NativeBox, profile: StampProfile) -
     if h_gap > COMPANION_H_GAP * scale:
         return False
     v_gap = max(ay0 - cy1, cy0 - ay1)
-    return v_gap <= COMPANION_V_GAP * scale
+    return v_gap <= profile.companion_v_gap * scale
 
 
 def _grad_density(gray: NDArray[np.float32], x0: int, x1: int) -> float:
@@ -373,8 +463,10 @@ def _build_stamp_geometry(
     page_w, page_h, has_prev_page, has_next_page = bounds
     rects: list[images.Box] = []
     if profile.mode == "pill":
-        pad_l, pad_r, pad_t, pad_b = _anchor_pad(anchor, profile, ctx.cv.pages[anchor.pos], ctx.native_cache)
         ax0, ay0, ax1, ay1 = anchor.box
+        if (ax1 - ax0) < (ay1 - ay0):
+            return f"{profile.name} anchor is rotated vertically"
+        pad_l, pad_r, pad_t, pad_b = _anchor_pad(anchor, profile, ctx.cv.pages[anchor.pos], ctx.native_cache)
         raw_y0 = ay0 - pad_t
         raw_y1 = ay1 + pad_b
         if (raw_y0 < 0 and has_prev_page) or (raw_y1 > page_h and has_next_page):
@@ -512,6 +604,23 @@ def _cluster_anchors(
                 comps.append(cand)
         clusters.append((anchor, prof, comps))
     return clusters, used_indices
+
+
+def residual_clean(
+    cv: canvas.Canvas,
+    unit: segment.Unit,
+    ocr_boxes: Sequence[ocr.TextBox],
+    ctx: StampContext,
+) -> bool:
+    """Return whether `unit`'s non-taken, non-overlaid OCR boxes hold no junk keyword or pure-junk domain."""
+    items, proj_err = _project_unit_boxes(
+        cv,
+        unit["rows"][0],
+        ocr_boxes,
+        ctx.taken_ranges,
+        ctx.existing_overlays or {},
+    )
+    return proj_err is None and _check_residual(items, set(), ctx.words, ctx.domains) is None
 
 
 def find_stamps(

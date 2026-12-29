@@ -1739,6 +1739,478 @@ def test_runner_ocr_stamps_proactive_respects_ml_and_proposal_gates(tmp_path: Pa
     )
 
 
+def _two_block_page_seg(tmp_path: Path, name: str = "twoblk.png") -> segment.SegmentResult:
+    """Build a 1-page unsplit `pages` chapter with 1 leaf containing 2 separated child blocks."""
+    arr = np.full((1000, 800, 3), 255, dtype=np.uint8)
+    arr[40:440] = _make_art(400, 800, seed=101)
+    arr[500:960] = _make_art(460, 800, seed=102)
+    p, n, s = _save_page(tmp_path, name, arr)
+    return segment.segment_chapter([p], [n], [s], layout="pages")
+
+
+@budget(load="fs", seconds=5.0)
+def test_runner_ocr_stamps_pass1_clears_parent_leaf_only_when_no_sibling_unresolved(tmp_path: Path):
+    """Pass (1) runs block before leaf; parent leaf clears only when no sibling stays unresolved."""
+    seg = _two_block_page_seg(tmp_path)
+    leaf = next(u for u in seg.units if u["kind"] == "leaf")
+    b0, b1 = sorted((u for u in seg.units if u["kind"] == "block"), key=lambda u: u["rows"])
+    dec_both = decision_store.Decisions.of_index(
+        decision_store.index_of(
+            [_dec_row(60, "contains junk"), _dec_row(61, "contains junk"), _dec_row(62, "contains junk")],
+            [
+                (60, "signature", leaf["signature"], None),
+                (61, "signature", b0["signature"], None),
+                (62, "signature", b1["signature"], None),
+            ],
+        ),
+        "s",
+    )
+    ev_both = {
+        leaf["id"]: _stamp_ev("asurascans.com", 1000),
+        b0["id"]: _stamp_ev("asurascans.com", 400),
+        b1["id"]: _stamp_ev("asurascans.com", 460),
+    }
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence=ev_both,
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+
+    def box_by_height(im: Image.Image) -> list[ocr.TextBox]:
+        if im.height > 700:
+            return [((300, 100, 440, 130), "asurascans.com"), ((300, 560, 440, 590), "asurascans.com")]
+        return [((300, 60, 440, 90), "asurascans.com")]
+
+    opts = _opts(write_nothing=True)._replace(words=_stamp_words(), ocr_boxes_fn=box_by_height)
+    res_both = runner.run_chapter(seg, dec_both, opts, scan=scan)
+    assert res_both.status == "done", res_both.reason
+    assert res_both.dossier is not None
+    assert not any(j.nature == "contains junk" and j.resolution == "kept" for j in res_both.dossier.judged_units)
+
+    ev_one = {
+        leaf["id"]: _stamp_ev("asurascans.com", 1000),
+        b0["id"]: _stamp_ev("asurascans.com", 400),
+        b1["id"]: _stamp_ev("", 460),
+    }
+
+    def boxes_one(im: Image.Image) -> list[ocr.TextBox]:
+        if im.height > 700:
+            return [((300, 100, 440, 130), "asurascans.com")]
+        return [((300, 60, 440, 90), "asurascans.com")] if im.height == 400 else []
+
+    opts_one = opts._replace(ocr_boxes_fn=boxes_one)
+    res_one = runner.run_chapter(seg, dec_both, opts_one, scan=scan._replace(evidence=ev_one))
+    assert res_one.dossier is not None
+    kept_sigs = {
+        j.key_value for j in res_one.dossier.judged_units if j.nature == "contains junk" and j.resolution == "kept"
+    }
+    assert leaf["signature"] in kept_sigs
+    assert b1["signature"] in kept_sigs
+    assert b0["signature"] not in kept_sigs
+
+    # Cached parent leaf OCR missing the stamp still runs boxes_fn + residual_clean once a child clears.
+    ev_missed = {
+        leaf["id"]: _stamp_ev("", 1000)._replace(text_hits=(), domain_hit=False),
+        b0["id"]: _stamp_ev("asurascans.com", 400),
+        b1["id"]: _stamp_ev("asurascans.com", 460),
+    }
+
+    def boxes_clean_leaf(im: Image.Image) -> list[ocr.TextBox]:
+        return [] if im.height > 700 else [((300, 60, 440, 90), "asurascans.com")]
+
+    res_missed = runner.run_chapter(
+        seg, dec_both, opts._replace(ocr_boxes_fn=boxes_clean_leaf), scan=scan._replace(evidence=ev_missed)
+    )
+    assert res_missed.dossier is not None
+    assert not any(j.nature == "contains junk" and j.resolution == "kept" for j in res_missed.dossier.judged_units)
+
+    # Residual junk text on the parent leaf keeps the leaf `kept` even after both children clear.
+    def boxes_dirty_leaf(im: Image.Image) -> list[ocr.TextBox]:
+        return (
+            [((100, 300, 260, 330), "join our discord")]
+            if im.height > 700
+            else [((300, 60, 440, 90), "asurascans.com")]
+        )
+
+    res_dirty = runner.run_chapter(
+        seg,
+        dec_both,
+        opts._replace(
+            words={**_stamp_words(), "keywords": [*_stamp_words()["keywords"], "discord"]},
+            ocr_boxes_fn=boxes_dirty_leaf,
+        ),
+        scan=scan._replace(evidence=ev_missed),
+    )
+    assert res_dirty.dossier is not None
+    dirty_kept = {
+        j.key_value for j in res_dirty.dossier.judged_units if j.nature == "contains junk" and j.resolution == "kept"
+    }
+    assert leaf["signature"] in dirty_kept
+
+
+@budget(load="fs", seconds=5.0)
+def test_runner_ocr_stamps_pass2_margined_leaf_and_multi_member_guards(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Pass (2) clears a proposed margined leaf after Pass (1) clears its sole block, and guards multi-member leaves."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    arr = np.full((1200, 800, 3), 255, dtype=np.uint8)
+    arr[40:1140] = _make_art(1100, 800, seed=105)
+    p, n, s = _save_page(tmp_path, "margined.png", arr)
+    seg = segment.segment_chapter([p], [n], [s], layout="pages")
+    leaf = next(u for u in seg.units if u["kind"] == "leaf")
+    sole = next(u for u in seg.units if u["kind"] == "block")
+    dec = decision_store.Decisions.of_index(
+        decision_store.index_of([_dec_row(65, "contains junk")], [(65, "signature", sole["signature"], None)]), "s"
+    )
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={leaf["id"]: _stamp_ev("asurascans.com", 1200), sole["id"]: _stamp_ev("asurascans.com", 1100)},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+
+    def margined_boxes(im: Image.Image) -> list[ocr.TextBox]:
+        y0 = 140 if im.height > 1150 else 100
+        return [((300, y0, 440, y0 + 30), "asurascans.com")]
+
+    opts = _opts(write_nothing=True)._replace(
+        words=_stamp_words(),
+        ml_score_fn=lambda _inp: ml_scorer.Score(0.05, "keep"),
+        ocr_boxes_fn=margined_boxes,
+    )
+    res = runner.run_chapter(seg, dec, opts, scan=scan)
+    assert res.status == "done", res.reason
+    assert res.edit is not None
+    assert sum(1 for op in res.edit["ops"] if op["op"] == "infill") == 1
+
+    arr_mm = np.full((1200, 800, 3), 255, dtype=np.uint8)
+    arr_mm[40:300] = _make_art(260, 800, seed=101)
+    arr_mm[360:1160] = _make_art(800, 800, seed=102)
+    p_mm, n_mm, s_mm = _save_page(tmp_path, "multimem.png", arr_mm)
+    seg2 = segment.segment_chapter([p_mm], [n_mm], [s_mm], layout="pages")
+    leaf2 = next(u for u in seg2.units if u["kind"] == "leaf")
+    b0, b1 = sorted((u for u in seg2.units if u["kind"] == "block"), key=lambda u: u["rows"])
+    dec2 = decision_store.Decisions.of_index(
+        decision_store.index_of([_dec_row(66, "content")], [(66, "signature", b0["signature"], None)]), "s"
+    )
+    scan2 = runner.ScanChapterResult(
+        seg=seg2,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={
+            leaf2["id"]: _stamp_ev("asurascans.com", 1200),
+            b0["id"]: _stamp_ev("", 260),
+            b1["id"]: _stamp_ev("asurascans.com", 800),
+        },
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+
+    def multi_boxes(im: Image.Image) -> list[ocr.TextBox]:
+        y0 = 420 if im.height > 1100 else 60
+        return [((300, y0, 440, y0 + 30), "asurascans.com")]
+
+    res2 = runner.run_chapter(seg2, dec2, opts._replace(ocr_boxes_fn=multi_boxes), scan=scan2)
+    assert res2.status == "done", res2.reason
+    assert res2.edit is not None
+    assert any(op["op"] == "infill" for op in res2.edit["ops"])
+
+    # Proposed multi-member leaf (no child proposed) with a `content` descendant must stay waiting.
+    scan2_leaf_only = scan2._replace(
+        evidence={
+            leaf2["id"]: _stamp_ev("asurascans.com", 1200)._replace(text_hits=("discord",), domain_hit=False),
+            b0["id"]: _stamp_ev("", 260)._replace(text_hits=(), domain_hit=False),
+            b1["id"]: _stamp_ev("", 800)._replace(text_hits=(), domain_hit=False),
+        }
+    )
+    res2_content_guard = runner.run_chapter(
+        seg2,
+        dec2,
+        opts._replace(
+            words={**_stamp_words(), "keywords": [*_stamp_words()["keywords"], "discord"]},
+            ocr_boxes_fn=multi_boxes,
+        ),
+        scan=scan2_leaf_only,
+    )
+    assert res2_content_guard.status == "waiting"
+    assert res2_content_guard.edit is not None
+    assert not any(op["op"] == "infill" for op in res2_content_guard.edit["ops"])
+
+    # Offered margined leaf whose sole block cleared in Pass (1) must stay waiting (never pop offer).
+    off_opts = opts._replace(
+        offers=[offer.OfferRow(1, 1, None, opts.content_digest, 0, offer.WHOLE_PAGE, "2026-01-01T00:00:00Z")]
+    )
+    res_offered = runner.run_chapter(seg, dec, off_opts, scan=scan)
+    assert res_offered.status == "waiting"
+
+    # Recurring margined leaf whose sole block cleared in Pass (1) must also stay waiting.
+    rec_opts = opts._replace(
+        sightings=scan_store.SightingIndex([(f"ch-{i}", "signature", leaf["signature"]) for i in range(4)]),
+        current_identity="ch-cur",
+    )
+    res_rec = runner.run_chapter(seg, dec, rec_opts, scan=scan)
+    assert res_rec.status == "waiting"
+
+    # Open question on the sole block's signature must also block Pass (2) on the margined leaf.
+    res_sole_oq = runner.run_chapter(
+        seg,
+        dec,
+        opts._replace(has_open_question_fn=lambda sig: sig == sole["signature"]),
+        scan=scan,
+    )
+    assert res_sole_oq.status == "waiting"
+
+
+@budget(load="fs", seconds=2.0)
+def test_runner_ocr_stamps_pass2_unproposed_lazy_ml_and_qr_blocked(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Pass (2) resolves unproposed cached-evidence units with lazy ML < 0.20 and skips qr_junk."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    p, n, s = _save_page(tmp_path, "unprop.png", _make_art(1000, 600, seed=111))
+    seg = segment.segment_chapter([p], [n], [s], layout="pages")
+    u = seg.units[0]
+    empty_dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s")
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={u["id"]: _stamp_ev("asurascans.com", 1000)._replace(text_hits=(), domain_hit=False)},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    ml_calls: list[ml_scorer.ScoreInput] = []
+
+    def fake_score(inp: ml_scorer.ScoreInput) -> ml_scorer.Score:
+        ml_calls.append(inp)
+        return ml_scorer.Score(0.05, "keep")
+
+    opts = _opts(write_nothing=True)._replace(
+        words={"keywords": [], "weak": [], "paired": [], "suppress": []},
+        ml_score_fn=fake_score,
+        ocr_boxes_fn=lambda _im: [((300, 120, 440, 150), "asurascans.com")],
+    )
+    res = runner.run_chapter(seg, empty_dec, opts, scan=scan)
+    assert res.status == "done", res.reason
+    assert len(ml_calls) == 1
+    assert res.edit is not None
+    assert any(op["op"] == "infill" for op in res.edit["ops"])
+
+    scan_qr = scan._replace(
+        evidence={u["id"]: _stamp_ev("asurascans.com", 1000)._replace(text_hits=(), domain_hit=False, qr_junk=True)}
+    )
+    res_qr = runner.run_chapter(seg, empty_dec, opts, scan=scan_qr)
+    assert res_qr.edit is not None
+    assert not any(op["op"] == "infill" for op in res_qr.edit["ops"])
+
+
+def _eight_page_body_seg(tmp_path: Path, prefix: str) -> segment.SegmentResult:
+    specs: list[tuple[str, str, tuple[int, int]]] = []
+    for i in range(8):
+        arr = _make_art(1000, 600, seed=120 + i)
+        if i == 3:
+            arr[0:300] = _make_art(300, 600, seed=201)
+            arr[300:360] = 255
+            arr[360:660] = _make_art(300, 600, seed=202)
+            arr[660:860] = 255
+            arr[860:960] = _make_art(100, 600, seed=203)
+            arr[960:1000] = 255
+        p, n, s = _save_page(tmp_path, f"{prefix}{i:02d}.png", arr)
+        specs.append((p, n, s))
+    return segment.segment_chapter([x[0] for x in specs], [x[1] for x in specs], [x[2] for x in specs], layout="pages")
+
+
+@budget(load="fs", seconds=15.0)
+def test_runner_ocr_stamps_pass3_pages_body_scan_and_gates(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Pass (3) Branch A scans unsplit middle pages independently and honours open questions and decided overlaps."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    seg = _eight_page_body_seg(tmp_path, "p")
+    empty_dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s")
+    p3_cap = next(
+        u for u in seg.units if any(sp["page"] == 3 for sp in u["pages"]) and (u["rows"][1] - u["rows"][0]) == 100
+    )
+    p3_top = next(
+        u for u in seg.units if any(sp["page"] == 3 for sp in u["pages"]) and (u["rows"][1] - u["rows"][0]) == 300
+    )
+    seen_texts: list[str] = []
+
+    def score_by_page(inp: ml_scorer.ScoreInput) -> ml_scorer.Score:
+        seen_texts.append(inp.text)
+        return ml_scorer.Score(0.05 if "p3mark" in inp.text else 0.50, "keep")
+
+    calls = 0
+
+    def boxes_by_page(im: Image.Image) -> list[ocr.TextBox]:
+        nonlocal calls
+        if im.height != 1000:
+            return []
+        calls += 1
+        mark = "p3mark" if calls == 1 else "p4mark"
+        return [((260, 400, 400, 430), "asurascans.com"), ((100, 200, 200, 230), mark)]
+
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={p3_cap["id"]: _stamp_ev("", 100)._replace(text_hits=(), domain_hit=False)},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    opts = _opts(write_nothing=True)._replace(
+        words=_stamp_words(),
+        series_has_ocr_stamp=True,
+        ml_score_fn=score_by_page,
+        ocr_boxes_fn=boxes_by_page,
+    )
+    res = runner.run_chapter(seg, empty_dec, opts, scan=scan)
+    assert res.status == "done", res.reason
+    assert res.edit is not None
+    assert [op["page"] for op in res.edit["ops"] if op["op"] == "infill"] == [3]
+    assert len(seen_texts) == 2
+
+    calls = 0
+    res_oq = runner.run_chapter(
+        seg, empty_dec, opts._replace(has_open_question_fn=lambda sig: sig == p3_cap["signature"]), scan=scan
+    )
+    assert res_oq.edit is not None
+    assert 3 not in [op["page"] for op in res_oq.edit["ops"] if op["op"] == "infill"]
+
+    dec_content = decision_store.Decisions.of_index(
+        decision_store.index_of([_dec_row(70, "content")], [(70, "signature", p3_top["signature"], None)]), "s"
+    )
+    calls = 0
+    res_ov = runner.run_chapter(seg, dec_content, opts, scan=scan)
+    assert res_ov.edit is not None
+    assert 3 not in [op["page"] for op in res_ov.edit["ops"] if op["op"] == "infill"]
+
+
+@budget(load="fs", seconds=15.0)
+def test_runner_ocr_stamps_pass3_trigger_rules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Pass (3) runs 0 OCR calls when untriggered or junk-only, and triggers on content-decided stamp evidence."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    seg = _eight_page_body_seg(tmp_path, "t")
+    empty_dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s")
+    p4_unit = next(u for u in seg.units if any(sp["page"] == 4 for sp in u["pages"]))
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    ocr_calls = 0
+
+    def count_boxes(_im: Image.Image) -> list[ocr.TextBox]:
+        nonlocal ocr_calls
+        ocr_calls += 1
+        return []
+
+    opts = _opts(write_nothing=True)._replace(
+        words=_stamp_words(),
+        series_has_ocr_stamp=False,
+        ocr_boxes_fn=count_boxes,
+    )
+    res_clean = runner.run_chapter(seg, empty_dec, opts, scan=scan)
+    assert res_clean.status == "done"
+    assert ocr_calls == 0
+
+    dec_c = decision_store.Decisions.of_index(
+        decision_store.index_of([_dec_row(71, "content")], [(71, "signature", p4_unit["signature"], None)]), "s"
+    )
+    dec_j = decision_store.Decisions.of_index(
+        decision_store.index_of([_dec_row(72, "junk")], [(72, "signature", p4_unit["signature"], None)]), "s"
+    )
+    scan_trig = scan._replace(evidence={p4_unit["id"]: _stamp_ev("asurascans.com", 1000)})
+    ocr_calls = 0
+    runner.run_chapter(seg, dec_c, opts, scan=scan_trig)
+    assert ocr_calls > 0
+    ocr_calls = 0
+    runner.run_chapter(seg, dec_j, opts, scan=scan_trig)
+    assert ocr_calls == 0
+
+
+@budget(load="fs", seconds=20.0)
+def test_runner_ocr_stamps_pass3_strip_body_and_pass2_evaluated_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Pass (3) Branch B passes ocr_text to ML; Pass (2) evaluated guard blocks Branch A retry."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    arr = np.full((12000, 600, 3), 255, dtype=np.uint8)
+    arr[0:4000] = _make_art(4000, 600, seed=131)
+    arr[4900:5600] = _make_art(700, 600, seed=132)
+    arr[6000:12000] = _make_art(6000, 600, seed=133)
+    p, n, s = _save_page(tmp_path, "strip_body.png", arr)
+    seg = segment.segment_chapter([p], [n], [s], layout="strip")
+    body_blk = next(u for u in seg.units if u["zone"] == "body")
+    empty_dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s")
+    seen_texts: list[str] = []
+
+    def score_body(inp: ml_scorer.ScoreInput) -> ml_scorer.Score:
+        seen_texts.append(inp.text)
+        return ml_scorer.Score(0.50 if "promo" in inp.text else 0.05, "keep")
+
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    opts = _opts(write_nothing=True)._replace(
+        words=_stamp_words(),
+        series_has_ocr_stamp=True,
+        ml_score_fn=score_body,
+        ocr_boxes_fn=lambda im: (
+            [((260, 80, 400, 110), "asurascans.com"), ((60, 200, 180, 230), "promo")] if im.height == 700 else []
+        ),
+    )
+    res_promo = runner.run_chapter(seg, empty_dec, opts, scan=scan)
+    assert any("promo" in t for t in seen_texts)
+    assert res_promo.edit is not None
+    assert not any(op["op"] == "infill" for op in res_promo.edit["ops"])
+
+    seen_texts.clear()
+    res_art = runner.run_chapter(
+        seg,
+        empty_dec,
+        opts._replace(
+            ocr_boxes_fn=lambda im: (
+                [((260, 80, 400, 110), "asurascans.com"), ((60, 200, 180, 230), "dialogue")] if im.height == 700 else []
+            )
+        ),
+        scan=scan,
+    )
+    assert any("dialogue" in t for t in seen_texts)
+    assert res_art.edit is not None
+    assert any(op["op"] == "infill" for op in res_art.edit["ops"])
+    assert body_blk["zone"] == "body"
+
+    specs = [_save_page(tmp_path, f"evg{i}.png", _make_art(1000, 600, seed=140 + i)) for i in range(8)]
+    seg_p = segment.segment_chapter([x[0] for x in specs], [x[1] for x in specs], [x[2] for x in specs], layout="pages")
+    mid_u = next(u for u in seg_p.units if any(sp["page"] == 3 for sp in u["pages"]))
+    scan_p = runner.ScanChapterResult(
+        seg=seg_p,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={mid_u["id"]: _stamp_ev("asurascans.com", 1000)._replace(text_hits=(), domain_hit=False)},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    res_gated = runner.run_chapter(
+        seg_p,
+        empty_dec,
+        opts._replace(
+            ml_score_fn=lambda inp: ml_scorer.Score(0.50 if inp.key == mid_u["signature"] else 0.05, "keep"),
+            ocr_boxes_fn=lambda im: [((260, 80, 400, 110), "asurascans.com")] if im.height == 1000 else [],
+        ),
+        scan=scan_p,
+    )
+    assert res_gated.edit is not None
+    assert 3 not in [op["page"] for op in res_gated.edit["ops"] if op["op"] == "infill"]
+
+
 @budget(load="fs")
 def test_runner_pages_subsplit_runs_with_empty_final_proposals(tmp_path: Path):
     """On pages, an undecided glued-card leaf with weak-only OCR splits even when final_proposals is empty."""
