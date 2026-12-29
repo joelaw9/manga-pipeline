@@ -1053,12 +1053,12 @@ def test_runner_subsplit_disabled_when_ocr_lines_fn_none(tmp_path: Path):
 
 
 @budget(load="fs")
-def test_runner_subsplit_strip_auto_decides_domain_and_handles_claude_junk_or_content(tmp_path: Path):
+def test_runner_subsplit_strip_asks_about_a_banner_and_handles_claude_junk_or_content(tmp_path: Path):
     seg = _subsplit_strip_seg(tmp_path)
     dec = decision_store.Decisions.of_index(decision_store.Index([], []), "s")
     words: ocr.WordLists = {"keywords": ["discord", "asuracomic.net"], "weak": [], "paired": [], "suppress": []}
 
-    # Round 1 sees glued block ("asuracomic.net\nstory"); after split, banner sees "asuracomic.net" -> rule:domain-junk.
+    # Neither the banner's junk domain nor a stored junk wording that matches it removes it.
     def _domain_ocr(ims: Sequence[Image.Image]) -> list[str]:
         return [
             "asuracomic.net" if im.height < 120 else ("story" if im.height < 350 else "asuracomic.net story")
@@ -1070,10 +1070,10 @@ def test_runner_subsplit_strip_auto_decides_domain_and_handles_claude_junk_or_co
         ocr_fn=_domain_ocr,
         ocr_lines_fn=lambda _im: [(20, 40, "asuracomic.net"), (200, 220, "story")],
     )
-    res_auto = runner.run_chapter(seg, dec, opts)
-    assert res_auto.status == "done", res_auto.reason
-    assert res_auto.edit is not None
-    assert any(op["op"] == "remove_rows" and op["rows"] == [0, 90] for op in res_auto.edit["ops"])
+    for known in (dec, _decided(("junk", "wording", "asuracomic.net", 180))):
+        res_domain = runner.run_chapter(seg, known, opts)
+        assert res_domain.status == "waiting"
+        assert [q.rows for q in res_domain.questions] == [(0, 90)]
 
     # Run 1 (keyword only, no stored decision): waits on the isolated banner (0, 90), NOT the whole (0, 400) block.
     words_kw: ocr.WordLists = {"keywords": ["discord"], "weak": [], "paired": [], "suppress": []}
@@ -1133,9 +1133,9 @@ def test_runner_subsplit_respects_max_rounds_and_max_subsplits_cap(tmp_path: Pat
     assert res_r2.status == "waiting"
     assert res_r2.questions[0].rows == (0, 400)
 
-    # max_rounds=3: splits on round 1, auto-decides on round 2, converges on round 3 -> done.
+    # max_rounds=3: splits on round 1 and asks about the banner alone.
     res_r3 = runner.run_chapter(seg, dec, opts._replace(max_rounds=3))
-    assert res_r3.status == "done", res_r3.reason
+    assert [q.rows for q in res_r3.questions] == [(0, 90)]
 
     # MAX_SUBSPLITS cap: build 13 disjoint end-zone blocks with gutters; only MAX_SUBSPLITS (12) split.
     n_blocks = runner.MAX_SUBSPLITS + 1
@@ -1148,11 +1148,8 @@ def test_runner_subsplit_respects_max_rounds_and_max_subsplits_cap(tmp_path: Pat
     big_arr = np.concatenate(parts, axis=0)
     bp, bn, bs = _save_page(tmp_path, "many.png", big_arr)
     seg_many = segment.segment_chapter([bp], [bn], [bs], layout="strip")
-    split_calls = 0
 
     def _many_lines(_im: Image.Image) -> list[ocr.Line]:
-        nonlocal split_calls
-        split_calls += 1
         return [(10, 25, "asuracomic.net"), (120, 140, "story")]
 
     def _many_ocr(ims: Sequence[Image.Image]) -> list[str]:
@@ -1167,7 +1164,8 @@ def test_runner_subsplit_respects_max_rounds_and_max_subsplits_cap(tmp_path: Pat
         _opts(write_nothing=False)._replace(words=words, ocr_fn=_many_ocr, ocr_lines_fn=_many_lines),
     )
     assert res_many.status == "waiting"
-    assert split_calls == runner.MAX_SUBSPLITS
+    banners = [q.rows for q in res_many.questions if q.rows[1] - q.rows[0] < 60]
+    assert len(banners) == runner.MAX_SUBSPLITS
 
 
 @budget(load="fs")
