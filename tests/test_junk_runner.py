@@ -2168,6 +2168,17 @@ def test_a_carved_block_is_cleared_once_its_stamped_piece_is_painted(tmp_path: P
     assert done.kept_notes == ()
 
 
+@budget(load="fs", seconds=2.0)
+def test_a_painted_stamp_never_replaces_the_question_on_a_junk_piece(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    seg, spans, opts = _bands(tmp_path, [_MIDDLE[0], (900, _CARD), _MIDDLE[2]])
+    box = (100, spans[1][0] + 50, 120, spans[1][0] + 60)
+    match = ocr_stamps.StampMatch("asura", 0, box, images.mask_text(np.ones((10, 20), dtype=bool)), spans[1])
+    monkeypatch.setattr(ocr_stamps, "might_contain_stamp", lambda text: _CARD in text)
+    monkeypatch.setattr(ocr_stamps, "find_stamps", lambda *_: ocr_stamps.StampResult((match,), None))
+    res = runner.run_chapter(seg, _decided(), opts._replace(ocr_boxes_fn=lambda _im: [], write_nothing=True))
+    assert spans[1] in [q.rows for q in res.questions]
+
+
 @budget(load="fs", seconds=1.0)
 def test_the_clean_half_of_a_card_split_again_is_not_asked_about(tmp_path: Path):
     more = "tonight only"
@@ -2189,10 +2200,12 @@ def test_an_undecided_block_is_carved_only_when_its_rest_is_clean(tmp_path: Path
 
 @budget(load="fs", seconds=2.0)
 def test_a_junk_answer_never_takes_the_thin_art_beside_its_card(tmp_path: Path):
-    seg, spans, opts = _bands(tmp_path, [(700, "hello there"), (30, ""), (500, _CARD)], gaps=(100, 14))
-    block = (spans[1][0], spans[2][1])
-    question = next(q for q in runner.run_chapter(seg, _decided(), opts).questions if q.rows[1] == block[1])
-    assert question.rows == block, "the card's picture could match the block: the art is shown with it"
+    for height, whole in ((500, False), (1600, True)):
+        seg, spans, opts = _bands(tmp_path, [(700, "hello there"), (20, ""), (height, _CARD)], gaps=(100, 14))
+        rows = (spans[1][0], spans[2][1]) if whole else spans[2]
+        assert rows in [q.rows for q in runner.run_chapter(seg, _decided(), opts).questions], (
+            "only a card whose picture could match the block is shown with its art"
+        )
 
 
 @budget(load="fs", seconds=2.0)

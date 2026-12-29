@@ -27,7 +27,6 @@ from manga_pipeline.junk import (
     determine,
     dossier_store,
     junk_domains,
-    keys,
     ml_features,
     ml_scorer,
     ocr,
@@ -1596,6 +1595,7 @@ def _proactive_stamp_allowed(
         or uid in state.offered_by_id
         or propose.REASON_OFFERED in prop.reasons
         or propose.REASON_RECURRING in prop.reasons
+        or propose.within_any(u["rows"], state.split_junk)
         or (state.opts.has_open_question_fn is not None and state.opts.has_open_question_fn(u["signature"]))
     ):
         return False
@@ -2077,14 +2077,12 @@ def _maybe_subsplit(state: _LoopState) -> bool:
 
 
 def _answer_would_take_block(
-    width: int, rows: tuple[int, int], children: Sequence[segment.Unit], carving: subsplit.Carving
+    rows: tuple[int, int], children: Sequence[segment.Unit], carving: subsplit.Carving
 ) -> bool:
-    """Tell whether a junk piece is about as tall as its block, whose picture its answer could then match too."""
-    block = propose.norm_height(rows[1] - rows[0], width)
+    """Tell whether a junk piece is so near its block's shape that its answer's picture could match the block too."""
+    least = (1 - images.ASPECT_TOLERANCE) * (rows[1] - rows[0])
     return any(
-        keys.height_within_share(propose.norm_height(c["rows"][1] - c["rows"][0], width), block)
-        for c in children
-        if propose.within_any(c["rows"], carving.junk_rows)
+        c["rows"][1] - c["rows"][0] >= least for c in children if propose.within_any(c["rows"], carving.junk_rows)
     )
 
 
@@ -2114,11 +2112,12 @@ def _carve_block(
     )
     if len(children) < _MIN_SPLIT_CHILDREN:
         return
+    undecided = not _is_unresolved_cj(state, uid)
+    if undecided and _answer_would_take_block(rows, children, carving):
+        return
     others = [c["rows"] for c in children if not propose.within_any(c["rows"], carving.junk_rows)]
     clean = [r for r in others if subsplit.is_clean(sub_ctx, r)]
-    if not _is_unresolved_cj(state, uid) and (
-        len(clean) < len(others) or _answer_would_take_block(state.seg.cv.width, rows, children, carving)
-    ):
+    if undecided and len(clean) < len(others):
         return
     state.extra_splits.extend(new_splits)
     _replace_with_children(state, work, _SubsplitTarget(uid, "block", rows, None, uid), children)
