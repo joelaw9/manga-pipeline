@@ -691,3 +691,99 @@ def test_nonsolid_shape_unchanged():
     assert not tpl_v.solid
     fv = badges.find(bars_v, [tpl_v], 600)
     assert len(fv.matches + fv.skipped) == 1
+
+
+def icon_stamp(*, mirrored: bool) -> np.ndarray:
+    """Return a 40x190 white patch: an icon left of a line of letter strokes, or right of it when mirrored."""
+    patch = np.full((40, 190, 3), 255, np.uint8)
+    icon, text = (158, 4) if mirrored else (4, 38)
+    patch[6:34, icon : icon + 28] = 170
+    patch[13:27, icon + 7 : icon + 21] = 225
+    for x, width, top in [(0, 6, 8), (13, 14, 20), (34, 5, 8), (46, 18, 14), (71, 7, 22), (86, 15, 8), (109, 5, 16)]:
+        patch[top:32, text + x : text + x + width] = 40
+        patch[top : top + 5, text + x : text + x + width + 7] = 40
+    return patch
+
+
+def _solid_at(mark: np.ndarray, fill: tuple[int, int, int] | None = None) -> badges.Badge:
+    page = on_page(mark, (600, 400), (100, 100), (255, 255, 255))
+    h, w = mark.shape[:2]
+    return badges.make_shape(page, _rect_pts(100, 100, 100 + w, 100 + h), 600, fill, solid=True)
+
+
+@pytest.mark.parametrize("mirrored_first", [False, True], ids=["plain-first", "mirrored-first"])
+@budget(seconds=2.0, load="pure")
+def test_each_stamp_goes_to_the_solid_template_that_fits_it_best_in_either_list_order(mirrored_first):
+    """2 solid templates that both fit a stamp and its mirrored form: the higher Sobel correlation takes each one."""
+    white = (255, 255, 255)  # a fill: the wrong template leaves the icon in its own ring, and still counts as a match
+    plain, mirrored = (_solid_at(icon_stamp(mirrored=side), white) for side in (False, True))
+    page = on_page(icon_stamp(mirrored=False), (600, 400), (200, 60), (255, 255, 255))
+    page[260:300, 300:490] = icon_stamp(mirrored=True)
+    for only in (plain, mirrored):
+        assert len(badges.find(page, [only], 600).matches) == 2, "each template alone fits both stamps"
+    listed = [mirrored, plain] if mirrored_first else [plain, mirrored]
+    won = {m.tight: listed[m.badge] is mirrored for m in badges.find(page, listed, 600).matches}
+    assert won == {(200, 60, 390, 100): False, (300, 260, 490, 300): True}, "each stamp goes to its own template"
+
+
+@pytest.mark.parametrize("fills", [((1, 2, 3), (9, 9, 9)), ((9, 9, 9), (1, 2, 3))])
+@budget(seconds=2.0, load="pure")
+def test_of_solid_templates_with_equal_scores_the_first_listed_wins(fills):
+    mark = icon_stamp(mirrored=False)
+    page = on_page(mark, (600, 400), (200, 60), (255, 255, 255))
+    (m,) = badges.find(page, [_solid_at(mark, f) for f in fills], 600).matches
+    assert (m.badge, m.fill) == (0, fills[0]), "the same pixels score the same: the list order decides"
+
+
+def _shaded(mark: np.ndarray) -> np.ndarray:
+    """Return the mark up to 75 levels darker towards its right end: its luma moves, its edges hardly do."""
+    return np.clip(mark.astype(np.int16) - np.linspace(0, 75, mark.shape[1]).astype(np.int16)[:, None], 0, 255).astype(
+        np.uint8
+    )
+
+
+def _grained(mark: np.ndarray) -> np.ndarray:
+    """Return the mark with grain of up to 30 levels: its edges move, its luma hardly does."""
+    grain = np.random.default_rng(6).integers(-30, 31, (*mark.shape[:2], 1))
+    return np.clip(mark + grain, 0, 255).astype(np.uint8)
+
+
+@pytest.mark.parametrize("shaded_first", [False, True], ids=["grained-first", "shaded-first"])
+@budget(seconds=2.0, load="pure")
+def test_the_sobel_correlation_not_the_luma_correlation_ranks_solid_templates(shaded_first):
+    """A shaded template keeps the mark's edges, a grained one its luma: each scores best on 1 measure."""
+    mark = icon_stamp(mirrored=False)
+    shaded, grained = _solid_at(_shaded(mark), (1, 1, 1)), _solid_at(_grained(mark), (2, 2, 2))
+    page = on_page(mark, (600, 400), (200, 60), (255, 255, 255))
+    (by_shaded,), (by_grained,) = (badges.find(page, [b], 600).matches for b in (shaded, grained))
+    assert by_shaded.corr < by_grained.corr, "the luma correlation alone would choose the grained template"
+    listed = [shaded, grained] if shaded_first else [grained, shaded]
+    (m,) = badges.find(page, listed, 600).matches
+    assert m.fill == (1, 1, 1), "the template whose edges fit takes the mark"
+
+
+@pytest.mark.parametrize("solid_first", [False, True], ids=["non-solid-first", "solid-first"])
+@budget(seconds=2.0, load="pure")
+def test_a_shape_that_is_not_solid_takes_a_mark_before_a_solid_one(solid_first):
+    page = with_mascot((400, 500))
+    traced = shape_badge((1, 1, 1))
+    solid = badges.make_shape(with_mascot((100, 100)), octagon(100, 100), 800, (2, 2, 2), solid=True)
+    listed = [solid, traced] if solid_first else [traced, solid]
+    (m,) = badges.find(page, listed, 800).matches
+    assert m.fill == (1, 1, 1), "shapes that are not solid claim their marks first, whatever the list order"
+
+
+@pytest.mark.parametrize("wide_first", [False, True], ids=["narrow-first", "wide-first"])
+@budget(seconds=5.0, load="pure")
+def test_of_solid_templates_cut_from_the_same_pixels_the_larger_wins(wide_first):
+    """Both score 1 but for rounding, which differs from mark to mark: 12 textures, all won by the wider one."""
+    winners = []
+    for seed in range(12):
+        tones = np.random.default_rng(seed).integers(0, 256, (60, 200), dtype=np.uint8)
+        page = np.full((400, 600, 3), 255, np.uint8)
+        page[100:160, 100:300] = np.asarray(Image.fromarray(tones[::6, ::6]).resize((200, 60)).convert("RGB"))
+        narrow = badges.make_shape(page, _rect_pts(110, 104, 250, 156), 600, (1, 1, 1), solid=True)
+        wide = badges.make_shape(page, _rect_pts(100, 100, 300, 160), 600, (2, 2, 2), solid=True)
+        listed = [wide, narrow] if wide_first else [narrow, wide]
+        winners.append([m.fill for m in badges.find(page, listed, 600).matches])
+    assert winners == [[(2, 2, 2)]] * 12, "equal scores go to the template with the larger mask"
