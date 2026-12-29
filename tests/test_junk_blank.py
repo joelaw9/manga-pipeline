@@ -718,6 +718,27 @@ def test_a_smaller_solid_template_crossing_one_from_its_own_page_is_refused(site
         blank.propose(site.cfg, args)
 
 
+@pytest.mark.parametrize(
+    ("left_at", "why"),
+    [
+        ("0", r": paint decision 2 covers this mark .*: undo its act first, "),
+        ("1", r": paint decisions (1, 2|2, 1) cover this mark .*: undo their acts first, "),
+    ],
+    ids=["left-from-clean-pixels", "both-from-this-page"],
+)
+@budget(load="db", seconds=20)
+def test_the_refusal_names_only_the_templates_that_take_the_mark(site, left_at, why):
+    """2 solid templates each cover a part; the smaller new one outscores only one cut from another page's pixels."""
+    ch = _clean_and_speckled_stamps(site)
+    left_box = {"0": "100,100,200,140", "1": "300,500,400,540"}[left_at]
+    left, _ = _record(site, blank.parse(f"{ch}:{left_at}", left_box, None, WHITE, SOLID))
+    right, _ = _record(site, blank.parse(f"{ch}:1", "400,500,490,540", None, WHITE, SOLID))
+    assert (left, right) == (1, 2), "the ids the refusals name"
+    args = blank.parse(f"{ch}:1", "360,500,440,540", None, WHITE, SOLID)
+    with pytest.raises(workflow.Refused, match=why):
+        blank.propose(site.cfg, args)
+
+
 @budget(load="db", seconds=20)
 def test_a_published_file_whose_stamp_the_old_template_wins_is_not_counted_or_reached(site):
     stamp = icon_stamp(mirrored=False)

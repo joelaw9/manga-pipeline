@@ -376,11 +376,12 @@ def _pick_own_match(
     raise workflow.Refused(msg)
 
 
-def _proposed(args: BlankArgs, inp: _Inputs, badge: badges.Badge) -> _Proposed:
+def _proposed(badge: badges.Badge, held: Sequence[decision_store.SearchTemplate], *, infill: bool) -> _Proposed:
+    """Return the proposed badge among `held` (in template-id order)."""
     new_id = decision_store.search_template_id(badges.search_key(badge))
-    place = sum(tid < new_id for tid in inp.paints)
-    held = [t.badge for t in inp.paints.values()]
-    return _Proposed(badge, [*held[:place], badge, *held[place:]], place, args.infill)
+    place = sum(t.template_id < new_id for t in held)
+    listed = [t.badge for t in held]
+    return _Proposed(badge, [*listed[:place], badge, *listed[place:]], place, infill)
 
 
 def _won(rgb: np.ndarray, new: _Proposed, width: int) -> badges.Finds:
@@ -393,6 +394,12 @@ def _won(rgb: np.ndarray, new: _Proposed, width: int) -> badges.Finds:
         [m for m in beside.matches if m.badge == new.place],
         [m for m in beside.skipped if m.badge == new.place],
     )
+
+
+def _keeps(rgb: np.ndarray, new: _Proposed, tpl: decision_store.SearchTemplate, own: badges.Match) -> bool:
+    """Return whether the proposed badge takes its `own` mark when searched beside template `tpl` alone."""
+    won = _won(rgb, _proposed(new.badge, [tpl], infill=new.infill), new.badge.width)
+    return any(badges.footprint_overlaps(m, own) for m in [*won.matches, *won.skipped])
 
 
 def _check_paint_overlap(args: BlankArgs, inp: _Inputs, rgb: np.ndarray, new: _Proposed, own: badges.Match) -> None:
@@ -409,7 +416,7 @@ def _check_paint_overlap(args: BlankArgs, inp: _Inputs, rgb: np.ndarray, new: _P
     in_resolve = resolver_store.active_resolve() is not None
     old = badges.find(rgb, [t.badge for t in held], badge.width)
     candidates = [*((m, True) for m in old.matches), *((m, False) for m in old.skipped)]
-    partial: list[int] = []
+    partial: dict[int, decision_store.SearchTemplate] = {}
     for m, is_match in candidates:
         if not badges.footprint_overlaps(m, own):
             continue
@@ -434,21 +441,23 @@ def _check_paint_overlap(args: BlankArgs, inp: _Inputs, rgb: np.ndarray, new: _P
                 f" (covers {bx0},{by0},{bx1},{by1}){tail}"
             )
             if tpl.badge.solid and badge.solid and not in_resolve:
-                partial.append(tpl.decision.id)
+                partial[m.badge] = tpl
                 continue
         else:
             tail = "" if in_resolve else ": undo its act first to replace it"
             msg = f"{label}: paint decision {tpl.decision.id} matches this mark but skips it on art{tail}"
         raise workflow.Refused(msg)
-    if partial:
-        won = _won(rgb, new, badge.width)
-        if not any(badges.footprint_overlaps(m, own) for m in [*won.matches, *won.skipped]):
-            ids = ", ".join(map(str, partial))
-            msg = (
-                f"{label}: paint decision {ids} covers this mark only partially and would still take it before this"
-                " template: undo its act first, or cut the template from another page"
-            )
-            raise workflow.Refused(msg)
+    takers = [t.decision.id for t in partial.values() if not _keeps(rgb, new, t, own)]
+    if takers:
+        ids = ", ".join(map(str, takers))
+        who, act = (
+            (f"decision {ids} covers", "its act") if len(takers) == 1 else (f"decisions {ids} cover", "their acts")
+        )
+        msg = (
+            f"{label}: paint {who} this mark only partially and would still take it before this template:"
+            f" undo {act} first, or cut the template from another page"
+        )
+        raise workflow.Refused(msg)
 
 
 def _scan_one_paint_cbz(
@@ -565,7 +574,7 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
         msg = f"{label}: {e}"
         raise workflow.Refused(msg) from None
     own = _pick_own_match(args, rgb, box, badge, badges.find(rgb, [badge], pages.width))
-    new = _proposed(args, inp, badge)
+    new = _proposed(badge, list(inp.paints.values()), infill=args.infill)
     _check_paint_overlap(args, inp, rgb, new, own)
     found: list[badges.Finds] = []
     for i, r in enumerate(pages.raws):
