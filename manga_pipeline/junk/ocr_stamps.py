@@ -5,9 +5,10 @@ building either filled-pill or sparse per-line dilated masks ready for LaMa ONNX
 
 Pill profiles scale padding from anchor character width (`cw = (ax1 - ax0) / max(1, len(norm))`) with an 8 px
 minimum LaMa clearance floor; `asura` selects icon side from left/right Sobel gradient density
-on the native page. All-or-nothing refusal per unit: refuses the entire unit if any anchor splits across pages
-(including <20% slivers via `canvas.box_to_pages(..., min_share=0.0)`), any padded stamp crosses onto a neighboring
-page (the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
+on the native page. An anchor touching an existing overlay is painted already and skipped. All-or-nothing refusal per
+unit: refuses the entire unit if any other anchor splits across pages (including <20% slivers via
+`canvas.box_to_pages(..., min_share=0.0)`), any padded stamp crosses onto a neighboring page
+(the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
 (`ocr.text_hits(residual, 0, words)`) or pure-junk domain, any stamp overlaps a non-stamp OCR box within
 `STORY_OCR_MARGIN` px, exceeds its profile's size/area cap, fails `outcome.infill_safety_for_size`, or has drawn ink
 crossing its mask's edge on plain ground (`_ink_crosses_edge`).
@@ -106,7 +107,8 @@ PROFILES: tuple[StampProfile, ...] = (
     StampProfile(
         name="violet",
         anchor=re.compile(r"^[\W_]*(?:https?://)?(?:w{3,4}\.)?violetscans[.,:]?(?:org|com)[\W_]*$", re.IGNORECASE),
-        companions=(re.compile(r"^read\s+(?:this\s+series\s+)?(?:only\s+)?at:?$", re.IGNORECASE),),
+        # OCR reads the colon as a letter.
+        companions=(re.compile(r"^read\s+(?:this\s+series\s+)?(?:only\s+)?at[:!.il1]?$", re.IGNORECASE),),
         mode="pill",
         pad_l=8.5,
         pad_r=4.0,
@@ -194,7 +196,10 @@ PROFILES: tuple[StampProfile, ...] = (
     StampProfile(
         name="acloudmerge",
         anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?acloudmerge[.,:]?com[\W_]*$", re.IGNORECASE),
-        companions=(),
+        companions=(
+            re.compile(r"^colamanga(?:\s*[.,]?\s*com?)?$", re.IGNORECASE),
+            re.compile(r"^[.,]?\s?com$", re.IGNORECASE),
+        ),
         mode="lines",
     ),
     StampProfile(
@@ -359,12 +364,13 @@ def _project_unit_boxes(
         spans = canvas.box_to_pages(cv, cbox, min_share=0.0)
         if not spans:
             continue
-        if any(p.anchor.match(norm) for p in PROFILES) and len(spans) > 1:
-            return [], "stamp anchor spans multiple pages"
-        for sp in spans:
-            if any(_boxes_overlap(sp.box, ob) for ob in existing_overlays.get(sp.page, ())):
-                continue
-            items.append(_NativeBox(idx, sp.pos, sp.page, sp.box, raw_text, norm))
+        bare = [sp for sp in spans if not any(_boxes_overlap(sp.box, ob) for ob in existing_overlays.get(sp.page, ()))]
+        if _match_profile(norm) is not None:
+            if len(bare) < len(spans):
+                continue  # painted already; OCR may read its line a few rows over a page seam
+            if len(spans) > 1:
+                return [], "stamp anchor spans multiple pages"
+        items.extend(_NativeBox(idx, sp.pos, sp.page, sp.box, raw_text, norm) for sp in bare)
     return items, None
 
 

@@ -644,3 +644,60 @@ def test_residual_clean_checks_non_overlaid_boxes(tmp_path: Path):
         [((100, 100, 260, 130), "flamescans.org")],
         _ctx(taken_ranges=((90, 140),)),
     )
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("text", "lines", "box"),
+    [
+        ("violetscans.org", [((330, 372, 470, 384), "READ THIS SERIES ONLY ATI")], None),
+        ("acloudmerge.com", [((300, 360, 560, 390), "COLAMANGA.com")], (292, 352, 568, 438)),
+        (
+            "acloudmerge.com",
+            [((300, 360, 450, 390), "COLAMANGA"), ((470, 360, 560, 390), ".com")],
+            (292, 352, 568, 438),
+        ),
+    ],
+    ids=["violet-colon-read-as-letter", "acloudmerge-1-line", "acloudmerge-2-boxes"],
+)
+def test_own_second_line_is_painted_with_the_address(
+    tmp_path: Path, text: str, lines: list[ocr.TextBox], box: images.Box | None
+):
+    """The line a site letters beside its address is part of the stamp, also as OCR misreads it."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [((300, 400, 480, 430), text), *lines], _ctx())
+    assert res.refused is None
+    assert len(res.matches) == 1
+    assert box is None or res.matches[0].box == box
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("text", "line"),
+    [
+        ("violetscans.org", ((330, 380, 470, 392), "READ ATTACK")),
+        ("violetscans.org", ((330, 330, 470, 342), "READ AT!")),
+        ("acloudmerge.com", ((300, 374, 360, 396), "COME")),
+        ("acloudmerge.com", ((300, 338, 360, 360), "COM")),
+    ],
+    ids=["longer-line", "own-line-out-of-reach", "longer-word", "own-word-out-of-reach"],
+)
+def test_line_beside_an_address_is_never_painted_as_its_own(tmp_path: Path, text: str, line: ocr.TextBox):
+    """A line that is not the stamp's own, or lies beyond its reach, is refused or stays outside the paint."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [((300, 400, 480, 430), text), line], _ctx())
+    assert all(m.box[1] >= line[0][3] for m in res.matches)
+
+
+@budget(load="fs")
+def test_painted_stamp_read_over_a_seam_does_not_refuse_the_other_page(tmp_path: Path):
+    """An address whose line touches a painted box is painted already, though OCR reads it 2 rows over the seam."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, 500))])
+    unit = seg.units[0]
+    unit["rows"] = (0, 1000)
+    boxes: list[ocr.TextBox] = [((300, 498, 520, 533), "likemanga.io"), ((300, 200, 520, 230), "likemanga.io")]
+    refused = ocr_stamps.find_stamps(seg.cv, unit, boxes, _ctx())
+    assert refused.matches == ()
+    res = ocr_stamps.find_stamps(seg.cv, unit, boxes, _ctx()._replace(existing_overlays={1: [(292, 0, 528, 41)]}))
+    assert res.refused is None
+    assert [(m.page, m.box) for m in res.matches] == [(0, (292, 192, 528, 238))]
