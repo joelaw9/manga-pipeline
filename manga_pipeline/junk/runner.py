@@ -1890,10 +1890,14 @@ def _unpainted_reason(
     return None
 
 
+def _rows_held(page: canvas.CanvasPage, rows: tuple[int, int]) -> int:
+    return min(rows[1], page["top"] + page["th"]) - max(rows[0], page["top"])
+
+
 def _note_unpainted_stamps(state: _LoopState, pstate: _StampPassState) -> None:
     """List each address no pass painted on `state.unpainted_stamps`, once, unless it lies on a decided unit."""
     cv = state.seg.cv
-    for u in sorted(state.active_units, key=lambda item: (item["id"] not in pstate.stopped, item["id"])):
+    for u in sorted(state.active_units, key=lambda item: (item["id"] not in pstate.evaluated_proactive, item["id"])):
         ev = state.evidence_cache.get(u["id"])
         if (
             ev is None
@@ -1911,8 +1915,8 @@ def _note_unpainted_stamps(state: _LoopState, pstate: _StampPassState) -> None:
             if any(_ranges_overlap(rows, k) for k in known):
                 continue
             known.append(rows)
-            spans = canvas.box_to_pages(cv, (0, rows[0], cv.width, rows[1]))
-            at = max(spans, key=lambda sp: sp.box[3] - sp.box[1])
+            spans = canvas.box_to_pages(cv, (0, rows[0], cv.width, rows[1]), min_share=0.0)
+            at = max(spans, key=lambda sp: _rows_held(cv.pages[sp.pos], rows))
             state.unpainted_stamps.append({"page": at.page, "rows": [at.box[1], at.box[3]], "reason": reason})
 
 
@@ -1938,7 +1942,7 @@ def _run_body_pages_branch(state: _LoopState, pstate: _StampPassState) -> None:
         ):
             continue
         im = canvas.render_rows(cv, page_rows[0], page_rows[1], state.render_cache)
-        boxes = pstate.boxes_fn(im)
+        boxes = pstate.boxes[page_rows] = pstate.boxes_fn(im)
         if not any(ocr_stamps.might_contain_stamp(t) for _, t in boxes):
             continue
         page_unit: segment.Unit = {
@@ -1957,11 +1961,12 @@ def _run_body_pages_branch(state: _LoopState, pstate: _StampPassState) -> None:
             "seams": [],
         }
         res = ocr_stamps.find_stamps(cv, page_unit, boxes, pstate.stamp_ctx)
-        reason = _unpainted_reason(state, pstate, page_unit, res, "\n".join(t for _, t in boxes))
         if any(
             au["id"] in state.all_resolutions and _ranges_overlap(m.rows, au["rows"]) for m in res.matches for au in ov
         ):
             reason = "a stamp of the page lies on a decided unit"
+        else:
+            reason = _unpainted_reason(state, pstate, page_unit, res, "\n".join(t for _, t in boxes))
         if reason is None:
             _record_stamp_matches(state, page_unit, res.matches, pstate.existing_boxes)
         else:
@@ -1984,8 +1989,7 @@ def _run_body_blocks_branch(state: _LoopState, pstate: _StampPassState) -> None:
             or (has_q is not None and has_q(u["signature"]))
         ):
             continue
-        im = canvas.render_rows(cv, u["rows"][0], u["rows"][1], state.render_cache)
-        boxes = pstate.boxes_fn(im)
+        boxes = _unit_boxes(state, pstate, u)
         if not any(ocr_stamps.might_contain_stamp(t) for _, t in boxes):
             continue
         res = ocr_stamps.find_stamps(cv, u, boxes, pstate.stamp_ctx)

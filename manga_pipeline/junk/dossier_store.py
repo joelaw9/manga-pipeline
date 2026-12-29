@@ -470,7 +470,8 @@ def phase_summary(conn: db.Connection) -> DossierSummary:
         conn,
         """SELECT coalesce(sum(jsonb_array_length(d.document::jsonb -> 'unpainted_stamps')), 0),
                count(d.document::jsonb -> 'unpainted_stamps')
-        FROM published_file pf JOIN dossier d ON d.id = pf.junk_dossier WHERE pf.state = 'confirmed'""",
+        FROM published_file pf JOIN dossier d ON d.id = pf.junk_dossier
+        WHERE pf.state = 'confirmed' AND strpos(d.document, '"unpainted_stamps"') > 0""",
     )
     return DossierSummary(
         dossiers=int(totals[0]),
