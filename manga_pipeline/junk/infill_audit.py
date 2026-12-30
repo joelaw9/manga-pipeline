@@ -74,7 +74,9 @@ def targets(conn: db.Connection, chapter_id: int) -> dict[int, str]:
 
 
 def save(cfg: config.Config, pairs: Mapping[int, Pair], folders: Mapping[int, str]) -> None:
-    """Write each folder's `before.png` and `after.png` (folders: `targets`' answer), over any already there.
+    """Write each folder's `before.png` and `after.png` (folders: `targets`' answer), unless it already holds both.
+
+    A folder belongs to 1 junk decision, so every attempt at its chapter paints the same pictures.
 
     ValueError, with nothing written, for a folder outside `<paths.candidates>` or one whose unit has no crop.
     """
@@ -89,6 +91,11 @@ def save(cfg: config.Config, pairs: Mapping[int, Pair], folders: Mapping[int, st
             raise ValueError(msg)
     for unit, rel in folders.items():
         folder = root / rel
+        after = folder / "after.png"
+        if after.is_file():  # written last and whole; on the share a machine cannot change another machine's folder
+            continue
         folder.mkdir(parents=True, exist_ok=True)
         pairs[unit].before.save(folder / "before.png", "PNG")
-        pairs[unit].after.save(folder / "after.png", "PNG")
+        part = folder / "after.png.part"
+        pairs[unit].after.save(part, "PNG")
+        part.replace(after)
