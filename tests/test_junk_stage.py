@@ -1392,9 +1392,9 @@ def counted_extracts(monkeypatch):
     calls = []
     real = junk_stage.extract
 
-    def counting(cbz, known, work):
+    def counting(cbz, known, work, *, measure=True):
         calls.append(cbz)
-        return real(cbz, known, work)
+        return real(cbz, known, work, measure=measure)
 
     monkeypatch.setattr(junk_stage, "extract", counting)
     return calls
@@ -2396,3 +2396,64 @@ def test_decide_outcome_validates_mask_outside_done_record(tmp_path, monkeypatch
     assert "mask_in_tx" not in calls
     assert "mask_out_tx" in calls
     assert "save:True" in calls, (calls, site.rows("SELECT stage, status, waiting_on, last_error FROM chapter"))
+
+
+@budget(load="fs", seconds=5)
+def test_rework_extract_skips_measure_pages_and_keeps_gray_mark_logos(tmp_path):
+    """`extract(..., measure=False)` skips `measure_pages` and `segment_pages` still finds `GRAY_MARK` logos."""
+    cbz_path = tmp_path / "gray_mark.cbz"
+    cbz_path.write_bytes(logo_cbz("rework-logo"))
+    unmeasured = junk_stage.extract(cbz_path, {}, tmp_path / "unmeasured", measure=False)
+    measured = junk_stage.extract(cbz_path, {}, tmp_path / "measured", measure=True)
+    assert unmeasured.measured == []
+    assert unmeasured.names == measured.names
+    assert unmeasured.sizes == measured.sizes
+    seg_un = junk_stage.segment_pages(unmeasured, "pages", None, ())
+    seg_me = junk_stage.segment_pages(measured, "pages", None, ())
+    assert seg_un.logos == seg_me.logos
+    assert seg_me.logos, "fixture must contain a blankable GRAY_MARK logo"
+
+
+@budget(load="db", seconds=15)
+def test_rework_junk_passes_never_call_measure_pages(tmp_path, monkeypatch):
+    """Rework `junk` Pass 1 and Pass 2 run 0 `images.measure_pages` calls and detect `GRAY_MARK` logos."""
+    site = Site(tmp_path, monkeypatch)
+    data = logo_cbz("rework-logo")
+    lib_dir = config.abs_path(site.cfg["paths"]["library"]) / "Alpha"
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    lib_path = lib_dir / "Vol.1 Ch.2.cbz"
+    lib_path.write_bytes(data)
+    with closing(db.connect(site.cfg)) as conn:
+        sid = add_series(conn, "Alpha", "kavita")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET rules_key = 'Alpha' WHERE id = %s", (sid,))
+            conn.execute(
+                "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'pages', 'computed')", (sid,)
+            )
+            pf_id = one(
+                conn,
+                """INSERT INTO published_file (series_id, library_path, identity, origin, state)
+                VALUES (%s, 'library/Alpha/Vol.1 Ch.2.cbz', '["",null,null,"2",""]', 'pipeline', 'confirmed')
+                RETURNING id""",
+                (sid,),
+            )
+            ch_id = one(
+                conn,
+                """INSERT INTO chapter (series_id, kind, identity, number, stage, status, published_file_id,
+                    content_digest, discovered_at, updated_at)
+                VALUES (%s, 'rewrite', '["",null,null,"2",""]', 2, 'junk', 'ready', %s, %s, now(), now())
+                RETURNING id""",
+                (sid, pf_id, junk_stage.archive.digest_or_none(lib_path)),
+            )
+
+    def fail_measure(*_a, **_kw):
+        msg = "rework junk must not call images.measure_pages"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(images, "measure_pages", fail_measure)
+    run_part(site.cfg, process)
+    run_part(site.cfg, process)
+    assert site.rows("SELECT stage FROM chapter WHERE id = %s", ch_id)[0] == ("junk",)
+    assert site.rows("SELECT count(*) FROM scan WHERE chapter_id = %s", ch_id) == [(1,)]
+    ((doc,),) = site.rows("SELECT document FROM scan WHERE chapter_id = %s", ch_id)
+    assert json.loads(doc)["logos"], "Pass 1 rework scan must still record the GRAY_MARK logo"

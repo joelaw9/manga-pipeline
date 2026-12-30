@@ -279,13 +279,19 @@ def test_a_join_between_two_blank_edges_is_continuous(tmp_path):
 
 
 @budget(2.0, load="fs")
-def test_gray_book_pages_with_white_margins_classify_as_pages(tmp_path):
+def test_gray_book_pages_with_white_margins_classify_as_pages(tmp_path, monkeypatch):
     """1082's shape: white page margins make every join continuous, yet gray pages of 1 printed size are pages."""
     chapters = [book_chapter(tmp_path / str(c), [(700, 1000)] * 6) for c in range(3)]
     assert strip.geometry_share(chapters) == 1, "set up: the margins make every join continuous"
+
+    def fail_geometry(*_a, **_kw):
+        msg = "geometry_share must not run for book chapters claiming no strip"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(strip, "geometry_share", fail_geometry)
     layout, why, flags = strip.classify_layout(chapters, ["Manga", "Romance"])
     assert (layout, flags) == ("pages", []), "book chapters of a series claiming no strip are pages"
-    assert why == "book pages (continuous joins 100%)", "the reason names the book test and the share"
+    assert why == "book pages", "the reason names the book test without running geometry"
 
 
 @budget(2.0, load="fs")
