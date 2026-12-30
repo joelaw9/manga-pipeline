@@ -880,3 +880,64 @@ def test_set_id_anilist_none_clears_kavita_anilist_id_to_0_and_removes_links(wor
     before = len(field_writes(world))
     world.run(export)
     assert len(field_writes(world)) == before, "nothing written again once cleared"
+
+
+@budget(5.0, load="db")
+def test_kavita_write_run_fires_threshold_mid_loop_and_continues(world, monkeypatch):
+    """run() fires on_threshold mid-loop on failure #5 without aborting and writes higher-ID healthy series."""
+    kids = [world.kavita_series(f"Series {i}") for i in range(1, 7)]
+    for kid in kids:
+        world.kavita.series_rows[kid]["aniListId"] = 0
+    world.run(intake)
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "export")
+        sids = [r[0] for r in conn.execute("SELECT id FROM series ORDER BY id").fetchall()]
+        failing = set(sids[:5])
+        healthy = sids[5]
+        written: list[int] = []
+        fired: list[int] = []
+        real_write = kavita_write.write
+
+        def fake_write(c, sid, rules, *, duplicate):
+            if sid in failing:
+                raise http.HttpError(500, "http://kavita/api", b"boom")
+            written.append(sid)
+            assert fired == [1], "on_threshold must fire mid-loop on failure #5 before reaching series #6"
+            return real_write(c, sid, rules, duplicate=duplicate)
+
+        monkeypatch.setattr(kavita_write, "write", fake_write)
+        failed = kavita_write.run(ctx, on_threshold=lambda: fired.append(1), threshold=5)
+    assert (failed, fired, written) == (5, [1], [healthy])
+
+    # Verify duplicate_series HttpError returns None without writing
+    def fail_list(_ctx):
+        raise http.HttpError(500, "http://kavita/series", b"down")
+
+    monkeypatch.setattr(kavita_write, "duplicate_series", fail_list)
+    with closing(db.connect(world.cfg)) as conn:
+        assert kavita_write.run(world.context(conn, "export")) is None
+
+
+@budget(5.0, load="db")
+def test_kavita_write_noop_scalars_skips_intermediate_record(world, monkeypatch):
+    """_write_scalars returns False when nothing changed and write() skips its intermediate record()."""
+    kid = world.kavita_series("Solo Leveling")
+    world.sources.anilist.records[("media", "1")] = {"id": 1, "format": "MANGA"}
+    anilist_in_kavita(world, kid, 1)
+    world.run(intake)
+    world.run(export)
+    sid = series_id(world, kid)
+    execute(world, "UPDATE series_check SET data_version = data_version + 1 WHERE series_id = %s", sid)
+    tx_calls = 0
+    real_tx = db.transaction
+
+    def track_tx(conn):
+        nonlocal tx_calls
+        tx_calls += 1
+        return real_tx(conn)
+
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "export")
+        monkeypatch.setattr(kavita_write.db, "transaction", track_tx)
+        kavita_write.write(ctx, sid, kavita_write.tags.load(), duplicate=False)
+    assert tx_calls == 1, "unchanged scalars must skip intermediate record() transaction"

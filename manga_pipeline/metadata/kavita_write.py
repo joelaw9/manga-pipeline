@@ -172,12 +172,18 @@ def due(ctx: workflow.Context, rules: tags.Rules, *, duplicates: set[int]) -> li
     return [r[0] for r in rows]
 
 
-def run(ctx: workflow.Context) -> None:
-    """Write every due series' fields.
+def run(
+    ctx: workflow.Context,
+    *,
+    on_threshold: Callable[[], None] | None = None,
+    threshold: int = 5,
+) -> int | None:
+    """Write every due series' fields and return how many series failed (None if the series list failed).
 
     A series Kavita refuses, or whose cover file cannot be read, is logged and stays due; an error reply to the
-    duplicate check's series list leaves every series due. Kavita unreachable ends the step (and the run, as everything
-    after it needs Kavita).
+    duplicate check's series list leaves every series due. When `failed` reaches `threshold`, `on_threshold` is
+    invoked inside the loop without aborting so higher-ID healthy series are never starved. Kavita unreachable ends
+    the step (and the run, as everything after it needs Kavita).
     """
     rules = tags.load()
     previous = workflow.get_meta(ctx.conn, FINGERPRINT)
@@ -189,7 +195,8 @@ def run(ctx: workflow.Context) -> None:
         duplicates = duplicate_series(ctx)
     except http.HttpError as e:
         log.warning("%s: series fields not written this run: Kavita's series list failed: %s", ctx.part, e)
-        return
+        return None
+    failed = 0
     for series_id in due(ctx, rules, duplicates=duplicates):
         try:
             write(ctx, series_id, rules, duplicate=series_id in duplicates)
@@ -197,6 +204,10 @@ def run(ctx: workflow.Context) -> None:
             if errors.is_share_error(e):
                 raise  # the share: the run's problem
             log.warning("series %s: fields not written: %s", series_id, e)
+            failed += 1
+            if on_threshold is not None and failed == threshold:
+                on_threshold()
+    return failed
 
 
 def write(ctx: workflow.Context, series_id: int, rules: tags.Rules, *, duplicate: bool) -> None:
@@ -225,8 +236,8 @@ def write(ctx: workflow.Context, series_id: int, rules: tags.Rules, *, duplicate
         _record(conn, series_id, kid, inputs(version, rules, duplicate=duplicate) if final else INCOMPLETE, state)
 
     guard = _Guard(series, state, imported)
-    _write_scalars(kv, kid, fields, guard)
-    record()
+    if _write_scalars(kv, kid, fields, guard):
+        record()
     list_values: dict[str, tuple[str, ...] | None] = {
         "genres": fields.genres or None,
         "tags": _tag_values(kv, kid, fields.tags, duplicate=duplicate),
@@ -252,11 +263,14 @@ def _state(conn: db.Connection, series_id: int, kid: int) -> _State:
     return {"written": dict(before["written"]), "kept": set(before["kept"]), "cover": before["cover_sha256"]}
 
 
-def _write_scalars(kv: kavita_client.Kavita, kid: int, fields: merge.SeriesFields, guard: "_Guard") -> None:
+def _write_scalars(kv: kavita_client.Kavita, kid: int, fields: merge.SeriesFields, guard: "_Guard") -> bool:
     """Write the scalar fields that differ from Kavita's or are unlocked, in 1 update, where the guard lets them.
 
-    Each one written goes in the guard's state. In order: summary, status, age rating, language.
+    Each one written goes in the guard's state. In order: summary, status, age rating, language. Returns whether
+    Kavita or the guard's recorded `written`/`kept` state changed.
     """
+    written_before = dict(guard.state["written"])
+    kept_before = set(guard.state["kept"])
     meta = kv.metadata(kid)
     changed = False
     if _scalar_due(guard, "summary", fields.summary, meta.get("summary"), locked=meta.get("summaryLocked")):
@@ -277,6 +291,7 @@ def _write_scalars(kv: kavita_client.Kavita, kid: int, fields: merge.SeriesField
         changed = True
     if changed:
         kv.update_metadata(meta)
+    return changed or guard.state["written"] != written_before or guard.state["kept"] != kept_before
 
 
 def _tag_values(

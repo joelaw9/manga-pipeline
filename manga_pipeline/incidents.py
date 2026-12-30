@@ -3,8 +3,8 @@
 Each is queued as a report of kind `incident` (notify), whose text names the incident's start where it has one, so the
 queue's unique key sends it once while it lasts. `watch` finds the 8 watch-checked incidents every hour and sends what
 is queued (while paused, `--scheduled watch` still checks long pauses via `watch_paused`); intake and export queue the
-key incident (intake also queues unreadable published files found at validate) and intake's metadata step removes the
-key incident, once sent, when Kavita answers.
+key incident (intake also queues unreadable published files found at validate), export queues and clears the Kavita
+series write failure incident, and intake's metadata step removes the key incident, once sent, when Kavita answers.
 """
 
 import logging
@@ -35,6 +35,9 @@ REVIEW_FIX = "check junk-review.log on the LXC"
 RESOLVE_FIX = "check junk-resolve.log on the LXC"
 PAUSE_FIX = "state resume"
 KEY_REFUSED = "Kavita refuses the API key"
+KAVITA_WRITE_FAIL_THRESHOLD = 5
+KAVITA_WRITE_FAILING = "Kavita series field writes are failing"
+KAVITA_WRITE_FIX = "check export.log on the LXC"
 STUCK_REWRITE = "rewrite stuck for file "  # its text's start; the file id follows
 FAILED_COVER = "volume cover fetch failed for series "  # its text's start; the series id follows
 UNREADABLE_PUBLISHED = "published file "  # its text's start; the file id follows
@@ -47,8 +50,8 @@ KEY_FIX = (
 def watch(cfg: config.Config, conn: db.Connection) -> None:
     """Queue all watch incidents (stalls, downloads, rewrites, covers, reviews, pause, ML retrain, overdue checks).
 
-    Then send what is queued (`watch`). Each open incident is logged, the key incident (queued by intake or export)
-    included.
+    Then send what is queued (`watch`). Each open incident is logged, the fixed-text Kavita key-refusal and
+    series-write failure incidents (queued by intake or export) included.
     """
     limit = cfg["workflow"]["attempt_limit"]
     found = (
@@ -60,7 +63,8 @@ def watch(cfg: config.Config, conn: db.Connection) -> None:
         + queue_long_pause(conn)
         + queue_ml_retrain(cfg, conn)
         + queue_overdue_checks(cfg, conn)
-        + _key_open(conn)
+        + _fixed_open(conn, KEY_REFUSED)
+        + _fixed_open(conn, KAVITA_WRITE_FAILING)
     )
     for text in found:
         log.warning("incident: %s", text)
@@ -244,14 +248,27 @@ def queue_downloads(conn: db.Connection) -> list[str]:
     return found
 
 
-def _key_open(conn: db.Connection) -> list[str]:
-    """Return [KEY_REFUSED] while the key incident's row is open, else []."""
+def _fixed_open(conn: db.Connection, text: str) -> list[str]:
+    """Return [text] while a fixed-text item_id=0 incident row is open, else []."""
     row = conn.execute(
         """SELECT 1 FROM notification WHERE kind = 'incident' AND item_id = 0
         AND md5(text) = md5(%(t)s) AND text = %(t)s LIMIT 1""",
-        {"t": KEY_REFUSED},
+        {"t": text},
     ).fetchone()
-    return [] if row is None else [KEY_REFUSED]
+    return [] if row is None else [text]
+
+
+def queue_kavita_write_failing(conn: db.Connection) -> None:
+    """Queue the Kavita series write failure incident: 1 row while open (fixed text)."""
+    with db.transaction(conn):
+        notify.queue(conn, "incident", 0, KAVITA_WRITE_FAILING, KAVITA_WRITE_FIX)
+
+
+def clear_kavita_write_failing(conn: db.Connection) -> None:
+    """End the sent Kavita series write failure incident after a read-only open check."""
+    if not _fixed_open(conn, KAVITA_WRITE_FAILING):
+        return
+    clear_sent(conn, 0, KAVITA_WRITE_FAILING)
 
 
 def queue_key_refused(conn: db.Connection) -> None:

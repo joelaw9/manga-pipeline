@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from manga_pipeline import db, edit
+from manga_pipeline import db, edit, export, workflow
 from manga_pipeline.junk import dossier_store
 from manga_pipeline.junk.dossier_store import DossierDraft, InfillAuditDraft, JudgedUnitDraft
 
@@ -332,3 +332,22 @@ def test_nullable_rule_infill_audit_roundtrip_and_mismatch_rejected(tmp_path: Pa
         with db.transaction(conn):
             answered = dossier_store.answer_infill_audit(conn, did, 0, "bad", "2026-12-27T00:00:00+00:00")
         assert answered == dossier_store.InfillAuditRow(did, 0, None, "infill-audit/rule-0", "bad")
+
+
+@budget(load="db")
+def test_clean_dossiers_skips_write_transaction_when_none_unnamed(tmp_path: Path, monkeypatch):
+    """export.clean_dossiers skips opening a write transaction when unnamed_ids is empty."""
+    cfg = site_cfg(tmp_path)
+    tx_calls = 0
+    real_tx = db.transaction
+
+    def track_tx(conn):
+        nonlocal tx_calls
+        tx_calls += 1
+        return real_tx(conn)
+
+    with closing(db.connect(cfg)) as conn:
+        assert dossier_store.unnamed_ids(conn) == []
+        monkeypatch.setattr(export.db, "transaction", track_tx)
+        export.clean_dossiers(workflow.context(cfg, conn, "export"))
+    assert tx_calls == 0
