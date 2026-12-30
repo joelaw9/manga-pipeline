@@ -6,9 +6,11 @@ decode rules, real alpha (open_flat), to_gray, save_png and the page classes (gr
 
 import io
 import struct
+import zipfile
 import zlib
 from pathlib import Path
 
+import cv2
 import numpy as np
 import pytest
 from PIL import Image, ImageCms
@@ -836,3 +838,175 @@ def test_a_masked_blank_at_the_page_corner_is_painted():
 def test_a_malformed_blank_mask_is_refused(mask, match):
     with pytest.raises(ValueError, match=match):
         images.inpaint_blank(np.zeros((40, 60, 3), np.uint8), (0, 0, 30, 10), mask, _fake_inpainter)
+
+
+def _webp_chunk(fourcc: bytes, data: bytes) -> bytes:
+    return fourcc + len(data).to_bytes(4, "little") + data + (b"\x00" if len(data) & 1 else b"")
+
+
+def _encode_simple_webps() -> tuple[np.ndarray, bytes, bytes]:
+    arr = np.random.default_rng(7).integers(0, 256, (65, 83, 3), dtype=np.uint8)
+    buf = io.BytesIO()
+    Image.fromarray(arr, mode="RGB").save(buf, format="WEBP", quality=85)
+    vp8_raw = buf.getvalue()
+    vp8x_hdr = _webp_chunk(b"VP8X", b"\x00" * 4 + (82).to_bytes(3, "little") + (64).to_bytes(3, "little"))
+    body = b"WEBP" + vp8x_hdr + vp8_raw[12:]
+    return arr, vp8_raw, b"RIFF" + len(body).to_bytes(4, "little") + body
+
+
+def _spy_webp_decoders(monkeypatch: pytest.MonkeyPatch) -> tuple[list[int], list[int]]:
+    cv_calls: list[int] = []
+    pil_calls: list[int] = []
+    real_cv = images.cv2.imdecode
+    real_pil = images.Image.open
+    monkeypatch.setattr(images.cv2, "imdecode", lambda buf, flags: (cv_calls.append(flags), real_cv(buf, flags))[1])
+    monkeypatch.setattr(images.Image, "open", lambda *a, **kw: (pil_calls.append(1), real_pil(*a, **kw))[1])
+    return cv_calls, pil_calls
+
+
+@budget(load="fs")
+def test_webp_fast_path_bytes_path_single_open_and_open_rgb(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Static VP8 and zero-flag VP8X->VP8 use OpenCV identically to Pillow; non-WebP Path opens once."""
+    _, vp8_raw, vp8x_zero = _encode_simple_webps()
+    want_flags = cv2.IMREAD_COLOR_RGB | cv2.IMREAD_IGNORE_ORIENTATION
+    with Image.open(io.BytesIO(vp8_raw)) as ref:
+        expected_vp8 = np.asarray(ref.convert("RGB"))
+    with Image.open(io.BytesIO(vp8x_zero)) as ref:
+        expected_vp8x = np.asarray(ref.convert("RGB"))
+    vp8_path = tmp_path / "p.webp"
+    vp8_path.write_bytes(vp8_raw)
+    png_path = tmp_path / "p.png"
+    png_path.write_bytes(fx.png(fx.webtoon_page((50, 40))))
+    cv_calls, pil_calls = _spy_webp_decoders(monkeypatch)
+
+    for src, expected in [(vp8_raw, expected_vp8), (vp8x_zero, expected_vp8x), (vp8_path, expected_vp8)]:
+        cv_calls.clear()
+        pil_calls.clear()
+        im, alpha = images.open_image(src)
+        assert not alpha
+        np.testing.assert_array_equal(np.asarray(im), expected)
+        np.testing.assert_array_equal(images.open_rgb(src), expected)
+        np.testing.assert_array_equal(np.asarray(images.open_flat(src)[0]), expected)
+        assert cv_calls == [want_flags, want_flags, want_flags]
+        assert pil_calls == []
+
+    opens: list[Path] = []
+    real_open = Path.open
+
+    def _spy_open(self: Path, *a, **kw):
+        opens.append(self)
+        return real_open(self, *a, **kw)
+
+    monkeypatch.setattr(Path, "open", _spy_open)
+    assert images.open_image(png_path)[0].size == (50, 40)
+    assert opens == [png_path]
+    with pytest.raises(FileNotFoundError):
+        images.open_rgb(tmp_path / "missing.webp")
+
+
+@budget(load="fs")
+def test_webp_fast_path_measure_pages_and_published_parity(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """`measure_pages` and `measure_published` match Pillow's exact output on VP8 and zero-flag VP8X WebP."""
+    _, vp8_raw, vp8x_zero = _encode_simple_webps()
+    cbz = tmp_path / "ch.cbz"
+    with zipfile.ZipFile(cbz, "w", zipfile.ZIP_STORED) as z:
+        z.writestr("001.webp", vp8_raw)
+        z.writestr("002.webp", vp8x_zero)
+    cv_calls, pil_calls = _spy_webp_decoders(monkeypatch)
+    fast_pages = images.measure_pages(cbz)
+    fast_pub = images.measure_published(cbz)
+    assert len(cv_calls) == 4
+    assert pil_calls == []
+
+    monkeypatch.setattr(images, "_decode_simple_webp", lambda _raw: None)
+    assert fast_pages == images.measure_pages(cbz)
+    assert fast_pub == images.measure_published(cbz)
+
+
+def _pillow_flat_rgb(raw: bytes) -> np.ndarray:
+    with Image.open(io.BytesIO(raw)) as ref:
+        ref.load()
+        loaded, alpha = images.from_loaded(ref)
+        return np.asarray(images.flatten(loaded, alpha=alpha)[0].convert("RGB"))
+
+
+@budget(load="pure")
+def test_webp_fast_path_exif_stays_on_cv2_and_vp8l_or_flagged_fall_back(monkeypatch: pytest.MonkeyPatch):
+    """Zero-flag VP8X+EXIF stays on OpenCV (ignoring orientation); VP8X+VP8L and flagged VP8X fall back to Pillow."""
+    arr, vp8_raw, _ = _encode_simple_webps()
+    im = Image.fromarray(arr, mode="RGB")
+    buf_l = io.BytesIO()
+    im.save(buf_l, format="WEBP", lossless=True)
+    vp8l_raw = buf_l.getvalue()
+    vp8x_hdr = _webp_chunk(b"VP8X", b"\x00" * 4 + (82).to_bytes(3, "little") + (64).to_bytes(3, "little"))
+    vp8x_vp8l_body = b"WEBP" + vp8x_hdr + vp8l_raw[12:]
+    vp8x_vp8l = b"RIFF" + len(vp8x_vp8l_body).to_bytes(4, "little") + vp8x_vp8l_body
+
+    exif = Image.Exif()
+    exif[0x0112] = 6
+    exif_body = b"WEBP" + vp8x_hdr + vp8_raw[12:] + _webp_chunk(b"EXIF", exif.tobytes())
+    vp8x_exif = b"RIFF" + len(exif_body).to_bytes(4, "little") + exif_body
+    expected_exif = _pillow_flat_rgb(vp8x_exif)
+
+    alpha_buf = io.BytesIO()
+    Image.fromarray(np.full((64, 80, 4), (0, 0, 255, 128), dtype=np.uint8), mode="RGBA").save(
+        alpha_buf, format="WEBP", quality=85
+    )
+    alpha_raw = alpha_buf.getvalue()
+    icc_buf = io.BytesIO()
+    im.save(
+        icc_buf,
+        format="WEBP",
+        quality=85,
+        icc_profile=ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes(),
+    )
+    icc_raw = icc_buf.getvalue()
+    expected_fallbacks = [(raw, _pillow_flat_rgb(raw)) for raw in (vp8x_vp8l, alpha_raw, icc_raw)]
+    cv_calls, pil_calls = _spy_webp_decoders(monkeypatch)
+
+    np.testing.assert_array_equal(images.open_rgb(vp8x_exif), expected_exif)
+    assert cv_calls == [cv2.IMREAD_COLOR_RGB | cv2.IMREAD_IGNORE_ORIENTATION]
+    assert pil_calls == []
+    for raw in (alpha_raw, icc_raw):
+        assert raw[12:16] == b"VP8X"
+        assert raw[20] != 0
+    for raw, expected in expected_fallbacks:
+        cv_calls.clear()
+        pil_calls.clear()
+        np.testing.assert_array_equal(images.open_rgb(raw), expected)
+        assert cv_calls == []
+        assert pil_calls == [1]
+
+
+@budget(load="pure")
+def test_webp_fast_path_bomb_cv2_error_no_retry_and_corrupt(monkeypatch: pytest.MonkeyPatch):
+    """Bomb limit and cv2.error fall back to Pillow without retrying cv2; corrupt/truncated raise DECODE_ERRORS."""
+    _, vp8_raw, _ = _encode_simple_webps()
+    expected_vp8 = _pillow_flat_rgb(vp8_raw)
+    real_cv = images.cv2.imdecode
+    cv_calls, pil_calls = _spy_webp_decoders(monkeypatch)
+    real_limit = images.Image.MAX_IMAGE_PIXELS
+    monkeypatch.setattr(images.Image, "MAX_IMAGE_PIXELS", 100)
+    with pytest.raises(Image.DecompressionBombError):
+        images.open_image(vp8_raw)
+    assert cv_calls == []
+    monkeypatch.setattr(images.Image, "MAX_IMAGE_PIXELS", real_limit)
+
+    def _boom(_buf, flags):
+        cv_calls.append(flags)
+        msg = "boom"
+        raise cv2.error(msg)
+
+    monkeypatch.setattr(images.cv2, "imdecode", _boom)
+    cv_calls.clear()
+    pil_calls.clear()
+    np.testing.assert_array_equal(images.open_rgb(vp8_raw), expected_vp8)
+    assert cv_calls == [cv2.IMREAD_COLOR_RGB | cv2.IMREAD_IGNORE_ORIENTATION]
+    assert pil_calls == [1]
+
+    monkeypatch.setattr(images.cv2, "imdecode", real_cv)
+    corrupt = b"RIFF" + (12).to_bytes(4, "little") + b"WEBP" + b"VP8 " + b"\x00" * 4
+    with pytest.raises(images.DECODE_ERRORS):
+        images.open_rgb(corrupt)
+    with pytest.raises(images.DECODE_ERRORS):
+        images.open_image(vp8_raw[: len(vp8_raw) // 2])

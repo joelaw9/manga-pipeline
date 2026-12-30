@@ -807,7 +807,7 @@ def test_resolve_infill_preview_caps_lama_keeps_flat_and_target_1to1_and_paginat
     with closing(db.connect(site.cfg)) as conn:
         act, lines = blank.apply_if_clean(site.cfg, conn, args)
     assert act is None
-    assert len(inpaint_calls) == blank.RESOLVE_INFILL_PREVIEW_MAX
+    assert len(inpaint_calls) == blank.INFILL_PREVIEW_MAX
     assert any("LaMa rendered 6 of 10 infill hits (remaining 4 shown as outlined crops)" in ln for ln in lines), lines
     match_paths = [Path(ln.split("matches: ", 1)[1]) for ln in lines if ln.startswith("matches: ")]
     other_paths = [p for p in match_paths if "other-matches" in p.name]
@@ -1245,3 +1245,84 @@ def test_resolve_infill_file_mode_excludes_own_label_and_refuses_unreadable_othe
         act2, lines2 = blank.apply_if_clean(site.cfg, conn, args)
     assert act2 is None
     assert any("flagged 1 other file(s) for inspection (1 edge ink, 0 grad < 0.32)" in ln for ln in lines2), lines2
+
+
+@budget(load="db", seconds=30)
+def test_human_blank_infill_propose_caps_lama_warns_edge_ink_and_paginates_other_matches(site, monkeypatch):
+    """Outside `junk resolve`, `blank.propose(..., infill=True)` caps LaMa at 6, warns on edge ink, and paginates."""
+    box = (60, 60, 140, 120)
+    mask_ok = images.mask_text(np.ones((60, 80), bool))
+    pages_arr: list[np.ndarray] = []
+    for i in range(9):
+        pg = np.full((300, 300, 3), 255, np.uint8)
+        pg[0, 0, :2] = (100 + i, 55)
+        if i == 0:
+            _draw_mark(pg, box)
+        if i in (1, 2):
+            pg[80:88, 54:60] = 0
+        pages_arr.append(pg)
+    ch = _write_pages(site, *pages_arr)
+    monkeypatch.setattr(
+        badges,
+        "find",
+        lambda rgb, _b, _w: (
+            badges.Finds([], [])
+            if rgb.shape[0] < 300 or rgb.shape[1] < 300 or int(rgb[0, 0, 1]) != 55
+            else badges.Finds([], [_match_for(box, mask_ok, grad=0.80, ring_frac=0.50)])
+        ),
+    )
+    inpaint_calls: list[int] = []
+    monkeypatch.setattr(
+        blank.inpaint, "for_config", lambda _cfg: lambda prgb, _m: (inpaint_calls.append(1), prgb.copy())[1]
+    )
+    args = blank.parse(f"{ch}:0", "60,60,140,120", None, None, blank.BlankOptions(infill=True))
+    lines = blank.propose(site.cfg, args)
+    assert len(inpaint_calls) == blank.INFILL_PREVIEW_MAX
+    assert any("preview: LaMa rendered 6 of 9 infill hits (remaining 3 shown as outlined crops)" in ln for ln in lines)
+    assert any("warning: 2 hit(s) on this file have ink crossing the mask edge (pages: 1, 2)" in ln for ln in lines)
+    other_paths = [Path(ln.split("matches: ", 1)[1]) for ln in lines if "other-matches" in ln]
+    assert other_paths
+    for op in other_paths:
+        with Image.open(op) as im:
+            assert max(im.size) <= groups.SHEET_LONG_EDGE
+            assert im.width * im.height <= groups.SHEET_PIXELS
+
+
+@budget(load="db", seconds=30)
+def test_flat_blank_propose_paginates_matches_sheets_and_scales_tall_tiles(site, monkeypatch):
+    """Flat `blank.propose` paginates large match sets via `matches_sheets`, and tall tiles scale to sheet caps."""
+    tall_tile = Image.new("RGB", (400, 1400), "white")
+    tall_sheets = blank.matches_sheets([("tall", tall_tile)])
+    assert len(tall_sheets) == 1
+    assert tall_sheets[0].height <= groups.SHEET_LONG_EDGE
+    assert tall_sheets[0].width * tall_sheets[0].height <= groups.SHEET_PIXELS
+
+    box = (60, 60, 140, 120)
+    mask_ok = images.mask_text(np.ones((60, 80), bool))
+    pages_arr: list[np.ndarray] = []
+    for i in range(24):
+        pg = np.full((300, 300, 3), 255, np.uint8)
+        pg[0, 0, :2] = (100 + i, 66)
+        if i == 0:
+            _draw_mark(pg, box)
+        pages_arr.append(pg)
+    ch = _write_pages(site, *pages_arr)
+    monkeypatch.setattr(
+        badges,
+        "find",
+        lambda rgb, _b, _w: (
+            badges.Finds([], [])
+            if rgb.shape[0] < 300 or rgb.shape[1] < 300 or int(rgb[0, 0, 1]) != 66
+            else badges.Finds([_match_for(box, mask_ok, grad=0.90, ring_frac=0.99)], [])
+        ),
+    )
+    args = blank.parse(f"{ch}:0", "60,60,140,120", None, "255,255,255")
+    lines = blank.propose(site.cfg, args)
+    match_paths = [Path(ln.split("matches: ", 1)[1]) for ln in lines if ln.startswith("matches: ")]
+    assert len(match_paths) >= 2, match_paths
+    assert match_paths[0].name.endswith("-matches.png")
+    assert match_paths[1].name.endswith("-matches-2.png")
+    for mp in match_paths:
+        with Image.open(mp) as im:
+            assert max(im.size) <= groups.SHEET_LONG_EDGE
+            assert im.width * im.height <= groups.SHEET_PIXELS

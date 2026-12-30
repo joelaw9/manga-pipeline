@@ -12,7 +12,7 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import archive, cli, comicinfo, config, db, names, workflow
-from manga_pipeline.junk import badges, decision_store, segment
+from manga_pipeline.junk import badges, decision_store, groups, segment
 from manga_pipeline.junk import sweep as junk_sweep
 
 from tests import pages as fx
@@ -452,3 +452,31 @@ def test_sweep_closes_snapshot_before_reads_reports_kept_problem_and_cover_only_
     assert "skipped on art" not in art_lines[0], art_lines[0]
     assert "matches sheet" not in art_lines[0], art_lines[0]
     assert lines[-1] == "files 4, with junk 1, busy 0, adopted 0, unreadable 1", lines
+
+
+@budget(load="db", seconds=15)
+def test_sweep_paginates_paint_matches_sheets_within_caps(world):
+    """Many paint hits in `junk sweep` split into >= 2 capped PNGs listed on `SweepEntry.sheets` and stdout."""
+    sid = _create_series(world, PAGE_SERIES, page_aspect=[1.4])
+    ink = np.asarray(Image.open(fx.PAGE_FIX / "badge_likemanga_ink.png").convert("RGB"))
+    plain = np.full((600, 900, 3), 0, dtype=np.uint8)
+    plain[100 : 100 + ink.shape[0], 100 : 100 + ink.shape[1]] = ink
+    box = (155, 100, 398, 150)
+    _add_search_paint(world, PAGE_SERIES, plain, box)
+    members = [(f"{i + 1:03d}.png", _png(Image.fromarray(plain))) for i in range(36)]
+    fid = _add_file(world, sid, PAGE_SERIES, _make_cbz(members, series=PAGE_SERIES), number="1")
+    sheets_dir = config.abs_path(world.cfg["paths"]["scratch"]) / junk_sweep.SHEETS / "paginated"
+    sheets_dir.mkdir(parents=True, exist_ok=True)
+    with closing(db.read_only(world.cfg)) as conn:
+        _, entries = junk_sweep.open_sweep(world.cfg, conn, sid, [fid], sheets=sheets_dir)
+        entry = next(entries)
+    assert len(entry.sheets) >= 2, entry.sheets
+    assert entry.sheets[0].name == f"file-{fid}-matches.png"
+    assert entry.sheets[1].name == f"file-{fid}-matches-2.png"
+    line = junk_sweep.format_entry(entry)
+    assert line is not None
+    for p in entry.sheets:
+        assert f"matches sheet {p}" in line
+        with Image.open(p) as im:
+            assert max(im.size) <= groups.SHEET_LONG_EDGE
+            assert im.width * im.height <= groups.SHEET_PIXELS

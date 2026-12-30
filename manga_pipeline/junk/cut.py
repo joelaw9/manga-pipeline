@@ -28,7 +28,6 @@ from typing import NamedTuple
 
 import cv2
 import numpy as np
-from numpy.typing import NDArray
 from PIL import Image, ImageDraw
 
 from manga_pipeline import archive, config, db, errors, images, retention, strip, workflow
@@ -77,9 +76,6 @@ FORM_PARTS = 2
 SEAM_ARGS_MAX = 2
 MIN_STRIP_KEPT = cleanup.MIN_PAGE
 SOURCE = "junk cut"
-_WEBP_MIN_LEN = 16  # RIFF + size + WEBP + chunk fourcc
-_VP8X_FLAGS_LEN = 21  # header bytes needed to read the VP8X flags byte
-_VP8X_FLAGS_BYTE = 20  # VP8X feature flags (0: static, no alpha, no ICC, no EXIF/XMP, no animation)
 
 GREEN = (0, 170, 0)
 ORANGE = (255, 140, 0)
@@ -1404,30 +1400,10 @@ def _page_places(
     return places, rejected
 
 
-def decode_scan_page(raw: bytes) -> NDArray[np.uint8]:
-    """Decode a page to contiguous uint8 RGB, using OpenCV for static VP8 or zero-flag VP8X WebP."""
-    if (
-        len(raw) >= _WEBP_MIN_LEN
-        and raw[:4] == b"RIFF"
-        and raw[8:12] == b"WEBP"
-        and (
-            raw[12:16] == b"VP8 "
-            or (raw[12:16] == b"VP8X" and len(raw) >= _VP8X_FLAGS_LEN and raw[_VP8X_FLAGS_BYTE] == 0)
-        )
-    ):
-        try:
-            rgb = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR_RGB)
-        except cv2.error:
-            rgb = None
-        if rgb is not None and rgb.ndim == images.RGB_CHANNELS and rgb.shape[2] == images.RGB_CHANNELS:
-            return np.ascontiguousarray(rgb, dtype=np.uint8)
-    return np.ascontiguousarray(images.open_flat(raw)[0].convert("RGB"), dtype=np.uint8)
-
-
 def decode_page(label: str, raw: bytes) -> np.ndarray:
     """Return a page decoded as the scan decodes it (RGB, composited onto white); Refused when it cannot be."""
     try:
-        return decode_scan_page(raw)
+        return images.open_rgb(raw)
     except images.DECODE_ERRORS as e:
         if errors.is_share_error(e):
             raise
@@ -1450,7 +1426,7 @@ def _scan_one_cbz(
     looks: list[Look] = []
     for i, raw in enumerate(pages.raws):
         try:
-            rgb = decode_scan_page(raw)
+            rgb = images.open_rgb(raw)
         except images.DECODE_ERRORS as e:
             if errors.is_share_error(e):
                 raise

@@ -13,7 +13,7 @@ from typing import Any, cast
 import cv2
 import numpy as np
 import pytest
-from PIL import Image, ImageCms
+from PIL import Image
 
 from manga_pipeline import archive, cli, config, db, edit, images, workflow
 from manga_pipeline.junk import (
@@ -966,108 +966,6 @@ def test_seams_strip_cover_page_reports_archive_junction_indexes(site):
     lines = cut.seams_sheet(site.cfg, [str(pf_id), "500:700"], is_file=True)
     assert any("(p1->p2)" in ln for ln in lines), lines
     assert not any("(p2->p3)" in ln for ln in lines), lines
-
-
-def _encode_vp8_and_zero_flag_vp8x() -> tuple[np.ndarray, bytes, bytes]:
-    rng = np.random.default_rng(7)
-    arr = rng.integers(0, 256, (65, 83, 3), dtype=np.uint8)
-    vp8_buf = io.BytesIO()
-    Image.fromarray(arr, mode="RGB").save(vp8_buf, format="WEBP", quality=85)
-    vp8_raw = vp8_buf.getvalue()
-    vp8x_chunk = (
-        b"VP8X" + (10).to_bytes(4, "little") + b"\x00" * 4 + (82).to_bytes(3, "little") + (64).to_bytes(3, "little")
-    )
-    vp8x_body = b"WEBP" + vp8x_chunk + vp8_raw[12:]
-    vp8x_zero = b"RIFF" + len(vp8x_body).to_bytes(4, "little") + vp8x_body
-    return arr, vp8_raw, vp8x_zero
-
-
-def _spy_decoders(monkeypatch) -> tuple[list[int], list[int]]:
-    cv_calls: list[int] = []
-    pil_calls: list[int] = []
-    real_imdecode = cut.cv2.imdecode
-    real_open_flat = cut.images.open_flat
-    monkeypatch.setattr(cut.cv2, "imdecode", lambda buf, flags: (cv_calls.append(flags), real_imdecode(buf, flags))[1])
-    monkeypatch.setattr(cut.images, "open_flat", lambda raw: (pil_calls.append(1), real_open_flat(raw))[1])
-    return cv_calls, pil_calls
-
-
-@budget(load="pure")
-def test_decode_scan_page_uses_cv2_fast_path_for_static_vp8_and_zero_flag_vp8x(monkeypatch):
-    """Static VP8 (odd dims) and zero-flag VP8X use OpenCV matching open_flat without calling Pillow."""
-    _, vp8_raw, vp8x_zero = _encode_vp8_and_zero_flag_vp8x()
-    real_open_flat = cut.images.open_flat
-    expected_vp8 = np.asarray(real_open_flat(vp8_raw)[0].convert("RGB"))
-    expected_vp8x = np.asarray(real_open_flat(vp8x_zero)[0].convert("RGB"))
-    cv_calls, pil_calls = _spy_decoders(monkeypatch)
-
-    assert vp8_raw[12:16] == b"VP8 "
-    np.testing.assert_array_equal(cut.decode_scan_page(vp8_raw), expected_vp8)
-    assert cv_calls == [cv2.IMREAD_COLOR_RGB]
-    assert pil_calls == []
-
-    cv_calls.clear()
-    assert vp8x_zero[12:16] == b"VP8X"
-    assert vp8x_zero[20] == 0
-    np.testing.assert_array_equal(cut.decode_scan_page(vp8x_zero), expected_vp8x)
-    assert cv_calls == [cv2.IMREAD_COLOR_RGB]
-    assert pil_calls == []
-
-
-@budget(load="pure")
-def test_decode_scan_page_falls_back_to_open_flat_on_flagged_vp8x_png_errors_and_corrupt(monkeypatch):
-    """Flagged VP8X (alpha/ICC), PNG, and cv2.error fall back to open_flat; corrupt WebP raises DECODE_ERRORS."""
-    arr, vp8_raw, _ = _encode_vp8_and_zero_flag_vp8x()
-    im = Image.fromarray(arr, mode="RGB")
-    real_imdecode = cut.cv2.imdecode
-    real_open_flat = cut.images.open_flat
-    expected_vp8 = np.asarray(real_open_flat(vp8_raw)[0].convert("RGB"))
-
-    alpha_buf = io.BytesIO()
-    Image.fromarray(np.full((64, 80, 4), (0, 0, 255, 128), dtype=np.uint8), mode="RGBA").save(
-        alpha_buf, format="WEBP", quality=85
-    )
-    alpha_raw = alpha_buf.getvalue()
-    expected_alpha = np.asarray(real_open_flat(alpha_raw)[0].convert("RGB"))
-
-    icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
-    icc_buf = io.BytesIO()
-    im.save(icc_buf, format="WEBP", quality=85, icc_profile=icc)
-    icc_raw = icc_buf.getvalue()
-    expected_icc = np.asarray(real_open_flat(icc_raw)[0].convert("RGB"))
-
-    png_buf = io.BytesIO()
-    im.save(png_buf, format="PNG")
-    cv_calls, pil_calls = _spy_decoders(monkeypatch)
-
-    for raw, expected in [(alpha_raw, expected_alpha), (icc_raw, expected_icc)]:
-        assert raw[12:16] == b"VP8X"
-        assert raw[20] != 0
-        cv_calls.clear()
-        pil_calls.clear()
-        np.testing.assert_array_equal(cut.decode_scan_page(raw), expected)
-        assert cv_calls == []
-        assert pil_calls == [1]
-
-    cv_calls.clear()
-    pil_calls.clear()
-    np.testing.assert_array_equal(cut.decode_scan_page(png_buf.getvalue()), arr)
-    assert cv_calls == []
-    assert pil_calls == [1]
-
-    def _boom(_buf, _flags):
-        msg = "boom"
-        raise cv2.error(msg)
-
-    monkeypatch.setattr(cut.cv2, "imdecode", _boom)
-    pil_calls.clear()
-    np.testing.assert_array_equal(cut.decode_scan_page(vp8_raw), expected_vp8)
-    assert pil_calls == [1]
-
-    monkeypatch.setattr(cut.cv2, "imdecode", real_imdecode)
-    corrupt = b"RIFF" + (12).to_bytes(4, "little") + b"WEBP" + b"VP8 " + b"\x00" * 4
-    with pytest.raises(images.DECODE_ERRORS):
-        cut.decode_scan_page(corrupt)
 
 
 def _setup_cut_cache(site, tmp_path, monkeypatch):
