@@ -7,6 +7,7 @@ the fakes (tests/fakes/convert.py): avifenc writes a real AVIF with Pillow, jpeg
 import dataclasses
 import io
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -18,7 +19,7 @@ from manga_pipeline.convert import covers, image, pages, plan, tools
 
 from tests import pages as fx
 from tests.builders import present
-from tests.convert_pages import Chapter, colour, gray, jpeg, png, webp
+from tests.convert_pages import Chapter, colour, gray, jpeg, png, scorer, tool_paths, webp
 from tests.fakes import convert as fake
 from tests.timing import budget
 
@@ -302,6 +303,67 @@ def test_a_page_under_the_floor_retries_once_at_q90(tmp_path, monkeypatch):
     assert present(rec.get("avif_pages"))[0]["retried"]
     assert present(rec.get("avif_pages"))[0]["q"] == 90
     assert present(rec.get("avif_pages"))[0]["score"] == 85.0
+
+
+def _sharp_by_attempt(tmp_path, data, *, yuv, jpeg_feed=False, qs=(80, 90)):
+    """Encode 1 page that fails every score, at qs (first quality, retry's or None).
+
+    Return whether each avifenc run had --sharpyuv.
+    """
+    fmt = images.detect(data)
+    src = tmp_path / f"001{images.EXTENSION[fmt]}"
+    src.write_bytes(data)
+    fake.SCORE[0] = lambda _ref, _dec: 50.0
+    task: image.PageTask = {
+        "src": str(src),
+        "out": str(tmp_path / "001.avif"),
+        "tmp": str(tmp_path),
+        "fmt": fmt,
+        "cls": images.GRAY if yuv == "400" else images.COLOUR,
+        "yuv": yuv,
+        "jpeg_feed": jpeg_feed,
+        "q": qs[0],
+        "retry_q": qs[1],
+    }
+    with ThreadPoolExecutor(1) as pool:
+        image.Encoder(pool, scorer(), tool_paths()).avif_pages([task])
+    return ["--sharpyuv" in a for a in calls("avifenc")]
+
+
+@budget(load="fs")
+@pytest.mark.parametrize("make", [png, jpeg])
+@pytest.mark.parametrize("q", [80, 90])
+def test_the_retry_of_a_420_page_fed_as_png_uses_sharp_chroma(tmp_path, make, q):
+    assert _sharp_by_attempt(tmp_path, make(colour()), yuv="420", qs=(q, 90)) == [False, True], (
+        "the flag marks the retry, not the quality: a first attempt at q90 has none"
+    )
+
+
+@budget(load="fs")
+@pytest.mark.parametrize("yuv", ["400", "422", "444"])
+def test_a_retry_at_another_chroma_has_no_sharp_chroma(tmp_path, yuv):
+    assert _sharp_by_attempt(tmp_path, png(colour()), yuv=yuv) == [False, False]
+
+
+@budget(load="fs")
+def test_the_retry_of_a_fed_jpeg_has_no_sharp_chroma(tmp_path):
+    got = _sharp_by_attempt(tmp_path, jpeg(colour()), yuv="420", jpeg_feed=True)
+    assert got == [False, False], "avifenc takes the JPEG's own chroma planes: there is nothing to sharpen"
+
+
+@budget(load="fs")
+@pytest.mark.parametrize("q", [80, 50])
+def test_a_calibration_probe_has_no_sharp_chroma(tmp_path, q):
+    assert _sharp_by_attempt(tmp_path, png(colour()), yuv="420", qs=(q, None)) == [False]
+
+
+@budget(load="fs")
+def test_a_420_covers_retry_uses_sharp_chroma(tmp_path):
+    fake.SCORE[0] = score_by_q({80: 70.0, 90: 85.0})
+    with ThreadPoolExecutor(1) as pool:
+        got = image.Encoder(pool, scorer(), tool_paths()).cover(jpeg(colour()), 96, tmp_path / "cover")
+    assert (got["ok"], got["yuv"]) == (True, "420")
+    assert ["--sharpyuv" in a for a in calls("avifenc")] == [False, True]
 
 
 @budget(load="pool")
@@ -1123,7 +1185,7 @@ def test_encode_page_reuses_existing_shared_ref_png(tmp_path, monkeypatch):
             "retry_q": None,
             "tools": tool_paths,
         }
-        got = image.encode_page((task, q))
+        got = image.encode_page((task, q, False))
         assert Path(got["ref"]) == ref_dir / "001.ref.png"
     assert saved == [ref_dir / "001.ref.png"], "ref.png written once and reused across qualities"
 

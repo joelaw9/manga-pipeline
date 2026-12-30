@@ -541,6 +541,7 @@ def test_calibrate_probe_writes_ref_png_once_per_sample_across_all_7_qualities(s
                     "tools": tool_paths,
                 },
                 calibrate.CEILING,
+                False,
             )
         )
         assert refs_seen[ref_name] == {Path(got["ref"]).read_bytes()}, "shared ref PNG matches uncached encode_page"

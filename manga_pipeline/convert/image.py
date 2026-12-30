@@ -197,15 +197,17 @@ def _tmp(tmp: str | Path, src: str | Path, tag: str, ext: str = "png") -> Path:
     return Path(tmp) / f"{Path(src).stem}.{tag}.{ext}"
 
 
-def encode_page(job: tuple[EncodeTask, int]) -> Encoded:
-    """Run the worker half of 1 AVIF page attempt (job: (task, q)).
+def encode_page(job: tuple[EncodeTask, int, bool]) -> Encoded:
+    """Run the worker half of 1 AVIF page attempt (job: (task, q, retry)).
 
     Decode the page, write its score reference, encode at q at the planned chroma. The reference is our decode
     (images.open_image), as a gray version for a 4:0:0 encode, written into task["ref_dir"] when given (reused if
-    already present) else task["tmp"]. jpeg_feed: avifenc reads the JPEG page itself, else the reference PNG. The
-    encoded AVIF is decoded directly by Pillow in vship.Scorer.score_files. Returns {"ref", "dec", "bytes_out", "sec"}.
+    already present) else task["tmp"]. jpeg_feed: avifenc reads the JPEG page itself, else the reference PNG. retry:
+    whether this is a page's encode after one under the floor; at 4:2:0 from the PNG it uses --sharpyuv (a fed JPEG
+    brings its own chroma planes). The encoded AVIF is decoded directly by Pillow in vship.Scorer.score_files. Returns
+    {"ref", "dec", "bytes_out", "sec"}.
     """
-    task, q = job
+    task, q, retry = job
     src, out, tmp = Path(task["src"]), Path(task["out"]), Path(task["tmp"])
     t0 = time.perf_counter()
     if task["jpeg_feed"] and (task["fmt"] != images.JPEG or task["yuv"] == "400"):
@@ -220,6 +222,8 @@ def encode_page(job: tuple[EncodeTask, int]) -> Encoded:
         else:
             images.save_png(im.convert("RGBA" if alpha else "RGB"), ref)
     feed, extra = (src, ("--ignore-exif", "--ignore-xmp")) if task["jpeg_feed"] else (ref, ())
+    if retry and task["yuv"] == "420" and not task["jpeg_feed"]:
+        extra = ("--sharpyuv",)
     t = task["tools"]
     tools.run(t["avifenc"], "-q", q, "-s", SPEED, "-j", 1, "--yuv", task["yuv"], *extra, feed, out)
     return {"ref": str(ref), "dec": str(out), "bytes_out": out.stat().st_size, "sec": time.perf_counter() - t0}
@@ -318,8 +322,8 @@ class Encoder:
 
         Workers in the pool encode each page (encode_page); scorer threads in this process decode and score each AVIF
         against its reference (scorer.score_files); a page under SCORE_FLOOR (its score rounded to 2 decimals) is
-        encoded once more at task["retry_q"] (None: no retry, a calibration probe). With stop_on_fail, once a page fails
-        after its retry the queued work is cancelled and the running work waited for.
+        encoded once more, as a retry, at task["retry_q"] (None: no retry, a calibration probe). With stop_on_fail, once
+        a page fails after its retry the queued work is cancelled and the running work waited for.
         An exception cancels the rest, waits for the running work and is raised.
         task: {"src", "out", "tmp", "fmt", "cls", "yuv", "jpeg_feed", "q", "retry_q"} (optional "ref_dir").
         Returns (the finished pages' records in task order, the failing page's record or None): {"name", "fmt",
@@ -334,14 +338,14 @@ class Encoder:
 
         scorers = self.scorer.threads  # the scorer's own threads: their GPU handles live as long as it does
 
-        def encode(i: int, q: int) -> None:
+        def encode(i: int, q: int, *, retry: bool) -> None:
             qs[i].append(q)
             job: EncodeTask = {**tasks[i], "tools": self.tool_paths}
-            future = self.pool.submit(encode_page, (job, q))
+            future = self.pool.submit(encode_page, (job, q, retry))
             jobs[future] = _Encoding(i, future)
 
         for i, t in enumerate(tasks):
-            encode(i, t["q"])
+            encode(i, t["q"], retry=False)
         try:
             while jobs:
                 # Future is invariant: typeshed's wait takes futures of 1 result type, these are encodes and scores.
@@ -359,10 +363,10 @@ class Encoder:
                     task = tasks[i]
                     s = round(score, 2)
                     secs[i] += sec
-                    retry = _retry_q(task, s, qs[i])
-                    if retry is not None:
+                    retry_q = _retry_q(task, s, qs[i])
+                    if retry_q is not None:
                         if failed is None:
-                            encode(i, retry)
+                            encode(i, retry_q, retry=True)
                         else:
                             _cleanup(task)
                         continue
