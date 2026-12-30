@@ -295,16 +295,16 @@ def _check_page_aspect(series_id: int, aspect: Json) -> None:
         raise RuntimeError(msg)
 
 
-def page_entry(page: images.MeasuredPage, path: Path) -> PlanPage:
+def page_entry(page: images.MeasuredPage, path: Path, *, data: bytes | None = None) -> PlanPage:
     """Return a measured page (images.measure_pages) with what the plan adds from its file.
 
-    It adds jpeg_feed, jpeg_gray (JPEG only), size, cover-named. Raises NeedsHuman for an EXIF orientation of 2-8 (a
-    rotation or mirror readers apply).
+    It adds jpeg_feed, jpeg_gray (JPEG only), size, cover-named. Uses data when provided instead of re-reading path.
+    Raises NeedsHuman for an EXIF orientation of 2-8 (a rotation or mirror readers apply).
     """
-    data = Path(path).read_bytes()
+    raw = Path(path).read_bytes() if data is None else data
     fmt = page["format"]
     if fmt in (images.JPEG, images.PNG, images.WEBP_LOSSY, images.WEBP_LOSSLESS, images.JXL):
-        turn = images.exif_orientation(data)
+        turn = images.exif_orientation(raw)
         if turn in TURNED:
             msg = f"page {page['name']} has EXIF orientation {turn} (a rotation or mirror)"
             raise NeedsHuman(msg)
@@ -315,8 +315,8 @@ def page_entry(page: images.MeasuredPage, path: Path) -> PlanPage:
         "sha1": page["sha1"],
         "format": fmt,
         "chroma": page["chroma"],
-        "jpeg_feed": is_jpeg and page_reads.jpeg_feed(data),
-        "jpeg_gray": is_jpeg and page_reads.jpeg_gray(data),
+        "jpeg_feed": is_jpeg and page_reads.jpeg_feed(raw),
+        "jpeg_gray": is_jpeg and page_reads.jpeg_gray(raw),
         "size": (page["width"], page["height"]),
         "bytes": page["bytes"],
         "cover": archive.is_cover_name(page["name"]),
@@ -805,6 +805,27 @@ def avif_groups(plan: RoutedPlan) -> list[str]:
     return sorted({quality_group(y) for y in yuvs})
 
 
+def _build_plan(
+    name: str,
+    entries_and_files: Sequence[tuple[PlanPage, Path]],
+    measured: Sequence[images.MeasuredPage],
+    ch_edit: edit.Edit,
+    layout: SeriesLayout,
+) -> ChapterPlan:
+    entries = [q for q, _ in entries_and_files]
+    paths = [f for _, f in entries_and_files]
+    plan = ChapterPlan(
+        name=name,
+        pages=entries,
+        edits=_edits_from_ops(entries, ch_edit, layout, paths),
+        classes={q["name"]: p["colour_class"] for q, p in zip(entries, measured, strict=True)},
+        layout=layout,
+    )
+    if edit_renders(plan.edits) or any(q["format"] == images.JXL for q in plan.kept()):
+        plan.render = render_pages(plan)  # a JPEG XL page renders: Kavita cannot show one, so none goes out as it is
+    return plan
+
+
 def build(
     name: str,
     measured: Sequence[images.MeasuredPage],
@@ -819,18 +840,20 @@ def build(
     a strip/split edit that removes every row) and EditError. Route and outcomes are set after, by routes: they depend
     on the volume cover's AVIF encode; the quality is set by the caller once calibration chose it.
     """
-    files = [Path(f) for f in files]
-    entries = [page_entry(p, f) for p, f in zip(measured, files, strict=True)]
-    plan = ChapterPlan(
-        name=name,
-        pages=entries,
-        edits=_edits_from_ops(entries, ch_edit, layout, files),
-        classes={q["name"]: p["colour_class"] for q, p in zip(entries, measured, strict=True)},
-        layout=layout,
-    )
-    if edit_renders(plan.edits) or any(q["format"] == images.JXL for q in plan.kept()):
-        plan.render = render_pages(plan)  # a JPEG XL page renders: Kavita cannot show one, so none goes out as it is
-    return plan
+    paired = [(page_entry(p, Path(f)), Path(f)) for p, f in zip(measured, files, strict=True)]
+    return _build_plan(name, paired, measured, ch_edit, layout)
+
+
+def build_from_members(
+    name: str,
+    measured: Sequence[images.MeasuredPage],
+    files_and_data: Sequence[tuple[Path, bytes]],
+    ch_edit: edit.Edit,
+    layout: SeriesLayout,
+) -> ChapterPlan:
+    """Build the ChapterPlan of 1 chapter using in-memory page bytes instead of re-reading extracted files."""
+    paired = [(page_entry(p, Path(f), data=raw), Path(f)) for p, (f, raw) in zip(measured, files_and_data, strict=True)]
+    return _build_plan(name, paired, measured, ch_edit, layout)
 
 
 def edit_renders(edits: PlannedEdits) -> bool:

@@ -50,6 +50,7 @@ MAX_WEAK_PX = 800  # a weak keyword counts only on a unit at most this tall (str
 PROVIDERS = {"cpu": "CPUExecutionProvider", "dml": "DmlExecutionProvider", "cuda": "CUDAExecutionProvider"}
 # explicit thread counts of every session: onnxruntime otherwise logs an affinity error per session in an LXC
 THREADS = 1
+_ORT_LOG_ERROR = 3
 _QUIET: dict[str, str | int] = {
     "Global.log_level": "error",
     "EngineConfig.onnxruntime.intra_op_num_threads": THREADS,
@@ -201,6 +202,7 @@ def make_reader(device: str, *, det_model: Path, rec_model: Path) -> Reader:
             raise FileNotFoundError(msg)
     from rapidocr import ModelType, OCRVersion, RapidOCR  # noqa: PLC0415  # lazy: 0.5 s at every command's start otherwise
 
+    onnxruntime.set_default_logger_severity(_ORT_LOG_ERROR)
     if device == "cuda":
         onnxruntime.preload_dlls()
     engine = RapidOCR(
@@ -233,6 +235,7 @@ def _new_line_reader(device: str) -> LineReader:
         raise FileNotFoundError(msg)
     from rapidocr import LangRec, ModelType, OCRVersion, RapidOCR  # noqa: PLC0415  # lazy: 0.5 s at every command's start otherwise
 
+    onnxruntime.set_default_logger_severity(_ORT_LOG_ERROR)
     if device == "cuda":
         onnxruntime.preload_dlls()
     engine = RapidOCR(

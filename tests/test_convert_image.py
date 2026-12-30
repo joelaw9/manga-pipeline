@@ -12,9 +12,9 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageCms
 
-from manga_pipeline import archive, edit, images
+from manga_pipeline import archive, edit, images, strip
 from manga_pipeline.convert import covers, image, pages, plan, tools
 
 from tests import pages as fx
@@ -1188,6 +1188,229 @@ def test_encode_page_reuses_existing_shared_ref_png(tmp_path, monkeypatch):
         got = image.encode_page((task, q, False))
         assert Path(got["ref"]) == ref_dir / "001.ref.png"
     assert saved == [ref_dir / "001.ref.png"], "ref.png written once and reused across qualities"
+
+
+@budget(load="fs")
+def test_encode_page_skips_ref_rewrite_when_ref_ready(tmp_path, monkeypatch):
+    """ref_ready uses src directly as reference and feed; rendered_avif sets it only on composited non-4:0:0 pages."""
+    src = tmp_path / "001.png"
+    src.write_bytes(png(colour(seed=2)))
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    tool_paths = {name: str(tmp_path / name) for name in tools.NAMES}
+    seen_tools = []
+    real_run = tools.run
+
+    def spy_run(*args, **kw):
+        seen_tools.append([str(a) for a in args])
+        return real_run(*args, **kw)
+
+    def forbidden(*_a, **_kw):
+        msg = "open_image and save_png must not be called when ref_ready=True"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(tools, "run", spy_run)
+    monkeypatch.setattr(images, "open_image", forbidden)
+    monkeypatch.setattr(images, "save_png", forbidden)
+    task: image.EncodeTask = {
+        "src": str(src),
+        "out": str(out_dir / "001.avif"),
+        "tmp": str(out_dir),
+        "ref_ready": True,
+        "fmt": image.RENDERED_FMT,
+        "cls": images.COLOUR,
+        "yuv": "444",
+        "jpeg_feed": False,
+        "q": 80,
+        "retry_q": 90,
+        "tools": tool_paths,
+    }
+    got = image.encode_page((task, 80, False))
+    assert got["ref"] == str(src)
+    assert seen_tools[0][-2] == str(src)
+
+    # rendered_avif omits ref_ready for a non-composited single cover page and a composited 4:0:0 gray page.
+    captured_tasks: list[image.PageTask] = []
+
+    class _SpyEncoder(image.Encoder):
+        def __init__(self):
+            pass
+
+        def avif_pages(self, tasks, *, stop_on_fail=False):
+            _ = stop_on_fail
+            captured_tasks.extend(tasks)
+            for t in tasks:
+                Path(t["out"]).write_bytes(b"avif")
+            return [
+                {
+                    "name": Path(t["src"]).name,
+                    "fmt": t["fmt"],
+                    "class": t["cls"],
+                    "yuv": t["yuv"],
+                    "jpeg_feed": t["jpeg_feed"],
+                    "bytes_in": 1,
+                    "q": 80,
+                    "score": 90.0,
+                    "bytes_out": 4,
+                    "ok": True,
+                    "retried": False,
+                    "sec": 0.01,
+                }
+                for t in tasks
+            ], None
+
+    monkeypatch.undo()
+    x_dir = tmp_path / "x"
+    ren_dir = tmp_path / "ren"
+    x_dir.mkdir()
+    ren_dir.mkdir()
+    (x_dir / "000_cover.png").write_bytes(png(colour(seed=3)))
+    (x_dir / "001.png").write_bytes(png(colour(seed=4)))
+    (x_dir / "002.png").write_bytes(png(gray(seed=5)))
+    for stem in ("000_cover", "001", "002"):
+        (ren_dir / f"{stem}.png").write_bytes(png(colour(seed=6)))
+    ch_plan = plan.ChapterPlan(
+        name="ch",
+        pages=[
+            {
+                "name": "000_cover.png",
+                "index": 0,
+                "sha1": "a",
+                "format": images.PNG,
+                "chroma": "444",
+                "jpeg_feed": False,
+                "jpeg_gray": False,
+                "size": (80, 120),
+                "bytes": 10,
+                "cover": True,
+            },
+            {
+                "name": "001.png",
+                "index": 1,
+                "sha1": "b",
+                "format": images.PNG,
+                "chroma": "444",
+                "jpeg_feed": False,
+                "jpeg_gray": False,
+                "size": (80, 120),
+                "bytes": 10,
+                "cover": False,
+            },
+            {
+                "name": "002.png",
+                "index": 2,
+                "sha1": "c",
+                "format": images.PNG,
+                "chroma": "444",
+                "jpeg_feed": False,
+                "jpeg_gray": False,
+                "size": (80, 120),
+                "bytes": 10,
+                "cover": False,
+            },
+        ],
+        edits={
+            "drop": [],
+            "crop": [{"page": "001.png", "box": [0, 0, 80, 100]}, {"page": "002.png", "box": [0, 0, 80, 100]}],
+            "join": [],
+            "split": None,
+            "strip": None,
+            "blank": [],
+            "lift": [],
+        },
+        classes={"000_cover.png": images.COLOUR, "001.png": images.COLOUR, "002.png": images.GRAY},
+        layout=plan.SeriesLayout("pages", None),
+        quality={"gray": 80, "colour": 80},
+        render=[
+            {
+                "name": "000_cover",
+                "parts": [("000_cover.png", None)],
+                "src": ["000_cover.png"],
+                "class": images.COLOUR,
+                "yuv": "444",
+            },
+            {
+                "name": "001",
+                "parts": [("001.png", [0, 0, 80, 100])],
+                "src": ["001.png"],
+                "class": images.COLOUR,
+                "yuv": "444",
+            },
+            {
+                "name": "002",
+                "parts": [("002.png", [0, 0, 80, 100])],
+                "src": ["002.png"],
+                "class": images.GRAY,
+                "yuv": "400",
+            },
+        ],
+    )
+    routed = plan.routes(ch_plan)
+    assert routed.outcomes.avif is not None
+    (tmp_path / "work").mkdir()
+    image.process_chapter(
+        image.PageFiles.of(x_dir, [ren_dir / "000_cover.png", ren_dir / "001.png", ren_dir / "002.png"]),
+        out_dir,
+        work_dir=tmp_path / "work",
+        encoder=_SpyEncoder(),
+        chapter_plan=routed,
+    )
+    flags = {Path(t["src"]).name: t.get("ref_ready", False) for t in captured_tasks}
+    assert flags == {"000_cover.png": False, "001.png": True, "002.png": False}
+
+
+@budget(load="fs")
+def test_encode_page_rewrites_gray_ref_even_when_ref_ready(tmp_path):
+    """ref_ready never skips writing the .gray.png reference for a 4:0:0 page."""
+    src = tmp_path / "001.png"
+    src.write_bytes(png(colour(seed=3)))
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    tool_paths = {name: str(tmp_path / name) for name in tools.NAMES}
+    task: image.EncodeTask = {
+        "src": str(src),
+        "out": str(out_dir / "001.avif"),
+        "tmp": str(out_dir),
+        "ref_ready": True,
+        "fmt": image.RENDERED_FMT,
+        "cls": images.GRAY_MARK,
+        "yuv": "400",
+        "jpeg_feed": False,
+        "q": 80,
+        "retry_q": 90,
+        "tools": tool_paths,
+    }
+    got = image.encode_page((task, 80, False))
+    assert Path(got["ref"]) == out_dir / "001.gray.png"
+    assert Path(got["ref"]).is_file()
+
+
+@budget(load="fs")
+def test_strip_render_composited_outputs_clean_rgb_without_icc_or_alpha(tmp_path):
+    """strip.render writes composited crop parts and strip rows as RGB with no ICC profile or transparency."""
+    x_dir, crop_dir, strip_dir = tmp_path / "x", tmp_path / "crop", tmp_path / "strip"
+    x_dir.mkdir()
+    icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    buf = io.BytesIO()
+    colour((80, 120), seed=4).convert("RGBA").save(buf, "PNG", icc_profile=icc)
+    (x_dir / "001.png").write_bytes(buf.getvalue())
+
+    crop_out = strip.render(
+        [{"name": "001", "parts": [("001.png", [0, 0, 80, 100])]}],
+        x_dir,
+        crop_dir,
+    )
+    strip_out = strip.render(
+        [{"name": "001", "rows": [0, 100]}],
+        x_dir,
+        strip_dir,
+        strip={"width": 80, "pages": [{"name": "001.png", "top": 0, "th": 120}], "kept": [[0, 120]]},
+    )
+    for out in (*crop_out, *strip_out):
+        with Image.open(out) as im:
+            assert im.mode == "RGB"
+            assert "icc_profile" not in im.info
+            assert "transparency" not in im.info
 
 
 @budget(load="pure")

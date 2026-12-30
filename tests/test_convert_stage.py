@@ -21,8 +21,20 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import archive, config, db, errors, images, page_store, process, status, strip, workflow
-from manga_pipeline.convert import calibrate, check, covers, image, record_reader, site_marks, vship
+from manga_pipeline import (
+    archive,
+    calibration_spread,
+    config,
+    db,
+    errors,
+    images,
+    page_store,
+    process,
+    status,
+    strip,
+    workflow,
+)
+from manga_pipeline.convert import calibrate, check, covers, image, plan, record_reader, site_marks, vship
 from manga_pipeline.convert import pages as convert_pages
 from manga_pipeline.stages import convert
 
@@ -204,7 +216,7 @@ def test_a_stale_stored_measurement_fails_the_chapter(site):
 
 @budget(load="pool")
 def test_a_failed_post_check_deletes_the_staged_file_and_fails(site, monkeypatch):
-    monkeypatch.setattr(check, "check", lambda *_a: ["page-count: 1 != expected 2"])
+    monkeypatch.setattr(check, "check", lambda *_a, **_kw: ["page-count: 1 != expected 2"])
     chapter_id = site.chapter(site.series(), pages(1))
     with pytest.raises(RuntimeError, match="post-check failed: page-count"):
         site.run(chapter_id)
@@ -661,7 +673,7 @@ def test_a_strip_edit_removing_every_row_needs_a_human(site):
 
 @budget(load="pool")
 def test_a_post_check_that_raises_still_removes_the_staged_file(site, monkeypatch):
-    def broken(*_a):
+    def broken(*_a, **_kw):
         msg = "source page unreadable"
         raise OSError(msg)
 
@@ -1397,11 +1409,11 @@ def test_a_retried_chapter_that_fixed_its_group_is_still_noted(site, monkeypatch
     third = site.chapter(series_id, pages(8, seed=3))
     real, failed = check.check, []
 
-    def first_fails(*args):
+    def first_fails(*args, **kw):
         if not failed:  # the fixing attempt fails after its samples are stored
             failed.append(1)
             return ["forced"]
-        return real(*args)
+        return real(*args, **kw)
 
     monkeypatch.setattr(check, "check", first_fails)
     with pytest.raises(RuntimeError, match="forced"):
@@ -1677,6 +1689,146 @@ def test_a_share_error_or_a_scorer_error_in_a_spread_writes_nothing(site, monkey
     with pytest.raises(vship.VshipError):
         site.run(first)
     assert calibration(site, series_id) == {}, "the scorer's error fails the attempt, nothing written"
+
+
+@budget(load="fs")
+def test_post_check_parallel_matches_serial_and_detects_crc_fail(tmp_path):
+    good_pages = [(f"{i:03}.jpg", jpeg(colour(seed=i))) for i in range(1, 10)]  # >= 9 pages exercises sliding window
+    rec: check.Staged = {
+        "outcome": "untouched",
+        "gate": None,
+        "edits": "drops",
+        "cover": None,
+        "lossless": {},
+        "scores": {},
+        "output": [{"name": n, "sha1": archive.sha1(d)} for n, d in good_pages],
+    }
+    kept: list[check.SourceBytes] = [{"bytes": len(d)} for _, d in good_pages]
+    ok_cbz = staged(tmp_path, good_pages)
+    assert check.check(ok_cbz, rec, kept, workers=1) == []
+    assert check.check(ok_cbz, rec, kept, workers=4) == []
+
+    for bad_w in (0, -1, True, False):
+        with pytest.raises(ValueError, match="positive integer"):
+            check.check(ok_cbz, rec, kept, workers=bad_w)
+
+    # Mismatched extensions and undecodable page produce identical failure list order.
+    bad_pages = [
+        ("001.png", good_pages[0][1]),
+        ("002.jpg", good_pages[1][1][:40]),
+        ("003.jpg", good_pages[2][1]),
+        ("004.png", good_pages[3][1]),
+    ]
+    bad_rec: check.Staged = {
+        **rec,
+        "output": [{"name": n, "sha1": archive.sha1(d)} for n, d in bad_pages],
+    }
+    bad_cbz = staged(tmp_path, bad_pages)
+    assert check.check(bad_cbz, bad_rec, [{"bytes": len(d)} for _, d in bad_pages], workers=4) == check.check(
+        bad_cbz, bad_rec, [{"bytes": len(d)} for _, d in bad_pages], workers=1
+    )
+
+    # Corrupt CRC on a page entry and on an extra entry.
+    for target_name, entries in [
+        ("002.jpg", good_pages),
+        ("notes.txt", [*good_pages, ("notes.txt", b"hello world" * 10)]),
+    ]:
+        cbz = tmp_path / f"crc_{target_name}.cbz"
+        archive.write_local(cbz, entries)
+        raw = bytearray(cbz.read_bytes())
+        marker = target_name.encode()
+        pos = raw.find(marker)
+        raw[pos + len(marker) + 5] ^= 0xFF
+        cbz.write_bytes(bytes(raw))
+        for w in (1, 4):
+            assert check.check(cbz, rec, kept, workers=w) == [f"crc-fail: {target_name}"]
+
+
+@budget(load="fs")
+def test_post_check_propagates_memory_error(tmp_path, monkeypatch):
+    good_pages = [(f"{i:03}.jpg", jpeg(colour(seed=i))) for i in range(1, 5)]
+    rec: check.Staged = {
+        "outcome": "untouched",
+        "gate": None,
+        "edits": "drops",
+        "cover": None,
+        "lossless": {},
+        "scores": {},
+        "output": [{"name": n, "sha1": archive.sha1(d)} for n, d in good_pages],
+    }
+    ok_cbz = staged(tmp_path, good_pages)
+
+    def oom(_self):
+        msg = "post-check oom"
+        raise MemoryError(msg)
+
+    monkeypatch.setattr(convert_pages.Page, "raw", oom)
+    with pytest.raises(MemoryError, match="post-check oom"):
+        check.check(ok_cbz, rec, [{"bytes": len(d)} for _, d in good_pages], workers=4)
+
+
+@budget(load="fs")
+def test_plan_build_uses_in_memory_members_without_rereading_files(tmp_path, monkeypatch):
+    cbz_path = tmp_path / "ch.cbz"
+    archive.write_local(cbz_path, pages(2, seed=1))
+    files, members, problems = convert_pages.extract_members(cbz_path, tmp_path / "x")
+    assert problems == []
+    measured = images.measure_pages(cbz_path, members=members)
+
+    real_read_bytes = Path.read_bytes
+
+    def fail_on_extracted(self):
+        if self in files:
+            msg = f"unexpected disk re-read of {self}"
+            raise AssertionError(msg)
+        return real_read_bytes(self)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_on_extracted)
+    ch_plan = plan.build_from_members(
+        "ch",
+        measured,
+        [(f, raw) for f, (_, raw) in zip(files, members, strict=True)],
+        {"version": 1, "ops": []},
+        plan.SeriesLayout("pages", None),
+    )
+    assert len(ch_plan.pages) == 2
+
+    with pytest.raises(ValueError, match=r"argument 2 is shorter|lengths"):
+        plan.build_from_members(
+            "ch",
+            measured,
+            [(files[0], members[0][1])],
+            {"version": 1, "ops": []},
+            plan.SeriesLayout("pages", None),
+        )
+
+
+@budget(load="pool", seconds=15)
+def test_spread_summarizes_left_out_files_in_one_warning_naming_all(site, monkeypatch, caplog):
+    series_id = site.series()
+    first, _, _ = three_chapters(site, series_id)
+    bad_files = [
+        calibration_spread.Bad("a.cbz", "no AVIF page"),
+        calibration_spread.Bad("b.cbz", "no AVIF page"),
+        calibration_spread.Bad("c.cbz", "missing"),
+    ]
+    monkeypatch.setattr(
+        calibration_spread,
+        "calibrate_series",
+        lambda *_a, **_kw: calibration_spread.Result(left_out=bad_files),
+    )
+    with caplog.at_level("WARNING", logger="manga_pipeline.stages.convert"):
+        site.run(first)
+    warnings = [
+        r.getMessage() for r in caplog.records if r.levelname == "WARNING" and "spread: left out" in r.getMessage()
+    ]
+    assert len(warnings) == 1
+    msg = warnings[0]
+    assert "a.cbz" in msg
+    assert "b.cbz" in msg
+    assert "c.cbz" in msg
+    assert "no AVIF page (2)" in msg
+    assert "missing (1)" in msg
 
 
 @budget(load="pool")

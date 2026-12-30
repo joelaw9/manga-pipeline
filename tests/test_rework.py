@@ -18,6 +18,7 @@ from manga_pipeline import (
     config,
     db,
     edit,
+    errors,
     export,
     handled,
     images,
@@ -30,7 +31,7 @@ from manga_pipeline.junk import dossier_store, reach, runner
 from manga_pipeline.junk import offer as offer_mod
 from manga_pipeline.stages import junk
 
-from tests.builders import add_series
+from tests.builders import WinFileNotFoundError, add_series
 from tests.test_junk_stage import Site
 from tests.timing import budget
 
@@ -1185,3 +1186,64 @@ def test_restitched_rework_remove_page_rows_null_reshaped_and_decode_error(tmp_p
         out = rework.convert_run(ctx, ch_retry)
         assert isinstance(out, workflow.NeedsHuman)
         assert "decode failed" in out.reason
+
+
+@budget(load="pool", seconds=30)
+def test_read_live_cbz_opens_archive_once_and_handles_missing_and_corrupt(tmp_path: Path, monkeypatch):
+    site = Site(tmp_path, monkeypatch)
+    good_pages = [("001.jpg", _img_bytes(_noise_page(1), "JPEG"))]
+    _sid, pf_id, lib_path, digest = _seed_series_and_file(site, good_pages)
+    with closing(db.connect(site.cfg)) as conn:
+        (ch_id,) = rework.queue(site.cfg, conn, [pf_id])
+        with db.transaction(conn):
+            _save_rework_dossier(conn, ch_id, digest, edit.empty_edit())
+        ch = _claim_ch(conn, ch_id, "convert")
+        ctx = _test_ctx(site.cfg, conn, "process")
+
+        opens = 0
+        real_zip = zipfile.ZipFile
+
+        def counting_zip(file, *args, **kw):
+            nonlocal opens
+            if isinstance(file, (str, Path)) and Path(file) == lib_path:
+                opens += 1
+            return real_zip(file, *args, **kw)
+
+        monkeypatch.setattr(zipfile, "ZipFile", counting_zip)
+        out = rework.convert_run(ctx, ch)
+        assert isinstance(out, workflow.Done)
+        # 1 open in _read_live_cbz (pages + digest + ComicInfo.xml) + 1 in copy_replacing.
+        assert opens == 2
+
+        # Post-exists FileNotFoundError returns "is missing" (not raised).
+        def vanish(*_a, **_kw):
+            raise FileNotFoundError(lib_path)
+
+        monkeypatch.setattr(zipfile, "ZipFile", vanish)
+        out_missing = rework.convert_run(ctx, ch)
+        assert isinstance(out_missing, workflow.NeedsHuman)
+        assert "is missing" in out_missing.reason
+
+        # Dropped share FileNotFoundError propagates.
+        def dropped(*_a, **_kw):
+            err = WinFileNotFoundError(2, "The network path was not found", str(lib_path))
+            err.winerror = next(iter(errors.SHARE_WINERRORS))
+            raise err
+
+        monkeypatch.setattr(zipfile, "ZipFile", dropped)
+        with pytest.raises(FileNotFoundError):
+            rework.convert_run(ctx, ch)
+
+        # Corrupt archive reports "cannot be read".
+        monkeypatch.setattr(zipfile, "ZipFile", real_zip)
+        lib_path.write_bytes(b"not a zip file")
+        out_corrupt = rework.convert_run(ctx, ch)
+        assert isinstance(out_corrupt, workflow.NeedsHuman)
+        assert "cannot be read" in out_corrupt.reason
+
+        # Modified valid CBZ still reports digest mismatch before missing ComicInfo.xml.
+        _make_cbz(lib_path, [("001.jpg", _img_bytes(_noise_page(2), "JPEG"))], with_comicinfo=False)
+        out_mismatch = rework.convert_run(ctx, ch)
+        assert isinstance(out_mismatch, workflow.NeedsHuman)
+        assert "digest mismatch" in out_mismatch.reason
+        assert digest != archive.digest_or_none(lib_path)

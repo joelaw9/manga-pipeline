@@ -524,3 +524,27 @@ def test_share_unreachable_in_redownload_wait_check_still_ends_intake(site, monk
     monkeypatch.setattr(redownload, "wait_over", boom)
     run_part(site.cfg, intake)
     assert meta(site.cfg, "intake")["intake.last_result"] == "unreachable: share"
+
+
+@budget(load="db", seconds=3)
+def test_idle_wait_pass_logs_debug_and_nonzero_logs_info(site, caplog):
+    with closing(db.connect(site.cfg)) as conn:
+        ctx = workflow.context(site.cfg, conn, "process")
+        with caplog.at_level(logging.DEBUG, logger="manga_pipeline.process"):
+            process.wait_pass(ctx)
+        idle = [r for r in caplog.records if "process: wait pass:" in r.getMessage()]
+        assert len(idle) == 1
+        assert idle[0].levelno == logging.DEBUG
+
+    site.download("Alpha", 2, data=cbz(credit=True))
+    run_part(site.cfg, intake)
+    run_part(site.cfg, process)
+    decide_junk(site.cfg)
+    caplog.clear()
+    with closing(db.connect(site.cfg)) as conn:
+        ctx = workflow.context(site.cfg, conn, "process")
+        with caplog.at_level(logging.DEBUG, logger="manga_pipeline.process"):
+            process.wait_pass(ctx)
+    active = [r for r in caplog.records if "process: wait pass:" in r.getMessage()]
+    assert len(active) == 1
+    assert active[0].levelno == logging.INFO
