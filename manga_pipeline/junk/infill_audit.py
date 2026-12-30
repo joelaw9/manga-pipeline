@@ -76,7 +76,7 @@ def targets(conn: db.Connection, chapter_id: int) -> dict[int, str]:
 def save(cfg: config.Config, pairs: Mapping[int, Pair], folders: Mapping[int, str]) -> None:
     """Write each folder's `before.png` and `after.png` (folders: `targets`' answer), unless it already holds both.
 
-    A folder belongs to 1 junk decision, so every attempt at its chapter paints the same pictures.
+    A folder belongs to 1 unit of 1 dossier; the pictures an earlier attempt at the chapter saved are kept.
 
     ValueError, with nothing written, for a folder outside `<paths.candidates>` or one whose unit has no crop.
     """

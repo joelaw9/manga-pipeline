@@ -1,6 +1,8 @@
 """Tests for `manga_pipeline/junk/infill_audit.py` (SPEC "Conversion", Blanks: an infill's audit pictures)."""
 
+import errno
 from contextlib import closing
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -141,3 +143,28 @@ def test_a_folder_an_attempt_left_half_written_is_completed(cfg):
     for name in ("before.png", "after.png"):
         with Image.open(folder / name) as im:
             assert im.getpixel((0, 0)) == (200, 200, 200), f"{name} is not the new picture"
+
+
+@budget(load="fs")
+def test_a_folder_after_a_complete_one_still_gets_its_pictures(cfg):
+    """Saves 1 folder, then that one and another."""
+    root = config.abs_path(cfg["paths"]["candidates"])
+    infill_audit.save(cfg, {1: pair()}, {1: "infill-audit/a"})
+    infill_audit.save(cfg, {1: pair(), 2: pair()}, {1: "infill-audit/a", 2: "infill-audit/b"})
+    assert sorted(p.name for p in (root / "infill-audit/b").iterdir()) == ["after.png", "before.png"]
+
+
+@budget(load="fs")
+def test_no_after_picture_stands_without_its_before_picture(cfg, monkeypatch):
+    """Refuses before.png: a folder with after.png counts as complete, so none may be there."""
+    real_save = Image.Image.save
+
+    def save(self, fp, *a, **kw):
+        if Path(fp).name == "before.png":
+            raise PermissionError(errno.EACCES, "denied", str(fp))
+        return real_save(self, fp, *a, **kw)
+
+    monkeypatch.setattr(Image.Image, "save", save)
+    with pytest.raises(PermissionError):
+        infill_audit.save(cfg, {1: pair()}, {1: "infill-audit/a"})
+    assert list((config.abs_path(cfg["paths"]["candidates"]) / "infill-audit/a").iterdir()) == []
