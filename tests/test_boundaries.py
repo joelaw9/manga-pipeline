@@ -90,6 +90,7 @@ READERS = {
     ("metadata/tags.py", "load"),
     ("names.py", "read_identity"),
     ("report.py", "load_snapshot"),
+    ("rewrite.py", "_parse_overrides_stat"),
     ("rewrite_covers.py", "read_result"),
     ("rework.py", "read_result"),
     ("stages/convert.py", "read_output_pages"),

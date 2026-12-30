@@ -17,7 +17,7 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from manga_pipeline import (
     archive,
@@ -42,6 +42,9 @@ from manga_pipeline.metadata import covers as cover_images
 from manga_pipeline.metadata import naming, platforms, rewrite_plan
 from manga_pipeline.stages import comicinfo as comicinfo_stage
 from manga_pipeline.stages import convert, publish
+
+if TYPE_CHECKING:
+    from manga_pipeline.replies import Json
 
 log = logging.getLogger(__name__)
 
@@ -168,19 +171,54 @@ def _overrides_stat(cfg: config.Config) -> str:
     return json.dumps(stats, sort_keys=True)
 
 
+_STAT_LEN = 3
+
+
+def _parse_overrides_stat(text: str) -> dict[str, tuple[int, int, int]] | None:
+    """Parse stored `naming_overrides_stat` JSON into `{rules_key: (mtime_ns, ctime_ns, size)}`, or None if invalid."""
+    try:
+        raw: Json = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    parsed: dict[str, tuple[int, int, int]] = {}
+    for key, val in raw.items():
+        if (
+            not isinstance(val, list)
+            or len(val) != _STAT_LEN
+            or not all(isinstance(x, int) and not isinstance(x, bool) for x in val)
+        ):
+            return None
+        mtime_ns, ctime_ns, size = val
+        if isinstance(mtime_ns, int) and isinstance(ctime_ns, int) and isinstance(size, int):
+            parsed[key] = (mtime_ns, ctime_ns, size)
+    return parsed
+
+
 def _mark_global_dirty(ctx: workflow.Context) -> None:
-    """Mark all series_naming rows dirty in 1 transaction when naming code or any override file changed."""
+    """Mark affected `series_naming` rows dirty in 1 transaction when naming code or override files changed."""
     conn = ctx.conn
     overrides_stat = _overrides_stat(ctx.cfg)
-    if (
-        workflow.get_meta(conn, "naming_code") == CODE
-        and workflow.get_meta(conn, "naming_overrides_stat") == overrides_stat
-    ):
+    old_code = workflow.get_meta(conn, "naming_code")
+    old_raw = workflow.get_meta(conn, "naming_overrides_stat")
+    if old_code == CODE and old_raw == overrides_stat:
         return
     with db.transaction(conn):
         workflow.set_meta(conn, "naming_code", CODE)
         workflow.set_meta(conn, "naming_overrides_stat", overrides_stat)
-        conn.execute("UPDATE series_naming SET dirty = true, dirty_seq = dirty_seq + 1")
+        old_map = None if old_raw is None else _parse_overrides_stat(old_raw)
+        new_map = _parse_overrides_stat(overrides_stat)
+        if old_code != CODE or old_map is None or new_map is None:
+            conn.execute("UPDATE series_naming SET dirty = true, dirty_seq = dirty_seq + 1")
+            return
+        changed_keys = sorted(k for k in old_map.keys() | new_map.keys() if old_map.get(k) != new_map.get(k))
+        if changed_keys:
+            conn.execute(
+                """UPDATE series_naming sn SET dirty = true, dirty_seq = sn.dirty_seq + 1
+                FROM series s WHERE sn.series_id = s.id AND s.rules_key = ANY(%s)""",
+                (changed_keys,),
+            )
 
 
 def compare(ctx: workflow.Context) -> None:

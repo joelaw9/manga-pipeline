@@ -1979,3 +1979,61 @@ def test_publish_run_copy_checks_staged_before_retention_kept_and_reads_pages_ou
             assert out.record is not None
             out.record(conn)
     assert world.rows("SELECT carry_new_pages FROM published_file WHERE id = %s", fid) == [(5,)]
+
+
+@budget(load="db", seconds=15)
+def test_override_file_add_edit_delete_dirties_only_matching_series(world):
+    """Adding, editing, or deleting 1 override YAML dirties only that series; code/corrupt meta dirties all."""
+    library(world)
+    other_name = "Other Series"
+    with closing(db.connect(world.cfg)) as conn:
+        other_sid = add_series(conn, other_name, "kavita")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET rules_key = %s WHERE id = %s", (other_name, other_sid))
+    ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        conn.execute(
+            "UPDATE series_naming SET dirty = false, dirty_seq = 0 WHERE series_id = ANY(%s)",
+            ([sid, other_sid],),
+        )
+    ov_dir = config.abs_path(world.cfg["paths"]["naming_overrides"])
+    ov_dir.mkdir(parents=True, exist_ok=True)
+    ov_file = ov_dir / f"{SERIES}.yaml"
+
+    def _run_dirty():
+        with closing(db.connect(world.cfg)) as conn:
+            rewrite.compare(world.context(conn, "export"))
+
+    def _seqs():
+        return dict(world.rows("SELECT series_id, dirty_seq FROM series_naming"))
+
+    # Seed initial clean meta from real _overrides_stat output.
+    _run_dirty()
+    base = _seqs()
+
+    # Add 1 override file -> only SERIES dirty_seq increments.
+    ov_file.write_text("volumes: {}\n", encoding="utf-8")
+    _run_dirty()
+    assert _seqs() == {sid: base[sid] + 1, other_sid: base[other_sid]}
+
+    # Edit 1 override file -> only SERIES dirty_seq increments.
+    ov_file.write_text("volumes:\n  '1': '1-2'\n", encoding="utf-8")
+    _run_dirty()
+    assert _seqs() == {sid: base[sid] + 2, other_sid: base[other_sid]}
+
+    # Delete 1 override file -> only SERIES dirty_seq increments.
+    ov_file.unlink()
+    _run_dirty()
+    assert _seqs() == {sid: base[sid] + 3, other_sid: base[other_sid]}
+
+    # Corrupt naming_overrides_stat -> both dirty_seq increment.
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        workflow.set_meta(conn, "naming_overrides_stat", "{not-json")
+    _run_dirty()
+    assert _seqs() == {sid: base[sid] + 4, other_sid: base[other_sid] + 1}
+
+    # Changed naming_code -> both dirty_seq increment.
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        workflow.set_meta(conn, "naming_code", "old-code")
+    _run_dirty()
+    assert _seqs() == {sid: base[sid] + 5, other_sid: base[other_sid] + 2}
