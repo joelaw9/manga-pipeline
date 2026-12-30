@@ -78,10 +78,14 @@ This is a non-interactive headless run: never ask whether to continue, and proce
      cards): go straight to `blank --infill --apply-if-clean` on your 1st try (do NOT probe with plain `blank` first).
      Draw a tight box or `--shape X,Y ...` polygon enclosing the whole mark (icons, borders, chevrons, halos); use
      `--shape` whenever a rectangle would clip adjacent faces/bubbles or fail safety checks. Inside `junk resolve`, the
-     1st call writes 1:1 vertical before-over-after `matches:` preview sheet(s) without recording anything. `Read`
-     EVERY `matches:` sheet and verify ZERO leftover icon, border, chevron, halo, or ghost-bar residue. If spotless,
-     re-run the exact same command with `--apply-if-clean` to check the series and record; if a corner/icon/tail is clipped, adjust the
-     box/shape once and inspect the new preview before confirming (never widen past the mark to evade safety checks).
+     1st call writes 1:1 vertical before-over-after `matches:` preview sheet(s) without recording anything (up to 6
+     infill hits get full LaMa previews — the named target first, then worst-scoring; any remaining infill hits beyond 6
+     and any ineligible skipped-on-art hits appear on `*-other-matches*.png` as unpainted crops with a red mask outline
+     for infill or orange outline for skipped on art). `Read` EVERY `matches:` sheet and verify ZERO leftover icon,
+     border, chevron, halo, or ghost-bar residue on the LaMa previews, and verify every red outline covers only junk and
+     clips no story art or speech bubble outline. If spotless, re-run the exact same command with `--apply-if-clean` to check the series and
+     record; if a corner/icon/tail is clipped, adjust the box/shape once and inspect the new preview before confirming
+     (never widen past the mark to evade safety checks).
      If refused or not clean, record `no_safe_geometry`. Never `cut` a mark on art.
    - Settled vs not-covered rules (overlap & multi-mark completion):
      - A place is settled when you see `"paint decision <N> recorded"`, `"cut decision <N> recorded"`,

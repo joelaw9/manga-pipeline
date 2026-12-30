@@ -28,6 +28,7 @@ from typing import NamedTuple
 
 import cv2
 import numpy as np
+from numpy.typing import NDArray
 from PIL import Image, ImageDraw
 
 from manga_pipeline import archive, config, db, errors, images, retention, strip, workflow
@@ -76,6 +77,9 @@ FORM_PARTS = 2
 SEAM_ARGS_MAX = 2
 MIN_STRIP_KEPT = cleanup.MIN_PAGE
 SOURCE = "junk cut"
+_WEBP_MIN_LEN = 16  # RIFF + size + WEBP + chunk fourcc
+_VP8X_FLAGS_LEN = 21  # header bytes needed to read the VP8X flags byte
+_VP8X_FLAGS_BYTE = 20  # VP8X feature flags (0: static, no alpha, no ICC, no EXIF/XMP, no animation)
 
 GREEN = (0, 170, 0)
 ORANGE = (255, 140, 0)
@@ -106,6 +110,11 @@ def target_label(target_id: int, *, is_file: bool) -> str:
 def target_tag(target_id: int, *, is_file: bool) -> str:
     """Return `'fID'` or `'ID'` for sheet filenames."""
     return f"f{target_id}" if is_file else str(target_id)
+
+
+def scan_label(target_id: int, *, is_file: bool) -> str:
+    """Return `'published file ID'` or `'chapter ID'` matching `scan_series_cbzs`."""
+    return f"published file {target_id}" if is_file else f"chapter {target_id}"
 
 
 def target_info_fields(target_id: int, *, is_file: bool) -> tuple[int | None, int | None]:
@@ -1035,14 +1044,28 @@ def _proposal_cache_dir(cfg: config.Config) -> Path:
     return config.abs_path(cfg["paths"]["scratch"]) / SCRATCH / PROPOSALS_DIR
 
 
+class ProposalCache(NamedTuple):
+    """Cached series-check result for a proposal digest."""
+
+    matched_pub_ids: list[int]
+    checked_open_ids: list[int] | None = None
+    checked_pub_ids: list[int] | None = None
+
+
+def _is_positive_int_list(value: Json) -> list[int] | None:
+    if not isinstance(value, list) or not all(type(i) is int and i > 0 for i in value):
+        return None
+    return [i for i in value if type(i) is int]
+
+
 def save_proposal_cache(
     cfg: config.Config,
     digest: str,
     series_key: str,
     db_state: Json,
-    matched_pub_ids: Sequence[int],
+    cache: ProposalCache,
 ) -> None:
-    """Persist matched published file ids for `digest` under scratch, pruning entries older than `PROPOSAL_TTL_S`."""
+    """Persist cached series-check ids for `digest` under scratch, pruning entries older than `PROPOSAL_TTL_S`."""
     folder = _proposal_cache_dir(cfg)
     folder.mkdir(parents=True, exist_ok=True)
     cutoff = time.time() - PROPOSAL_TTL_S
@@ -1050,12 +1073,16 @@ def save_proposal_cache(
         with contextlib.suppress(OSError):
             if entry.stat().st_mtime < cutoff:
                 entry.unlink(missing_ok=True)
-    payload: Json = {
+    payload: dict[str, Json] = {
         "digest": digest,
         "series_key": series_key,
         "state": db_state,
-        "matched_pub_ids": sorted({int(i) for i in matched_pub_ids}),
+        "matched_pub_ids": sorted({int(i) for i in cache.matched_pub_ids}),
     }
+    if cache.checked_open_ids is not None:
+        payload["checked_open_ids"] = sorted({int(i) for i in cache.checked_open_ids})
+    if cache.checked_pub_ids is not None:
+        payload["checked_pub_ids"] = sorted({int(i) for i in cache.checked_pub_ids})
     target = folder / f"{digest}.json"
     part = folder / f"{digest}-{uuid.uuid4().hex[:8]}.json.part"
     part.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
@@ -1067,8 +1094,8 @@ def load_proposal_cache(
     digest: str,
     series_key: str,
     db_state: Json,
-) -> list[int] | None:
-    """Return cached matched published file ids for `digest` when valid and matching state, else None."""
+) -> ProposalCache | None:
+    """Return cached series-check ids for `digest` when valid and matching state, else None."""
     target = _proposal_cache_dir(cfg) / f"{digest}.json"
     try:
         raw: Json = json.loads(target.read_text(encoding="utf-8"))
@@ -1078,10 +1105,16 @@ def load_proposal_cache(
         return None
     if raw.get("digest") != digest or raw.get("series_key") != series_key or raw.get("state") != db_state:
         return None
-    ids = raw.get("matched_pub_ids")
-    if not isinstance(ids, list) or not all(type(i) is int and i > 0 for i in ids):
+    ids = _is_positive_int_list(raw.get("matched_pub_ids"))
+    if ids is None:
         return None
-    return [i for i in ids if type(i) is int]
+    raw_open = raw.get("checked_open_ids")
+    raw_pub = raw.get("checked_pub_ids")
+    checked_open = None if raw_open is None else _is_positive_int_list(raw_open)
+    checked_pub = None if raw_pub is None else _is_positive_int_list(raw_pub)
+    if (raw_open is not None and checked_open is None) or (raw_pub is not None and checked_pub is None):
+        return None
+    return ProposalCache(ids, checked_open, checked_pub)
 
 
 def load_series_chapters(conn: db.Connection, series_id: int) -> tuple[list[db.Row], list[db.Row]]:
@@ -1139,6 +1172,8 @@ class CheckSummary(NamedTuple):
     stage2_failures: list[str]
     skipped: list[str]
     looks: tuple[Look, ...] = ()
+    checked_open_ids: tuple[int, ...] = ()
+    checked_pub_ids: tuple[int, ...] = ()
 
 
 def summary_lines(summary: CheckSummary, *, rejected_label: str = "non-blank skipped") -> list[str]:
@@ -1194,8 +1229,8 @@ def scan_series_cbzs(
 ) -> CheckSummary:
     """Scan all open chapters and confirmed published files of a series via `scan_one`, several at once."""
 
-    def scan(find: Callable[[config.Config, db.Row], Path | None], noun: str, row: db.Row) -> Scan | str:
-        label = f"{noun} {row['id']}"
+    def scan(find: Callable[[config.Config, db.Row], Path | None], *, is_file: bool, row: db.Row) -> Scan | str:
+        label = scan_label(int(row["id"]), is_file=is_file)
         cbz = find(cfg, row)
         if cbz is None:
             return f"{label} (unavailable)"
@@ -1204,24 +1239,27 @@ def scan_series_cbzs(
 
     scanned = in_threads(
         cfg,
-        lambda job: scan(*job),
+        lambda job: scan(job[0], is_file=job[1], row=job[2]),
         [
-            *((_chapter_cbz, "chapter", row) for row in open_rows),
-            *((published_cbz, "published file", row) for row in pub_rows),
+            *((_chapter_cbz, False, row) for row in open_rows),
+            *((published_cbz, True, row) for row in pub_rows),
         ],
     )
     open_checked = open_hits = open_rejected = 0
     pub_checked = pub_hits = pub_rejected = 0
+    checked_open_ids: list[int] = []
+    checked_pub_ids: list[int] = []
     matched_pub_ids: list[int] = []
     stage2_failures: list[str] = []
     skipped: list[str] = []
 
-    for res in scanned[: len(open_rows)]:
+    for row, res in zip(open_rows, scanned[: len(open_rows)], strict=True):
         if isinstance(res, str):
             skipped.append(res)
             continue
         hits, rej, violation, _ = res
         open_checked += 1
+        checked_open_ids.append(int(row["id"]))
         open_hits += hits
         open_rejected += rej
         if violation is not None:
@@ -1233,6 +1271,7 @@ def scan_series_cbzs(
             continue
         hits, rej, violation, _ = res
         pub_checked += 1
+        checked_pub_ids.append(int(row["id"]))
         pub_hits += hits
         pub_rejected += rej
         if hits > 0:
@@ -1251,6 +1290,8 @@ def scan_series_cbzs(
         stage2_failures,
         skipped,
         tuple(res.look for res in scanned if isinstance(res, Scan) and res.look is not None),
+        tuple(checked_open_ids),
+        tuple(checked_pub_ids),
     )
 
 
@@ -1356,10 +1397,30 @@ def _page_places(
     return places, rejected
 
 
+def decode_scan_page(raw: bytes) -> NDArray[np.uint8]:
+    """Decode a page to contiguous uint8 RGB, using OpenCV for static VP8 or zero-flag VP8X WebP."""
+    if (
+        len(raw) >= _WEBP_MIN_LEN
+        and raw[:4] == b"RIFF"
+        and raw[8:12] == b"WEBP"
+        and (
+            raw[12:16] == b"VP8 "
+            or (raw[12:16] == b"VP8X" and len(raw) >= _VP8X_FLAGS_LEN and raw[_VP8X_FLAGS_BYTE] == 0)
+        )
+    ):
+        try:
+            rgb = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR_RGB)
+        except cv2.error:
+            rgb = None
+        if rgb is not None and rgb.ndim == images.RGB_CHANNELS and rgb.shape[2] == images.RGB_CHANNELS:
+            return np.ascontiguousarray(rgb, dtype=np.uint8)
+    return np.ascontiguousarray(images.open_flat(raw)[0].convert("RGB"), dtype=np.uint8)
+
+
 def decode_page(label: str, raw: bytes) -> np.ndarray:
     """Return a page decoded as the scan decodes it (RGB, composited onto white); Refused when it cannot be."""
     try:
-        return np.asarray(images.open_flat(raw)[0].convert("RGB"))
+        return decode_scan_page(raw)
     except images.DECODE_ERRORS as e:
         if errors.is_share_error(e):
             raise
@@ -1382,7 +1443,7 @@ def _scan_one_cbz(
     looks: list[Look] = []
     for i, raw in enumerate(pages.raws):
         try:
-            rgb = np.asarray(images.open_flat(raw)[0].convert("RGB"))
+            rgb = decode_scan_page(raw)
         except images.DECODE_ERRORS as e:
             if errors.is_share_error(e):
                 raise
@@ -1423,7 +1484,7 @@ def _run_two_stage_check(
     )
 
 
-def _tile_max_h(sheet_w: int) -> int:
+def tile_max_h(sheet_w: int) -> int:
     """Return the tallest tile a preview sheet `sheet_w` px wide holds within `groups` image caps."""
     return max(1, min(groups.SHEET_LONG_EDGE, groups.SHEET_PIXELS // sheet_w) - 4 - LABEL_H)
 
@@ -1442,13 +1503,13 @@ def stacked_sheets(tiles: Sequence[tuple[str, Image.Image]]) -> list[Image.Image
         for label, im in tiles
     ]
     sheet_w = max(200, max(im.width for _, im in width_scaled) + 8)
-    max_h = LABEL_H + _tile_max_h(sheet_w)
-    tile_max_h = max_h - LABEL_H
+    max_h = LABEL_H + tile_max_h(sheet_w)
+    max_tile_h = max_h - LABEL_H
     scaled = [
         (
             label,
-            im.resize((max(1, round(im.width * (tile_max_h / im.height))), tile_max_h))
-            if im.height > tile_max_h
+            im.resize((max(1, round(im.width * (max_tile_h / im.height))), max_tile_h))
+            if im.height > max_tile_h
             else im,
         )
         for label, im in width_scaled
@@ -1517,7 +1578,7 @@ def _place_tiles(label: str, rgb: np.ndarray, place: Place) -> list[tuple[str, I
     if im.width > TILE_W:
         im = im.resize((TILE_W, max(1, round(im.height * TILE_W / im.width))))
     name = f"{label} page {place.page}: rows {place.y0}:{place.y1} go (grey)"
-    step = _tile_max_h(TILE_W + 8)
+    step = tile_max_h(TILE_W + 8)
     return [
         (name if top == 0 else f"{name}, continued", im.crop((0, top, im.width, min(im.height, top + step))))
         for top in range(0, im.height, step)
@@ -1674,7 +1735,9 @@ def propose(cfg: config.Config, args: CutArgs) -> list[str]:
     """Propose a remembered cut decision, writing only its preview sheet; return lines with its digest."""
     plan = _plan(cfg, args)
     if plan.summary is not None:
-        save_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state, plan.summary.matched_pub_ids)
+        save_proposal_cache(
+            cfg, plan.digest, plan.inputs.key, plan.inputs.state, ProposalCache(plan.summary.matched_pub_ids)
+        )
     out = _save_preview(cfg, args, plan)
     return [
         *_summary_lines(plan, args),
@@ -1770,7 +1833,7 @@ def _series_check(cfg: config.Config, args: CutArgs, plan: _Plan, bands: list[_B
     """
     with db.read_only_snapshot(cfg) as ro:
         open_rows, pub_rows = load_series_chapters(ro, plan.inputs.series["id"])
-    own = f"published file {args.chapter}" if args.is_file else f"chapter {args.chapter}"
+    own = scan_label(args.chapter, is_file=args.is_file)
     cutter = _Cutter(plan.badge, (plan.pad_top, plan.pad_bottom), own, bands)
     return _run_two_stage_check(cfg, open_rows, pub_rows, plan.inputs.layout, cutter)
 
@@ -1789,9 +1852,8 @@ def record(
     if plan.digest != given:
         msg = f"stale: the inputs digest is {plan.digest} now, not {given}"
         raise workflow.Refused(msg)
-    matched = load_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state)
-    if matched is None:
-        matched = _series_check(cfg, args, plan, []).matched_pub_ids
+    cached = load_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state)
+    matched = cached.matched_pub_ids if cached is not None else _series_check(cfg, args, plan, []).matched_pub_ids
     return _write_cut(cfg, conn, args, plan, matched)
 
 
@@ -1845,12 +1907,69 @@ def _save_previews(
     return lines
 
 
+def _confirm_cached_cut(
+    cfg: config.Config,
+    conn: db.Connection,
+    args: CutArgs,
+    plan: _Plan,
+    cached: ProposalCache,
+) -> tuple[int | None, list[str]]:
+    """Confirm a previewed cut on Call 3 using cached series results, scanning only delta/skipped rows."""
+    if cached.checked_open_ids is None or cached.checked_pub_ids is None:
+        return _confirm_full_cut(cfg, conn, args, plan)
+    with db.read_only_snapshot(cfg) as ro:
+        open_rows, pub_rows = load_series_chapters(ro, plan.inputs.series["id"])
+    checked_open = set(cached.checked_open_ids)
+    checked_pub = set(cached.checked_pub_ids)
+    delta_open = [r for r in open_rows if int(r["id"]) not in checked_open]
+    delta_pub = [r for r in pub_rows if int(r["id"]) not in checked_pub]
+    delta_checked = 0
+    delta_matched: set[int] = set()
+    if delta_open or delta_pub:
+        cutter = _Cutter(
+            plan.badge, (plan.pad_top, plan.pad_bottom), scan_label(args.chapter, is_file=args.is_file), []
+        )
+        delta_summary = _run_two_stage_check(cfg, delta_open, delta_pub, plan.inputs.layout, cutter)
+        if delta_summary.stage2_failures:
+            return None, [
+                *_summary_lines(plan._replace(summary=delta_summary), args),
+                "nothing recorded: the series check refused this cut: change the rows or record no_safe_geometry",
+                f"digest: {plan.digest}",
+            ]
+        delta_checked = delta_summary.open_checked + delta_summary.pub_checked
+        delta_matched = set(delta_summary.matched_pub_ids)
+        plan = plan._replace(summary=delta_summary)
+    current_pub_ids = {int(r["id"]) for r in pub_rows}
+    matched = sorted({i for i in cached.matched_pub_ids if i in current_pub_ids} | delta_matched)
+    act, lines = _write_cut(cfg, conn, args, plan, matched)
+    lines.insert(1, f"series check reused from previous call; {delta_checked} new file(s) checked")
+    return act, lines
+
+
+def _confirm_full_cut(
+    cfg: config.Config,
+    conn: db.Connection,
+    args: CutArgs,
+    plan: _Plan,
+) -> tuple[int | None, list[str]]:
+    summary = _series_check(cfg, args, plan, [])
+    plan = plan._replace(summary=summary)
+    if not plan.clean:
+        return None, [
+            *_summary_lines(plan, args),
+            "nothing recorded: the series check refused this cut: change the rows or record no_safe_geometry",
+            f"digest: {plan.digest}",
+        ]
+    return _write_cut(cfg, conn, args, plan, summary.matched_pub_ids)
+
+
 def _apply_previewed(
     cfg: config.Config, conn: db.Connection, args: CutArgs, folder: Path
 ) -> tuple[int | None, list[str]]:
     """Preview a cut's own target first; given again, check the series and record when clean.
 
-    A cut that differs in other files is shown there once more before it is recorded.
+    A cut that differs in other files is shown there once more before it is recorded, reusing the series check on
+    the 3rd call (scanning only newly added or previously skipped rows).
     """
     plan = _plan(cfg, args, run_check=False)
     marker = marker_path(folder, plan.digest, "preview")
@@ -1865,6 +1984,20 @@ def _apply_previewed(
                 " exact same command to check the series and record, else change the rows or record no_safe_geometry"
             )
         return None, [*_summary_lines(plan, args), *sheets, tail, f"digest: {plan.digest}"]
+    shown = marker_path(folder, plan.digest, "others")
+    cache_file = _proposal_cache_dir(cfg) / f"{plan.digest}.json"
+    if shown.is_file():
+        cached = load_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state)
+        act, lines = (
+            _confirm_cached_cut(cfg, conn, args, plan, cached)
+            if cached is not None
+            else _confirm_full_cut(cfg, conn, args, plan)
+        )
+        if act is not None:
+            marker.unlink(missing_ok=True)
+            shown.unlink(missing_ok=True)
+            cache_file.unlink(missing_ok=True)
+        return act, lines
     summary = _series_check(cfg, args, plan, _own_places(cfg, args, plan, band))
     plan = plan._replace(summary=summary)
     if not plan.clean:
@@ -1873,9 +2006,19 @@ def _apply_previewed(
             "nothing recorded: the series check refused this cut: change the rows or record no_safe_geometry",
             f"digest: {plan.digest}",
         ]
-    shown = marker_path(folder, plan.digest, "others")
     differing = sorted((k for k in summary.looks if k.unlike > UNLIKE_MAX), key=lambda k: -k.unlike)[:LOOKS_MAX]
-    if differing and not shown.is_file():
+    if differing:
+        save_proposal_cache(
+            cfg,
+            plan.digest,
+            plan.inputs.key,
+            plan.inputs.state,
+            ProposalCache(
+                summary.matched_pub_ids,
+                list(summary.checked_open_ids),
+                list(summary.checked_pub_ids),
+            ),
+        )
         sheets = _save_previews(
             args, plan, folder, "others", [t for tiles in in_threads(cfg, _look_tiles, differing) for t in tiles]
         )
@@ -1893,6 +2036,7 @@ def _apply_previewed(
     act, lines = _write_cut(cfg, conn, args, plan, summary.matched_pub_ids)
     marker.unlink(missing_ok=True)
     shown.unlink(missing_ok=True)
+    cache_file.unlink(missing_ok=True)
     return act, lines
 
 
@@ -1910,7 +2054,7 @@ def apply_if_clean(
     plan = _plan(cfg, args)
     matched = plan.summary.matched_pub_ids if plan.summary is not None else []
     if not plan.clean:
-        save_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state, matched)
+        save_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state, ProposalCache(matched))
         out = _save_preview(cfg, args, plan)
         return None, [
             *_summary_lines(plan, args),
