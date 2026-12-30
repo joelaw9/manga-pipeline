@@ -521,8 +521,11 @@ def test_resolver_cut_is_shown_in_the_files_where_it_differs_before_it_is_record
         assert {look.label for look in seen[-1].looks} == {f"published file {second}"}
         act, out = cut.apply_if_clean(site.cfg, conn, args)
         assert act is not None
-        assert any("published files: checked 2" in line for line in out), "the 3rd call checks the series again"
+        assert any("series check reused from previous call; 0 new file(s) checked" in line for line in out), out
+        assert not any("published files: checked" in line for line in out), out
         assert _cuts(conn) == 1
+        reached = {r[0] for r in conn.execute("SELECT published_file_id FROM reach").fetchall()}
+        assert reached == {pf_id, second}
     assert not list(folder.glob("*.ok"))
 
 
