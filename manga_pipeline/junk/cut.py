@@ -207,7 +207,7 @@ def sheet_folder(work: Path) -> Path:
 
 def state(conn: db.Connection, key: str) -> Json:
     """Return the database part of the inputs digest: all active search template decision ids of the series."""
-    return sorted(t.decision.id for t in decision_store.Decisions(conn, key).search_templates().values())
+    return sorted(t.decision.id for t in decision_store.search_templates(conn, key).values())
 
 
 def _digest(form: Json, db_state: Json, chapters: Sequence[tuple[int, str]]) -> str:
@@ -958,7 +958,7 @@ def _inputs(conn: db.Connection, args: CutArgs) -> _Inputs:
         if resolved is None or not resolved.active or resolved.series_key != key:
             msg = f"{label}: --resolves {args.resolves} is not an active decision of series {key}"
             raise workflow.Refused(msg)
-    all_tpls = decision_store.Decisions(conn, key).search_templates()
+    all_tpls = decision_store.search_templates(conn, key)
     cuts = [t for t in all_tpls.values() if t.kind == "cut"]
     return _Inputs(target, series, key, layout, cuts, state(conn, key), pub_fallback)
 

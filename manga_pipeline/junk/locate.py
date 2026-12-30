@@ -320,10 +320,8 @@ def locate(
         if it.key_kind == "signature":
             by_file.setdefault(it.sample_file_id, []).append(i)
     templates_by_key: dict[str, tuple[decision_store.SearchTemplate, ...]] = {}
-    if by_file:
-        idx = decision_store.index(conn)
-        for sk in {items[i].series_key for positions in by_file.values() for i in positions}:
-            templates_by_key[sk] = tuple(idx.search_templates(sk).values())
+    for sk in {items[i].series_key for positions in by_file.values() for i in positions}:
+        templates_by_key[sk] = tuple(decision_store.search_templates(conn, sk).values())
     for file_id, positions in by_file.items():
         cov_ctx = _CoverageCtx(templates_by_key, {})
         try:
