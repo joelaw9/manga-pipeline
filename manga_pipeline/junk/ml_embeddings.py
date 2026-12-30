@@ -25,28 +25,19 @@ BATCH_SIZE = 64
 DEFAULT_IO_WORKERS = 1
 
 
-_MISSING_SQL = """FROM decision d
+_MISSING_SQL = sql.SQL(
+    """FROM decision d
 LEFT JOIN embedding e ON e.images = d.images AND e.model_sha = %s
-WHERE d.active
-  AND d.determiner <> %s
-  AND d.nature IN ('content', 'junk')
-  AND d.images IS NOT NULL
+WHERE d.images IS NOT NULL
   AND e.images IS NULL
-  AND EXISTS (
-      SELECT 1 FROM decision_key k
-      WHERE k.decision_id = d.id AND k.series_key = d.series_key
-        AND k.active AND k.key_kind = 'signature'
-  )
-  AND NOT EXISTS (
-      SELECT 1 FROM decision m
-      WHERE m.images = d.images AND m.active AND %s = ANY(m.tags)
-  )"""
+  AND {}"""
+).format(sql.SQL(decision_store.EMBEDDABLE_DECISION_SQL))
 
 
 def missing_images(conn: db.Connection, model_sha: str) -> list[str]:
     """Return distinct `decided/` image folder names of active non-ML signature decisions lacking an embedding."""
     rows = conn.execute(
-        sql.SQL("SELECT DISTINCT d.images {} ORDER BY d.images").format(sql.SQL(_MISSING_SQL)),
+        sql.SQL("SELECT DISTINCT d.images {} ORDER BY d.images").format(_MISSING_SQL),
         (model_sha, decision_store.ML, decision_store.NO_TRAIN),
     ).fetchall()
     return [str(r[0]) for r in rows]
@@ -57,7 +48,7 @@ def count_missing(conn: db.Connection, model_sha: str) -> int:
     return int(
         db.one_row(
             conn,
-            sql.SQL("SELECT count(DISTINCT d.images) {}").format(sql.SQL(_MISSING_SQL)),
+            sql.SQL("SELECT count(DISTINCT d.images) {}").format(_MISSING_SQL),
             (model_sha, decision_store.ML, decision_store.NO_TRAIN),
         )[0]
     )
@@ -68,22 +59,13 @@ def decisions_since(conn: db.Connection, trained_at: str) -> int:
     return int(
         db.one_row(
             conn,
-            """SELECT count(*) FROM decision d
-            WHERE d.active
-              AND d.determiner <> %s
-              AND d.nature IN ('content', 'junk')
-              AND d.images IS NOT NULL
-              AND d.decided_at > %s
-              AND EXISTS (
-                  SELECT 1 FROM decision_key k
-                  WHERE k.decision_id = d.id AND k.series_key = d.series_key
-                    AND k.active AND k.key_kind = 'signature'
-              )
-              AND NOT EXISTS (
-                  SELECT 1 FROM decision m
-                  WHERE m.images = d.images AND m.active AND %s = ANY(m.tags)
-              )""",
-            (decision_store.ML, trained_at, decision_store.NO_TRAIN),
+            sql.SQL(
+                """SELECT count(*) FROM decision d
+                WHERE d.images IS NOT NULL
+                  AND {}
+                  AND d.decided_at > %s"""
+            ).format(sql.SQL(decision_store.EMBEDDABLE_DECISION_SQL)),
+            (decision_store.ML, decision_store.NO_TRAIN, trained_at),
         )[0]
     )
 

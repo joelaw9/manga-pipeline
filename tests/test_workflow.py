@@ -1046,13 +1046,13 @@ def test_retry_series_and_reset_clear_baseline_pass_at(ctx):
     sid = add_series(ctx.conn, "S")
     with db.transaction(ctx.conn):
         workflow.needs_human(ctx.conn, "series", sid, "bad baseline")
-        workflow.set_meta(ctx.conn, "intake.baseline_pass_at", "2026-01-01T00:00:00+00:00")
+        db.meta_set(ctx.conn, "intake.baseline_pass_at", "2026-01-01T00:00:00+00:00")
     workflow.retry_series(ctx.cfg, ctx.conn, sid)
-    assert workflow.get_meta(ctx.conn, "intake.baseline_pass_at") is None
+    assert db.meta_get(ctx.conn, "intake.baseline_pass_at") is None
     with db.transaction(ctx.conn):
-        workflow.set_meta(ctx.conn, "intake.baseline_pass_at", "2026-01-01T00:00:00+00:00")
+        db.meta_set(ctx.conn, "intake.baseline_pass_at", "2026-01-01T00:00:00+00:00")
     workflow.reset(ctx.conn)
-    assert workflow.get_meta(ctx.conn, "intake.baseline_pass_at") is None
+    assert db.meta_get(ctx.conn, "intake.baseline_pass_at") is None
 
 
 @budget(load="pure")

@@ -2082,13 +2082,13 @@ def test_override_file_add_edit_delete_dirties_only_matching_series(world):
 
     # Corrupt naming_overrides_stat -> both dirty_seq increment.
     with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
-        workflow.set_meta(conn, "naming_overrides_stat", "{not-json")
+        db.meta_set(conn, "naming_overrides_stat", "{not-json")
     _run_dirty()
     assert _seqs() == {sid: base[sid] + 4, other_sid: base[other_sid] + 1}
 
     # Changed naming_code -> both dirty_seq increment.
     with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
-        workflow.set_meta(conn, "naming_code", "old-code")
+        db.meta_set(conn, "naming_code", "old-code")
     _run_dirty()
     assert _seqs() == {sid: base[sid] + 5, other_sid: base[other_sid] + 2}
 
@@ -2245,7 +2245,7 @@ def test_refresh_covers_defers_only_active_ok_work_up_to_one_hour(world, monkeyp
     with closing(db.connect(world.cfg)) as conn:
         old_stamp = workflow.after(db.now(conn), -(rewrite.COVER_REFRESH_MAX_WAIT))
         with db.transaction(conn):
-            workflow.set_meta(conn, key, old_stamp)
+            db.meta_set(conn, key, old_stamp)
         rewrite.refresh_covers(world.context(conn, "export"))
     assert refreshed == [kid]
     assert world.rows("SELECT value FROM meta WHERE key = %s", key) == []

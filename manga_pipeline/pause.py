@@ -21,24 +21,20 @@ def resume(conn: db.Connection) -> None:
 
 def paused(conn: db.Connection) -> str | None:
     """Return the pause ("<server time> <host>") when the automation is paused, else None."""
-    row = conn.execute("SELECT value FROM meta WHERE key = %s", (KEY,)).fetchone()
-    return None if row is None else row["value"]
+    return db.meta_get(conn, KEY)
 
 
 def set_pause(conn: db.Connection) -> str:
     """Pause the automation from this host; a pause already set is kept as it is. Return the pause."""
     with db.transaction(conn):  # the read too: a state resume elsewhere cannot clear it between
-        conn.execute(
-            "INSERT INTO meta (key, value) VALUES (%s, %s) ON CONFLICT (key) DO NOTHING",
-            (KEY, f"{db.now(conn)} {socket.gethostname()}"),
-        )
+        db.meta_set_if_absent(conn, KEY, f"{db.now(conn)} {socket.gethostname()}")
         return db.one_row(conn, "SELECT value FROM meta WHERE key = %s", (KEY,))["value"]
 
 
 def clear(conn: db.Connection) -> bool:
     """End the pause; return whether one was set."""
     with db.transaction(conn):
-        return conn.execute("DELETE FROM meta WHERE key = %s", (KEY,)).rowcount == 1
+        return db.meta_delete(conn, KEY) == 1
 
 
 def waiting(conn: db.Connection) -> int:
@@ -72,13 +68,12 @@ def _known_owners(conn: db.Connection) -> list[str]:
 def _record_stopped(conn: db.Connection, owners: list[str]) -> None:
     with db.transaction(conn):
         end = db.now(conn)
-        for owner in owners:
-            for suffix, value in (("last_end", end), ("last_result", "stopped")):
-                conn.execute(
-                    """INSERT INTO meta (key, value) VALUES (%s, %s)
-                    ON CONFLICT (key) DO UPDATE SET value = excluded.value""",
-                    (f"{owner}.{suffix}", value),
-                )
+        pairs = [
+            (f"{owner}.{suffix}", value)
+            for owner in owners
+            for suffix, value in (("last_end", end), ("last_result", "stopped"))
+        ]
+        db.meta_set_many(conn, pairs)
         if "junk-review" in owners:
             conn.execute("UPDATE question SET review_open = 0 WHERE review_open = 1")
 

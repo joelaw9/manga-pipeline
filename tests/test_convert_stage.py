@@ -1864,7 +1864,7 @@ def test_a_scorer_error_costs_1_chapter_1_attempt_and_skips_convert_for_the_run(
     assert row["retry_after"] is not None, "the failed chapter pauses as after any failure"
     assert claims == [first], "no second convert chapter is claimed in the run"
     assert chapter(site.conn, junk)["stage"] == "convert", "junk goes on after the scorer error"
-    assert workflow.get_meta(site.conn, f"{ctx.owner}.last_result") == "unreachable: gpu"
+    assert db.meta_get(site.conn, f"{ctx.owner}.last_result") == "unreachable: gpu"
 
     for _ in range(2):
         with db.transaction(site.conn):

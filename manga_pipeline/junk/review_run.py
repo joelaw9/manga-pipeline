@@ -189,18 +189,11 @@ def _meta(
     clear_first_start: bool = False,
 ) -> None:
     with db.transaction(conn):
-        db.executemany(
-            conn,
-            "INSERT INTO meta (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-            [(f"junk-review.{k}", v) for k, v in values],
-        )
+        db.meta_set_many(conn, [(f"junk-review.{k}", v) for k, v in values])
         if first_start is not None:
-            conn.execute(
-                "INSERT INTO meta (key, value) VALUES ('junk-review.first_start', %s) ON CONFLICT (key) DO NOTHING",
-                (first_start,),
-            )
+            db.meta_set_if_absent(conn, "junk-review.first_start", first_start)
         if clear_first_start:
-            conn.execute("DELETE FROM meta WHERE key = 'junk-review.first_start'")
+            db.meta_delete(conn, "junk-review.first_start")
 
 
 class Call(NamedTuple):

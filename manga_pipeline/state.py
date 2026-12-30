@@ -88,7 +88,7 @@ def retire_owner(conn: db.Connection, owner: str) -> int:
         if owner == "junk-review" and conn.execute("SELECT 1 FROM question WHERE review_open = 1 LIMIT 1").fetchone():
             msg = "junk-review has an open review"
             raise workflow.Refused(msg)
-        deleted = conn.execute("DELETE FROM meta WHERE key = ANY(%s)", (keys,)).rowcount
+        deleted = db.meta_delete(conn, *keys)
         if not deleted:
             msg = f"no run records for owner {owner!r}"
             raise workflow.Refused(msg)

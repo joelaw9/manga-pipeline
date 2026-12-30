@@ -378,6 +378,21 @@ def open_infill_audits(conn: db.Connection) -> list[tuple[int, InfillAuditRow]]:
     return out
 
 
+def load_unanswered_audit(conn: db.Connection, dossier_id: int, unit_no: int) -> tuple[int | None, str]:
+    """Return `(decision_id, images)` for an unanswered `infill_audit` row; raise `Refused` otherwise."""
+    row = conn.execute(
+        "SELECT decision_id, images, answer FROM infill_audit WHERE dossier_id = %s AND unit_no = %s",
+        (dossier_id, unit_no),
+    ).fetchone()
+    if row is None:
+        msg = f"no infill audit for dossier {dossier_id} unit {unit_no}"
+        raise errors.Refused(msg)
+    if row[2] is not None:
+        msg = f"infill audit for dossier {dossier_id} unit {unit_no} is already answered ({row[2]})"
+        raise errors.Refused(msg)
+    return (None if row[0] is None else int(row[0])), str(row[1])
+
+
 def answer_infill_audit(
     conn: db.Connection,
     dossier_id: int,
@@ -390,26 +405,16 @@ def answer_infill_audit(
     if answer not in AUDIT_ANSWERS:
         msg = f"infill audit answer must be one of {AUDIT_ANSWERS}, got {answer!r}"
         raise ValueError(msg)
-    row = conn.execute(
-        """SELECT dossier_id, unit_no, decision_id, images, answer, audited_at
-        FROM infill_audit WHERE dossier_id = %s AND unit_no = %s""",
-        (dossier_id, unit_no),
-    ).fetchone()
-    if row is None:
-        msg = f"no infill audit for dossier {dossier_id} unit {unit_no}"
-        raise errors.Refused(msg)
-    if row[4] is not None:
-        msg = f"infill audit for dossier {dossier_id} unit {unit_no} is already answered ({row[4]})"
-        raise errors.Refused(msg)
+    decision_id, images = load_unanswered_audit(conn, dossier_id, unit_no)
     conn.execute(
         "UPDATE infill_audit SET answer = %s, audited_at = %s WHERE dossier_id = %s AND unit_no = %s",
         (answer, at, dossier_id, unit_no),
     )
     return InfillAuditRow(
-        dossier_id=int(row[0]),
-        unit_no=int(row[1]),
-        decision_id=None if row[2] is None else int(row[2]),
-        images=str(row[3]),
+        dossier_id=dossier_id,
+        unit_no=unit_no,
+        decision_id=decision_id,
+        images=images,
         answer=answer,
     )
 

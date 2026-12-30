@@ -215,8 +215,8 @@ def _sync_override_layout(ctx: workflow.Context, series_id: int, rules_key: str 
     if now is not None and (now["layout"], now["origin"]) == (wanted, "override"):
         return wanted  # already applied: no write lock
     with db.transaction(ctx.conn):
-        before = ctx.conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series_id,)).fetchone()
-        if before is not None and before[0] != wanted:
+        before = strip.stored_layout(ctx.conn, series_id)
+        if before is not None and before != wanted:
             workflow.layout_changed(ctx.conn, series_id)
         ctx.conn.execute(
             """INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, %s, 'override')
@@ -244,9 +244,9 @@ def _layout(
     """
     if override_layout:
         return override_layout
-    stored = ctx.conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series["id"],)).fetchone()
+    stored = strip.stored_layout(ctx.conn, series["id"])
     if stored is not None:
-        return stored[0]
+        return stored
     chapters = [content_paths]
     if series["origin"] == "new":
         chapters += _sample(ctx, chapter, series)

@@ -71,15 +71,13 @@ def row_values(conn: db.Connection, chapter: db.Row) -> FileValues:
     result = convert.read_result(chapter["convert_result"])
     cover, reshape = result["cover"], result["reshape"]
     dossier = dossier_store.latest_for_chapter(conn, chapter["id"])
-    layout = conn.execute(
-        "SELECT layout FROM series_conversion WHERE series_id = %s", (chapter["series_id"],)
-    ).fetchone()
+    layout = strip.stored_layout(conn, chapter["series_id"])
     junk = None
     if pages and dossier is not None and layout is not None:
         if "edit" not in dossier.document:
             msg = f"dossier {dossier.id} for chapter {chapter['id']} has no 'edit' key"
             raise edit.EditError(msg)
-        junk = strip.junk_of(edit.validate_edit(dossier.document["edit"]), layout["layout"], pages)
+        junk = strip.junk_of(edit.validate_edit(dossier.document["edit"]), layout, pages)
     return {
         "series_id": chapter["series_id"],
         "identity": chapter["identity"],

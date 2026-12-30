@@ -408,6 +408,48 @@ def database_id(conn: Connection) -> str:
     return one_row(conn, "SELECT value FROM meta WHERE key = 'database_id'")[0]
 
 
+def meta_get(conn: Connection, key: str) -> str | None:
+    """Return the stored `meta` value for `key`, or None when absent."""
+    row = conn.execute("SELECT value FROM meta WHERE key = %s", (key,)).fetchone()
+    return None if row is None else str(row[0])
+
+
+def meta_set(conn: Connection, key: str, value: str) -> None:
+    """Store `key = value` in `meta` inside the caller's transaction."""
+    require_transaction(conn, "meta_set")
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        (key, value),
+    )
+
+
+def meta_set_many(conn: Connection, pairs: Iterable[tuple[str, str]]) -> None:
+    """Upsert multiple `(key, value)` rows into `meta` inside the caller's transaction."""
+    require_transaction(conn, "meta_set_many")
+    executemany(
+        conn,
+        "INSERT INTO meta (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
+        pairs,
+    )
+
+
+def meta_set_if_absent(conn: Connection, key: str, value: str) -> None:
+    """Insert `key = value` into `meta` only when `key` is absent, inside the caller's transaction."""
+    require_transaction(conn, "meta_set_if_absent")
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES (%s, %s) ON CONFLICT (key) DO NOTHING",
+        (key, value),
+    )
+
+
+def meta_delete(conn: Connection, *keys: str) -> int:
+    """Delete `keys` from `meta` inside the caller's transaction; return rows deleted."""
+    require_transaction(conn, "meta_delete")
+    if not keys:
+        return 0
+    return conn.execute("DELETE FROM meta WHERE key = ANY(%s)", (list(keys),)).rowcount
+
+
 def _create(cfg: config.MachineConfig) -> None:
     """Create database.name as UTF-8 with bytewise text order; another run creating it at the same time is fine.
 

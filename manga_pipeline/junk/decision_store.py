@@ -1542,28 +1542,35 @@ def _emb_version(conn: db.Connection, model_sha: str) -> EmbeddingVersion:
     )
 
 
+# SQL fragment matching active non-ML signature-keyed `content`/`junk` decisions eligible for embeddings.
+# Table alias must be `d`; placeholder order is `(ML, NO_TRAIN)`.
+EMBEDDABLE_DECISION_SQL = """d.active
+  AND d.determiner <> %s
+  AND d.nature IN ('content', 'junk')
+  AND EXISTS (
+      SELECT 1 FROM decision_key k
+      WHERE k.decision_id = d.id AND k.series_key = d.series_key
+        AND k.active AND k.key_kind = 'signature'
+  )
+  AND NOT EXISTS (
+      SELECT 1 FROM decision m
+      WHERE m.images = d.images AND m.active AND %s = ANY(m.tags)
+  )"""
+
+
 def _read_embeddings(conn: db.Connection, model_sha: str, *, keep: bool) -> EmbeddingBank:
     now = _emb_version(conn, model_sha)
     if _emb_cached and _emb_cached[0][0] == now:
         return _emb_cached[0][1]
     rows = conn.execute(
-        """SELECT d.id, e.embedding, d.nature, d.series_key
-        FROM embedding e
-        JOIN decision d ON d.images = e.images
-        WHERE e.model_sha = %s
-          AND d.active
-          AND d.determiner <> %s
-          AND d.nature IN ('content', 'junk')
-          AND EXISTS (
-              SELECT 1 FROM decision_key k
-              WHERE k.decision_id = d.id AND k.series_key = d.series_key
-                AND k.active AND k.key_kind = 'signature'
-          )
-          AND NOT EXISTS (
-              SELECT 1 FROM decision m
-              WHERE m.images = d.images AND m.active AND %s = ANY(m.tags)
-          )
-        ORDER BY d.id""",
+        sql.SQL(
+            """SELECT d.id, e.embedding, d.nature, d.series_key
+            FROM embedding e
+            JOIN decision d ON d.images = e.images
+            WHERE e.model_sha = %s
+              AND {}
+            ORDER BY d.id"""
+        ).format(sql.SQL(EMBEDDABLE_DECISION_SQL)),
         (model_sha, ML, NO_TRAIN),
     ).fetchall()
     if rows:

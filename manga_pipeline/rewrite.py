@@ -197,13 +197,13 @@ def _mark_global_dirty(ctx: workflow.Context) -> None:
     """Mark affected `series_naming` rows dirty in 1 transaction when naming code or override files changed."""
     conn = ctx.conn
     overrides_stat = _overrides_stat(ctx.cfg)
-    old_code = workflow.get_meta(conn, "naming_code")
-    old_raw = workflow.get_meta(conn, "naming_overrides_stat")
+    old_code = db.meta_get(conn, "naming_code")
+    old_raw = db.meta_get(conn, "naming_overrides_stat")
     if old_code == CODE and old_raw == overrides_stat:
         return
     with db.transaction(conn):
-        workflow.set_meta(conn, "naming_code", CODE)
-        workflow.set_meta(conn, "naming_overrides_stat", overrides_stat)
+        db.meta_set(conn, "naming_code", CODE)
+        db.meta_set(conn, "naming_overrides_stat", overrides_stat)
         old_map = None if old_raw is None else _parse_overrides_stat(old_raw)
         new_map = _parse_overrides_stat(overrides_stat)
         if old_code != CODE or old_map is None or new_map is None:
@@ -1540,10 +1540,10 @@ def refresh_covers(ctx: workflow.Context) -> None:
     for row in rows:
         key = f"{COVER_REFRESH_PREFIX}{row['series_id']}"
         if row["active_work"]:
-            since = workflow.get_meta(ctx.conn, key)
+            since = db.meta_get(ctx.conn, key)
             if since is None:
                 with db.transaction(ctx.conn):
-                    workflow.set_meta(ctx.conn, key, now)
+                    db.meta_set(ctx.conn, key, now)
                 continue
             if since > cutoff:
                 continue
@@ -1556,7 +1556,7 @@ def refresh_covers(ctx: workflow.Context) -> None:
             continue
         with db.transaction(ctx.conn):
             ctx.conn.execute("UPDATE published_file SET carry_cover = NULL WHERE id = ANY(%s)", (list(row["ids"]),))
-            ctx.conn.execute("DELETE FROM meta WHERE key = %s", (key,))
+            db.meta_delete(ctx.conn, key)
         log.info("%s: Kavita series %s: cover images refreshed (%d file(s))", ctx.part, row["kid"], len(row["ids"]))
 
 

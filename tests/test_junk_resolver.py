@@ -566,11 +566,11 @@ def test_resolve_run_idle_writes_last_success(site):
     with closing(db.connect(site.cfg)) as conn:
         resolve_run.run(site.cfg, conn)
         assert not stale.exists(), "idle run clears leftover scratch from a hard-killed run"
-        assert workflow.get_meta(conn, "junk-resolve.last_start") is not None
-        assert workflow.get_meta(conn, "junk-resolve.last_end") is not None
-        assert workflow.get_meta(conn, "junk-resolve.first_start") is None
-        assert workflow.get_meta(conn, "junk-resolve.last_result") == "ok: nothing to resolve"
-        assert workflow.get_meta(conn, "junk-resolve.last_success") is not None
+        assert db.meta_get(conn, "junk-resolve.last_start") is not None
+        assert db.meta_get(conn, "junk-resolve.last_end") is not None
+        assert db.meta_get(conn, "junk-resolve.first_start") is None
+        assert db.meta_get(conn, "junk-resolve.last_result") == "ok: nothing to resolve"
+        assert db.meta_get(conn, "junk-resolve.last_success") is not None
 
 
 @budget(load="pure")
@@ -685,7 +685,7 @@ def test_resolve_run_end_to_end_and_failure_never_sets_needs_human(site, tmp_pat
     with closing(db.connect(fail_cfg)) as conn:
         with pytest.raises(review_run.ReviewError):
             resolve_run.run(fail_cfg, conn)
-        assert (workflow.get_meta(conn, "junk-resolve.last_result") or "").startswith("error:")
+        assert (db.meta_get(conn, "junk-resolve.last_result") or "").startswith("error:")
         assert db.one_row(conn, "SELECT count(*) FROM chapter WHERE status = 'needs_human'")[0] == 0
 
 
@@ -802,13 +802,13 @@ def test_resolve_run_timeout_batch_slice_outside_decided_and_unreachable(site, m
         patch.setattr(locate, "locate", _ocr_down)
         with pytest.raises(RuntimeError):
             resolve_run.run(run_cfg, conn)
-        assert workflow.get_meta(conn, "junk-resolve.last_result") == "error: RuntimeError: OCR engine failed"
+        assert db.meta_get(conn, "junk-resolve.last_result") == "error: RuntimeError: OCR engine failed"
         assert db.one_row(conn, "SELECT count(*) FROM resolver_attempt")[0] == 0, "no attempt is used up"
 
     monkeypatch.setattr(question_store, "kept_images", _boom)
     with closing(db.connect(run_cfg)) as conn:
         resolve_run.run(run_cfg, conn)  # must NOT raise ReviewError
-        assert workflow.get_meta(conn, "junk-resolve.last_result") == "unreachable: share"
+        assert db.meta_get(conn, "junk-resolve.last_result") == "unreachable: share"
 
 
 @budget(load="db")
@@ -1153,8 +1153,8 @@ def test_resolve_run_skips_claude_when_all_items_covered(site, monkeypatch):
     run_cfg["junk"]["claude_path"] = sys.executable
     with closing(db.connect(run_cfg)) as conn:
         resolve_run.run(run_cfg, conn)
-        assert (workflow.get_meta(conn, "junk-resolve.last_result") or "").startswith("ok:")
-        assert workflow.get_meta(conn, "junk-resolve.last_success") is not None
+        assert (db.meta_get(conn, "junk-resolve.last_result") or "").startswith("ok:")
+        assert db.meta_get(conn, "junk-resolve.last_success") is not None
         rows = conn.execute("SELECT result FROM resolver_attempt ORDER BY key_value").fetchall()
         assert [str(r[0]) for r in rows] == ["resolved", "resolved"]
         reached = {
@@ -1226,7 +1226,7 @@ def test_resolve_run_skips_covered_item_when_decision_retired_meanwhile(site, mo
         assert locate_calls == 1
         assert db.one_row(conn, "SELECT count(*) FROM resolver_attempt")[0] == 0
         assert db.one_row(conn, "SELECT count(*) FROM reach")[0] == 0
-        assert "stale skipped" in (workflow.get_meta(conn, "junk-resolve.last_result") or "")
+        assert "stale skipped" in (db.meta_get(conn, "junk-resolve.last_result") or "")
 
 
 @budget(load="db")
@@ -1303,7 +1303,7 @@ def test_resolve_run_build_manifest_unreachable_preserves_covered(site, monkeypa
     run_cfg["junk"]["claude_path"] = sys.executable
     with closing(db.connect(run_cfg)) as conn:
         resolve_run.run(run_cfg, conn)  # must NOT raise ReviewError
-        assert workflow.get_meta(conn, "junk-resolve.last_result") == "unreachable: share"
+        assert db.meta_get(conn, "junk-resolve.last_result") == "unreachable: share"
         got = {str(r[0]): str(r[1]) for r in conn.execute("SELECT key_value, result FROM resolver_attempt").fetchall()}
         assert got == {sig1: "resolved"}
 
@@ -1490,8 +1490,8 @@ def test_resolve_run_scheduled_stops_between_sessions_on_pause(site, monkeypatch
             resolve_run.run(run_cfg, conn, scheduled=True)
         assert len(seen_calls) == 1
         assert len(resolver_store.worklist(conn, include_attempted=False)) == 1
-        assert workflow.get_meta(conn, "junk-resolve.last_result") == "ok: 1 turn(s)"
-        assert workflow.get_meta(conn, "junk-resolve.last_success") is not None
+        assert db.meta_get(conn, "junk-resolve.last_result") == "ok: 1 turn(s)"
+        assert db.meta_get(conn, "junk-resolve.last_success") is not None
         assert "automation paused since" in caplog.text
 
 
@@ -1510,9 +1510,9 @@ def test_resolve_run_scheduled_already_paused_runs_nothing(site, monkeypatch):
     with closing(db.connect(run_cfg)) as conn:
         pause.set_pause(conn)
         resolve_run.run(run_cfg, conn, scheduled=True)
-        assert workflow.get_meta(conn, "junk-resolve.last_start") is None
-        assert workflow.get_meta(conn, "junk-resolve.last_result") is None
-        assert workflow.get_meta(conn, "junk-resolve.last_success") is None
+        assert db.meta_get(conn, "junk-resolve.last_start") is None
+        assert db.meta_get(conn, "junk-resolve.last_result") is None
+        assert db.meta_get(conn, "junk-resolve.last_success") is None
         assert leftover.exists(), "already-paused run leaves scratch untouched"
 
 
@@ -1561,8 +1561,8 @@ def test_resolve_run_stops_after_run_budget_and_ends_ok(site, monkeypatch, caplo
     with caplog.at_level("INFO", logger="manga_pipeline.junk.resolve_run"), closing(db.connect(run_cfg)) as conn:
         resolve_run.run(run_cfg, conn)
         assert len(seen_calls) == want_calls
-        assert workflow.get_meta(conn, "junk-resolve.last_result") == "ok: 1 turn(s)"
-        assert workflow.get_meta(conn, "junk-resolve.last_success") is not None
+        assert db.meta_get(conn, "junk-resolve.last_result") == "ok: 1 turn(s)"
+        assert db.meta_get(conn, "junk-resolve.last_success") is not None
     if want_calls == 1:
         assert "run budget" in caplog.text
     else:
@@ -1601,7 +1601,7 @@ def test_resolve_run_all_covered_batch_continues_to_next_batch(site, monkeypatch
         resolve_run.run(run_cfg, conn)
         assert locate_calls == 2
         assert len(launched) == 1
-        assert workflow.get_meta(conn, "junk-resolve.last_result") == "ok: 1 turn(s)"
+        assert db.meta_get(conn, "junk-resolve.last_result") == "ok: 1 turn(s)"
         assert resolver_store.worklist(conn, include_attempted=False) == []
 
 
@@ -1628,8 +1628,8 @@ def test_resolve_run_stops_drain_immediately_on_error_or_unreachable(site, monke
             with pytest.raises(review_run.ReviewError, match="rate limit"):
                 resolve_run.run(run_cfg, conn)
             assert calls == 2
-            assert workflow.get_meta(conn, "junk-resolve.last_result") == "error: rate limit"
-            assert workflow.get_meta(conn, "junk-resolve.last_success") is not None
+            assert db.meta_get(conn, "junk-resolve.last_result") == "error: rate limit"
+            assert db.meta_get(conn, "junk-resolve.last_success") is not None
             assert len(resolver_store.worklist(conn, include_attempted=False)) == 2
     else:
         real_locate = locate.locate
@@ -1649,6 +1649,6 @@ def test_resolve_run_stops_drain_immediately_on_error_or_unreachable(site, monke
         with closing(db.connect(run_cfg)) as conn:
             resolve_run.run(run_cfg, conn)
             assert calls == 2
-            assert workflow.get_meta(conn, "junk-resolve.last_result") == "unreachable: share"
-            assert workflow.get_meta(conn, "junk-resolve.last_success") is not None
+            assert db.meta_get(conn, "junk-resolve.last_result") == "unreachable: share"
+            assert db.meta_get(conn, "junk-resolve.last_success") is not None
             assert len(resolver_store.worklist(conn, include_attempted=False)) == 2

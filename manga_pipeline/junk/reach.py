@@ -445,18 +445,7 @@ def answer_infill_audit(
     if answer not in dossier_store.AUDIT_ANSWERS:
         msg = f"infill audit answer must be one of {dossier_store.AUDIT_ANSWERS}, got {answer!r}"
         raise errors.Refused(msg)
-    row = conn.execute(
-        "SELECT decision_id, images, answer FROM infill_audit WHERE dossier_id = %s AND unit_no = %s",
-        (dossier_id, unit_no),
-    ).fetchone()
-    if row is None:
-        msg = f"no infill audit for dossier {dossier_id} unit {unit_no}"
-        raise errors.Refused(msg)
-    if row[2] is not None:
-        msg = f"infill audit for dossier {dossier_id} unit {unit_no} is already answered ({row[2]})"
-        raise errors.Refused(msg)
-
-    decision_id = None if row[0] is None else int(row[0])
+    decision_id, _images = dossier_store.load_unanswered_audit(conn, dossier_id, unit_no)
     retained_ids: list[int] = []
     if answer == "bad" and decision_id is not None:
         dec = decision_store.get(conn, decision_id)

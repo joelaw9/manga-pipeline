@@ -270,8 +270,8 @@ def test_state_pause_stop_runs_ends_held_part_locks_and_records_stopped(site, ca
     adopt(site)
     cfg = site_cfg(site)
     with closing(db.connect(cfg)) as setup, db.transaction(setup):
-        workflow.set_meta(setup, "intake.last_start", "2026-01-01T00:00:00+00:00")
-        workflow.set_meta(setup, "process@win.local.last_start", "2026-01-01T00:05:00+00:00")
+        db.meta_set(setup, "intake.last_start", "2026-01-01T00:00:00+00:00")
+        db.meta_set(setup, "process@win.local.last_start", "2026-01-01T00:05:00+00:00")
     intake_conn = db.open_database(cfg, builds=False)
     proc_conn = db.open_database(cfg, builds=False)
     try:
@@ -290,12 +290,8 @@ def test_state_pause_stop_runs_ends_held_part_locks_and_records_stopped(site, ca
                     assert not one(check, db.sql.SQL("SELECT {}").format(lock.held_sql(db.sql.Literal(owner)))), (
                         f"{owner}'s run lock is released once its session is terminated"
                     )
-                    assert workflow.get_meta(check, f"{owner}.last_result") == "stopped", (
-                        f"{owner} is recorded as stopped"
-                    )
-                    assert workflow.get_meta(check, f"{owner}.last_end") is not None, (
-                        f"{owner} has a last_end timestamp"
-                    )
+                    assert db.meta_get(check, f"{owner}.last_result") == "stopped", f"{owner} is recorded as stopped"
+                    assert db.meta_get(check, f"{owner}.last_end") is not None, f"{owner} has a last_end timestamp"
     finally:
         intake_conn.close()
         proc_conn.close()
@@ -307,14 +303,14 @@ def test_state_pause_stop_runs_stops_junk_resolve(site):
     adopt(site)
     cfg = site_cfg(site)
     with closing(db.connect(cfg)) as setup, db.transaction(setup):
-        workflow.set_meta(setup, "junk-resolve.last_start", "2026-01-01T00:00:00+00:00")
+        db.meta_set(setup, "junk-resolve.last_start", "2026-01-01T00:00:00+00:00")
     res_conn = db.open_database(cfg, builds=False)
     try:
         with lock.held(res_conn, ("junk-resolve",), lock.SHARED, automation=True):
             assert main(site, "state", "pause", "--stop-runs") == 0
             with closing(db.connect(cfg)) as check:
                 assert not one(check, db.sql.SQL("SELECT {}").format(lock.held_sql(db.sql.Literal("junk-resolve"))))
-                assert workflow.get_meta(check, "junk-resolve.last_result") == "stopped"
+                assert db.meta_get(check, "junk-resolve.last_result") == "stopped"
     finally:
         res_conn.close()
 
@@ -436,7 +432,7 @@ def test_state_pause_stop_runs_stops_run_acquiring_part_lock_during_wait(site, m
             assert main(site, "state", "pause", "--stop-runs") == 0
         assert calls == 2, "second stop_runs inside the wait loop catches and terminates the late lock holder"
         with closing(db.connect(cfg)) as check:
-            assert workflow.get_meta(check, "export.last_result") == "stopped"
+            assert db.meta_get(check, "export.last_result") == "stopped"
     finally:
         late.close()
 
@@ -468,10 +464,10 @@ def test_stop_runs_records_stopped_only_when_false_terminate_backend_is_still_al
         stopped = pause.stop_runs(conn)
         assert stopped == want_stopped
         if want_stopped:
-            assert workflow.get_meta(conn, "intake.last_result") == "stopped"
-            assert workflow.get_meta(conn, "intake.last_end") is not None
+            assert db.meta_get(conn, "intake.last_result") == "stopped"
+            assert db.meta_get(conn, "intake.last_end") is not None
         else:
-            assert workflow.get_meta(conn, "intake.last_result") is None
+            assert db.meta_get(conn, "intake.last_result") is None
 
 
 @budget(load="db")
@@ -492,7 +488,7 @@ def test_state_pause_stop_runs_clears_review_open_when_stopping_junk_review(site
     finally:
         review_conn.close()
     with closing(db.connect(cfg)) as check:
-        assert workflow.get_meta(check, "junk-review.last_result") == "stopped"
+        assert db.meta_get(check, "junk-review.last_result") == "stopped"
         assert one(check, "SELECT count(*) FROM question WHERE review_open = 1") == 0, (
             "stopping junk-review must clear review_open immediately"
         )
@@ -580,7 +576,7 @@ def test_process_run_respects_pause_only_when_scheduled(site, monkeypatch, sched
         assert chapter(conn, first)["stage"] == "comicinfo"
         second_row = chapter(conn, second)
         assert (second_row["stage"], second_row["status"]) == want_second
-        assert workflow.get_meta(conn, f"{workflow.owner('process')}.last_result") == "ok"
+        assert db.meta_get(conn, f"{workflow.owner('process')}.last_result") == "ok"
 
 
 def _add_export_series(conn, name, *, kavita_series_id=None, folder=None):
@@ -718,7 +714,7 @@ def test_export_scheduled_paused_skips_charging_and_touching_unchecked_waits(tmp
         add_chapter(setup, ksid, "c1", "comicinfo", number=1)
         wait_cid = add_chapter(setup, ksid, "w1", "confirm", number=2)
         with db.transaction(setup):
-            workflow.set_meta(setup, export.REQUESTED_AT, old_stamp)
+            db.meta_set(setup, export.REQUESTED_AT, old_stamp)
             if due:
                 setup.execute("UPDATE series SET scan_due = 1 WHERE id = %s", (ksid,))
             setup.execute(
@@ -859,4 +855,4 @@ def test_intake_run_scheduled_stops_after_current_chapter_when_paused(tmp_path, 
         assert worked == [first]
         assert chapter(conn, first)["stage"] == "validate"
         assert (chapter(conn, second)["stage"], chapter(conn, second)["status"]) == ("discover", "ready")
-        assert workflow.get_meta(conn, "intake.last_result") == "ok"
+        assert db.meta_get(conn, "intake.last_result") == "ok"

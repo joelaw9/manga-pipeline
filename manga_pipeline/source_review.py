@@ -26,6 +26,7 @@ from manga_pipeline import (
     names,
     redownload,
     rewrite,
+    strip,
     validation,
     workflow,
 )
@@ -114,12 +115,6 @@ def key_text(identity: str) -> str:
     """Return a chapter key (season, side label, number) as a person reads it."""
     season, side, found = validation.chapter_key(identity)
     return " ".join(p for p in (f"season {season}" if season else "", side or "", f"#{found or '-'}") if p)
-
-
-def layout(conn: db.Connection, series_id: int) -> str | None:
-    """Return the series' layout (series_conversion), None when it has none yet."""
-    row = conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series_id,)).fetchone()
-    return None if row is None else row["layout"]
 
 
 def sample_files(rows: Sequence[db.Row], n: int) -> list[db.Row]:
@@ -253,7 +248,7 @@ def survey(ctx: workflow.Context) -> list[str]:
     for series in rows:
         with ctx.conn.transaction():
             files = published(ctx.conn, series["id"])[-RECENT:]
-            series_layout = layout(ctx.conn, series["id"]) if files else None
+            series_layout = strip.stored_layout(ctx.conn, series["id"]) if files else None
         if not files:
             continue
         head = f"series {series['id']} {series['name']} ({series_layout or 'no layout'}, {len(files)} files)"
@@ -278,7 +273,7 @@ def measure(ctx: workflow.Context, series_id: int) -> list[str]:
     """Return the series' published files with their measures, the combined measures, and its linked manga."""
     with ctx.conn.transaction():
         series = reviewed(ctx, series_id)
-        series_layout = layout(ctx.conn, series_id)
+        series_layout = strip.stored_layout(ctx.conn, series_id)
         published_rows = published(ctx.conn, series_id)
         manga_ids = [
             manga_id
