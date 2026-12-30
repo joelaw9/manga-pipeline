@@ -449,7 +449,7 @@ def identity_problem(original: Path, file: db.Row) -> str | None:
     return f"its identity {file['identity']} would be parsed as {parsed} from its original"
 
 
-def _offered_pages(source: Path, offers: Sequence[int], what: str = "its original") -> tuple[str, str | None]:
+def _offered_pages(source: Path, offers: Sequence[int], what: str) -> tuple[str, str | None]:
     """Return (the archive's content digest, why an offered page can be no unit (out of range, cover-named) or None).
 
     The digest is the rebuild's own (its download is a link of the archive), as discover will store it.

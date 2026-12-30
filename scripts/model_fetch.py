@@ -1,7 +1,7 @@
 """Shared SHA256 check, offline copy, HTTP download, and CLI plumbing for model fetcher scripts.
 
-Callers (`scripts/fetch_ocr_models.py`, `scripts/fetch_inpaint_model.py`) own their pinned `ModelSpec` constants and
-target-directory resolution; this module runs the mechanics with no network fallback on `--from`.
+Callers own their pinned `ModelSpec` constants and target-directory resolution; this module runs the mechanics with
+no network fallback on `--from`.
 """
 
 import argparse

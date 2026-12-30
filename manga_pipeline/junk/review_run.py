@@ -207,15 +207,15 @@ def record_run_meta(
             db.meta_delete(conn, f"{owner}.first_start")
 
 
-def record_session_end(conn: db.Connection, owner: str, result: str) -> bool:
-    """Record `last_end`, `last_result` (and `last_success` + clear `first_start` when ok); return `ok`."""
+def record_session_end(conn: db.Connection, owner: str, result: str, *, ok: bool | None = None) -> bool:
+    """Record `last_end`, `last_result` (and `last_success` + clear `first_start` when ok); return `is_ok`."""
     end = db.now(conn)
-    ok = result.startswith("ok")
+    is_ok = result.startswith("ok") if ok is None else ok
     pairs = [("last_end", end), ("last_result", result)]
-    if ok:
+    if is_ok:
         pairs.append(("last_success", end))
-    record_run_meta(conn, owner, pairs, clear_first_start=ok)
-    return ok
+    record_run_meta(conn, owner, pairs, clear_first_start=is_ok)
+    return is_ok
 
 
 def prepare_child_cli(cfg: config.Config, folder: Path, session_id: str) -> str:
@@ -351,7 +351,7 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
     held = _held(cfg, conn)
     if held is not None:
         log.info("junk review: %s", held)
-        record_session_end(conn, "junk-review", held)
+        record_session_end(conn, "junk-review", held, ok=True)
         return
     review_id = uuid.uuid4().hex
     result, ran, unreachable, terminated, ok = "error: not run", False, False, False, False

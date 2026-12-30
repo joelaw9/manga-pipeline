@@ -560,7 +560,8 @@ class _Sighting(NamedTuple):
 def _sightings(page: NDArray[np.uint8], i: int, b: Badge) -> list[_Sighting]:
     """Return the places scaled shape badge `b` (index `i`) fits on a page, best candidate first, taken or not.
 
-    Solid shapes refine via `_place_corr` and require 2D Sobel gradient correlation >= `SOLID_GRAD_MIN` over `b.mask`.
+    Solid shapes refine via `_refine_place(..., corr=True)` and require 2D Sobel gradient correlation
+    >= `SOLID_GRAD_MIN` over `b.mask`.
     """
     grads = _solid_template_grads(b) if b.solid else None
     if b.solid and grads is None:

@@ -15,7 +15,7 @@ import json
 import math
 import re
 from collections.abc import Iterable
-from typing import TYPE_CHECKING, LiteralString, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 from numpy.typing import NDArray
@@ -234,42 +234,23 @@ def _valid_sightings(sightings: Iterable[Sighting]) -> list[Sighting]:
     return out
 
 
-def _write_key_rows(
-    conn: db.Connection,
-    query: LiteralString,
-    series_key: str,
-    items: Iterable[Sighting],
-    *,
-    identity: str | None = None,
-) -> int:
-    fn_name = "write_repeating_keys" if identity is None else "write_sightings"
-    db.require_transaction(conn, fn_name)
-    if not series_key or (identity is not None and not identity):
-        msg = "series_key and identity must be non-empty" if identity is not None else "series_key must be non-empty"
-        raise ValueError(msg)
-    cleaned = _valid_sightings(items)
-    if not cleaned:
-        return 0
-    rows: list[tuple[str, ...]] = (
-        [(series_key, s.key_kind, s.key_value) for s in cleaned]
-        if identity is None
-        else [(series_key, identity, s.key_kind, s.key_value) for s in cleaned]
-    )
-    db.executemany(conn, query, rows)
-    return len(cleaned)
-
-
 def write_sightings(conn: db.Connection, series_key: str, identity: str, sightings: Iterable[Sighting]) -> int:
     """Insert sighting rows for `(series_key, identity)` idempotently; return number of unique rows attempted."""
-    return _write_key_rows(
+    db.require_transaction(conn, "write_sightings")
+    if not series_key or not identity:
+        msg = "series_key and identity must be non-empty"
+        raise ValueError(msg)
+    cleaned = _valid_sightings(sightings)
+    if not cleaned:
+        return 0
+    db.executemany(
         conn,
         """INSERT INTO sighting (series_key, identity, key_kind, key_value)
         VALUES (%s, %s, %s, %s)
         ON CONFLICT (series_key, key_kind, md5(key_value), identity) DO NOTHING""",
-        series_key,
-        sightings,
-        identity=identity,
+        [(series_key, identity, s.key_kind, s.key_value) for s in cleaned],
     )
+    return len(cleaned)
 
 
 def load_sightings(conn: db.Connection, series_key: str) -> list[tuple[str, str, str]]:
@@ -462,14 +443,21 @@ class SightingIndex:
 
 def write_repeating_keys(conn: db.Connection, series_key: str, repeating: Iterable[Sighting]) -> int:
     """Persist repeating keys for `series_key` idempotently; return number of unique rows attempted."""
-    return _write_key_rows(
+    db.require_transaction(conn, "write_repeating_keys")
+    if not series_key:
+        msg = "series_key must be non-empty"
+        raise ValueError(msg)
+    cleaned = _valid_sightings(repeating)
+    if not cleaned:
+        return 0
+    db.executemany(
         conn,
         """INSERT INTO repeating_key (series_key, key_kind, key_value)
         VALUES (%s, %s, %s)
         ON CONFLICT (series_key, key_kind, md5(key_value)) DO NOTHING""",
-        series_key,
-        repeating,
+        [(series_key, s.key_kind, s.key_value) for s in cleaned],
     )
+    return len(cleaned)
 
 
 def load_repeating_keys(conn: db.Connection, series_key: str) -> list[Sighting]:
