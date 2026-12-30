@@ -584,7 +584,7 @@ def test_a_bulk_file_with_an_original_on_disk_is_reworked_never_rebuilt_by_expor
 
 
 @budget(load="db", seconds=10)
-def test_drain_reach_dual_caps_fallbacks_library_skip_and_atomicity(tmp_path, monkeypatch):
+def test_drain_reach_dual_caps_fallbacks_library_skip_and_atomicity(tmp_path, monkeypatch, caplog):
     site = Site(tmp_path, monkeypatch)
     cfg = site.cfg
     cfg["export"]["rewrites_open"] = 2
@@ -606,8 +606,12 @@ def test_drain_reach_dual_caps_fallbacks_library_skip_and_atomicity(tmp_path, mo
         assert ch_count[0] == 0
         assert pf_rebuild in {e.published_file_id for e in reach.list_open(conn)}
 
+        caplog.clear()
         ctx = workflow.context(cfg, conn, "export")
-        export.drain_reach(ctx)
+        with caplog.at_level("INFO"):
+            export.drain_reach(ctx)
+        assert not [r for r in caplog.records if "rework:" in r.getMessage() and "chapter(s) queued" in r.getMessage()]
+        assert [r for r in caplog.records if "drained reach:" in r.getMessage()]
         ch_r = conn.execute("SELECT kind, stage FROM chapter WHERE published_file_id = %s", (pf_rebuild,)).fetchone()
         assert ch_r is not None
         assert tuple(ch_r) == ("download", "discover")

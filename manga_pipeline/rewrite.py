@@ -15,7 +15,7 @@ import os
 import zipfile
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Literal, NamedTuple
 
@@ -649,10 +649,50 @@ def file_fields(ctx: workflow.Context, series: db.Row, old: bytes, volume: str |
     return fields
 
 
+COVER_REFRESH_MAX_WAIT = timedelta(hours=1)
+COVER_REFRESH_PREFIX = "rewrite.cover_refresh_deferred."
+
+
 def page_count(cbz: Path) -> int:
     """How many pages a CBZ holds (its member list only)."""
+    return _archive_pages_info(cbz, hash_cover=False)[0]
+
+
+def _archive_pages_info(cbz: Path, *, hash_cover: bool, allow_unreadable: bool = False) -> tuple[int, str | None]:
+    """Return (page count, Kavita cover member sha1 or None) in 1 ZipFile open."""
     with zipfile.ZipFile(cbz) as z:
-        return len(archive.archive_pages(z.namelist()))
+        pages = archive.archive_pages(z.namelist())
+        if not hash_cover or not pages:
+            return len(pages), None
+        target = next((n for n in pages if archive.is_cover_name(n)), pages[0])
+        try:
+            digest = archive.sha1(z.read(target))
+        except archive.UNREADABLE:
+            if allow_unreadable:
+                return len(pages), None
+            raise
+        return len(pages), digest
+
+
+def _keep_copy_download(cfg: config.Config, file: db.Row, chapter: db.Row) -> str | None:
+    """Keep a copy's download in retention; touch and unlink in place when a rebuild link shares the original inode."""
+    dl_stored = chapter["download_path"]
+    dl = config.to_local(cfg, dl_stored)
+    orig_stored = file["original"]
+    if (
+        cfg["export"]["retention_days"] > 0
+        and file["origin"] != "library"
+        and orig_stored is not None
+        and not workflow.unusable_here(orig_stored)
+        and dl_stored.startswith(f"staging/{config.LINK_FOLDER}/")
+    ):
+        orig = config.to_local(cfg, orig_stored)
+        if errors.exists(orig) and (not errors.exists(dl) or dl.samefile(orig)):
+            os.utime(orig)
+            dl.unlink(missing_ok=True)
+            return str(orig_stored)
+    kept = retention.kept(cfg, dl, chapter["content_digest"])
+    return None if kept is None else config.to_stored(cfg, kept)
 
 
 def copy_replacing(
@@ -744,25 +784,29 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
     files = [s for s in seen if s is not None]
     staged = config.to_local(ctx.cfg, chapter["staged_path"])
     target = config.to_local(ctx.cfg, chapter["library_path"])
-    new_pages = page_count(staged)
+    copy = chapter["kind"] == "download"  # a better copy (SPEC "Library copies")
+    new_pages, new_cover = _archive_pages_info(staged, hash_cover=copy)
     converted: rewrite_covers.RewriteResult | None = (
-        None if chapter["convert_result"] is None else rewrite_covers.read_result(chapter["convert_result"])
+        None if copy or chapter["convert_result"] is None else rewrite_covers.read_result(chapter["convert_result"])
     )
     clash = publish.path_clash(conn, file["series_id"], chapter["library_path"], file["id"])
     if clash == "library" or (target != old and errors.exists(target)):
         return workflow.NeedsHuman(f"{target} is already in the library; a library file is never overwritten")
     if clash == "queued":
         return workflow.NeedsHuman(f"{target} is queued for another file; a library file is never overwritten")
-    copy = chapter["kind"] == "download"  # a better copy (SPEC "Library copies")
-    read, old_pages = _read_pages(files) if joined else (files[0]["pages_read"], page_count(old))
+    old_cover: str | None = None
+    if joined:
+        read, old_pages = _read_pages(files)
+    else:
+        read = files[0]["pages_read"]
+        old_pages, old_cover = _archive_pages_info(old, hash_cover=copy, allow_unreadable=True)
     if joined:
         cover, shift, pending_copy = None, 0, None
     elif copy:
         values = publish.row_values(conn, chapter)
         cover, shift = values["cover_state"], copy_shift(read, old_pages, new_pages)
         workflow.holds_claim(ctx, chapter)
-        kept = retention.kept(ctx.cfg, config.to_local(ctx.cfg, chapter["download_path"]), chapter["content_digest"])
-        original = None if kept is None else config.to_stored(ctx.cfg, kept)
+        original = _keep_copy_download(ctx.cfg, file, chapter)
         pending_copy = json.dumps({"values": values, "digest": chapter["content_digest"], "original": original})
     else:
         cover, shift = converted["cover_state"] if converted else None, new_pages - old_pages
@@ -771,6 +815,12 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
     def record(c: db.Connection) -> None:
         _assert_target_free(c, file["series_id"], chapter["library_path"], file["id"], target)
         now = cover and rewrite_covers.current_state(c, chapter["id"], chapter["series_id"], cover)
+        cover_changed = old_cover is None or new_cover is None or old_cover != new_cover
+        carry_cover = (
+            (cover_changed or now != file["cover_state"])
+            if copy
+            else (bool(converted) and converted["cover_state"] != file["cover_state"])
+        )
         queue_pending(
             c,
             file["id"],
@@ -786,7 +836,7 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
                 new_pages=new_pages,
                 page_shift=shift,
                 kavita_modified=max((f["modified"] for f in files), key=datetime.fromisoformat),
-                carry_cover=copy or (bool(converted) and converted["cover_state"] != file["cover_state"]),
+                carry_cover=carry_cover,
                 copy=pending_copy,
                 title=chapter["comicinfo_title"],
                 unedited=_json(_unedited(chapter, file)),
@@ -1374,17 +1424,47 @@ def refresh_covers(ctx: workflow.Context) -> None:
     """Ask Kavita to regenerate the cover images of each series holding a re-read file whose cover a rewrite changed.
 
     A library scan keeps a re-read chapter's old one. 1 request per series per run; a request that fails is logged and
-    asked again by the next run.
+    asked again by the next run. Defers per series while `s.status = 'ok'` and active replacement chapters or non-stuck
+    rewrites remain in flight, up to COVER_REFRESH_MAX_WAIT.
     """
     rows = ctx.conn.execute(
-        sql.SQL("""SELECT s.kavita_series_id AS kid, array_agg(p.id) AS ids FROM published_file p
+        sql.SQL("""SELECT s.id AS series_id, s.kavita_series_id AS kid, array_agg(p.id) AS ids,
+            (s.status = 'ok' AND (
+                EXISTS (
+                    SELECT 1 FROM chapter c
+                    WHERE c.series_id = s.id AND c.published_file_id IS NOT NULL
+                        AND c.status IN ('ready', 'claimed')
+                )
+                OR EXISTS (
+                    SELECT 1 FROM published_file q
+                    WHERE q.series_id = s.id AND (
+                        (q.pending_path IS NOT NULL AND q.pending_attempts < %(limit)s)
+                        OR (q.indexed_since IS NOT NULL AND q.pending_error IS NULL)
+                    )
+                )
+            )) AS active_work
+        FROM published_file p
         JOIN series s ON s.id = p.series_id
-        WHERE p.carry_cover AND p.indexed_since IS NULL AND p.pending_path IS NULL AND s.kavita_series_id IS NOT NULL
-            AND {scope}
-        GROUP BY s.kavita_series_id ORDER BY s.kavita_series_id""").format(scope=workflow.SCOPE),
-        workflow.scope_params(ctx.cfg),
+        WHERE p.carry_cover AND p.indexed_since IS NULL AND p.pending_path IS NULL
+            AND s.kavita_series_id IS NOT NULL AND {scope}
+        GROUP BY s.id, s.kavita_series_id
+        ORDER BY s.kavita_series_id""").format(scope=workflow.SCOPE),
+        {**workflow.scope_params(ctx.cfg), "limit": ctx.cfg["workflow"]["attempt_limit"]},
     ).fetchall()
+    if not rows:
+        return
+    now = db.now(ctx.conn)
+    cutoff = workflow.after(now, -COVER_REFRESH_MAX_WAIT)
     for row in rows:
+        key = f"{COVER_REFRESH_PREFIX}{row['series_id']}"
+        if row["active_work"]:
+            since = workflow.get_meta(ctx.conn, key)
+            if since is None:
+                with db.transaction(ctx.conn):
+                    workflow.set_meta(ctx.conn, key, now)
+                continue
+            if since > cutoff:
+                continue
         try:
             ctx.kavita.refresh_covers(ctx.cfg["kavita"]["library_id"], row["kid"])
         except workflow.Unreachable:
@@ -1394,6 +1474,7 @@ def refresh_covers(ctx: workflow.Context) -> None:
             continue
         with db.transaction(ctx.conn):
             ctx.conn.execute("UPDATE published_file SET carry_cover = NULL WHERE id = ANY(%s)", (list(row["ids"]),))
+            ctx.conn.execute("DELETE FROM meta WHERE key = %s", (key,))
         log.info("%s: Kavita series %s: cover images refreshed (%d file(s))", ctx.part, row["kid"], len(row["ids"]))
 
 

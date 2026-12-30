@@ -40,6 +40,8 @@ from manga_pipeline.stages import comicinfo, confirm, publish
 log = logging.getLogger(__name__)
 
 REQUESTED_AT = "export.kavita_scan_requested_at"  # meta: when the last library scan request succeeded
+RETENTION_PURGED_AT = "export.retention_purged_at"  # meta: when retention.purge last ran (retention_days > 0)
+PURGE_INTERVAL = timedelta(hours=24)
 
 
 def run(cfg: config.Config, conn: db.Connection, *, scheduled: bool = False) -> None:
@@ -75,11 +77,26 @@ def work(ctx: workflow.Context) -> None:
                 log.warning("%s: cleanup skipped after error: %s", ctx.part, e)
 
 
+def _purge_retention(ctx: workflow.Context) -> None:
+    """Purge expired retention files every run at retention_days 0, else at most once per PURGE_INTERVAL."""
+    if ctx.cfg["export"]["retention_days"] == 0:
+        with workflow.share_errors():
+            retention.purge(ctx.cfg, protected=retention.protected_paths(ctx.cfg, ctx.conn))
+        return
+    now = db.now(ctx.conn)
+    last = workflow.get_meta(ctx.conn, RETENTION_PURGED_AT)
+    if last is not None and last > workflow.after(now, -PURGE_INTERVAL):
+        return
+    with workflow.share_errors():
+        retention.purge(ctx.cfg, protected=retention.protected_paths(ctx.cfg, ctx.conn))
+    with db.transaction(ctx.conn):
+        workflow.set_meta(ctx.conn, RETENTION_PURGED_AT, now)
+
+
 def _work(ctx: workflow.Context) -> None:
     """Do the run's work; the retroactive rewrites run in it too (SPEC "Retroactive updates")."""
     workflow.free_dead_claims(ctx.conn)
-    with workflow.share_errors():
-        retention.purge(ctx.cfg, protected=retention.protected_paths(ctx.cfg, ctx.conn))
+    _purge_retention(ctx)
     clean_dossiers(ctx)
     # The comparison (SPEC "Retroactive updates"): rewrite chapters for comicinfo and publish below
     with workflow.share_errors():
@@ -296,7 +313,7 @@ def _drain_one_reach(ctx: workflow.Context, file_id: int, state: _DrainState) ->
         return
     if state.rework_full:
         return
-    if rework.queue(cfg, conn, [file_id], rework.QueueOptions(cap=state.cap, after_insert=_clear)):
+    if rework.queue(cfg, conn, [file_id], rework.QueueOptions(cap=state.cap, after_insert=_clear, quiet=True)):
         state.reworked += 1
     elif rewrite.in_flight_count(conn) >= state.cap:
         state.rework_full = True
@@ -423,7 +440,7 @@ def request_scan(ctx: workflow.Context, *, check_scans: bool = True, check_resto
     chapter_waiting = _chapter_waiting(ctx)
     waiting = rewrite_waiting + chapter_waiting
     if _is_awaited(ctx, previous, waiting):
-        log.info("%s: library scan requested at %s still awaited (%d chapter(s) wait)", ctx.part, previous, waiting)
+        log.debug("%s: library scan requested at %s still awaited (%d chapter(s) wait)", ctx.part, previous, waiting)
         return
     due = db.one_row(
         ctx.conn,
