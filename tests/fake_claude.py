@@ -132,8 +132,9 @@ class Run:
             self.listed = [line.split("\t")[0] for line in out.splitlines() if line]
             self.log.append(["list", code, self.listed])
         elif action.startswith("decide:"):
-            assert self.listed, f"fake_claude: {action!r} requires a non-empty prior 'list'"
-            self.log.extend(["decide", *junk("decide", cid, action.split(":")[1])] for cid in self.listed)
+            ids = self.listed or self.prompt_ids
+            assert ids, f"fake_claude: {action!r} requires a non-empty prior 'list' or prompt ids"
+            self.log.extend(["decide", *junk("decide", cid, action.split(":")[1])] for cid in ids)
         elif action.startswith("decide_batch:"):
             raw = action.split(":", 1)[1].strip()
             pairs = raw.split() if ":" in raw else [f"{cid}:{raw}" for cid in (self.listed or self.prompt_ids)]

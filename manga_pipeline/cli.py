@@ -783,9 +783,6 @@ def _junk_decide_batch(cfg: config.Config, args: argparse.Namespace, review_id: 
     if args.tokens:
         msg = "--batch takes ID:NATURE[:SUBJECT[:ORIGIN]] items, not positional arguments"
         raise workflow.Refused(msg)
-    if args.keep_rest:
-        msg = "--keep-rest goes with positional IDs junk, not --batch"
-        raise workflow.Refused(msg)
     if args.subject is not None or args.origin is not None:
         msg = "--subject and --origin go with positional IDs, not --batch (use ID:NATURE:SUBJECT:ORIGIN)"
         raise workflow.Refused(msg)
@@ -816,23 +813,13 @@ def junk_decide(cfg: config.Config, args: argparse.Namespace) -> None:
         _junk_decide_batch(cfg, args, review_id, decider)
         return
     ids, verdict = _parse_decide_tokens(args.tokens)
-    if args.keep_rest and verdict != "junk":
-        msg = f"--keep-rest goes with junk, not {verdict}"
-        raise workflow.Refused(msg)
-    labels = review.DecideLabels(subject=args.subject, origin=args.origin)
     with _junk_db(cfg) as conn:
-        if args.keep_rest:
-            kept, written = review.decide_junk_keeping_rest(conn, ids, review_id, db.now(conn), labels=labels)
-        elif args.subject is not None or args.origin is not None:
+        if args.subject is not None or args.origin is not None:
             items = [review.BatchItem(i, verdict, args.subject, args.origin) for i in ids]
             written = review.decide_batch(conn, items, review_id, db.now(conn))
-            kept = []
         else:
             written = review.decide(conn, ids, verdict, review_id, db.now(conn))
-            kept = []
     log.info("junk question(s) %s decided %s by %s (decisions %s)", ids, verdict, decider, written)
-    if kept:
-        log.info("junk question(s) %s kept as content by %s", [r.id for r in kept], decider)
 
 
 def _decision_line(row: decision_store.DecisionRow, acts: dict[int, list[str]]) -> str:
@@ -1384,7 +1371,7 @@ def _junk_resolve_commands(add_parser: Callable[..., argparse.ArgumentParser]) -
     res_retry.add_argument("series_id", type=int, metavar="SERIES_ID", help="series id (as status shows it)")
     res_retry.add_argument("key", nargs="?", metavar="KEY", help="only this resolver key value")
     res_retry.set_defaults(command="junk resolve-retry")
-    res_rec = add_parser("resolve-record", help="record a resolver outcome (inside junk resolve only)")
+    res_rec = add_parser("resolve-record")
     res_rec.add_argument("item", type=int, metavar="ITEM_ID", help="1-based item id from the resolver manifest")
     res_rec.add_argument("result", choices=resolver_store.ATTEMPT_RESULTS, help="attempt outcome")
     res_rec.set_defaults(command="junk resolve-record")
@@ -1417,11 +1404,6 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
     )
     decide.add_argument("--subject", choices=decision_store.SUBJECTS, help="optional subject label (not with unsure)")
     decide.add_argument("--origin", choices=decision_store.ORIGINS, help="optional origin label (not with unsure)")
-    decide.add_argument(
-        "--keep-rest",
-        action="store_true",
-        help="with junk, inside a review: keep the rest of the series it listed as content",
-    )
     decide.set_defaults(command="junk decide")
     rows = junk.add_parser("rows", help="the decisions of a series, or every decision, with history")
     rows.add_argument("series", nargs="?", help="a series key (its rules key); none: every decision")

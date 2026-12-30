@@ -66,7 +66,7 @@ A chapter's ready junk stage runs in 2 passes using the `scan` table (`junk/scan
 
 - Lists open reviewable questions (neither `offered`, `unsure`, nor at `junk.review_limit`) a series at a time up to `junk.review_batch`, starting when at least `junk.review_min` wait or the oldest has waited `junk.review_max_wait_minutes`; otherwise exits 0 recording `ok: nothing to review` or `ok: N question(s) waiting, under junk.review_min M`.
 - Pre-injects the listing and `show` details into Claude's user message, passing the static instructions via a temporary `--system-prompt-file` (unlinked in `finally`) (`claude -p` with `--strict-mcp-config`, `--setting-sources ""`, `--disable-slash-commands`, `--no-session-persistence`, and `--model` when `junk.claude_model` is set). Environment holds `CLAUDE_CODE_OAUTH_TOKEN` and `MANGA_JUNK_REVIEW_ID`, no `MANGA_PIPELINE_` variables, and a secret-scrubbed copy of `config.yaml`.
-- Allowed commands inside a review: `Read` in `paths.candidates`, `junk list`, `junk show`, `junk decide`, and `junk inspect` (no `--all`, no `--unsure`, and only questions/series that review listed).
+- Allowed commands inside a review: `Read` in `paths.candidates`, `junk decide`, and `junk inspect` (only questions/series that review listed).
 - Transcripts go to `<logging.dir>/junk-review.transcript.log` with base64 images omitted and the Claude token replaced by `[REDACTED]`.
 - Clean runs and `permission_denials` increment `reviews`; infrastructure errors clear `review_open` without incrementing. Reaching `junk.review_limit` sets `unsure = TRUE` and holds waiting chapters `needs_human`.
 - `junk review` syncs the `embedding` bank best-effort after cleanup and Claude sessions (over active non-`ml` `decision` rows with active `signature` keys and `nature IN ('content', 'junk')`, excluding active `no-train` images).
@@ -110,7 +110,7 @@ The bulk converter's decisions and sightings were imported once and stay in the 
 
 - `junk list [--all | --unsure]` — lists open questions (`--all` includes offered/unsure/stuck; `--unsure` lists only open unsure questions and held chapters).
 - `junk show ID…` — prints open questions' details, OCR text, reasons, cited decisions, waiting chapters, and image paths.
-- `junk decide ID… content|junk|contains-junk|unsure [--subject S] [--origin O] [--keep-rest]` and `junk decide --batch ID:NATURE[:SUBJECT[:ORIGIN]]…` — writes multi-key decisions atomically from `question.meta` (`unsure` forbids labels and sets `question.unsure = TRUE`; `--keep-rest` applies labels only to named `junk` IDs).
+- `junk decide ID… content|junk|contains-junk|unsure [--subject S] [--origin O]` and `junk decide --batch ID:NATURE[:SUBJECT[:ORIGIN]]…` — writes multi-key decisions atomically from `question.meta` (`unsure` forbids labels and sets `question.unsure = TRUE`).
 - `junk rows [SERIES]` / `junk row ROW… [--where [--series SERIES…]]` — lists decision history, tags, images, and sighted units decided now.
 - `junk redecide ROW… [content|junk|contains-junk] [--retire]` — re-decides or retires active non-search decisions in 1 act (strips wording keys on `contains junk`; refuses `found_by = 'search'`).
 - `junk no-train ROW… [--clear]` — sets or clears `no-train` in 1 undoable act (preserving `determiner`).

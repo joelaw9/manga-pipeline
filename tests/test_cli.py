@@ -1090,6 +1090,17 @@ def test_ocr_device_skipped_only_when_both_resolver_env_vars_set(site, monkeypat
     assert "OCR device" not in [c.name for c in cli.COMMANDS["junk cut"].all_checks(cut_args)]
 
 
+@budget(load="pure")
+def test_junk_resolve_record_is_hidden_from_help_but_parseable(capsys):
+    """`junk resolve-record` is omitted from `junk --help` while remaining parseable for `junk resolve`."""
+    with pytest.raises(SystemExit) as exc:
+        cli.parser().parse_args(["junk", "--help"])
+    assert exc.value.code == 0
+    assert "resolve-record" not in capsys.readouterr().out
+    parsed = cli.parser().parse_args(["junk", "resolve-record", "1", "resolved"])
+    assert (parsed.command, parsed.item, parsed.result) == ("junk resolve-record", 1, "resolved")
+
+
 @budget(load="fs")
 def test_junk_offer_adds_share_folders_check_only_with_file(site, monkeypatch):
     """`junk offer` adds `share folders` preflight check only when `--file` is passed."""
