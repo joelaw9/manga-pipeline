@@ -1751,7 +1751,14 @@ def test_publish_and_rewrite_finish_fsync_parent_folder_after_replace(world, mon
             )
         row = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (fid,))
         rewrite.finish(world.context(conn, "export"), row)
-    assert events == [("replace", target_rn), ("dir_fsync", series_dir), ("dir_fsync", old_rn.parent)]
+    assert events == [
+        ("link", target_rn),
+        ("dir_fsync", series_dir),
+        ("unlink", staged_rn),
+        ("dir_fsync", staged_rn.parent),
+        ("unlink", old_rn),
+        ("dir_fsync", old_rn.parent),
+    ], "rewrite.finish rename must place_new then unlink old and fsync old's parent folder"
 
 
 @budget(load="db", seconds=15)
