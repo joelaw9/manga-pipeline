@@ -21,7 +21,7 @@ import numpy as np
 from PIL import Image
 
 from manga_pipeline import config, errors, images
-from manga_pipeline.convert import covers, image, pages, plan, tools, vship
+from manga_pipeline.convert import covers, image, pages, plan, tools
 from manga_pipeline.stages import convert
 
 PAGE_FORMATS: frozenset[str] = frozenset(
@@ -261,7 +261,7 @@ def _encode_tool_members(
                         data = out_path.read_bytes()
                         replaced[m.name] = data
                         meta[m.archive_index] = (len(data), cw, ch)
-        except (tools.ToolError, vship.VshipError, RuntimeError, *images.DECODE_ERRORS) as e:
+        except (tools.ToolError, RuntimeError, *images.DECODE_ERRORS) as e:
             if errors.is_share_error(e):
                 raise
             msg = f"{opts.unit_label} re-encode failed: {e}"

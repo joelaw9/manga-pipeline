@@ -1677,3 +1677,46 @@ def test_a_share_error_or_a_scorer_error_in_a_spread_writes_nothing(site, monkey
     with pytest.raises(vship.VshipError):
         site.run(first)
     assert calibration(site, series_id) == {}, "the scorer's error fails the attempt, nothing written"
+
+
+@budget(load="pool")
+def test_a_scorer_error_costs_1_chapter_1_attempt_and_skips_convert_for_the_run(site):
+    series_id = site.series()
+    first, second = (site.chapter(series_id, pages(2, seed=s)) for s in (1, 2))
+    # claimed after both convert chapters: of another series, and discovered last
+    junk = add_chapter(site.conn, add_series(site.conn, "J"), "j1", stage="junk", number=1)
+
+    def gpu_lost(_ref, _dec):
+        msg = "GPU lost"
+        raise vship.VshipError(msg)
+
+    fake.SCORE[0] = gpu_lost
+    claims = []
+
+    def convert_stage(ctx, row):
+        claims.append(row["id"])
+        return convert.run(ctx, row)
+
+    def run():
+        ctx = workflow.context(site.cfg, site.conn, "process")
+        stages = {"junk": lambda _ctx, _chapter: workflow.Done(), "convert": convert_stage}
+        workflow.run_part(ctx, lambda c: workflow.drain(c, stages))
+        with db.transaction(site.conn):  # the junk chapter is done with; its convert is not this test's
+            site.conn.execute("UPDATE chapter SET status = 'done' WHERE id = %s", (junk,))
+        return ctx
+
+    ctx = run()
+    row = chapter(site.conn, first)
+    assert (row["status"], row["attempts"], row["last_error"]) == ("ready", 1, "VshipError: GPU lost")
+    assert row["retry_after"] is not None, "the failed chapter pauses as after any failure"
+    assert claims == [first], "no second convert chapter is claimed in the run"
+    assert chapter(site.conn, junk)["stage"] == "convert", "junk goes on after the scorer error"
+    assert workflow.get_meta(site.conn, f"{ctx.owner}.last_result") == "unreachable: gpu"
+
+    for _ in range(2):
+        with db.transaction(site.conn):
+            site.conn.execute("UPDATE chapter SET retry_after = NULL WHERE id = %s", (first,))
+        run()
+    assert claims == [first] * 3
+    assert (chapter(site.conn, first)["status"], chapter(site.conn, first)["attempts"]) == ("needs_human", 3)
+    assert chapter(site.conn, second)["attempts"] == 0, "the other chapter is never charged"

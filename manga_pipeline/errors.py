@@ -1,7 +1,7 @@
 """Errors the program raises below the command layer (SPEC "Parts", "Services").
 
-A service unreachable (handled by the workflow), a record retry (leaves a chapter ready at no attempt), a refusal
-(exit 2) and a command failure (exit 1, handled by the entry point).
+A service unreachable and a machine fault (handled by the workflow), a record retry (leaves a chapter ready at no
+attempt), a refusal (exit 2) and a command failure (exit 1, handled by the entry point).
 """
 
 import errno
@@ -30,6 +30,15 @@ class Unreachable(Exception):  # noqa: N818  # a signal, not an error (PEP 8: th
         super().__init__(f"{service}: {reason}" if reason else service)
         self.service = service
         self.reason = reason
+
+
+class MachineFaultError(Exception):
+    """The machine cannot do a stage's work, whichever chapter it is given.
+
+    From a stage: the chapter fails 1 attempt, and the part claims no chapter at that stage for the rest of the run.
+    """
+
+    service: ClassVar[str]
 
 
 class Refused(ValueError):  # noqa: N818  # a signal, not an error (PEP 8: the Error suffix is for errors)
