@@ -138,14 +138,14 @@ RESOLVE_CHECKS = (
     preflight.INPAINT_MODEL,
     preflight.JUNK_WORD_LISTS,
 )
-# junk cut reads downloads and retention originals on the share, extracts them into the scratch folder, and scans a
-# named chapter that holds no current scan again (OCR); it writes decisions, so it checks the fleet's version.
+# junk cut reads downloads and retention originals on the share, extracts them into the scratch folder, and runs
+# OCR for official staff credits (skipped inside junk resolve, whose startup already checked OCR device); it writes
+# decisions, so it checks the fleet's version.
 CUT_CHECKS = (
     *LOCKED_CHECKS,
     preflight.WORKFLOW_SETTINGS,
     preflight.FLEET_VERSION,
     preflight.SCRATCH_SPACE,
-    preflight.OCR_DEVICE,
 )
 # junk blank reads a download or its kept copy on the share and writes a sheet and a decision's kept images.
 BLANK_CHECKS = (*LOCKED_CHECKS, preflight.WORKFLOW_SETTINGS, preflight.FLEET_VERSION, preflight.SCRATCH_SPACE)
@@ -964,24 +964,24 @@ def junk_restore(args: argparse.Namespace, conn: db.Connection) -> None:
     log.info("junk knowledge restored from %s: %s", args.dir, counts)
 
 
+def _ocr_device_outside_resolve(_args: argparse.Namespace) -> tuple[preflight.Check, ...]:
+    """Skip OCR_DEVICE inside an active `junk resolve` session (its parent already verified it).
+
+    Checks env presence without calling `active_resolve()` because `_machine_settings` invokes `all_checks` outside
+    `_run`'s `workflow.Refused` handler.
+    """
+    if os.environ.get(resolver_store.RESOLVE_ID_VARIABLE) and os.environ.get(resolver_store.RESOLVE_DIR_VARIABLE):
+        return ()
+    return (preflight.OCR_DEVICE,)
+
+
+def junk_seams(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Draw seam sheets for a question, chapter, or published file (`junk seams`, read only)."""
+    _lines(cut.seams_sheet(cfg, args.args, is_file=args.file))
+
+
 def junk_cut(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
-    """Draw seam sheets (`--seams`), or propose/record a remembered cut (`junk cut`)."""
-    if args.seams:
-        if (
-            args.where
-            or args.range
-            or args.box
-            or args.resolves is not None
-            or args.record is not None
-            or args.apply_if_clean
-        ):
-            msg = "--seams draws sheets only: no position, range, --box, --resolves, --record, or --apply-if-clean"
-            raise workflow.Refused(msg)
-        _lines(cut.seams_sheet(cfg, args.seams, is_file=args.file))
-        return
-    if not args.where or not args.range:
-        msg = "junk cut takes --seams ... or [--file] ID[:PAGE] START:END"
-        raise workflow.Refused(msg)
+    """Propose or record a remembered cut (`junk cut`)."""
     if args.record is not None and args.apply_if_clean:
         msg = "--record and --apply-if-clean go apart"
         raise workflow.Refused(msg)
@@ -1022,26 +1022,19 @@ def junk_blank(cfg: config.Config, args: argparse.Namespace, conn: db.Connection
 
 
 def junk_resolve(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
-    """Run Claude's geometry resolver, or clear attempts for a series/key with `--retry`."""
+    """Run Claude's geometry resolver (`junk resolve`)."""
+    resolve_run.run(cfg, locked_connection(conn), scheduled=args.scheduled)
+
+
+def junk_resolve_retry(_cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
+    """Clear `resolver_attempt` rows at the current `METHOD_VERSION` for a series/key (`junk resolve-retry`)."""
     locked = locked_connection(conn)
-    if args.retry is not None:
-        if args.scheduled:
-            msg = "--retry is for a person, not --scheduled"
-            raise workflow.Refused(msg)
-        max_retry_args = 2
-        if not (1 <= len(args.retry) <= max_retry_args) or not args.retry[0].isdecimal():
-            msg = "junk resolve --retry takes SERIES_ID [KEY]"
-            raise workflow.Refused(msg)
-        series_id = int(args.retry[0])
-        key_val = args.retry[1] if len(args.retry) == max_retry_args else None
-        series = locked.execute("SELECT id, rules_key FROM series WHERE id = %s", (series_id,)).fetchone()
-        if series is None or not series["rules_key"]:
-            msg = f"series {series_id} not found or has no rules_key"
-            raise workflow.Refused(msg)
-        cleared = resolver_store.clear_attempt(locked, str(series["rules_key"]), key_value=key_val)
-        print(f"cleared {cleared} resolver attempt(s) for series {series_id} ({series['rules_key']})")
-        return
-    resolve_run.run(cfg, locked, scheduled=args.scheduled)
+    series = locked.execute("SELECT id, rules_key FROM series WHERE id = %s", (args.series_id,)).fetchone()
+    if series is None or not series["rules_key"]:
+        msg = f"series {args.series_id} not found or has no rules_key"
+        raise workflow.Refused(msg)
+    cleared = resolver_store.clear_attempt(locked, str(series["rules_key"]), key_value=args.key)
+    print(f"cleared {cleared} resolver attempt(s) for series {args.series_id} ({series['rules_key']})")
 
 
 def junk_resolve_record(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -1182,7 +1175,10 @@ COMMANDS: dict[str, Command] = {
     "junk no-train": Command((), None, None, (), _unlocked(junk_no_train)),
     "junk undo": Command((), None, None, (), _unlocked(junk_undo)),
     "junk backup": Command((), None, None, (), _unlocked(junk_backup)),
-    "junk cut": Command((), S, None, CUT_CHECKS, junk_cut),
+    "junk seams": Command(
+        (), None, None, INSPECT_CHECKS, _unlocked(junk_seams), extra_checks=_ocr_device_outside_resolve
+    ),
+    "junk cut": Command((), S, None, CUT_CHECKS, junk_cut, extra_checks=_ocr_device_outside_resolve),
     "junk blank": Command((), S, None, BLANK_CHECKS, junk_blank, extra_checks=_blank_extra_checks),
     "junk inspect": Command((), None, None, INSPECT_CHECKS, _unlocked(junk_inspect)),
     "junk offer": Command((), None, None, (), _unlocked(junk_offer), extra_checks=_offer_extra_checks),
@@ -1209,6 +1205,7 @@ COMMANDS: dict[str, Command] = {
         junk_resolve,
         automated=True,
     ),
+    "junk resolve-retry": Command(("junk-resolve",), None, None, (), junk_resolve_retry),
     "junk resolve-record": Command((), None, None, (), _unlocked(junk_resolve_record)),
     "junk worklist": Command((), None, None, (), _unlocked(junk_worklist)),
     "source survey": Command((), None, None, SOURCE_MEASURE_CHECKS, _unlocked(source_survey)),
@@ -1377,15 +1374,16 @@ def _junk_no_train_command(no_train: argparse.ArgumentParser) -> None:
 
 
 def _junk_resolve_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
-    """Add `junk resolve`, `junk resolve-record`, and `junk worklist` subparsers."""
+    """Add `junk resolve`, `junk resolve-retry`, `junk resolve-record`, and `junk worklist` subparsers."""
     resolve_ = add_parser("resolve", help="let Claude resolve kept worklist geometry (claude -p)")
-    resolve_.add_argument(
-        "--retry",
-        nargs="+",
-        metavar="ARG",
-        help="SERIES_ID [KEY]: clear resolver_attempt rows at the current METHOD_VERSION",
-    )
     resolve_.set_defaults(command="junk resolve")
+    res_retry = add_parser(
+        "resolve-retry",
+        help="clear resolver_attempt rows at the current METHOD_VERSION for a series or key",
+    )
+    res_retry.add_argument("series_id", type=int, metavar="SERIES_ID", help="series id (as status shows it)")
+    res_retry.add_argument("key", nargs="?", metavar="KEY", help="only this resolver key value")
+    res_retry.set_defaults(command="junk resolve-retry")
     res_rec = add_parser("resolve-record", help="record a resolver outcome (inside junk resolve only)")
     res_rec.add_argument("item", type=int, metavar="ITEM_ID", help="1-based item id from the resolver manifest")
     res_rec.add_argument("result", choices=resolver_store.ATTEMPT_RESULTS, help="attempt outcome")
@@ -1530,11 +1528,19 @@ def _junk_list_command(list_: argparse.ArgumentParser) -> None:
 
 
 def _junk_cut_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
-    """Add the junk decision commands that propose and record by digest: `junk cut` and `junk blank`."""
-    _junk_cut_command(add_parser("cut", help="seam sheets, and remembered cut proposals and their record"))
+    """Add the junk geometry commands: `junk seams`, `junk cut`, and `junk blank`."""
+    _junk_seams_command(add_parser("seams", help="draw seam sheets for a question, chapter, or published file"))
+    _junk_cut_command(add_parser("cut", help="remembered cut proposals and their record"))
     _junk_blank_command(
         add_parser("blank", help="name a mark's box or shape: a paint template the junk scan finds and blanks")
     )
+
+
+def _junk_seams_command(seams_: argparse.ArgumentParser) -> None:
+    """Add the `junk seams` arguments to its subparser."""
+    seams_.add_argument("args", nargs="+", metavar="ARG", help="QUESTION_ID, ID, or ID PAGE|START:END|head|tail")
+    seams_.add_argument("--file", action="store_true", help="target ID is a confirmed published file id")
+    seams_.set_defaults(command="junk seams")
 
 
 def _junk_blank_command(blank_: argparse.ArgumentParser) -> None:
@@ -1568,14 +1574,8 @@ def _junk_blank_command(blank_: argparse.ArgumentParser) -> None:
 
 def _junk_cut_command(cut_: argparse.ArgumentParser) -> None:
     """Add the `junk cut` arguments to its subparser."""
-    cut_.add_argument("where", nargs="?", metavar="ID[:PAGE]", help="chapter/file id, and optional archive page index")
-    cut_.add_argument("range", nargs="?", metavar="START:END", help="rows to cut (native with :PAGE, canvas otherwise)")
-    cut_.add_argument(
-        "--seams",
-        nargs="+",
-        metavar="ARG",
-        help="QUESTION_ID, ID, or ID PAGE|START:END|head|tail: seam sheets",
-    )
+    cut_.add_argument("where", metavar="ID[:PAGE]", help="chapter/file id, and optional archive page index")
+    cut_.add_argument("range", metavar="START:END", help="rows to cut (native with :PAGE, canvas otherwise)")
     cut_.add_argument("--box", metavar="X0,Y0,X1,Y1", help="explicit anchor box inside the cut rows")
     cut_.add_argument("--resolves", type=int, metavar="ID", help="active same-series decision this cut resolves")
     cut_.add_argument("--file", action="store_true", help="target ID is a confirmed published file id")

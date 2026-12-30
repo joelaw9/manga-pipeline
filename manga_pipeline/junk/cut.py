@@ -1,8 +1,8 @@
 """`junk cut` (SPEC "Junk decisions", decision commands): unified strip & pages remembered cuts.
 
-- `junk cut --seams QUESTION_ID`
-- `junk cut --seams CHAPTER`
-- `junk cut --seams CHAPTER PAGE|START:END|head|tail`
+- `junk seams [--file] QUESTION_ID`
+- `junk seams [--file] ID`
+- `junk seams [--file] ID PAGE|START:END|head|tail`
 - `junk cut CHAPTER[:PAGE] START:END [--box X0,Y0,X1,Y1] [--resolves ID] [--record DIGEST | --apply-if-clean]`
 
 Writes `found_by='search'` decisions with `geometry={"kind": "cut", "pad_top": ..., "pad_bottom": ...}` via
@@ -546,7 +546,7 @@ def _load_chapter_series(conn: db.Connection, chapter_id: int) -> tuple[db.Row, 
     return load_target(conn, chapter_id, is_file=False, verb="cut")
 
 
-# ---------------------------------------------------------------- --seams
+# ---------------------------------------------------------------- junk seams
 
 
 def _resolve_seams_target(
@@ -556,11 +556,11 @@ def _resolve_seams_target(
     is_file: bool = False,
 ) -> tuple[db.Row, db.Row, canvas.Layout, db.Row | None, str | None]:
     if not args or len(args) > SEAM_ARGS_MAX:
-        msg = "--seams takes QUESTION_ID, CHAPTER, or CHAPTER PAGE|START:END|head|tail"
+        msg = "junk seams takes QUESTION_ID, CHAPTER, or CHAPTER PAGE|START:END|head|tail"
         raise workflow.Refused(msg)
     first = args[0]
     if not first.isdecimal():
-        msg = f"--seams takes a numeric id, got {first!r}"
+        msg = f"junk seams takes a numeric id, got {first!r}"
         raise workflow.Refused(msg)
     ident = int(first)
     if is_file:
@@ -850,7 +850,7 @@ def _seams_pages(
             raise workflow.Refused(msg)
         end_pages = [found]
     else:
-        msg = f"--seams on a pages series takes PAGE, head, or tail, got {spec!r}"
+        msg = f"junk seams on a pages series takes PAGE, head, or tail, got {spec!r}"
         raise workflow.Refused(msg)
     out: list[str] = []
     for lp in end_pages:
@@ -877,7 +877,7 @@ def _seams_strip(
         a, b = parse_row_range(spec)
         windows = [(f"{a}-{b}", (max(0, a - CONTEXT), min(h, b + CONTEXT)))]
     else:
-        msg = f"--seams on a strip series takes head, tail, or START:END, got {spec!r}"
+        msg = f"junk seams on a strip series takes head, tail, or START:END, got {spec!r}"
         raise workflow.Refused(msg)
     out: list[str] = []
     for label, win in windows:
@@ -887,7 +887,7 @@ def _seams_strip(
 
 
 def seams_sheet(cfg: config.Config, args: Sequence[str], *, is_file: bool = False) -> list[str]:
-    """Draw seam sheets for a question, chapter, published file, page, or strip window (`junk cut --seams`)."""
+    """Draw seam sheets for a question, chapter, published file, page, or strip window (`junk seams`)."""
     with db.read_only_snapshot(cfg) as conn:
         target, _, layout, pub_fallback, spec = _resolve_seams_target(conn, args, is_file=is_file)
         dossier = load_dossier(conn, target, pub_fallback, is_file=is_file)

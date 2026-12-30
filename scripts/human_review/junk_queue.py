@@ -145,7 +145,7 @@ def listing(cfg: config.Config, conn: db.Connection) -> Listing:
             chapters=waiting.get(r.id, []),
             bundle=[],
             ml=ml.get(r.id),
-            seams=f"junk cut --seams {r.id}",
+            seams=f"junk seams {r.id}",
             created_at=created.get(r.id, ""),
         )
         for r in rows

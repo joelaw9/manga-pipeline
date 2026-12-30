@@ -67,7 +67,8 @@ ARGV = {
     "junk no-train": ["junk", "no-train", "1"],
     "junk undo": ["junk", "undo", "1"],
     "junk backup": ["junk", "backup", "bak"],
-    "junk cut": ["junk", "cut", "--seams", "1"],
+    "junk seams": ["junk", "seams", "1"],
+    "junk cut": ["junk", "cut", "1:0", "0:10"],
     "junk blank": ["junk", "blank", "1:0", "0,0,10,10"],
     "file remove": ["file", "remove", "1", "--yes"],
     "junk inspect": ["junk", "inspect", "1"],
@@ -79,6 +80,7 @@ ARGV = {
     "junk restore": ["junk", "restore", "bak"],
     "junk review": ["junk", "review"],
     "junk resolve": ["junk", "resolve"],
+    "junk resolve-retry": ["junk", "resolve-retry", "1"],
     "junk resolve-record": ["junk", "resolve-record", "1", "resolved"],
     "junk worklist": ["junk", "worklist"],
     "source survey": ["source", "survey"],
@@ -163,6 +165,7 @@ SPEC = {
     "junk no-train": (set(), None, []),
     "junk undo": (set(), None, []),
     "junk backup": (set(), None, []),
+    "junk seams": (set(), None, [*LOCKED, "scratch space", "OCR device"]),
     "junk cut": ({"idle"}, None, [*LOCKED, "workflow settings", "fleet version", "scratch space", "OCR device"]),
     "junk blank": ({"idle"}, None, [*LOCKED, "workflow settings", "fleet version", "scratch space"]),
     "file remove": ({"idle"}, None, [*LOCKED, "workflow settings", "share ownership"]),
@@ -197,6 +200,7 @@ SPEC = {
             "junk word lists",
         ],
     ),
+    "junk resolve-retry": ({"junk-resolve"}, None, []),
     "junk resolve-record": (set(), None, []),
     "junk worklist": (set(), None, []),
     "source survey": (set(), None, ["workflow settings", "service settings", "share folders"]),
@@ -1028,10 +1032,62 @@ def test_junk_cut_with_stale_fleet_digest_exits_4(tmp_path, monkeypatch, capsys)
     with closing(db.connect(cfg)) as conn, db.transaction(conn):
         fleet.store(conn, cfg, built={"program": "stale"})
     cfg_path = str(config_file(tmp_path, cfg))
-    assert cli.main(["--config", cfg_path, "junk", "cut", "--seams", "1"]) == 4, (
+    assert cli.main(["--config", cfg_path, "junk", "cut", "1:0", "0:10"]) == 4, (
         "junk cut must stop with exit 4 when the fleet digest is stale"
     )
     assert "fleet version" in capsys.readouterr().err
+
+
+@budget(load="db", seconds=5)
+def test_junk_resolve_retry_holds_only_junk_resolve_lock_and_runs_no_preflight(tmp_path, monkeypatch, capsys):
+    """`junk resolve-retry` clears attempts with no Claude/OCR/inpaint preflight, exits 3 on junk-resolve lock."""
+    site = Site(tmp_path, monkeypatch)
+    cfg = site.cfg
+    cfg["junk"]["claude_path"] = "no-such-claude-bin"
+    cfg["junk"]["claude_token"] = None
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET rules_key = 'Alpha' WHERE id = %s", (sid,))
+            conn.execute(
+                "INSERT INTO resolver_attempt (series_key, key_kind, key_value, method_version, result, tried_at) "
+                "VALUES ('Alpha', 'signature', 'k1', 1, 'failed', '2026-01-01T00:00:00+00:00')"
+            )
+    cfg_path = str(config_file(tmp_path, cfg))
+    with running(cfg, "junk-resolve"):
+        assert cli.main(["--config", cfg_path, "junk", "resolve-retry", str(sid)]) == 3
+    with running(cfg, "process"):
+        assert cli.main(["--config", cfg_path, "junk", "resolve-retry", str(sid)]) == 0
+    assert "cleared 1 resolver attempt(s)" in capsys.readouterr().out
+
+
+@budget(load="fs")
+def test_ocr_device_skipped_only_when_both_resolver_env_vars_set(site, monkeypatch):
+    """`junk cut` and `junk seams` skip OCR_DEVICE inside an active resolve; half-set env does not crash --set."""
+    seen: list[list[str]] = []
+    monkeypatch.setattr(preflight, "run", lambda _cfg, checks: seen.append([c.name for c in checks]))
+    for name in ("junk cut", "junk seams"):
+        monkeypatch.setitem(cli.COMMANDS, name, dataclasses.replace(cli.COMMANDS[name], handler=lambda *_a: None))
+    prefix = [a for item in site for a in ("--set", item)]
+
+    monkeypatch.delenv("MANGA_JUNK_RESOLVE_ID", raising=False)
+    monkeypatch.delenv("MANGA_JUNK_RESOLVE_DIR", raising=False)
+    assert cli.main([*prefix, "junk", "seams", "1"]) == 0
+    assert "OCR device" in seen[-1]
+
+    monkeypatch.setenv("MANGA_JUNK_RESOLVE_ID", "rid")
+    monkeypatch.delenv("MANGA_JUNK_RESOLVE_DIR", raising=False)
+    with pytest.raises(SystemExit) as exc:
+        cli.main([*prefix, "--set", "export.rewrites_open=1", "junk", "cut", "1:0", "0:10"])
+    assert exc.value.code == 2
+    assert cli.main([*prefix, "junk", "seams", "1"]) == 0
+    assert "OCR device" in seen[-1], "half-set resolver env keeps OCR device check and does not crash"
+
+    monkeypatch.setenv("MANGA_JUNK_RESOLVE_DIR", "rdir")
+    assert cli.main([*prefix, "junk", "seams", "1"]) == 0
+    assert "OCR device" not in seen[-1]
+    cut_args = cli.parser().parse_args(["junk", "cut", "1:0", "0:10"])
+    assert "OCR device" not in [c.name for c in cli.COMMANDS["junk cut"].all_checks(cut_args)]
 
 
 @budget(load="fs")

@@ -110,7 +110,7 @@ def test_queue_list_returns_open_rows_with_states_and_seams_hint(site):
     assert closed not in want
     states = {c["id"]: c["state"] for c in data["items"]}
     assert states == {held: "held", stuck: "held", offered: "offered", in_review: "review", queued: "queued"}
-    assert all(c["seams"] == f"junk cut --seams {c['id']}" for c in data["items"])
+    assert all(c["seams"] == f"junk seams {c['id']}" for c in data["items"])
     assert data["subjects"] == list(decision_store.SUBJECTS)
     assert data["origins"] == list(decision_store.ORIGINS)
     assert data["tags"] == list(decision_store.FEEDBACK_TAGS)

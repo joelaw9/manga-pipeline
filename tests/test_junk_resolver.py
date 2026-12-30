@@ -270,7 +270,7 @@ def test_file_fallback_resolver_sheets_guards_and_determiner(site, tmp_path, mon
     ins_sheet = next(line.split("sheet: ", 1)[1] for line in ins_lines if line.startswith("sheet: "))
     assert Path(ins_sheet).parent == resolve_dir
 
-    # cut --file --seams renders both-sides candidates and writes into MANGA_JUNK_RESOLVE_DIR.
+    # junk seams --file renders both-sides candidates and writes into MANGA_JUNK_RESOLVE_DIR.
     seam_lines = cut.seams_sheet(site.cfg, [str(pf_id), "0"], is_file=True)
     seam_sheet = next(line.split("sheet: ", 1)[1] for line in seam_lines if line.startswith("sheet: "))
     assert Path(seam_sheet).parent == resolve_dir
@@ -582,6 +582,7 @@ def test_resolve_command_allows_only_resolver_tools(tmp_path):
     resolve_dir = tmp_path / "resolve"
     cmd = resolve_run.command(cfg_data, "junk", resolve_dir)
     joined = " ".join(cmd)
+    assert "Bash(junk seams *)" in joined
     assert "Bash(junk cut *)" in joined
     assert "Bash(junk blank *)" in joined
     assert "Bash(junk inspect *)" in joined
@@ -653,8 +654,8 @@ def test_resolve_run_end_to_end_and_failure_never_sets_needs_human(site, tmp_pat
     assert "[REDACTED]" in transcript_text
     assert token not in transcript_text
 
-    # Verify --retry clears the attempt via CLI.
-    assert cli.main(["--config", str(cfg_path), "junk", "resolve", "--retry", str(sid)]) == 0
+    # Verify junk resolve-retry clears the attempt via CLI.
+    assert cli.main(["--config", str(cfg_path), "junk", "resolve-retry", str(sid)]) == 0
     with closing(db.connect(cfg)) as conn:
         assert db.one_row(conn, "SELECT count(*) FROM resolver_attempt")[0] == 0
 
@@ -675,7 +676,7 @@ def test_resolve_run_end_to_end_and_failure_never_sets_needs_human(site, tmp_pat
         assert db.one_row(conn, "SELECT count(*) FROM chapter WHERE status = 'needs_human'")[0] == 0
 
     # Non-zero exit records error meta, raises ReviewError, and never sets needs_human.
-    assert cli.main(["--config", str(cfg_path), "junk", "resolve", "--retry", str(sid)]) == 0
+    assert cli.main(["--config", str(cfg_path), "junk", "resolve-retry", str(sid)]) == 0
     fail_script = tmp_path / "fail_claude.py"
     fail_script.write_text("import sys; sys.exit(2)\n", encoding="utf-8")
     fail_exe = _write_exe(tmp_path, "claude-fail", fail_script)
