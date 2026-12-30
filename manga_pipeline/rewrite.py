@@ -986,11 +986,24 @@ def finish_all(ctx: workflow.Context) -> set[int]:
     return finished
 
 
+def _place_staged(staged: Path, target: Path, old: Path) -> None:
+    if target == old:
+        staged.replace(target)
+        archive.fsync_dir(target.parent)
+        return
+    try:
+        archive.place_new(staged, target)
+    except FileExistsError as e:
+        msg = f"{target} is already in the library; a library file is never overwritten"
+        raise FileExistsError(msg) from e
+
+
 def finish(ctx: workflow.Context, row: db.Row) -> None:
     """Do the file acts of 1 queued rewrite, each recorded on the row once done (pending_step).
 
     So a retry starts at the next: 1 the staged file's time set to now; 2 the old file hard-linked into retention
-    (pending_previous names the link); 3 the staged file renamed over the target; 4 a renamed file's old name removed;
+    (pending_previous names the link); 3 the staged file placed at the target (hard-linked for a rename, replaced for
+    a same-name rewrite); 4 a renamed file's old name removed;
     5 the row takes the new path, size and volume (a better copy's original and previous too).
 
     A restore's staged file is a hard link to the previous version, made here while it is missing before the rename
@@ -1018,11 +1031,7 @@ def finish(ctx: workflow.Context, row: db.Row) -> None:
             )
         step = record_step(conn, row["id"], STEP_RETAINED)
     if step < STEP_RENAMED:
-        if target != old and errors.exists(target):
-            msg = f"{target} is already in the library; a library file is never overwritten"
-            raise FileExistsError(msg)
-        staged.replace(target)
-        archive.fsync_dir(target.parent)
+        _place_staged(staged, target, old)
         step = record_step(conn, row["id"], STEP_RENAMED)
     if step < STEP_OLD_REMOVED:
         if target != old and errors.exists(old):

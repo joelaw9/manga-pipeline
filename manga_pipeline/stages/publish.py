@@ -161,7 +161,7 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     """Rename the staged CBZ into the series' folder as it is now, never over a library file, and record the result.
 
     A target already in the library or queued for another file (queued), or one left at another size by a lost
-    staged file, is needs_human; a rename done before a crash carries on. The record: the published file
+    staged file, is needs_human; a placement done before a crash carries on. The record: the published file
     (unconfirmed), the handled chapter, the series' due scan.
     """
     # The series' folder as it is now (a person may have linked it again since comicinfo named the file): the name
@@ -178,18 +178,17 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     if _row_busy(ctx.conn, library_path, chapter["id"]):
         return workflow.NeedsHuman(f"{target} has open work on its gone file's row; settle it first")
     if errors.exists(staged):
-        if errors.exists(target):
-            return workflow.NeedsHuman(f"{target} is already in the library; a library file is never overwritten")
         workflow.holds_claim(ctx, chapter)
-        # ponytail: check-then-replace; only another writer in the same folder in between could lose a file.
-        staged.replace(target)
-        archive.fsync_dir(target.parent)
+        try:
+            archive.place_new(staged, target)
+        except FileExistsError:
+            return workflow.NeedsHuman(f"{target} is already in the library; a library file is never overwritten")
     elif not errors.exists(target):
         msg = f"neither the staged {staged} nor the published {target} exists"
         raise FileNotFoundError(msg)
     elif target.stat().st_size != chapter["staged_size"]:
         return workflow.NeedsHuman(f"{target} is already in the library at another size; the staged file is gone")
-    # else: the rename happened before a crash; carry on
+    # else: the placement happened before a crash; carry on
 
     def record(conn: db.Connection) -> None:
         if _row_busy(conn, library_path, chapter["id"]):

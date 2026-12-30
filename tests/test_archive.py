@@ -734,3 +734,39 @@ def test_append_member_fsyncs_parent_folder_after_backup_replace(tmp_path, monke
     assert events == [("replace", cbz.with_name(cbz.name + ".cd.bak")), ("dir_fsync", tmp_path)], (
         "append_member must fsync the parent folder after placing .cd.bak on POSIX"
     )
+
+
+@budget(load="fs")
+def test_place_new_links_recovers_same_inode_and_refuses_collision(tmp_path):
+    """place_new hard-links without overwriting, recovers when staged and target share an inode, and rejects clashes."""
+    src_dir = tmp_path / "staging"
+    dst_dir = tmp_path / "library"
+    src_dir.mkdir()
+    dst_dir.mkdir()
+
+    # 1. Fresh placement creates target and removes staged
+    staged = src_dir / "ch1.cbz"
+    target = dst_dir / "Ch.1.cbz"
+    staged.write_bytes(b"chapter-1")
+    archive.place_new(staged, target)
+    assert not staged.exists()
+    assert target.read_bytes() == b"chapter-1"
+
+    # 2. Retry after crash between os.link and staged.unlink recovers cleanly
+    staged2 = src_dir / "ch2.cbz"
+    target2 = dst_dir / "Ch.2.cbz"
+    staged2.write_bytes(b"chapter-2")
+    os.link(staged2, target2)
+    archive.place_new(staged2, target2)
+    assert not staged2.exists()
+    assert target2.read_bytes() == b"chapter-2"
+
+    # 3. Genuine collision with distinct inode raises FileExistsError leaving both intact
+    staged3 = src_dir / "ch3.cbz"
+    target3 = dst_dir / "Ch.3.cbz"
+    staged3.write_bytes(b"new-chapter-3")
+    target3.write_bytes(b"existing-chapter-3")
+    with pytest.raises(FileExistsError):
+        archive.place_new(staged3, target3)
+    assert staged3.read_bytes() == b"new-chapter-3"
+    assert target3.read_bytes() == b"existing-chapter-3"

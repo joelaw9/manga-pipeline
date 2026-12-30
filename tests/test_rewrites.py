@@ -1605,64 +1605,76 @@ def test_diff_orders_hand_edits_and_skips_unconfirmed_or_busy_files(world):
     assert f"library/{SERIES}/Ch.3.cbz" not in queued_paths, "busy file excluded"
 
 
-def _track_posix_dir_fsync(monkeypatch, folder: Path) -> list[tuple[str, Path]]:
-    """Patch POSIX platform and os/Path hooks to record replace and parent-folder fsync events."""
-    events: list[tuple[str, Path]] = []
-    real_platform = sys.platform
-    real_replace = Path.replace
-    real_open = os.open
-    real_fsync = os.fsync
-    real_close = os.close
-    dir_fds: set[int] = set()
-
-    def track_replace(self, target):
-        events.append(("replace", Path(target)))
-        return real_replace(self, target)
+def _patch_posix_dir_fds(monkeypatch, real_platform: str, tracked: set[Path], events: list[tuple[str, Path]]) -> None:
+    real_open, real_fsync, real_close = os.open, os.fsync, os.close
+    dir_fds: dict[int, Path] = {}
 
     def track_open(path, flags, *args, **kwargs):
-        if Path(path) == folder:
-            fd = 9101 if real_platform == "win32" else real_open(path, flags, *args, **kwargs)
-            dir_fds.add(fd)
+        p = Path(path)
+        if p in tracked:
+            fd = 9101 + len(dir_fds) if real_platform == "win32" else real_open(path, flags, *args, **kwargs)
+            dir_fds[fd] = p
             return fd
         return real_open(path, flags, *args, **kwargs)
 
     def track_fsync(fd):
         if fd in dir_fds:
-            events.append(("dir_fsync", folder))
-            if real_platform != "win32":
-                real_fsync(fd)
-            return
+            events.append(("dir_fsync", dir_fds[fd]))
+            if real_platform == "win32":
+                return
         real_fsync(fd)
 
     def track_close(fd):
         if fd in dir_fds:
-            dir_fds.discard(fd)
-            if real_platform != "win32":
-                real_close(fd)
-            return
+            dir_fds.pop(fd)
+            if real_platform == "win32":
+                return
         real_close(fd)
 
-    monkeypatch.setattr(sys, "platform", "linux")
-    monkeypatch.setattr(Path, "replace", track_replace)
     monkeypatch.setattr(os, "open", track_open)
     monkeypatch.setattr(os, "fsync", track_fsync)
     monkeypatch.setattr(os, "close", track_close)
+
+
+def _track_posix_dir_fsync(monkeypatch, *folders: Path) -> list[tuple[str, Path]]:
+    """Patch POSIX platform and os/Path hooks to record replace, link, unlink, and parent-folder fsync events."""
+    events: list[tuple[str, Path]] = []
+    real_platform = sys.platform
+    real_replace, real_link, real_unlink = Path.replace, os.link, Path.unlink
+
+    def track_replace(self, target):
+        events.append(("replace", Path(target)))
+        return real_replace(self, target)
+
+    def track_link(src, dst, *args, **kwargs):
+        events.append(("link", Path(dst)))
+        return real_link(src, dst, *args, **kwargs)
+
+    def track_unlink(self, *args, **kwargs):
+        events.append(("unlink", Path(self)))
+        return real_unlink(self, *args, **kwargs)
+
+    monkeypatch.setattr(sys, "platform", "linux")
+    monkeypatch.setattr(Path, "replace", track_replace)
+    monkeypatch.setattr(os, "link", track_link)
+    monkeypatch.setattr(Path, "unlink", track_unlink)
+    _patch_posix_dir_fds(monkeypatch, real_platform, set(folders), events)
     return events
 
 
 @budget(load="db", seconds=15)
 def test_publish_and_rewrite_finish_fsync_parent_folder_after_replace(world, monkeypatch):
-    """publish.run and rewrite.finish fsync the series folder on POSIX after renaming a CBZ into the library."""
+    """publish.run uses place_new (link + both dir fsyncs); same-name rewrite.finish replaces and fsyncs."""
     library(world)
     ((sid, fid, lib_path),) = world.rows(
         "SELECT series_id, id, library_path FROM published_file WHERE library_path = %s",
         f"library/{SERIES}/Ch.3.cbz",
     )
     series_dir = world.library / SERIES
-    events = _track_posix_dir_fsync(monkeypatch, series_dir)
-
-    # 1. publish.run
     staged_pub = config.abs_path(world.cfg["paths"]["staging"]) / "pub-ch4.cbz"
+    events = _track_posix_dir_fsync(monkeypatch, series_dir, staged_pub.parent)
+
+    # 1. publish.run (new file via archive.place_new)
     staged_pub.write_bytes(cbz(pages=4, seed="pub4"))
     target_pub = series_dir / "Ch.4.cbz"
     ((cid,),) = world.rows(
@@ -1683,9 +1695,12 @@ def test_publish_and_rewrite_finish_fsync_parent_folder_after_replace(world, mon
         chapter = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
         outcome = publish.run(ctx, chapter)
     assert isinstance(outcome, workflow.Done)
-    assert events == [("replace", target_pub), ("dir_fsync", series_dir)], (
-        "publish.run must fsync the series folder after renaming the staged CBZ into the library"
-    )
+    assert events == [
+        ("link", target_pub),
+        ("dir_fsync", series_dir),
+        ("unlink", staged_pub),
+        ("dir_fsync", staged_pub.parent),
+    ], "publish.run must link, fsync target dir, unlink staged, and fsync staging dir"
 
     # 2. rewrite.finish
     events.clear()
@@ -1946,3 +1961,118 @@ def test_refresh_covers_defers_only_active_ok_work_up_to_one_hour(world, monkeyp
     assert refreshed == [kid]
     assert world.rows("SELECT value FROM meta WHERE key = %s", key) == []
     assert world.rows("SELECT carry_cover FROM published_file WHERE id = %s", fid1) == [(None,)]
+
+
+@budget(load="db", seconds=15)
+def test_place_new_crash_recovery_and_collision_in_publish_and_rewrite(world):
+    """publish.run and rewrite.finish recover from same-inode crash leftovers and refuse distinct collisions."""
+    library(world)
+    ((sid, fid, lib_path),) = world.rows(
+        "SELECT series_id, id, library_path FROM published_file WHERE library_path = %s",
+        f"library/{SERIES}/Ch.3.cbz",
+    )
+    series_dir = world.library / SERIES
+    staging = config.abs_path(world.cfg["paths"]["staging"])
+
+    # 1. publish.run recovers when staged and target share an inode
+    staged_pub = staging / "pub-crash.cbz"
+    data_pub = cbz(pages=4, seed="pub-crash")
+    staged_pub.write_bytes(data_pub)
+    target_pub = series_dir / "Ch.4.cbz"
+    os.link(staged_pub, target_pub)
+    ((cid,),) = world.rows(
+        """INSERT INTO chapter (series_id, kind, identity, number, stage, status, claimed_by, download_path,
+            content_digest, staged_path, staged_size, library_path, comicinfo_series, comicinfo_number, naming_kind,
+            naming_volume_source, convert_result, discovered_at, updated_at)
+        VALUES (%s, 'download', '["",null,null,4,""]', 4, 'publish', 'claimed', 'export', 'downloads/Src/S/Ch.4.cbz',
+            'digest4c', 'staging/pub-crash.cbz', %s, %s, %s, '4', 'main', 'none', '{"cover":null}',
+            '2026-01-01', '2026-01-01')
+        RETURNING id""",
+        sid,
+        staged_pub.stat().st_size,
+        f"library/{SERIES}/Ch.4.cbz",
+        SERIES,
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        out = publish.run(
+            world.context(conn, "export"), db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        )
+    assert isinstance(out, workflow.Done)
+    assert not staged_pub.exists()
+    assert target_pub.read_bytes() == data_pub
+
+    # 2. publish.run returns NeedsHuman on distinct collision without overwriting target
+    staged_col = staging / "pub-col.cbz"
+    staged_col.write_bytes(cbz(pages=4, seed="pub-col"))
+    target_col = series_dir / "Ch.5.cbz"
+    target_col.write_bytes(b"foreign-file")
+    ((cid2,),) = world.rows(
+        """INSERT INTO chapter (series_id, kind, identity, number, stage, status, claimed_by, download_path,
+            content_digest, staged_path, staged_size, library_path, comicinfo_series, comicinfo_number, naming_kind,
+            naming_volume_source, convert_result, discovered_at, updated_at)
+        VALUES (%s, 'download', '["",null,null,5,""]', 5, 'publish', 'claimed', 'export', 'downloads/Src/S/Ch.5.cbz',
+            'digest5c', 'staging/pub-col.cbz', %s, %s, %s, '5', 'main', 'none', '{"cover":null}',
+            '2026-01-01', '2026-01-01')
+        RETURNING id""",
+        sid,
+        staged_col.stat().st_size,
+        f"library/{SERIES}/Ch.5.cbz",
+        SERIES,
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        out2 = publish.run(
+            world.context(conn, "export"), db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid2,))
+        )
+    assert isinstance(out2, workflow.NeedsHuman)
+    assert target_col.read_bytes() == b"foreign-file"
+
+    # 3. rewrite.finish (rename) recovers when staged and target share an inode
+    staged_rw = staging / "rw-crash.cbz"
+    staged_rw.write_bytes(cbz(pages=4, seed="rw-crash", comicinfo=comicinfo(Series=SERIES, Number=3, Volume=2)))
+    target_rw = series_dir / "Vol.2 Ch.3.cbz"
+    os.link(staged_rw, target_rw)
+    with closing(db.connect(world.cfg)) as conn:
+        with db.transaction(conn):
+            conn.execute(
+                """UPDATE published_file
+                SET pending_path = %s, pending_staged = %s, pending_size = %s,
+                    pending_volume = '2', pending_step = %s
+                WHERE id = %s""",
+                (
+                    config.to_stored(world.cfg, target_rw),
+                    config.to_stored(world.cfg, staged_rw),
+                    staged_rw.stat().st_size,
+                    rewrite.STEP_RETAINED,
+                    fid,
+                ),
+            )
+        row = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (fid,))
+        rewrite.finish(world.context(conn, "export"), row)
+    assert not staged_rw.exists()
+    assert target_rw.exists()
+    assert not config.to_local(world.cfg, lib_path).exists()
+
+    # 4. rewrite.finish (rename) raises FileExistsError on distinct collision leaving target intact
+    staged_rw_col = staging / "rw-col.cbz"
+    staged_rw_col.write_bytes(cbz(pages=4, seed="rw-col", comicinfo=comicinfo(Series=SERIES, Number=3, Volume=3)))
+    target_rw_col = series_dir / "Vol.3 Ch.3.cbz"
+    target_rw_col.write_bytes(b"existing-vol3")
+    with closing(db.connect(world.cfg)) as conn:
+        with db.transaction(conn):
+            conn.execute(
+                """UPDATE published_file
+                SET pending_path = %s, pending_staged = %s, pending_size = %s,
+                    pending_volume = '3', pending_step = %s
+                WHERE id = %s""",
+                (
+                    config.to_stored(world.cfg, target_rw_col),
+                    config.to_stored(world.cfg, staged_rw_col),
+                    staged_rw_col.stat().st_size,
+                    rewrite.STEP_RETAINED,
+                    fid,
+                ),
+            )
+        row = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (fid,))
+        with pytest.raises(FileExistsError, match="never overwritten"):
+            rewrite.finish(world.context(conn, "export"), row)
+    assert target_rw_col.read_bytes() == b"existing-vol3"
