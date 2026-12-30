@@ -53,15 +53,26 @@ def work(ctx: workflow.Context) -> None:
     The reports go even when the work ended early (SPEC "Needs human"); the run's result then records the send too.
     """
     terminated = False
+    failed = True
     try:
         _work(ctx)
     except SystemExit:
         terminated = True
         raise
+    except workflow.Unreachable:
+        failed = False
+        raise
+    else:
+        failed = False
     finally:
         if not terminated:
-            incidents.check_key_refused(ctx.conn, ctx.kavita)
-            notify.send(ctx.conn, ctx.discord)
+            try:
+                incidents.check_key_refused(ctx.conn, ctx.kavita)
+                notify.send(ctx.conn, ctx.discord)
+            except db.Error as e:
+                if not failed:
+                    raise
+                log.warning("%s: cleanup skipped after error: %s", ctx.part, e)
 
 
 def _work(ctx: workflow.Context) -> None:

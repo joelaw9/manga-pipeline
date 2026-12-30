@@ -1122,3 +1122,30 @@ def test_known_junk_wording_height(tmp_path):
         assert agreed == 201
         assert type(agreed) is int
         assert dec.known_junk_wording_height("never seen anywhere before") is None
+
+
+@budget(load="db")
+def test_own_decisions_contract_and_scoping(tmp_path):
+    """own_decisions requires a tx, handles empty input, KeyErrors on unloaded keys, and ignores other series."""
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        with pytest.raises(RuntimeError, match="transaction"):
+            decision_store.own_decisions(conn, ["s1"])
+        with db.transaction(conn):
+            assert decision_store.own_decisions(conn, []) == {}
+            s1_sig = _sig(0x1111_2222_3333_4444)
+            s2_sig = _sig(0xAAAA_BBBB_CCCC_DDDD)
+            decision_store.upsert(
+                conn,
+                DecisionWrite("s1", "junk", "human", "2026-12-20T00:00:00Z", (KeySpec("signature", s1_sig),)),
+            )
+            decision_store.upsert(
+                conn,
+                DecisionWrite("s2", "content", "human", "2026-12-20T00:00:00Z", (KeySpec("signature", s2_sig),)),
+            )
+            scoped = decision_store.own_decisions(conn, ["s1"])
+            assert set(scoped) == {"s1"}
+            with pytest.raises(KeyError):
+                _ = scoped["s2"]
+            assert scoped["s1"].own_sig(images.sig_from_str(s1_sig)) is not None
+            assert scoped["s1"].own_sig(images.sig_from_str(s2_sig)) is None

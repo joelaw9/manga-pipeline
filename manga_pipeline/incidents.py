@@ -1,12 +1,14 @@
-"""Incidents (SPEC "Needs human"): stalls, downloads, key refusal, rewrites, covers, reviews, pause, ML, checks.
+"""Incidents (SPEC "Needs human"): stalls, downloads, key refusal, unreadable files, rewrites, covers, reviews, etc.
 
 Each is queued as a report of kind `incident` (notify), whose text names the incident's start where it has one, so the
 queue's unique key sends it once while it lasts. `watch` finds the 8 watch-checked incidents every hour and sends what
 is queued (while paused, `--scheduled watch` still checks long pauses via `watch_paused`); intake and export queue the
-key incident and intake's metadata step removes it, once sent, when Kavita answers.
+key incident (intake also queues unreadable published files found at validate) and intake's metadata step removes the
+key incident, once sent, when Kavita answers.
 """
 
 import logging
+from collections.abc import Mapping
 from datetime import datetime, timedelta
 from pathlib import PurePosixPath
 
@@ -35,6 +37,7 @@ PAUSE_FIX = "state resume"
 KEY_REFUSED = "Kavita refuses the API key"
 STUCK_REWRITE = "rewrite stuck for file "  # its text's start; the file id follows
 FAILED_COVER = "volume cover fetch failed for series "  # its text's start; the series id follows
+UNREADABLE_PUBLISHED = "published file "  # its text's start; the file id follows
 KEY_FIX = (
     f"set kavita.api_key ({config.ENV_PREFIX}_KAVITA_API_KEY in /etc/manga-pipeline/pipeline.env)"
     " to the Kavita user's API key"
@@ -261,6 +264,17 @@ def check_key_refused(conn: db.Connection, kavita: kavita_client.Kavita) -> None
     """Queue the key incident when Kavita refused the API key in this run."""
     if kavita.refused is not None:
         queue_key_refused(conn)
+
+
+def queue_unreadable_published(conn: db.Connection, files: Mapping[int, str]) -> None:
+    """Queue 1 deterministic incident per corrupt published file found during validate."""
+    if not files:
+        return
+    with db.transaction(conn):
+        for file_id, library_path in sorted(files.items()):
+            text = f"{UNREADABLE_PUBLISHED}{file_id} ({library_path}): unreadable"
+            fix = f"inspect or replace the file on the share, or file remove {file_id} --yes"
+            notify.queue(conn, "incident", file_id, text, fix)
 
 
 def clear_key_refused(conn: db.Connection) -> None:

@@ -175,19 +175,24 @@ def clean_links(cfg: config.Config, conn: db.Connection) -> None:
         entries = sorted(root.iterdir())
     downloads = conn.execute("SELECT download_path FROM chapter WHERE status <> 'done' AND download_path IS NOT NULL")
     kept = {str(PurePosixPath(row[0]).parent) for row in downloads}
-    for entry in entries:
-        if config.to_stored(cfg, entry) in kept:
-            continue
-        try:
-            with workflow.share_errors():
-                if entry.is_dir() and not entry.is_symlink():
-                    shutil.rmtree(entry)  # a link is a name: removing it leaves the library file
-                else:
-                    entry.unlink()
-        except OSError as e:
-            log.warning("conversions: %s not removed, tried again next run: %s", entry, e)
-        else:
-            log.info("conversions: removed %s: no open chapter's download is in it", entry)
+    removed = 0
+    try:
+        for entry in entries:
+            if config.to_stored(cfg, entry) in kept:
+                continue
+            try:
+                with workflow.share_errors():
+                    if entry.is_dir() and not entry.is_symlink():
+                        shutil.rmtree(entry)  # a link is a name: removing it leaves the library file
+                    else:
+                        entry.unlink()
+            except OSError as e:
+                log.warning("conversions: %s not removed, tried again next run: %s", entry, e)
+            else:
+                removed += 1
+    finally:
+        if removed:
+            log.info("conversions: removed %d unused link folder(s)", removed)
 
 
 def download_chapters(conn: db.Connection, series_id: int) -> dict[str, list[db.Row]]:

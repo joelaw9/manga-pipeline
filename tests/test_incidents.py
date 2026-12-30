@@ -670,3 +670,26 @@ def test_watch_skips_overdue_check_and_still_reports_stalls_when_series_only_has
         watch(bad_cfg)
     assert discord.posts == [stall("export", stamp)], "stall incident must still be queued and sent"
     assert "overdue metadata check skipped" in caplog.text
+
+
+@budget(load="db")
+def test_queue_unreadable_published_queues_sorted_deterministic_incidents_once(cfg):
+    with closing(db.connect(cfg)) as conn:
+        incidents.queue_unreadable_published(conn, {})
+        assert rows(cfg, "SELECT count(*) FROM notification") == [(0,)]
+        files = {20: "library/B/Ch.2.cbz", 10: "library/A/Ch.1.cbz"}
+        incidents.queue_unreadable_published(conn, files)
+        incidents.queue_unreadable_published(conn, files)
+    got = rows(cfg, "SELECT item_id, text, fix FROM notification WHERE kind = 'incident' ORDER BY item_id")
+    assert got == [
+        (
+            10,
+            "published file 10 (library/A/Ch.1.cbz): unreadable",
+            "inspect or replace the file on the share, or file remove 10 --yes",
+        ),
+        (
+            20,
+            "published file 20 (library/B/Ch.2.cbz): unreadable",
+            "inspect or replace the file on the share, or file remove 20 --yes",
+        ),
+    ]

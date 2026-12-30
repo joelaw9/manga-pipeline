@@ -12,7 +12,7 @@ from datetime import timedelta
 import psycopg
 import pytest
 
-from manga_pipeline import config, db, errors, pause, status, workflow
+from manga_pipeline import config, db, errors, export, incidents, intake, notify, pause, status, workflow
 from manga_pipeline.db import sql
 from manga_pipeline.junk import ocr, scan_store, segment
 from manga_pipeline.metadata import sources as metadata_sources
@@ -1467,3 +1467,158 @@ def test_status_report_and_needs_human_include_chapter_drop_at_convert_only_when
         "status.report omits chapter drop for a plain download at convert once staged_path is set"
     )
     assert f"chapter drop {staged}" not in report, "staged plain download at convert never offers chapter drop"
+
+
+@budget(load="db")
+def test_run_part_preserves_original_db_error_when_finally_fails(ctx, monkeypatch, caplog):
+    original = db.LockNotAvailable("lock timeout in body")
+    real_tx = db.transaction
+    tx_calls = 0
+
+    def fail_on_finally(conn):
+        nonlocal tx_calls
+        tx_calls += 1
+        if tx_calls >= 3:
+            msg = "lock timeout in finally"
+            raise db.LockNotAvailable(msg)
+        return real_tx(conn)
+
+    monkeypatch.setattr(db, "transaction", fail_on_finally)
+    with (
+        caplog.at_level("WARNING", logger="manga_pipeline.workflow"),
+        pytest.raises(db.LockNotAvailable) as exc_info,
+    ):
+        workflow.run_part(ctx, lambda _ctx: (_ for _ in ()).throw(original))
+    assert exc_info.value is original
+    assert exc_info.value.__context__ is None
+    assert "could not record run end (error)" in caplog.text
+
+
+@budget(load="db")
+def test_run_part_preserves_original_error_on_closed_connection(ctx, caplog):
+    original = db.OperationalError("admin shutdown")
+
+    def close_and_fail(c):
+        c.conn.close()
+        raise original
+
+    with (
+        caplog.at_level("WARNING", logger="manga_pipeline.workflow"),
+        pytest.raises(db.OperationalError) as exc_info,
+    ):
+        workflow.run_part(ctx, close_and_fail)
+    assert exc_info.value is original
+    assert "could not record run end (error)" in caplog.text
+
+
+@budget(load="db")
+def test_run_part_raises_finally_db_error_after_clean_body(ctx, monkeypatch):
+    real_tx = db.transaction
+    tx_calls = 0
+
+    def fail_on_finally(conn):
+        nonlocal tx_calls
+        tx_calls += 1
+        if tx_calls >= 3:
+            msg = "lock timeout after ok"
+            raise db.LockNotAvailable(msg)
+        return real_tx(conn)
+
+    monkeypatch.setattr(db, "transaction", fail_on_finally)
+    with pytest.raises(db.LockNotAvailable, match="lock timeout after ok"):
+        workflow.run_part(ctx, lambda _ctx: None)
+
+
+@budget(load="db")
+@pytest.mark.parametrize("part_name", ["intake", "export"])
+@pytest.mark.parametrize("exc_factory", [lambda: db.OperationalError("broken"), lambda: KeyboardInterrupt("ctrl-c")])
+def test_intake_and_export_finally_preserve_active_error(tmp_path, monkeypatch, caplog, part_name, exc_factory):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        ctx = workflow.context(cfg, conn, part_name)
+        ctx.kavita.refused = "401"
+        err = exc_factory()
+
+        def fail_cleanup(*_a, **_kw):
+            msg = "cleanup lock timeout"
+            raise db.LockNotAvailable(msg)
+
+        monkeypatch.setattr(incidents, "check_key_refused", fail_cleanup)
+        if part_name == "intake":
+            monkeypatch.setattr(intake.workflow, "end_waits", lambda *_a, **_kw: (_ for _ in ()).throw(err))
+            target = intake.work
+        else:
+            monkeypatch.setattr(export, "_work", lambda _ctx: (_ for _ in ()).throw(err))
+            monkeypatch.setattr(notify, "send", fail_cleanup)
+            target = export.work
+        with caplog.at_level("WARNING"), pytest.raises(type(err)) as exc_info:
+            target(ctx)
+        assert exc_info.value is err
+        assert "cleanup skipped after error" in caplog.text
+
+
+@budget(load="db")
+@pytest.mark.parametrize("part_name", ["intake", "export"])
+def test_intake_and_export_finally_still_run_on_unreachable(tmp_path, monkeypatch, part_name):
+    cfg = site_cfg(tmp_path)
+    seen: list[str] = []
+    with closing(db.connect(cfg)) as conn:
+        ctx = workflow.context(cfg, conn, part_name)
+        ctx.kavita.refused = "401"
+        monkeypatch.setattr(incidents, "check_key_refused", lambda *_a: seen.append("key"))
+        if part_name == "intake":
+            monkeypatch.setattr(incidents, "queue_unreadable_published", lambda *_a: seen.append("corrupt"))
+            monkeypatch.setattr(
+                intake.workflow,
+                "end_waits",
+                lambda *_a, **_kw: (_ for _ in ()).throw(workflow.Unreachable("share", "down")),
+            )
+            with pytest.raises(workflow.Unreachable):
+                intake.work(ctx)
+            assert seen == ["key", "corrupt"]
+        else:
+            monkeypatch.setattr(export, "_work", lambda _ctx: (_ for _ in ()).throw(workflow.Unreachable("kavita")))
+            monkeypatch.setattr(notify, "send", lambda *_a: seen.append("notify"))
+            with pytest.raises(workflow.Unreachable):
+                export.work(ctx)
+            assert seen == ["key", "notify"]
+
+
+@budget(load="db")
+@pytest.mark.parametrize("part_name", ["intake", "export"])
+@pytest.mark.parametrize("outcome", ["clean", "unreachable"])
+def test_intake_and_export_finally_raises_db_error_when_not_failed(tmp_path, monkeypatch, part_name, outcome):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        ctx = workflow.context(cfg, conn, part_name)
+        ctx.kavita.refused = "401"
+
+        def fail_cleanup(*_a, **_kw):
+            msg = "cleanup lock timeout"
+            raise db.LockNotAvailable(msg)
+
+        monkeypatch.setattr(incidents, "check_key_refused", fail_cleanup)
+        if part_name == "intake":
+            if outcome == "unreachable":
+                monkeypatch.setattr(
+                    intake.workflow,
+                    "end_waits",
+                    lambda *_a, **_kw: (_ for _ in ()).throw(workflow.Unreachable("share", "down")),
+                )
+            else:
+                monkeypatch.setattr(intake.workflow, "end_waits", lambda *_a, **_kw: 0)
+                monkeypatch.setattr(intake.step, "sync_and_sweep", lambda _ctx: False)
+                monkeypatch.setattr(intake.discovery, "scan", lambda _ctx: [])
+                monkeypatch.setattr(intake.conversions, "clean_links", lambda *_a: None)
+                monkeypatch.setattr(intake.conversions, "queue", lambda *_a: 0)
+                monkeypatch.setattr(intake.workflow, "drain", lambda *_a, **_kw: None)
+            target = intake.work
+        else:
+            if outcome == "unreachable":
+                monkeypatch.setattr(export, "_work", lambda _ctx: (_ for _ in ()).throw(workflow.Unreachable("kavita")))
+            else:
+                monkeypatch.setattr(export, "_work", lambda _ctx: None)
+            monkeypatch.setattr(notify, "send", fail_cleanup)
+            target = export.work
+        with pytest.raises(db.LockNotAvailable, match="cleanup lock timeout"):
+            target(ctx)

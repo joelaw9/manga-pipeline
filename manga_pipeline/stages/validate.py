@@ -14,7 +14,7 @@ import json
 import logging
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import ReadOnly, TypedDict
+from typing import NamedTuple, ReadOnly, TypedDict
 
 from manga_pipeline import (
     archive,
@@ -181,8 +181,10 @@ def store_measures(conn: db.Connection, batch: Sequence[tuple[str, int, int]]) -
         )
 
 
-def _published_local_path(cfg: config.Config, library_path: str | None, pending_path: str | None) -> Path | None:
-    """Return the local path of a published file on disk (falling back to pending_path), or None if absent/unusable."""
+def _published_local_path(
+    cfg: config.Config, library_path: str | None, pending_path: str | None
+) -> tuple[Path, str] | None:
+    """Return (local path, stored path) of a published file on disk (pending_path fallback), or None."""
     for stored in (library_path, pending_path):
         if not stored or workflow.unusable_here(stored):
             continue
@@ -191,32 +193,44 @@ def _published_local_path(cfg: config.Config, library_path: str | None, pending_
         except config.PathError:
             continue
         if errors.exists(local):
-            return local
+            return local, stored
     return None
+
+
+class MeasureSkip(NamedTuple):
+    """A skipped published file's warning text and the stored path read if corrupt (`archive.UNREADABLE`)."""
+
+    message: str
+    corrupt_path: str | None = None
 
 
 def measure_file(
     cfg: config.Config, file_id: int, library_path: str | None, pending_path: str | None
-) -> tuple[list[str], int] | str:
+) -> tuple[list[str], int] | MeasureSkip:
     """Return a published file's (page pHashes, strip length) as validation stores them, or why it was skipped.
 
     Plain arguments, so a spawned worker can run it. A file with no content page gives ([], 0). A file missing,
-    unusable here or unreadable gives the warning text; a share error is raised.
+    unusable here or unreadable gives a MeasureSkip; a share error (including one wrapped by zipfile) is raised.
     """
+    stored: str | None = library_path
     try:
-        local = _published_local_path(cfg, library_path, pending_path)
-        if local is None:
-            return (
+        found = _published_local_path(cfg, library_path, pending_path)
+        if found is None:
+            return MeasureSkip(
                 f"published file {file_id} missing or unusable on disk ({library_path}): "
-                "skipped for validation measures"
+                "skipped for validation measures",
             )
+        local, stored = found
         pages = images.measure_published(local, skip=rewrite_covers.is_cover)
     except archive.UNREADABLE as e:
-        return f"published file {file_id} unreadable ({library_path}): {e}"
+        cause = e.__cause__ or e.__context__
+        if isinstance(cause, OSError) and errors.is_share_error(cause):
+            raise cause from None
+        return MeasureSkip(f"published file {file_id} unreadable ({stored}): {e}", corrupt_path=stored)
     except OSError as e:
         if errors.is_share_error(e):
             raise
-        return f"published file {file_id} cannot be read ({library_path}): {e}"
+        return MeasureSkip(f"published file {file_id} cannot be read ({stored}): {e}")
     summary = measures.summary(pages)
     return summary["page_phashes"] or [], summary["strip_length"] or 0  # no content page: none
 
@@ -225,16 +239,22 @@ def _fill_published_measures(ctx: workflow.Context, rows: Sequence[db.Row]) -> d
     """Measure any published files lacking page_phashes or strip_length and persist them once (SPEC "Validation").
 
     Reads library CBZs outside any DB transaction and persists in batches of MEASURE_BATCH so progress survives
-    interruption. Missing or unreadable library files are skipped with a warning; share errors propagate.
+    interruption. Missing or unreadable library files are skipped once per run with a warning (corrupt ones recorded
+    on ctx for intake to queue as incidents); share errors propagate.
     """
     filled: dict[int, tuple[list[str], int]] = {}
     batch: list[tuple[str, int, int]] = []
     for row in rows:
         if row["page_phashes"] is not None and row["strip_length"] is not None:
             continue
+        if row["id"] in ctx.unmeasured_skipped:
+            continue
         result = measure_file(ctx.cfg, row["id"], row["library_path"], row["pending_path"])
-        if isinstance(result, str):
-            log.warning("%s", result)
+        if isinstance(result, MeasureSkip):
+            ctx.unmeasured_skipped.add(row["id"])
+            if result.corrupt_path is not None:
+                ctx.corrupt_published[row["id"]] = result.corrupt_path
+            log.warning("%s", result.message)
             continue
         filled[row["id"]] = result
         batch.append((json.dumps(result[0]), result[1], row["id"]))

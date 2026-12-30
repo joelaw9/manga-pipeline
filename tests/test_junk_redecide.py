@@ -6,10 +6,11 @@ Decisions live in `decision` / `decision_key` / `act` / `act_row`; sightings liv
 import json
 from contextlib import closing
 
+import numpy as np
 import pytest
 
 from manga_pipeline import cli, db, errors, images
-from manga_pipeline.junk import decision_store, question_store, redecide, where
+from manga_pipeline.junk import decision_store, marks, question_store, redecide, where
 
 from tests.builders import add_series, adopted, config_file, one, present
 from tests.timing import budget
@@ -404,26 +405,39 @@ def test_undo_of_superseding_upsert_restores_superseded_decision(site):
 
 @budget(load="db")
 def test_redecide_and_undo_read_index_at_most_once(site, monkeypatch):
-    """Multi-series redecide/undo read decision_store.index at most once (0 times for redecide to content)."""
+    """Multi-series redecide uses own_decisions once (0 full index reads); redecide to content uses neither."""
     _cfg, conn = site
     ids = [decide(conn, f"S{i}", FAR[i], "junk") for i in range(3)]
-    calls = 0
+    index_calls = 0
+    own_calls = 0
     real_index = decision_store.index
+    real_own = decision_store.own_decisions
 
     def counting_index(c):
-        nonlocal calls
-        calls += 1
+        nonlocal index_calls
+        index_calls += 1
         return real_index(c)
 
+    def counting_own(c, skeys):
+        nonlocal own_calls
+        own_calls += 1
+        return real_own(c, skeys)
+
     monkeypatch.setattr(decision_store, "index", counting_index)
+    monkeypatch.setattr(decision_store, "own_decisions", counting_own)
 
     act_cj = redecide.redecide(conn, ids, "contains junk", AT)
-    assert calls == 1, f"expected 1 index read across 3 series, got {calls}"
+    assert (own_calls, index_calls) == (1, 0), (
+        f"expected 1 own_decisions read and 0 index reads, got {(own_calls, index_calls)}"
+    )
 
     cj_ids = decision_store.act_rows(conn, act_cj, "wrote")
-    calls = 0
+    own_calls = 0
+    index_calls = 0
     redecide.redecide(conn, cj_ids, "content", AT)
-    assert calls == 0, f"expected 0 index reads for redecide to content, got {calls}"
+    assert (own_calls, index_calls) == (0, 0), (
+        f"expected 0 reads for redecide to content, got {(own_calls, index_calls)}"
+    )
 
     with db.transaction(conn):
         content_act = decision_store.new_act(conn, "junk decide batch content", AT)
@@ -439,6 +453,64 @@ def test_redecide_and_undo_read_index_at_most_once(site, monkeypatch):
                 ),
                 act_id=content_act,
             )
-    calls = 0
+    own_calls = 0
+    index_calls = 0
     redecide.undo(conn, content_act, AT)
-    assert calls == 1, f"expected 1 index read for multi-series content undo, got {calls}"
+    assert (own_calls, index_calls) == (0, 1), (
+        f"expected 1 index read for multi-series content undo, got {(own_calls, index_calls)}"
+    )
+
+
+@budget(load="db")
+def test_redecide_blocks_sig_wording_and_spot_conflicts_with_unrelated_series(site):
+    """Scoped own_decisions still raises Blocked on signature, wording, and spot template conflicts."""
+    _cfg, conn = site
+    # Unrelated series with active decision.
+    decide(conn, "OTHER", FAR[2], "content")
+
+    # 1. Signature near-match conflict
+    sig_src = decide(conn, "S", FAR[0], "content")
+    decide(conn, "S", FAR[0] ^ 1, "content")
+    with pytest.raises(redecide.Blocked):
+        redecide.redecide(conn, [sig_src], "junk", AT)
+
+    # 2. Wording match conflict
+    w_src = decide(conn, "S", FAR[1], "content", wording="scanlator credit banner here")
+    decide(conn, "S", FAR[2], "content", wording="scanlator credit banner here")
+    with pytest.raises(redecide.Blocked):
+        redecide.redecide(conn, [w_src], "junk", AT)
+
+    # 3. Spot template conflict
+    rgb = np.full((24, 24, 3), 200, np.uint8)
+    mask = np.zeros((24, 24), bool)
+    mask[4:20, 4:20] = True
+    tpl_key = marks.Template(rgb, mask).key_text()
+    rgb2 = rgb.copy()
+    rgb2[4:20, 4:20] = 205
+    tpl_key2 = marks.Template(rgb2, mask).key_text()
+    with db.transaction(conn):
+        spot_src = decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="S",
+                nature="content",
+                determiner="human",
+                decided_at=AT,
+                keys=(decision_store.KeySpec("template", tpl_key),),
+                found_by="spot",
+            ),
+        ).decision_id
+        decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="S",
+                nature="content",
+                determiner="human",
+                decided_at=AT,
+                keys=(decision_store.KeySpec("template", tpl_key2),),
+                found_by="spot",
+            ),
+        )
+    assert spot_src is not None
+    with pytest.raises(redecide.Blocked):
+        redecide.redecide(conn, [spot_src], "junk", AT)

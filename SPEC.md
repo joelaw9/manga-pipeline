@@ -37,7 +37,7 @@ AVIF quality per series and encode group: taken from the bulk-converter record, 
 
 ## Needs human
 
-A chapter or series that needs a person, or a series title changed at the sources, is reported 3 ways (log, `status`, 1 Discord message per item and reason, queued with the change and sent by `export`); `retry` clears a needs_human item. Stalled parts, downloads not taken for 24 hours, Kavita refusing the key, stuck rewrites, failed volume cover fetches, failing `junk review` or `junk resolve` runs, long automation pauses, an active ML model due for retraining, and overdue metadata checks (> 48 hours) are incidents: 1 Discord message each while they last, never in a digest, found by the hourly `watch`, which also sends. Rules: [docs/spec/pipeline.md](docs/spec/pipeline.md#needs-human)
+A chapter or series that needs a person, or a series title changed at the sources, is reported 3 ways (log, `status`, 1 Discord message per item and reason, queued with the change and sent by `export`); `retry` clears a needs_human item. Stalled parts, downloads not taken for 24 hours, Kavita refusing the key, unreadable published files found at validate, stuck rewrites, failed volume cover fetches, failing `junk review` or `junk resolve` runs, long automation pauses, an active ML model due for retraining, and overdue metadata checks (> 48 hours) are incidents: 1 Discord message each while they last, never in a digest (key refusals are queued by `intake`/`export` and unreadable published files by `intake`; the hourly `watch` finds the other 8 and sends). Rules: [docs/spec/pipeline.md](docs/spec/pipeline.md#needs-human)
 
 ## Bad downloads
 

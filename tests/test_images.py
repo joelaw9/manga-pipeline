@@ -6,6 +6,8 @@ decode rules, real alpha (open_flat), to_gray, save_png and the page classes (gr
 
 import io
 import struct
+import subprocess
+import sys
 import zipfile
 import zlib
 from pathlib import Path
@@ -15,7 +17,7 @@ import numpy as np
 import pytest
 from PIL import Image, ImageCms
 
-from manga_pipeline import images
+from manga_pipeline import config, images
 
 from tests import pages as fx
 from tests.builders import present
@@ -1010,3 +1012,145 @@ def test_webp_fast_path_bomb_cv2_error_no_retry_and_corrupt(monkeypatch: pytest.
         images.open_rgb(corrupt)
     with pytest.raises(images.DECODE_ERRORS):
         images.open_image(vp8_raw[: len(vp8_raw) // 2])
+
+
+def _mixed_format_pages():
+    _, vp8_raw, vp8x_zero = _encode_simple_webps()
+    alpha_buf = io.BytesIO()
+    Image.fromarray(np.full((64, 80, 4), (10, 20, 200, 140), dtype=np.uint8), mode="RGBA").save(
+        alpha_buf, format="WEBP", quality=85
+    )
+    avif_buf = io.BytesIO()
+    fx.manga_page((64, 80), seed=11).convert("RGB").save(avif_buf, format="AVIF", quality=70)
+    icc_png = fx.encode(
+        fx.manga_page((64, 80), seed=12).convert("RGB"),
+        "PNG",
+        icc_profile=wide_icc(),
+    )
+    blank = fx.png(Image.new("RGB", (64, 80), (255, 255, 255)))
+    uniform = fx.png(Image.new("RGB", (64, 80), (120, 120, 120)))
+    return {
+        "001.jpg": fx.jpeg(fx.manga_page((64, 80), seed=1)),
+        "002.png": icc_png,
+        "003.webp": vp8_raw,
+        "004.webp": vp8x_zero,
+        "005.webp": alpha_buf.getvalue(),
+        "006.avif": avif_buf.getvalue(),
+        "007.png": blank,
+        "008.png": uniform,
+    }
+
+
+@budget(load="fs")
+def test_measure_pages_parallel_matches_serial(tmp_path: Path):
+    """Parallel measure_pages matches serial output byte-for-field across all page formats."""
+    cbz = fx.cbz(tmp_path / "mixed.cbz", _mixed_format_pages())
+    serial = images.measure_pages(cbz, workers=1)
+    parallel = images.measure_pages(cbz, workers=4)
+    assert parallel == serial
+
+
+@budget(load="fs", seconds=5)
+def test_measure_pages_parallel_cold_subprocess(tmp_path: Path):
+    """Cold process initializes Pillow plugins before threading AVIF + non-simple WebP decodes."""
+    avif_buf = io.BytesIO()
+    fx.manga_page((64, 80), seed=1).convert("RGB").save(avif_buf, format="AVIF", quality=70)
+    alpha_buf = io.BytesIO()
+    Image.fromarray(np.full((64, 80, 4), (0, 200, 100, 128), dtype=np.uint8), mode="RGBA").save(
+        alpha_buf, format="WEBP", quality=85
+    )
+    members = {f"{i:03}.avif": avif_buf.getvalue() for i in range(1, 5)}
+    members.update({f"{i:03}.webp": alpha_buf.getvalue() for i in range(5, 9)})
+    cbz = fx.cbz(tmp_path / "cold.cbz", members)
+    code = (
+        "from pathlib import Path; from manga_pipeline import config, images; "
+        f"res = images.measure_pages(Path({str(cbz)!r}), workers=4); "
+        "assert len(res) == 8; "
+        "assert [r['format'] for r in res] == ['AVIF']*4 + ['WEBP_LOSSY']*4"
+    )
+    proc = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, check=False, cwd=config.ROOT)
+    assert proc.returncode == 0, f"cold parallel decode failed:\nstdout={proc.stdout}\nstderr={proc.stderr}"
+
+
+@budget(load="fs")
+def test_measure_pages_parallel_reports_first_corrupt_page(tmp_path: Path):
+    """Parallel measure_pages raises ValueError for the first corrupt page in archive order."""
+    good = fx.jpeg(fx.manga_page((64, 80), seed=2))
+    cbz = fx.cbz(
+        tmp_path / "corrupt.cbz",
+        {"001.jpg": good, "002.jpg": fx.zero_filled(), "003.jpg": good, "004.jpg": fx.zero_filled()},
+    )
+    with pytest.raises(ValueError, match=r"page 1 \(002\.jpg\) cannot be measured"):
+        images.measure_pages(cbz, workers=4)
+
+
+@budget(load="fs")
+def test_measure_pages_skips_thread_pool_when_not_needed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """No ThreadPoolExecutor is created for workers=1, complete known, 1-page CBZ, or custom decode."""
+    good = fx.jpeg(fx.manga_page((64, 80), seed=3))
+    cbz2 = fx.cbz(tmp_path / "two.cbz", {"001.jpg": good, "002.jpg": good})
+    cbz1 = fx.cbz(tmp_path / "one.cbz", {"001.jpg": good})
+    measured2 = images.measure_pages(cbz2, workers=1)
+    known2 = {m["index"]: m for m in measured2}
+
+    def _no_pool(*_a, **_kw):
+        msg = "ThreadPoolExecutor should not be created"
+        raise AssertionError(msg)
+
+    monkeypatch.setattr(images, "ThreadPoolExecutor", _no_pool)
+    assert images.measure_pages(cbz2, workers=1) == measured2
+    assert images.measure_pages(cbz2, known=known2, workers=4) == measured2
+    assert len(images.measure_pages(cbz1, workers=4)) == 1
+
+    def _custom_decode(_data: bytes) -> images.Decoded:
+        return {
+            "width": measured2[0]["width"],
+            "height": measured2[0]["height"],
+            "blank": measured2[0]["blank"],
+            "phash": measured2[0]["phash"],
+            "junk_signature": measured2[0]["junk_signature"],
+            "colour_class": measured2[0]["colour_class"],
+        }
+
+    assert len(images.measure_pages(cbz2, decode=_custom_decode, workers=4)) == 2
+
+
+@budget(load="fs")
+def test_measure_pages_propagates_memory_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """MemoryError propagates unwrapped on both serial and threaded paths instead of becoming ValueError."""
+    good = fx.jpeg(fx.manga_page((64, 80), seed=4))
+    cbz = fx.cbz(tmp_path / "oom.cbz", {"001.jpg": good, "002.jpg": good})
+
+    def _oom(*_a, **_kw) -> images.Decoded:
+        msg = "out of memory"
+        raise MemoryError(msg)
+
+    with pytest.raises(MemoryError, match="out of memory"):
+        images.measure_pages(cbz, decode=_oom, workers=1)
+
+    monkeypatch.setattr(images, "_known_decoded", _oom)
+    with pytest.raises(MemoryError, match="out of memory"):
+        images.measure_pages(cbz, workers=4)
+
+
+@budget(load="fs")
+def test_measure_published_propagates_memory_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """MemoryError in measure_published propagates unwrapped instead of becoming ValueError (corrupt incident)."""
+    good = fx.jpeg(fx.manga_page((64, 80), seed=6))
+    cbz = fx.cbz(tmp_path / "pub_oom.cbz", {"001.jpg": good})
+
+    def _oom(_buf):
+        msg = "published oom"
+        raise MemoryError(msg)
+
+    monkeypatch.setattr(images.Image, "open", _oom)
+    with pytest.raises(MemoryError, match="published oom"):
+        images.measure_published(cbz)
+
+
+@budget(load="fs")
+@pytest.mark.parametrize("bad_workers", [0, -1, True, False])
+def test_measure_pages_rejects_invalid_workers(tmp_path: Path, bad_workers: int):
+    cbz = fx.cbz(tmp_path / "w.cbz", {"001.jpg": fx.jpeg(fx.manga_page((40, 40), seed=5))})
+    with pytest.raises(ValueError, match="positive integer"):
+        images.measure_pages(cbz, workers=bad_workers)

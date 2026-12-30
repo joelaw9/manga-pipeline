@@ -410,14 +410,51 @@ def test_a_reset_removes_the_links_and_intake_queues_them_again(world):
 
 
 @budget(load="db", seconds=6)
-def test_left_link_folders_are_removed(world):
+def test_left_link_folders_are_removed(world, caplog):
     adopt(world, cap=1)
-    left = config.abs_path(world.cfg["paths"]["staging"]) / "adopted" / "999"
-    left.mkdir()
-    (left / "Ch.9.cbz").write_bytes(b"left by a crash")
-    world.run(intake)
-    assert not left.exists(), "no open chapter's download is in it"
+    adopted_root = config.abs_path(world.cfg["paths"]["staging"]) / "adopted"
+    left_dirs = []
+    for fid in (997, 998, 999):
+        left = adopted_root / str(fid)
+        left.mkdir()
+        (left / f"Ch.{fid}.cbz").write_bytes(b"left by a crash")
+        left_dirs.append(left)
+    with caplog.at_level("INFO", logger="manga_pipeline.conversions"):
+        world.run(intake)
+    for left in left_dirs:
+        assert not left.exists(), "no open chapter's download is in it"
     assert link_of(world, "Ch.1.cbz").exists(), "an open chapter's link stays"
+    removed_lines = [r.getMessage() for r in caplog.records if "conversions: removed " in r.getMessage()]
+    assert removed_lines == ["conversions: removed 3 unused link folder(s)"]
+
+
+@budget(load="db")
+def test_clean_links_logs_partial_count_on_unreachable_share(world, monkeypatch, caplog):
+    adopt(world, cap=1)
+    adopted_root = config.abs_path(world.cfg["paths"]["staging"]) / "adopted"
+    for fid in (998, 999):
+        left = adopted_root / str(fid)
+        left.mkdir()
+        (left / f"Ch.{fid}.cbz").write_bytes(b"left by a crash")
+    real_rmtree = conversions.shutil.rmtree
+    seen = 0
+
+    def fail_second(path, *a, **kw):
+        nonlocal seen
+        seen += 1
+        if seen == 2:
+            raise OSError(errno.EIO, "share dropped")
+        return real_rmtree(path, *a, **kw)
+
+    monkeypatch.setattr(conversions.shutil, "rmtree", fail_second)
+    with (
+        closing(db.connect(world.cfg)) as conn,
+        caplog.at_level("INFO", logger="manga_pipeline.conversions"),
+        pytest.raises(workflow.Unreachable),
+    ):
+        conversions.clean_links(world.cfg, conn)
+    removed_lines = [r.getMessage() for r in caplog.records if "conversions: removed " in r.getMessage()]
+    assert removed_lines == ["conversions: removed 1 unused link folder(s)"]
 
 
 # --- the stages
