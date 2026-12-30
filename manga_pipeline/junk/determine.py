@@ -134,11 +134,12 @@ def _has_interior_split(cv: canvas.Canvas, u: segment.Unit, render_cache: dict[s
     return any("break" in s["kinds"] for s in seams.interior_seams(cv, *u["rows"], cache=render_cache))
 
 
-def _descendant_blocks(
+def descendant_blocks(
     uid: int,
     by_id: Mapping[int, segment.Unit],
     members_of: Mapping[int, Sequence[int]],
 ) -> list[int]:
+    """Return all descendant `block` unit ids reachable from `uid` via `members_of`."""
     stack = list(members_of.get(uid, ()))
     seen: set[int] = set()
     out: list[int] = []
@@ -156,7 +157,7 @@ def _descendant_blocks(
 
 
 def _has_content_child_block(ctx: _RuleContext, uid: int) -> bool:
-    for mid in _descendant_blocks(uid, ctx.by_id, ctx.propose_res.lookup.members_of):
+    for mid in descendant_blocks(uid, ctx.by_id, ctx.propose_res.lookup.members_of):
         cj = ctx.judgements.get(mid)
         if cj is not None and cj.nature in ("content", "contains junk"):
             return True
@@ -201,7 +202,7 @@ def _propagate_to_children(
     members_of: Mapping[int, Sequence[int]],
     judgements: dict[int, propose_lookup.Judgement],
 ) -> None:
-    for mid in _descendant_blocks(uid, by_id, members_of):
+    for mid in descendant_blocks(uid, by_id, members_of):
         if mid not in judgements:
             judgements[mid] = j._replace(from_parent=uid)
 

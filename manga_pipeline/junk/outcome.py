@@ -278,10 +278,7 @@ def _load_page_rgb(
     if lp is None:
         msg = f"page {page} not found on canvas"
         raise KeyError(msg)
-    im = native_cache.get(lp["path"])
-    if im is None:
-        im = strip.open_page(lp["path"])
-        native_cache[lp["path"]] = im
+    im = strip.cached_page(native_cache, lp["path"])
     return lp, np.asarray(im)
 
 

@@ -21,7 +21,7 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
-from manga_pipeline import images, strip
+from manga_pipeline import edit, images, strip
 from manga_pipeline.junk import canvas, seams
 from manga_pipeline.replies import Json
 
@@ -63,30 +63,6 @@ class SegmentResult:
     extra_splits: tuple[int, ...]
 
 
-def _subtract_ranges(lo: int, hi: int, taken: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
-    """Return `[lo, hi)` minus any overlapping `taken` intervals."""
-    merged: list[tuple[int, int]] = []
-    for a, b in sorted(taken):
-        if b <= lo or a >= hi:
-            continue
-        ca, cb = max(lo, a), min(hi, b)
-        if ca >= cb:
-            continue
-        if merged and ca <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], cb))
-        else:
-            merged.append((ca, cb))
-    out: list[tuple[int, int]] = []
-    pos = lo
-    for a, b in merged:
-        if pos < a:
-            out.append((pos, a))
-        pos = max(pos, b)
-    if pos < hi:
-        out.append((pos, hi))
-    return out
-
-
 def _split_at_boundaries(
     intervals: Sequence[tuple[int, int]],
     voids: Sequence[tuple[int, int]],
@@ -95,7 +71,7 @@ def _split_at_boundaries(
     """Split intervals at voids (dropping void rows) and agreed junctions (strictly inside)."""
     after_voids: list[tuple[int, int]] = []
     for lo, hi in intervals:
-        after_voids.extend(_subtract_ranges(lo, hi, voids))
+        after_voids.extend(edit.subtract_intervals(lo, hi, voids))
     out: list[tuple[int, int]] = []
     for lo, hi in after_voids:
         inner = [j for j in agreed_junctions if lo < j < hi]
@@ -134,7 +110,7 @@ def segment_range(
             raise ValueError(msg)
     if lo == end:
         return []
-    kept = _subtract_ranges(lo, end, taken)
+    kept = edit.subtract_intervals(lo, end, taken)
     boundaries = tuple(sorted({*cs.agreed_junctions, *extra_splits}))
     split = _split_at_boundaries(kept, cs.voids, boundaries)
     out: list[tuple[int, int]] = []
@@ -220,7 +196,7 @@ def _trailing_blank(blank: NDArray[np.bool_]) -> int:
 
 
 def _has_ink_outside(blank: NDArray[np.bool_], lo: int, hi: int, taken: Sequence[tuple[int, int]]) -> bool:
-    return any(not bool(blank[a:b].all()) for a, b in _subtract_ranges(lo, hi, taken))
+    return any(not bool(blank[a:b].all()) for a, b in edit.subtract_intervals(lo, hi, taken))
 
 
 class _BlockSigner:

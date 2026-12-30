@@ -11,7 +11,7 @@ Runs once after the multi-round loop converges, in strict order:
 7. `kept_problem` refusal on the final post-promotion edit.
 """
 
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
 import numpy as np
@@ -19,10 +19,8 @@ from numpy.typing import NDArray
 from PIL import Image
 
 from manga_pipeline import edit, strip
-from manga_pipeline.junk import badges, canvas, seams
+from manga_pipeline.junk import badges, canvas, outcome, seams
 
-BLANK_STD = 3
-BLANK_INK = 40
 WEDGE_PX = 130  # at 1000 px width
 MIN_PAGE = strip.RESTITCH["min_page"]
 _MIN_TAKEN_FOR_GAP = 2
@@ -53,17 +51,6 @@ def _wedge_limit(width: int) -> int:
     return max(1, round(WEDGE_PX * width / 1000)) if width > 0 else WEDGE_PX
 
 
-def _merge_intervals(intervals: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
-    ordered = sorted((a, b) for a, b in intervals if a < b)
-    out: list[tuple[int, int]] = []
-    for a, b in ordered:
-        if out and a <= out[-1][1]:
-            out[-1] = (out[-1][0], max(out[-1][1], b))
-        else:
-            out.append((a, b))
-    return out
-
-
 def _cleanup_cause(reason: edit.CleanupReason) -> edit.CleanupCause:
     return {"kind": "cleanup", "reason": reason}
 
@@ -80,7 +67,7 @@ def _project_rows_to_ops(
 ) -> list[edit.EditOp]:
     ops: list[edit.EditOp] = []
     cause = _cleanup_cause(reason)
-    for a, b in _merge_intervals(ranges):
+    for a, b in edit.merge_intervals(ranges):
         ops.extend(
             {"op": "remove_rows", "page": sp["page"], "rows": [sp["y0"], sp["y1"]], "cause": cause}
             for sp in canvas.to_page_spans(cv, a, b)
@@ -132,7 +119,7 @@ def _trim_group(
     g0, g1 = group
     b_start = _walk_blank(blank, bounds, g0, -1)
     b_end = _walk_blank(blank, bounds, g1, 1)
-    combined = _merge_intervals([(b_start, g0), *inner_blanks, (g1, b_end)])
+    combined = edit.merge_intervals([(b_start, g0), *inner_blanks, (g1, b_end)])
     total = sum(b - a for a, b in combined)
     if total <= 0:
         return []
@@ -152,7 +139,7 @@ def _trim_in_region(
     spec: tuple[int, canvas.Layout],
 ) -> list[tuple[int, int]]:
     lo, hi = bounds
-    clipped = _merge_intervals((max(lo, a), min(hi, b)) for a, b in taken if b > lo and a < hi)
+    clipped = edit.merge_intervals((max(lo, a), min(hi, b)) for a, b in taken if b > lo and a < hi)
     if not clipped:
         return []
     groups: list[tuple[int, int]] = []
@@ -227,7 +214,7 @@ def _is_flat_region(
     im = canvas.render_rows(cv, lo, hi, render_cache)
     luma = badges.luma(np.asarray(im)).astype(np.float32)
     med = float(np.median(luma))
-    return float(luma.std()) < BLANK_STD and float(np.abs(luma - med).max()) < BLANK_INK
+    return float(luma.std()) < outcome.BLANK_STD and float(np.abs(luma - med).max()) < outcome.BLANK_INK
 
 
 def _step_inter_taken(
@@ -238,11 +225,11 @@ def _step_inter_taken(
     render_cache: dict[str, Image.Image],
 ) -> list[tuple[int, int]]:
     """Remove flat regions and short slivers strictly between 2 taken runs (never touching `protected`)."""
-    merged_taken = _merge_intervals(taken)
+    merged_taken = edit.merge_intervals(taken)
     if len(merged_taken) < _MIN_TAKEN_FOR_GAP:
         return []
     wedge = _wedge_limit(cv.width)
-    prot_merged = _merge_intervals(protected)
+    prot_merged = edit.merge_intervals(protected)
     out: list[tuple[int, int]] = []
     for idx in range(len(merged_taken) - 1):
         g0, g1 = merged_taken[idx][1], merged_taken[idx + 1][0]
@@ -338,10 +325,7 @@ def _slice_merge_ops(
     edge_map: dict[int, strip.EdgeRows] = {}
     for j in {idx for k in slice_idxs for idx in (k - 1, k)}:
         lp = surviving[j]
-        im = native_cache.get(lp["path"])
-        if im is None:
-            im = strip.open_page(lp["path"])
-            native_cache[lp["path"]] = im
+        im = strip.cached_page(native_cache, lp["path"])
         edge_map[j] = strip.edge_rows(_crop_surviving_image(im, spans_by_page[lp["page"]]))
     ops: list[edit.EditOp] = []
     for s in strip.find_slices(ksizes, edge_map):
@@ -419,7 +403,7 @@ def _kept_problem(cv: canvas.Canvas, ed: edit.Edit, blank: NDArray[np.bool_]) ->
             if lp["th"] > 0
             for y0, y1 in _page_surviving_spans(ed, lp["page"], lp["h"])
         ]
-        kept_merged = _merge_intervals(kept_canvas)
+        kept_merged = edit.merge_intervals(kept_canvas)
         length = sum(b - a for a, b in kept_merged)
         if length <= 0:
             return f"junk removal would leave 0 rows of {cv.height} px"

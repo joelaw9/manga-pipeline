@@ -367,7 +367,7 @@ def _rebuild_one(
         return None, lasting_status, why
     adopted = file["origin"] == "library"
     source = config.to_local(cfg, file["library_path"] if adopted else file["original"])
-    digest, why = _read_adopted(source, file, offers) if adopted else _read_original(source, file, offers)
+    digest, why = _read_rebuild_source(source, file, offers, adopted=adopted)
     if why is not None:
         return None, "unrebuildable", why
     new = _rebuild_chapter(cfg, conn, file, chapters_cache)
@@ -411,35 +411,31 @@ def _touch_original(original: Path) -> None:
         log.warning("rebuild: could not refresh retention mtime of %s: %s", original, e)
 
 
-def _read_adopted(source: Path, file: db.Row, offers: Sequence[int]) -> tuple[str, str | None]:
-    """Read an adopted file for its rebuild; return (its content digest when offers, else "", why not or None)."""
+def _read_rebuild_source(
+    source: Path,
+    file: db.Row,
+    offers: Sequence[int],
+    *,
+    adopted: bool,
+) -> tuple[str, str | None]:
+    """Read an adopted library file or retained original for a rebuild; return `(digest, why_not)`."""
     digest = ""
+    what = "its library file" if adopted else "its original"
+    missing = (
+        f"its library file {file['library_path']} is missing"
+        if adopted
+        else f"its original {file['original']} is no longer in retention"
+    )
     with workflow.share_errors():
         if not errors.exists(source):
-            return digest, f"its library file {file['library_path']} is missing"
-        if offers:
-            try:
-                digest, bad = _offered_pages(source, offers, "its library file")
-            except archive.UNREADABLE as e:
-                return digest, f"its library file cannot be read ({e}): nothing queued"
-            if bad:
-                return digest, bad
-    return digest, None
-
-
-def _read_original(original: Path, file: db.Row, offers: Sequence[int]) -> tuple[str, str | None]:
-    """Read a file's original for its rebuild; return (its content digest when offers, else "", why not or None)."""
-    digest = ""
-    with workflow.share_errors():
-        if not errors.exists(original):
-            return digest, f"its original {file['original']} is no longer in retention"
-        if (why := identity_problem(original, file)) is not None:
+            return digest, missing
+        if not adopted and (why := identity_problem(source, file)) is not None:
             return digest, why
         if offers:
             try:
-                digest, bad = _offered_pages(original, offers)
+                digest, bad = _offered_pages(source, offers, what)
             except archive.UNREADABLE as e:
-                return digest, f"its original cannot be read ({e}): nothing queued"
+                return digest, f"{what} cannot be read ({e}): nothing queued"
             if bad:
                 return digest, bad
     return digest, None
@@ -453,7 +449,7 @@ def identity_problem(original: Path, file: db.Row) -> str | None:
     return f"its identity {file['identity']} would be parsed as {parsed} from its original"
 
 
-def _offered_pages(source: Path, offers: Sequence[int], what: str = "its original") -> tuple[str, str | None]:
+def _offered_pages(source: Path, offers: Sequence[int], what: str) -> tuple[str, str | None]:
     """Return (the archive's content digest, why an offered page can be no unit (out of range, cover-named) or None).
 
     The digest is the rebuild's own (its download is a link of the archive), as discover will store it.

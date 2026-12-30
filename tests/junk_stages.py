@@ -37,9 +37,9 @@ from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.convert import plan
 from manga_pipeline.junk import (
     cleanup,
-    cut,
     decision_store,
     determine,
+    geometry_cmd,
     ocr,
     ocr_stamps,
     outcome,
@@ -161,13 +161,13 @@ def pack_chapters(regression_dir: Path, manifest: Mapping[str, Any], tokens: Seq
 
 def live_chapter(cfg: config.Config, conn: db.Connection, target_id: int, *, is_file: bool) -> Chapter:
     """Return a live chapter or published file by its id; errors.Refused when it cannot be run."""
-    label = cut.target_label(target_id, is_file=is_file)
-    row, series, stored_layout, published = cut.load_target(conn, target_id, is_file=is_file, verb="run")
+    label = geometry_cmd.target_label(target_id, is_file=is_file)
+    row, series, stored_layout, published = geometry_cmd.load_target(conn, target_id, is_file=is_file, verb="run")
     if not is_file and workflow.is_rework(row):
         published = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (row["published_file_id"],))
         cbz: Path | None = config.to_local(cfg, published["library_path"])
     else:
-        cbz = cut.resolve_target_cbz(cfg, row, published, is_file=is_file)
+        cbz = geometry_cmd.resolve_target_cbz(cfg, row, published, is_file=is_file)
     if cbz is None:
         msg = f"{label}: no file of it can be read here"
         raise errors.Refused(msg)

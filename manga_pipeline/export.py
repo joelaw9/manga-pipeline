@@ -84,13 +84,13 @@ def _purge_retention(ctx: workflow.Context) -> None:
             retention.purge(ctx.cfg, protected=retention.protected_paths(ctx.cfg, ctx.conn))
         return
     now = db.now(ctx.conn)
-    last = workflow.get_meta(ctx.conn, RETENTION_PURGED_AT)
+    last = db.meta_get(ctx.conn, RETENTION_PURGED_AT)
     if last is not None and last > workflow.after(now, -PURGE_INTERVAL):
         return
     with workflow.share_errors():
         retention.purge(ctx.cfg, protected=retention.protected_paths(ctx.cfg, ctx.conn))
     with db.transaction(ctx.conn):
-        workflow.set_meta(ctx.conn, RETENTION_PURGED_AT, now)
+        db.meta_set(ctx.conn, RETENTION_PURGED_AT, now)
 
 
 def _work(ctx: workflow.Context) -> None:
@@ -433,7 +433,7 @@ def scan_awaited(ctx: workflow.Context) -> str | None:
 
     Awaited: less than kavita.rescan_after_minutes ago, with chapters still waiting on kavita_scan.
     """
-    previous = workflow.get_meta(ctx.conn, REQUESTED_AT)
+    previous = db.meta_get(ctx.conn, REQUESTED_AT)
     return previous if _is_awaited(ctx, previous, _waiting(ctx)) else None
 
 
@@ -464,7 +464,7 @@ def request_scan(ctx: workflow.Context, *, check_scans: bool = True, check_resto
     nothing and is decided again by the next run.
     """
     minutes = ctx.cfg["kavita"]["rescan_after_minutes"]
-    previous = workflow.get_meta(ctx.conn, REQUESTED_AT)
+    previous = db.meta_get(ctx.conn, REQUESTED_AT)
     rewrite_waiting = rewrite.waiting(ctx)
     chapter_waiting = _chapter_waiting(ctx)
     waiting = rewrite_waiting + chapter_waiting
@@ -495,7 +495,7 @@ def request_scan(ctx: workflow.Context, *, check_scans: bool = True, check_resto
             sql.SQL("UPDATE series s SET scan_due = 0 WHERE s.scan_due = 1 AND {scope}").format(scope=workflow.SCOPE),
             workflow.scope_params(ctx.cfg),
         )
-        workflow.set_meta(ctx.conn, REQUESTED_AT, requested)
+        db.meta_set(ctx.conn, REQUESTED_AT, requested)
         charged = 0
         if previous is not None:
             if check_scans:

@@ -51,7 +51,7 @@ def succeeded(cfg, owner, hours_ago):
     """Record owner's last success `hours_ago` hours ago, as run_part does; return the stored time."""
     with closing(db.connect(cfg)) as conn, db.transaction(conn):
         stamp = ago(conn, hours_ago)
-        workflow.set_meta(conn, f"{owner}.last_success", stamp)
+        db.meta_set(conn, f"{owner}.last_success", stamp)
     return stamp
 
 
@@ -163,8 +163,8 @@ def test_junk_resolve_stall_and_error_are_reported(cfg, discord):
     assert discord.posts == [stall("junk-resolve", stamp)]
     discord.posts.clear()
     with closing(db.connect(cfg)) as conn, db.transaction(conn):
-        workflow.set_meta(conn, "junk-resolve.last_success", ago(conn, 1))
-        workflow.set_meta(conn, "junk-resolve.last_result", "error: claude exited 1")
+        db.meta_set(conn, "junk-resolve.last_success", ago(conn, 1))
+        db.meta_set(conn, "junk-resolve.last_result", "error: claude exited 1")
     watch(cfg)
     last_ok = rows(cfg, "SELECT value FROM meta WHERE key = 'junk-resolve.last_success'")[0][0]
     assert discord.posts == [f"junk-resolve failing (last success: {last_ok}) -> {incidents.RESOLVE_FIX}"]
@@ -174,9 +174,9 @@ def test_junk_resolve_stall_and_error_are_reported(cfg, discord):
 def test_a_part_that_never_succeeded_is_reported_once_first_start_is_over_24h_old(cfg, discord):
     with closing(db.connect(cfg)) as conn, db.transaction(conn):
         first = ago(conn, 50)
-        workflow.set_meta(conn, "export.first_start", first)
-        workflow.set_meta(conn, "export.last_start", ago(conn, 1))
-        workflow.set_meta(conn, "export.last_result", "error")
+        db.meta_set(conn, "export.first_start", first)
+        db.meta_set(conn, "export.last_start", ago(conn, 1))
+        db.meta_set(conn, "export.last_result", "error")
     watch(cfg)
     assert discord.posts == [f"export: no successful run since first start {first} -> {incidents.STALL_FIX}"]
     watch(cfg)
@@ -383,10 +383,10 @@ def test_watch_reports_stuck_rewrites_failed_covers_review_errors_and_long_pause
                 (sid, limit),
             )
             end1 = ago(conn, 2)
-            workflow.set_meta(conn, "junk-review.last_end", end1)
-            workflow.set_meta(conn, "junk-review.last_result", "error: claude exited 1")
+            db.meta_set(conn, "junk-review.last_end", end1)
+            db.meta_set(conn, "junk-review.last_result", "error: claude exited 1")
             paused_at = f"{ago(conn, 30)} lxc"
-            workflow.set_meta(conn, pause.KEY, paused_at)
+            db.meta_set(conn, pause.KEY, paused_at)
     watch(cfg)
     assert len(discord.posts) == 4
     joined = "\n".join(discord.posts)
@@ -395,13 +395,13 @@ def test_watch_reports_stuck_rewrites_failed_covers_review_errors_and_long_pause
     assert "junk-review failing (last success: never)" in joined
     assert f"automation paused since {paused_at}" in joined
     with closing(db.connect(cfg)) as conn, db.transaction(conn):
-        workflow.set_meta(conn, "junk-review.last_end", ago(conn, 1))
+        db.meta_set(conn, "junk-review.last_end", ago(conn, 1))
     watch(cfg)
     assert len(discord.posts) == 4, "consecutive failures with unchanged last_success stay deduped"
     with closing(db.connect(cfg)) as conn, db.transaction(conn):
         ok_at = ago(conn, 1)
-        workflow.set_meta(conn, "junk-review.last_success", ok_at)
-        workflow.set_meta(conn, "junk-review.last_result", "error: claude exited 2")
+        db.meta_set(conn, "junk-review.last_success", ok_at)
+        db.meta_set(conn, "junk-review.last_result", "error: claude exited 2")
     watch(cfg)
     assert len(discord.posts) == 5, "a new failure after a recovery (new last_success) alerts again"
     assert f"junk-review failing (last success: {ok_at})" in discord.posts[4]
@@ -429,8 +429,8 @@ def test_watch_reports_stuck_rewrites_failed_covers_review_errors_and_long_pause
 def test_scheduled_watch_reports_long_pause_while_paused_without_stall_spam(cfg, discord, tmp_path):
     with closing(db.connect(cfg)) as conn, db.transaction(conn):
         paused_at = f"{ago(conn, 30)} lxc"
-        workflow.set_meta(conn, pause.KEY, paused_at)
-        workflow.set_meta(conn, "export.last_success", ago(conn, 50))
+        db.meta_set(conn, pause.KEY, paused_at)
+        db.meta_set(conn, "export.last_success", ago(conn, 50))
     cfg_path = str(config_file(tmp_path, cfg))
     assert cli.main(["--config", cfg_path, "--scheduled", "watch"]) == 0
     assert discord.posts == [f"automation paused since {paused_at} -> {incidents.PAUSE_FIX}"], (
@@ -445,8 +445,8 @@ def test_state_retire_owner_deletes_meta_keys_and_refuses_active_or_unknown_owne
             state.retire_owner(conn, "process@ghost")
         with db.transaction(conn):
             for suffix in ("last_start", "last_end", "last_result", "last_success", "first_start"):
-                workflow.set_meta(conn, f"process@old.{suffix}", "2026-01-01T00:00:00+00:00")
-            workflow.set_meta(conn, "process@old_other.last_success", "2026-01-01T00:00:00+00:00")
+                db.meta_set(conn, f"process@old.{suffix}", "2026-01-01T00:00:00+00:00")
+            db.meta_set(conn, "process@old_other.last_success", "2026-01-01T00:00:00+00:00")
         with running(cfg, "process@old"), pytest.raises(workflow.Refused, match="run lock"):
             state.retire_owner(conn, "process@old")
         sid = add_series(conn, "Alpha")
@@ -463,7 +463,7 @@ def test_state_retire_owner_deletes_meta_keys_and_refuses_active_or_unknown_owne
         ]
         assert remaining == ["process@old_other.last_success"], "no SQL LIKE _ wildcard collision"
         with db.transaction(conn):
-            workflow.set_meta(conn, "junk-review.last_result", "ok")
+            db.meta_set(conn, "junk-review.last_result", "ok")
             conn.execute(
                 """INSERT INTO question (
                     series_key, key_kind, key_value, folder, reasons, review_open, created_at
@@ -502,7 +502,7 @@ def test_watch_paused_skips_discord_send_when_webhook_invalid(cfg, caplog):
     cfg["notify"]["discord_webhook"] = "http://not-https.example/hook"
     with closing(db.connect(cfg)) as conn:
         with db.transaction(conn):
-            workflow.set_meta(conn, pause.KEY, f"{ago(conn, 30)} lxc")
+            db.meta_set(conn, pause.KEY, f"{ago(conn, 30)} lxc")
         with caplog.at_level("ERROR", logger="manga_pipeline"):
             incidents.watch_paused(cfg, conn)
         assert "skipping Discord send while paused" in caplog.text

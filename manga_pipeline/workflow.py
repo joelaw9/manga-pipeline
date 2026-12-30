@@ -1161,7 +1161,7 @@ def retry_series(cfg: config.Config, conn: db.Connection, series_id: int) -> Non
         for ch in chapters:
             _retry_one(conn, ch, checked.get(int(ch["id"])))
         conn.execute("UPDATE series SET status = 'ok', status_reason = NULL WHERE id = %s", (series_id,))
-        conn.execute("DELETE FROM meta WHERE key = 'intake.baseline_pass_at'")
+        db.meta_delete(conn, "intake.baseline_pass_at")
 
 
 def move_chapters(conn: db.Connection, from_series: int, to_series: int) -> None:
@@ -1282,9 +1282,7 @@ def reset(conn: db.Connection) -> None:
     with db.transaction(conn):
         for table in db.WORKFLOW_TABLES:
             conn.execute(sql.SQL("DELETE FROM {}").format(sql.Identifier(table)))
-        conn.execute(
-            "DELETE FROM meta WHERE key IN ('naming_code', 'naming_overrides_stat', 'intake.baseline_pass_at')"
-        )
+        db.meta_delete(conn, "naming_code", "naming_overrides_stat", "intake.baseline_pass_at")
         conn.execute(
             """UPDATE series SET status = 'ok', status_reason = NULL
             WHERE folder IS NOT NULL AND (kavita_series_id IS NOT NULL OR admitted_at IS NOT NULL)"""
@@ -1612,11 +1610,8 @@ def run_part(ctx: Context, body: Callable[[Context], object]) -> None:
     """
     start = db.now(ctx.conn)
     with db.transaction(ctx.conn):
-        set_meta(ctx.conn, f"{ctx.owner}.last_start", start)
-        ctx.conn.execute(
-            "INSERT INTO meta (key, value) VALUES (%s, %s) ON CONFLICT (key) DO NOTHING",
-            (f"{ctx.owner}.first_start", start),
-        )
+        db.meta_set(ctx.conn, f"{ctx.owner}.last_start", start)
+        db.meta_set_if_absent(ctx.conn, f"{ctx.owner}.first_start", start)
     result = "error"
     services: set[str] = set()
     terminated = False
@@ -1651,11 +1646,11 @@ def run_part(ctx: Context, body: Callable[[Context], object]) -> None:
 def _record_run_end(ctx: Context, result: str) -> None:
     with db.transaction(ctx.conn):
         end = db.now(ctx.conn)
-        set_meta(ctx.conn, f"{ctx.owner}.last_end", end)
-        set_meta(ctx.conn, f"{ctx.owner}.last_result", result)
+        pairs = [(f"{ctx.owner}.last_end", end), (f"{ctx.owner}.last_result", result)]
         if result == "ok":
-            set_meta(ctx.conn, f"{ctx.owner}.last_success", end)
-            ctx.conn.execute("DELETE FROM meta WHERE key = %s", (f"{ctx.owner}.first_start",))
+            pairs.append((f"{ctx.owner}.last_success", end))
+            db.meta_delete(ctx.conn, f"{ctx.owner}.first_start")
+        db.meta_set_many(ctx.conn, pairs)
 
 
 def _finish(ctx: Context, chapter: db.Row, outcome: OUTCOMES | Unreachable) -> bool:
@@ -1765,18 +1760,3 @@ def share_errors() -> Generator[None]:
 
 def _params(ctx: Context, **extra: object) -> dict[str, object]:
     return {"part": ctx.part, "owner": ctx.owner, "now": db.now(ctx.conn), **scope_params(ctx.cfg), **extra}
-
-
-def set_meta(conn: db.Connection, key: str, value: str) -> None:
-    """Store a meta value; runs inside the caller's transaction."""
-    db.require_transaction(conn, "set_meta")
-    conn.execute(
-        "INSERT INTO meta (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        (key, value),
-    )
-
-
-def get_meta(conn: db.Connection, key: str) -> str | None:
-    """Return a meta value, or None when it was never stored."""
-    row = conn.execute("SELECT value FROM meta WHERE key = %s", (key,)).fetchone()
-    return None if row is None else row[0]

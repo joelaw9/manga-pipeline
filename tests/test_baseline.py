@@ -124,7 +124,7 @@ def test_a_record_that_does_not_parse_holds_the_series_at_validate_too(world):
     world.series_without_record("Solo Leveling")
     world.write_record("Solo Leveling", PARTIAL)
     with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
-        workflow.set_meta(conn, step.BASELINE_PASS_AT, db.now(conn))  # the day's pass ran before it broke
+        db.meta_set(conn, step.BASELINE_PASS_AT, db.now(conn))  # the day's pass ran before it broke
     world.download(world.manga("Solo Leveling"), "Chapter 2")
     world.run(intake)
     assert world.rows("SELECT status FROM series") == [("needs_human",)], "validate holds the series as the pass does"

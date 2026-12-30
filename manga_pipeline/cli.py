@@ -785,17 +785,32 @@ def _junk_decide_batch(cfg: config.Config, args: argparse.Namespace, review_id: 
     log.info("junk question(s) %s decided in batch by %s (decisions %s)", items, decider, written)
 
 
-def _parse_decide_tokens(tokens: Sequence[str]) -> tuple[list[int], str]:
-    min_decide_tokens = 2  # at least 1 question ID and 1 verdict
-    if len(tokens) < min_decide_tokens:
-        msg = "junk decide takes ID [ID ...] content|junk|contains-junk|unsure, or --batch ID:NATURE ..."
-        raise workflow.Refused(msg)
+def _parse_id_verdict_tokens(
+    tokens: Sequence[str],
+    *,
+    usage: str,
+    id_label: str,
+    hint: str = "",
+) -> tuple[list[int], str]:
+    min_tokens = 2  # at least 1 id and 1 verdict
+    if len(tokens) < min_tokens:
+        raise workflow.Refused(usage)
     *id_tokens, raw_verdict = tokens
     if not all(t.isdecimal() for t in id_tokens):
         bad = next(t for t in id_tokens if not t.isdecimal())
-        msg = f"question id must be a whole number, got {bad!r} (use --batch for ID:NATURE items)"
+        msg = f"{id_label} must be a whole number, got {bad!r}{hint}"
         raise workflow.Refused(msg)
-    return [int(t) for t in id_tokens], review.normalize_verdict(raw_verdict)
+    return [int(t) for t in id_tokens], raw_verdict
+
+
+def _parse_decide_tokens(tokens: Sequence[str]) -> tuple[list[int], str]:
+    ids, raw_verdict = _parse_id_verdict_tokens(
+        tokens,
+        usage="junk decide takes ID [ID ...] content|junk|contains-junk|unsure, or --batch ID:NATURE ...",
+        id_label="question id",
+        hint=" (use --batch for ID:NATURE items)",
+    )
+    return ids, review.normalize_verdict(raw_verdict)
 
 
 def junk_decide(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -894,16 +909,12 @@ def _parse_redecide_tokens(tokens: Sequence[str], *, retire: bool) -> tuple[list
             msg = "--retire takes only decision ids and no new nature"
             raise workflow.Refused(msg)
         return [int(t) for t in tokens], None
-    min_tokens = 2  # at least 1 decision id and 1 nature
-    if len(tokens) < min_tokens:
-        msg = "junk redecide requires a new nature (content, junk, or contains-junk) or --retire"
-        raise workflow.Refused(msg)
-    *id_tokens, raw_verdict = tokens
-    if not all(t.isdecimal() for t in id_tokens):
-        bad = next(t for t in id_tokens if not t.isdecimal())
-        msg = f"decision id must be a whole number, got {bad!r}"
-        raise workflow.Refused(msg)
-    return [int(t) for t in id_tokens], redecide.normalize_nature(raw_verdict)
+    ids, raw_verdict = _parse_id_verdict_tokens(
+        tokens,
+        usage="junk redecide requires a new nature (content, junk, or contains-junk) or --retire",
+        id_label="decision id",
+    )
+    return ids, redecide.normalize_nature(raw_verdict)
 
 
 def junk_redecide(cfg: config.Config, args: argparse.Namespace) -> None:

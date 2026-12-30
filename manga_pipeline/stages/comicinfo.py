@@ -13,7 +13,7 @@ a volumeless main file's volume the one the export comparison gives a published 
 import json
 from collections.abc import Collection, Mapping, Sequence
 
-from manga_pipeline import archive, chapter_names, comicinfo, config, db, names, volumes, workflow
+from manga_pipeline import archive, chapter_names, comicinfo, config, db, names, strip, volumes, workflow
 from manga_pipeline.metadata import merge, naming, rewrite_plan, tags
 from manga_pipeline.metadata.records import STORED
 from manga_pipeline.stages import convert
@@ -242,8 +242,8 @@ def page_entries(pages: Sequence[convert.StagedPage], *, cover: bool, spreads: b
 
 
 def _layout(conn: db.Connection, series_id: int) -> str:
-    row = conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series_id,)).fetchone()
-    if row is None:
+    layout = strip.stored_layout(conn, series_id)
+    if layout is None:
         msg = f"series {series_id} has no layout (series_conversion)"
         raise RuntimeError(msg)
-    return row["layout"]
+    return layout

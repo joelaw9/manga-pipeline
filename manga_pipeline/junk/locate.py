@@ -27,6 +27,7 @@ from manga_pipeline.junk import (
     canvas,
     cut,
     decision_store,
+    geometry_cmd,
     marks,
     ocr,
     outcome,
@@ -186,7 +187,7 @@ def _names_site(line: str, words: ocr.WordLists) -> bool:
 def _matches(seg: segment.SegmentResult, item: resolver_store.WorklistItem) -> list[segment.Unit]:
     """Return every unit matching the item's own key or another key of its group, exact own-key matches first."""
     keys = (item.key_value, *(k for k in item.member_keys if k != item.key_value))
-    matched = [u for u in seg.units if any(resolver_store.keys_match("signature", u["signature"], k) for k in keys)]
+    matched = [u for u in seg.units if any(decision_store.keys_match("signature", u["signature"], k) for k in keys)]
     return sorted(matched, key=lambda u: 0 if u["signature"] == item.key_value else 1)
 
 
@@ -216,7 +217,7 @@ def _open(cfg: config.Config, conn: db.Connection, file_id: int, work: Path) -> 
     dossier = cut.load_dossier(conn, row, None, is_file=True)
     with workflow.share_errors():
         try:
-            cbz = cut.published_cbz(cfg, row)
+            cbz = geometry_cmd.published_cbz(cfg, row)
             orig = row["original"]
             from_original = (
                 cbz is not None
@@ -228,10 +229,10 @@ def _open(cfg: config.Config, conn: db.Connection, file_id: int, work: Path) -> 
             return f"its file's path is not usable: {e}"
         if cbz is None:
             return "its file is not on this machine"
-        pages = cut.read_cbz(cbz) if dossier is None else cut.read_cbz(cbz, need_digest=True)
+        pages = geometry_cmd.read_cbz(cbz) if dossier is None else geometry_cmd.read_cbz(cbz, need_digest=True)
     if pages is None:
         return "its archive cannot be read"
-    paths, names, sizes = cut.extract_to(work, cut.target_tag(file_id, is_file=True), pages)
+    paths, names, sizes = geometry_cmd.extract_to(work, geometry_cmd.target_tag(file_id, is_file=True), pages)
     removed_by_page: dict[int, list[tuple[int, int]]] = {}
     if dossier is not None and pages.digest is not None:
         page_heights = {archive_idx: h for archive_idx, (_, h) in zip(pages.indexes, sizes, strict=True)}

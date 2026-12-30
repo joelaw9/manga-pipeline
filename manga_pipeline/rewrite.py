@@ -197,13 +197,13 @@ def _mark_global_dirty(ctx: workflow.Context) -> None:
     """Mark affected `series_naming` rows dirty in 1 transaction when naming code or override files changed."""
     conn = ctx.conn
     overrides_stat = _overrides_stat(ctx.cfg)
-    old_code = workflow.get_meta(conn, "naming_code")
-    old_raw = workflow.get_meta(conn, "naming_overrides_stat")
+    old_code = db.meta_get(conn, "naming_code")
+    old_raw = db.meta_get(conn, "naming_overrides_stat")
     if old_code == CODE and old_raw == overrides_stat:
         return
     with db.transaction(conn):
-        workflow.set_meta(conn, "naming_code", CODE)
-        workflow.set_meta(conn, "naming_overrides_stat", overrides_stat)
+        db.meta_set(conn, "naming_code", CODE)
+        db.meta_set(conn, "naming_overrides_stat", overrides_stat)
         old_map = None if old_raw is None else _parse_overrides_stat(old_raw)
         new_map = _parse_overrides_stat(overrides_stat)
         if old_code != CODE or old_map is None or new_map is None:
@@ -831,6 +831,21 @@ def _publish_pages(
     return _PublishPages(read, old_pages, new_pages, old_cover, None)
 
 
+def kavita_listed_files(
+    ctx: workflow.Context,
+    kavita_series_id: int,
+    stored_paths: Sequence[str],
+) -> list[kavita_client.SeriesFile]:
+    """Return Kavita's file entries for `stored_paths`, raising `RuntimeError` if any is missing."""
+    listed = {f["path"]: f for f in ctx.kavita.series_files(kavita_series_id)}
+    seen = [listed.get(config.to_local(ctx.cfg, p)) for p in stored_paths]
+    if any(s is None for s in seen):
+        missing = ", ".join(p for p, s in zip(stored_paths, seen, strict=True) if s is None)
+        msg = f"Kavita does not list {missing} in series {kavita_series_id}"
+        raise RuntimeError(msg)
+    return [s for s in seen if s is not None]
+
+
 def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workflow.NeedsHuman:
     """Queue the rewrite, or a better copy's replacement, on its file's row with the API key's user's progress.
 
@@ -850,13 +865,7 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
     old = config.to_local(ctx.cfg, file["library_path"])
     joined = list(chapter["join_parts"] or [])
     paths = [file["library_path"], *(_path_of(conn, i) for i in joined)]
-    listed = {f["path"]: f for f in ctx.kavita.series_files(series["kavita_series_id"])}
-    seen = [listed.get(config.to_local(ctx.cfg, p)) for p in paths]
-    if any(s is None for s in seen):  # a confirmed file Kavita lost: tried again by a later run, its attempts counted
-        msg = f"Kavita does not list {', '.join(p for p, s in zip(paths, seen, strict=True) if s is None)}"
-        msg += f" in series {series['kavita_series_id']}"
-        raise RuntimeError(msg)
-    files = [s for s in seen if s is not None]
+    files = kavita_listed_files(ctx, series["kavita_series_id"], paths)
     staged = config.to_local(ctx.cfg, chapter["staged_path"])
     target = config.to_local(ctx.cfg, chapter["library_path"])
     publish.require_staged_file(staged, chapter["staged_size"])
@@ -1540,10 +1549,10 @@ def refresh_covers(ctx: workflow.Context) -> None:
     for row in rows:
         key = f"{COVER_REFRESH_PREFIX}{row['series_id']}"
         if row["active_work"]:
-            since = workflow.get_meta(ctx.conn, key)
+            since = db.meta_get(ctx.conn, key)
             if since is None:
                 with db.transaction(ctx.conn):
-                    workflow.set_meta(ctx.conn, key, now)
+                    db.meta_set(ctx.conn, key, now)
                 continue
             if since > cutoff:
                 continue
@@ -1556,7 +1565,7 @@ def refresh_covers(ctx: workflow.Context) -> None:
             continue
         with db.transaction(ctx.conn):
             ctx.conn.execute("UPDATE published_file SET carry_cover = NULL WHERE id = ANY(%s)", (list(row["ids"]),))
-            ctx.conn.execute("DELETE FROM meta WHERE key = %s", (key,))
+            db.meta_delete(ctx.conn, key)
         log.info("%s: Kavita series %s: cover images refreshed (%d file(s))", ctx.part, row["kid"], len(row["ids"]))
 
 

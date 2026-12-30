@@ -289,17 +289,6 @@ def _reparent_overlays(
     return propose_lookup.PageScanExtras(tuple(placements), tuple(spots), spot_groups, extras.text_features)
 
 
-def _merge_taken(ranges: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
-    ordered = sorted((a, b) for a, b in ranges if a < b)
-    out: list[tuple[int, int]] = []
-    for a, b in ordered:
-        if out and a <= out[-1][1]:
-            out[-1] = (out[-1][0], max(out[-1][1], b))
-        else:
-            out.append((a, b))
-    return out
-
-
 def _ranges_overlap(a: tuple[int, int], b: tuple[int, int]) -> bool:
     return a[1] > b[0] and b[1] > a[0]
 
@@ -382,11 +371,11 @@ def _retire_and_resegment(state: _LoopState, new_taken: Sequence[tuple[int, int]
         out_units.append(copy_u)
         by_id[copy_u["id"]] = copy_u
 
-    merged_all = _merge_taken(state.all_taken)
+    merged_all = edit_mod.merge_intervals(state.all_taken)
     existing_rows: set[tuple[int, int]] = {u["rows"] for u in out_units if u["kind"] == "block"}
     next_id = _next_unit_id(out_units, state.retired_ids)
     retired_protected = _pop_retired_protected(state, newly_retired)
-    for lo, hi in _merge_taken(affected_regions):
+    for lo, hi in edit_mod.merge_intervals(affected_regions):
         remainders = segment.resegment_range(
             segment.with_extra_splits(state.seg, state.extra_splits),
             (lo, hi),
@@ -1068,19 +1057,9 @@ def _propagate_ml_to_children(
     members_of: Mapping[int, Sequence[int]],
     judgements: dict[int, propose_lookup.Judgement],
 ) -> None:
-    stack = list(members_of.get(uid, ()))
-    seen: set[int] = set()
-    while stack:
-        mid = stack.pop()
-        if mid in seen:
-            continue
-        seen.add(mid)
-        child = by_id.get(mid)
-        if child is None or child["kind"] != "block":
-            continue
+    for mid in determine.descendant_blocks(uid, by_id, members_of):
         if mid not in judgements:
             judgements[mid] = j._replace(from_parent=uid)
-        stack.extend(members_of.get(mid, ()))
 
 
 def _apply_acted_ml_sigs(
@@ -1998,7 +1977,7 @@ def _maybe_resolve_ocr_stamps(state: _LoopState) -> None:
     boxes_fn = state.opts.ocr_boxes_fn
     if boxes_fn is None:
         return
-    merged_taken = _merge_taken(state.all_taken)
+    merged_taken = edit_mod.merge_intervals(state.all_taken)
     existing_boxes = _existing_overlay_boxes(state)
     removed_ranges = _removed_ranges_for_context(state)
     pstate = _StampPassState(
@@ -2448,7 +2427,7 @@ def _subsplit_work(state: _LoopState) -> _SubsplitWork:
     return _SubsplitWork(
         out_units=out_units,
         by_id={unit["id"]: unit for unit in out_units},
-        merged_all=_merge_taken(state.all_taken),
+        merged_all=edit_mod.merge_intervals(state.all_taken),
         live_margined=propose_lookup.find_margined_leaves(state.active_units),
         next_id=_next_unit_id(out_units, state.retired_ids),
     )

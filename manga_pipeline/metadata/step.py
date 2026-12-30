@@ -89,7 +89,7 @@ def baseline_pass(ctx: workflow.Context, listed_series: Sequence[kavita_replies.
     adopted yet and holds no record; a record that does not parse makes the series needs_human (baseline.take).
     """
     conn = ctx.conn
-    last = workflow.get_meta(conn, BASELINE_PASS_AT)
+    last = db.meta_get(conn, BASELINE_PASS_AT)
     now = db.now(conn)
     if last is not None and last > workflow.after(now, -timedelta(days=1)):
         return
@@ -112,7 +112,7 @@ def baseline_pass(ctx: workflow.Context, listed_series: Sequence[kavita_replies.
         if _take(ctx, series):
             taken += 1
     with db.transaction(conn):
-        workflow.set_meta(conn, BASELINE_PASS_AT, now)
+        db.meta_set(conn, BASELINE_PASS_AT, now)
     if taken:
         log.info("%s: baseline pass: %d series", ctx.part, taken)
 

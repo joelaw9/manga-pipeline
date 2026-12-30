@@ -186,11 +186,11 @@ def run(
     the step (and the run, as everything after it needs Kavita).
     """
     rules = tags.load()
-    previous = workflow.get_meta(ctx.conn, FINGERPRINT)
+    previous = db.meta_get(ctx.conn, FINGERPRINT)
     if previous != rules.fingerprint:
         log.info("%s: tag rules changed: every series' fields are worked out again", ctx.part)
         with db.transaction(ctx.conn):
-            workflow.set_meta(ctx.conn, FINGERPRINT, rules.fingerprint)
+            db.meta_set(ctx.conn, FINGERPRINT, rules.fingerprint)
     try:
         duplicates = duplicate_series(ctx)
     except http.HttpError as e:

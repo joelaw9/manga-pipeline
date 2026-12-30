@@ -73,7 +73,7 @@ def sample(ctx: workflow.Context, series_id: int, manga_id: int, n: int) -> list
         msg = f"--chapters must be at least 1, got {n}"
         raise workflow.Refused(msg)
     series = source_review.reviewed(ctx, series_id)
-    if source_review.layout(ctx.conn, series_id) is None:
+    if strip.stored_layout(ctx.conn, series_id) is None:
         msg = f"series {series_id} has no layout yet"
         raise workflow.Refused(msg)
     layout = plan.series_layout(ctx.conn, series_id)

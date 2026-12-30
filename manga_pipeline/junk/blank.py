@@ -19,9 +19,7 @@ wins against those templates count: on the sheets, in the printed totals and for
 
 import hashlib
 import json
-import shutil
 import threading
-import uuid
 import zipfile
 from collections.abc import Collection, Sequence
 from pathlib import Path
@@ -32,7 +30,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from manga_pipeline import archive, config, db, errors, images, inpaint, strip, workflow
-from manga_pipeline.junk import badges, cut, decision_store, outcome, question_store, reach, resolver_store
+from manga_pipeline.junk import badges, decision_store, geometry_cmd, outcome, resolver_store
 from manga_pipeline.replies import Json
 
 FORM_PARTS = 2  # CHAPTER:PAGE
@@ -188,24 +186,22 @@ def _check_resolver_args(conn: db.Connection, args: BlankArgs) -> None:
     if args.fill is not None:
         msg = "blank --fill is refused inside junk resolve: use plain blank on flat ground or --infill on art"
         raise workflow.Refused(msg)
-    if args.infill and cut.resolve_determiner(conn, args.resolves) == decision_store.ML:
+    if args.infill and geometry_cmd.resolve_determiner(conn, args.resolves) == decision_store.ML:
         msg = "infill is refused for ML-determined decisions"
         raise workflow.Refused(msg)
 
 
 def _inputs(conn: db.Connection, args: BlankArgs) -> _Inputs:
-    target, series, layout, pub_fallback = cut.load_target(conn, args.chapter, is_file=args.is_file, verb="blank")
-    label = cut.target_label(args.chapter, is_file=args.is_file)
+    target, series, layout, pub_fallback = geometry_cmd.load_target(
+        conn, args.chapter, is_file=args.is_file, verb="blank"
+    )
+    label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
     if args.page is None and layout != "strip":
         noun = "FILE" if args.is_file else "CHAPTER"
         msg = f"{label}: a box in strip rows names a strip series' target: name {noun}:PAGE"
         raise workflow.Refused(msg)
     key = decision_store.series_key(series)
-    if args.resolves is not None:
-        resolved = decision_store.get(conn, args.resolves)
-        if resolved is None or not resolved.active or resolved.series_key != key:
-            msg = f"{label}: --resolves {args.resolves} is not an active decision of series {key}"
-            raise workflow.Refused(msg)
+    geometry_cmd.check_resolves_active(conn, key, args.resolves, label=label)
     _check_resolver_args(conn, args)
     all_tpls = decision_store.search_templates(conn, key)
     paints = {tid: t for tid, t in sorted(all_tpls.items()) if t.kind == "paint"}
@@ -215,9 +211,9 @@ def _inputs(conn: db.Connection, args: BlankArgs) -> _Inputs:
 def _download(cfg: config.Config, target: db.Row, pub_fallback: db.Row | None, *, is_file: bool) -> Path:
     """Return the target's CBZ here (download, retention, or published file); Refused when none is usable."""
     with workflow.share_errors():
-        path = cut.resolve_target_cbz(cfg, target, pub_fallback, is_file=is_file)
+        path = geometry_cmd.resolve_target_cbz(cfg, target, pub_fallback, is_file=is_file)
     if path is None:
-        label = cut.target_label(int(target["id"]), is_file=is_file)
+        label = geometry_cmd.target_label(int(target["id"]), is_file=is_file)
         msg = f"{label}: no usable download, retention original, or published file found"
         raise workflow.Refused(msg)
     return path
@@ -234,7 +230,7 @@ class _Pages(NamedTuple):
 
 def _pages(cfg: config.Config, target: db.Row, pub_fallback: db.Row | None, *, is_file: bool) -> tuple[Path, _Pages]:
     """Return `(cbz_path, _Pages)` for the target's content pages; Refused when unreadable."""
-    label = cut.target_label(int(target["id"]), is_file=is_file)
+    label = geometry_cmd.target_label(int(target["id"]), is_file=is_file)
     path = _download(cfg, target, pub_fallback, is_file=is_file)
     try:
         with zipfile.ZipFile(path) as z:
@@ -256,7 +252,7 @@ def _pages(cfg: config.Config, target: db.Row, pub_fallback: db.Row | None, *, i
 
 def _on_page(args: BlankArgs, pages: _Pages) -> tuple[int, images.Box, Points]:
     """Return content page index in `pages`, box, and shape points in that page's pixels."""
-    label = cut.target_label(args.chapter, is_file=args.is_file)
+    label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
     x0, y0, x1, y1 = args.box
     if args.page is not None:
         if args.page not in pages.indexes:
@@ -314,7 +310,7 @@ class _Plan(NamedTuple):
     points: Points
     found: list[badges.Finds]
     digest: str
-    summary: cut.CheckSummary | None = None
+    summary: geometry_cmd.CheckSummary | None = None
 
 
 def _pick_own_match(
@@ -391,7 +387,7 @@ def _check_paint_overlap(args: BlankArgs, inp: _Inputs, rgb: np.ndarray, new: _P
     held = list(inp.paints.values())
     if not held:
         return
-    label = cut.target_label(args.chapter, is_file=args.is_file)
+    label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
     in_resolve = resolver_store.active_resolve() is not None
     old = badges.find(rgb, [t.badge for t in held], badge.width)
     candidates = [*((m, True) for m in old.matches), *((m, False) for m in old.skipped)]
@@ -504,8 +500,8 @@ def _scan_one_paint_cbz(
     *,
     label: str = "",
     collect_look: bool = False,
-) -> tuple[cut.Scan, PaintLook | None] | None:
-    pages = cut.read_cbz(cbz)
+) -> tuple[geometry_cmd.Scan, PaintLook | None] | None:
+    pages = geometry_cmd.read_cbz(cbz)
     if pages is None:
         return None
     hits = 0
@@ -525,7 +521,7 @@ def _scan_one_paint_cbz(
         if collect_look and surviving:
             best, page_flagged = _pick_worse_look(rgb, surviving, (label, cbz, pages.indexes[i]), best)
             flagged += page_flagged
-    return cut.Scan(hits, rejected), None if best is None else best[1]._replace(flagged_count=flagged)
+    return geometry_cmd.Scan(hits, rejected), None if best is None else best[1]._replace(flagged_count=flagged)
 
 
 def _run_paint_check(
@@ -533,12 +529,12 @@ def _run_paint_check(
     open_rows: Sequence[db.Row],
     pub_rows: Sequence[db.Row],
     new: _Proposed,
-) -> cut.CheckSummary:
-    def _scan(_label: str, cbz: Path) -> cut.Scan | None:
+) -> geometry_cmd.CheckSummary:
+    def _scan(_label: str, cbz: Path) -> geometry_cmd.Scan | None:
         res = _scan_one_paint_cbz(cbz, new)
         return None if res is None else res[0]
 
-    return cut.scan_series_cbzs(cfg, open_rows, pub_rows, _scan)
+    return geometry_cmd.scan_series_cbzs(cfg, open_rows, pub_rows, _scan)
 
 
 def _run_resolve_paint_check(
@@ -547,12 +543,12 @@ def _run_resolve_paint_check(
     pub_rows: Sequence[db.Row],
     new: _Proposed,
     own_label: str,
-) -> tuple[cut.CheckSummary, list[PaintLook]]:
+) -> tuple[geometry_cmd.CheckSummary, list[PaintLook]]:
     """Run the series paint check and collect worst cross-file `edge_ink` or low-`grad` looks."""
     looks_by_label: dict[str, PaintLook] = {}
     lock = threading.Lock()
 
-    def _scan(label: str, cbz: Path) -> cut.Scan | None:
+    def _scan(label: str, cbz: Path) -> geometry_cmd.Scan | None:
         res = _scan_one_paint_cbz(cbz, new, label=label, collect_look=label != own_label)
         if res is None:
             return None
@@ -562,7 +558,7 @@ def _run_resolve_paint_check(
                 looks_by_label[label] = look
         return scan
 
-    summary = cut.scan_series_cbzs(cfg, open_rows, pub_rows, _scan)
+    summary = geometry_cmd.scan_series_cbzs(cfg, open_rows, pub_rows, _scan)
     looks = sorted(
         looks_by_label.values(),
         key=lambda lk: (*_paint_hit_key(lk.match, lk.page, edge_ink=lk.edge_ink), lk.label),
@@ -606,10 +602,12 @@ def _plan_form(args: BlankArgs, page: int, box: images.Box, points: Points, badg
 
 
 def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tuple[_Plan, _Pages]:
-    label = cut.target_label(args.chapter, is_file=args.is_file)
+    label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
     with db.read_only_snapshot(cfg) as conn:
         inp = _inputs(conn, args)
-        open_rows, pub_rows = cut.load_series_chapters(conn, inp.chapter["series_id"]) if run_check else ([], [])
+        open_rows, pub_rows = (
+            geometry_cmd.load_series_chapters(conn, inp.chapter["series_id"]) if run_check else ([], [])
+        )
         db_digest: str | None = (
             str(inp.chapter["content_digest"]) if (not args.is_file and inp.chapter["content_digest"]) else None
         )
@@ -624,7 +622,7 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
     with workflow.share_errors():
         content_digest = db_digest if db_digest is not None else (archive.pages_digest(cbz_path) or "")
     n, box, points = _on_page(args, pages)
-    rgb = cut.decode_page(label, pages.raws[n])
+    rgb = geometry_cmd.decode_page(label, pages.raws[n])
     try:
         badge = _make_badge(args, rgb, box, points, pages.width)
     except ValueError as e:
@@ -633,11 +631,13 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
     own = _pick_own_match(args, rgb, box, badge, badges.find(rgb, [badge], pages.width))
     new = _proposed(badge, list(inp.paints.values()), infill=args.infill)
     _check_paint_overlap(args, inp, rgb, new, own)
-    found = cut.in_threads(cfg, lambda raw: _won(cut.decode_page(label, raw), new, pages.width), pages.raws)
+    found = geometry_cmd.in_threads(
+        cfg, lambda raw: _won(geometry_cmd.decode_page(label, raw), new, pages.width), pages.raws
+    )
     summary = _run_paint_check(cfg, open_rows, pub_rows, new) if run_check else None
     form = _plan_form(args, pages.indexes[n], box, points, badge)
     value: Json = [form, inp.state, [args.chapter, content_digest]]
-    digest = hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()[: cut.DIGEST_HEX]
+    digest = hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()[: geometry_cmd.DIGEST_HEX]
     return _Plan(inp, new, rgb, pages.indexes[n], box, points, found, digest, summary), pages
 
 
@@ -763,7 +763,7 @@ def page_tiles(
 def _matches_sheet(tiles: Sequence[tuple[str, Image.Image]]) -> Image.Image:
     """Return a single grid sheet of pre-scaled non-empty labelled tiles, TILE_COLUMNS a row."""
     rows = [tiles[i : i + TILE_COLUMNS] for i in range(0, len(tiles), TILE_COLUMNS)]
-    heights = [cut.LABEL_H + max(im.height for _, im in row) for row in rows]
+    heights = [geometry_cmd.LABEL_H + max(im.height for _, im in row) for row in rows]
     sheet = Image.new("RGB", (TILE_COLUMNS * (TILE_W + 8), sum(heights) + 4), "white")
     draw = ImageDraw.Draw(sheet)
     y = 0
@@ -771,7 +771,7 @@ def _matches_sheet(tiles: Sequence[tuple[str, Image.Image]]) -> Image.Image:
         for c, (label, im) in enumerate(row):
             x = c * (TILE_W + 8)
             draw.text((x + 2, y + 2), label, fill=(0, 0, 0))
-            sheet.paste(im, (x, y + cut.LABEL_H))
+            sheet.paste(im, (x, y + geometry_cmd.LABEL_H))
         y += rh
     return sheet
 
@@ -781,8 +781,8 @@ def matches_sheets(tiles: Sequence[tuple[str, Image.Image]]) -> list[Image.Image
     if not tiles:
         return []
     sheet_w = TILE_COLUMNS * (TILE_W + 8)
-    tile_max_h = cut.tile_max_h(sheet_w)
-    max_h = cut.LABEL_H + tile_max_h
+    tile_max_h = geometry_cmd.tile_max_h(sheet_w)
+    max_h = geometry_cmd.LABEL_H + tile_max_h
     scaled: list[tuple[str, Image.Image]] = []
     for label, im in tiles:
         s = min(1.0, TILE_W / im.width, tile_max_h / im.height)
@@ -793,7 +793,7 @@ def matches_sheets(tiles: Sequence[tuple[str, Image.Image]]) -> list[Image.Image
     cur: list[tuple[str, Image.Image]] = []
     cur_h = 0
     for row in rows:
-        rh = cut.LABEL_H + max(im.height for _, im in row)
+        rh = geometry_cmd.LABEL_H + max(im.height for _, im in row)
         if cur and cur_h + rh > max_h:
             pages.append(cur)
             cur = []
@@ -851,7 +851,7 @@ def _lines(args: BlankArgs, plan: _Plan, pages: _Pages) -> list[str]:
     fill = "the ring around each match" if args.fill is None else ",".join(map(str, args.fill))
     extra = " (infill enabled)" if args.infill else ""
     named = (
-        f"{cut.target_label(args.chapter, is_file=args.is_file)} page {plan.page}:"
+        f"{geometry_cmd.target_label(args.chapter, is_file=args.is_file)} page {plan.page}:"
         f" {kind} {tw}x{th} px at chapter width {plan.new.badge.width}"
     )
     lines = [
@@ -861,7 +861,7 @@ def _lines(args: BlankArgs, plan: _Plan, pages: _Pages) -> list[str]:
         f"on page {plan.page}: {fills}",
     ]
     if plan.summary is not None:
-        lines.extend(cut.summary_lines(plan.summary, rejected_label="skipped on art"))
+        lines.extend(geometry_cmd.summary_lines(plan.summary, rejected_label="skipped on art"))
     return lines
 
 
@@ -934,14 +934,14 @@ def _write_infill_sheets(
     tiles: tuple[Sequence[tuple[str, Image.Image]], Sequence[tuple[str, Image.Image]]],
 ) -> tuple[Path, list[Path]]:
     stacked_tiles, grid_tiles = tiles
-    tag = cut.target_tag(args.chapter, is_file=args.is_file)
-    with cut.workspace(cfg) as work:
-        dest = cut.sheet_folder(work)
+    tag = geometry_cmd.target_tag(args.chapter, is_file=args.is_file)
+    with geometry_cmd.workspace(cfg) as work:
+        dest = geometry_cmd.sheet_folder(work)
         path = dest / f"blank-{tag}-{page}.png"
         target_sheet.save(path)
         tile_paths: list[Path] = []
         if stacked_tiles:
-            for idx, sheet_im in enumerate(cut.stacked_sheets(stacked_tiles), 1):
+            for idx, sheet_im in enumerate(geometry_cmd.stacked_sheets(stacked_tiles), 1):
                 suffix = "" if idx == 1 else f"-{idx}"
                 tp = dest / f"blank-{tag}-{page}-matches{suffix}.png"
                 sheet_im.save(tp)
@@ -972,7 +972,7 @@ def _collect_own_edge_ink(
         eligible = [m for m in finds.skipped if _infill_eligible(plan.new.badge, pages.laid[i], m)]
         if not (finds.matches or eligible):
             continue
-        page_rgb = plan.rgb if i == target_idx else cut.decode_page(label, r)
+        page_rgb = plan.rgb if i == target_idx else geometry_cmd.decode_page(label, r)
         own_page = pages.indexes[i]
         for m in (*finds.matches, *eligible):
             if outcome.mask_edge_ink(page_rgb, m.box, m.mask):
@@ -988,7 +988,7 @@ def _save_infill_sheets(
     pages: _Pages,
 ) -> _SavedSheets:
     """Save capped 1:1 LaMa infill previews plus all flat hits and paginated outlined crops for remaining hits."""
-    label = cut.target_label(args.chapter, is_file=args.is_file)
+    label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
     n = pages.indexes.index(plan.page)
     hit_indices, edge_ink_keys, edge_ink_pages = _collect_own_edge_ink(label, plan, pages, n)
     part = _partition_infill_hits(plan, pages, n, edge_ink_keys)
@@ -996,7 +996,7 @@ def _save_infill_sheets(
     stacked_tiles: list[tuple[str, Image.Image]] = []
     grid_tiles: list[tuple[str, Image.Image]] = []
     for i in hit_indices:
-        page_rgb = plan.rgb if i == n else cut.decode_page(label, pages.raws[i])
+        page_rgb = plan.rgb if i == n else geometry_cmd.decode_page(label, pages.raws[i])
         own_page = pages.indexes[i]
         for m in plan.found[i].matches:
             found_m = badges.as_found("", own_page, m)
@@ -1049,13 +1049,13 @@ def _infill_preview_notes(saved: _SavedSheets) -> list[str]:
 def _save_sheets(cfg: config.Config, args: BlankArgs, plan: _Plan, pages: _Pages) -> _SavedSheets:
     if args.infill:
         return _save_infill_sheets(cfg, args, plan, pages)
-    label = cut.target_label(args.chapter, is_file=args.is_file)
+    label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
     n = pages.indexes.index(plan.page)
     tiles_list: list[tuple[str, Image.Image]] = []
     for i, r in enumerate(pages.raws):
         if not (plan.found[i].matches or plan.found[i].skipped):
             continue
-        page_rgb = plan.rgb if i == n else cut.decode_page(label, r)
+        page_rgb = plan.rgb if i == n else geometry_cmd.decode_page(label, r)
         own_page = pages.indexes[i]
         tiles_list.extend(
             page_tiles(
@@ -1065,9 +1065,9 @@ def _save_sheets(cfg: config.Config, args: BlankArgs, plan: _Plan, pages: _Pages
                 [badges.as_found("", own_page, m) for m in plan.found[i].skipped],
             )
         )
-    tag = cut.target_tag(args.chapter, is_file=args.is_file)
-    with cut.workspace(cfg) as work:
-        dest = cut.sheet_folder(work)
+    tag = geometry_cmd.target_tag(args.chapter, is_file=args.is_file)
+    with geometry_cmd.workspace(cfg) as work:
+        dest = geometry_cmd.sheet_folder(work)
         path = dest / f"blank-{tag}-{plan.page}.png"
         _sheet(plan.rgb, plan.box, plan.points, plan.found[n]).save(path)
         tile_paths: list[Path] = []
@@ -1083,8 +1083,12 @@ def propose(cfg: config.Config, args: BlankArgs) -> list[str]:
     """Propose a paint template, writing only its sheets; return the lines to print with its digest."""
     plan, pages = _plan(cfg, args)
     if plan.summary is not None:
-        cut.save_proposal_cache(
-            cfg, plan.digest, plan.inputs.key, plan.inputs.state, cut.ProposalCache(plan.summary.matched_pub_ids)
+        geometry_cmd.save_proposal_cache(
+            cfg,
+            plan.digest,
+            plan.inputs.key,
+            plan.inputs.state,
+            geometry_cmd.ProposalCache(plan.summary.matched_pub_ids),
         )
     saved = _save_sheets(cfg, args, plan, pages)
     return [
@@ -1094,18 +1098,6 @@ def propose(cfg: config.Config, args: BlankArgs) -> list[str]:
         *(f"matches: {tp}" for tp in saved.tile_paths),
         f"digest: {plan.digest} (record it with --record DIGEST)",
     ]
-
-
-def _check_state(conn: db.Connection, inp: _Inputs, args: BlankArgs, given: str) -> None:
-    if state(conn, inp.key) != inp.state:
-        msg = f"stale: the inputs of digest {given} changed (a paint decision of the series changed since)"
-        raise workflow.Refused(msg)
-    cut.check_target_state(conn, args.chapter, inp.chapter, given, is_file=args.is_file)
-    if args.resolves is not None:
-        target = decision_store.get(conn, args.resolves)
-        if target is None or not target.active or target.series_key != inp.key:
-            msg = f"stale: --resolves {args.resolves} is no longer an active decision of series {inp.key}"
-            raise workflow.Refused(msg)
 
 
 def _geometry_json(args: BlankArgs) -> str:
@@ -1122,7 +1114,7 @@ def _geometry_json(args: BlankArgs) -> str:
 
 
 def _check_write_determiner(conn: db.Connection, args: BlankArgs) -> str:
-    determiner = cut.resolve_determiner(conn, args.resolves)
+    determiner = geometry_cmd.resolve_determiner(conn, args.resolves)
     if args.infill and resolver_store.active_resolve() is not None and determiner == decision_store.ML:
         msg = "infill is refused for ML-determined decisions"
         raise workflow.Refused(msg)
@@ -1135,6 +1127,20 @@ class _WriteCtx(NamedTuple):
     matched: Sequence[int]
 
 
+def _meta(args: BlankArgs, plan: _Plan) -> geometry_cmd.ProposalMeta:
+    inp = plan.inputs
+    return geometry_cmd.ProposalMeta(
+        int(inp.chapter["series_id"]),
+        inp.key,
+        inp.state,
+        args.chapter,
+        args.is_file,
+        inp.chapter,
+        plan.digest,
+        args.resolves,
+    )
+
+
 def _write_blank(
     cfg: config.Config,
     conn: db.Connection,
@@ -1142,103 +1148,53 @@ def _write_blank(
     ctx: _WriteCtx,
 ) -> tuple[int, list[str]]:
     plan, pages, matched = ctx.plan, ctx.pages, ctx.matched
-    inp = plan.inputs
-    key = badges.search_key(plan.new.badge)
     n = pages.indexes.index(plan.page)
     matched_hit = next((m for m in plan.found[n].matches if badges.overlaps(m.tight, plan.box)), None)
     if matched_hit is not None:
-        mine = matched_hit
-        as_infill = False
+        mine, as_infill = matched_hit, False
     elif args.infill:
-        mine = next(m for m in plan.found[n].skipped if badges.overlaps(m.tight, plan.box))
-        as_infill = True
+        mine, as_infill = next(m for m in plan.found[n].skipped if badges.overlaps(m.tight, plan.box)), True
     else:
-        msg = f"{cut.target_label(args.chapter, is_file=args.is_file)}: own match missing"
+        msg = f"{geometry_cmd.target_label(args.chapter, is_file=args.is_file)}: own match missing"
         raise workflow.Refused(msg)
-    ch_field, file_field = cut.target_info_fields(args.chapter, is_file=args.is_file)
-    info: question_store.DecidedInfo = {
-        "series": inp.key,
-        "kind": "paint",
-        "command": command_text(args),
-        "chapter": ch_field,
-        "page": plan.page,
-        "box": list(mine.box),
-        "rows": None,
-    }
-    if file_field is not None:
-        info["file"] = file_field
-    prefix = "f" if args.is_file else "c"
-    name = question_store.decided_folder_name(inp.key, "paint", key, f"{prefix}{args.chapter}-{uuid.uuid4().hex[:8]}")
     found_preview = badges.as_found("", plan.page, mine)
     if as_infill:
         found_preview["flat"] = False
     preview_inpainter = inpaint.for_config(cfg) if as_infill else None
-    with workflow.share_errors():
-        written = question_store.write_decided_images(
-            cfg,
-            name,
-            unit_pair(plan.rgb, found_preview, inpainter=preview_inpainter, vertical=args.infill),
-            _sheet(plan.rgb, plan.box, plan.points, plan.found[n]),
-            info,
-        )
-    try:
-        with db.transaction(conn):
-            _check_state(conn, inp, args, plan.digest)
-            determiner = _check_write_determiner(conn, args)
-            at = db.now(conn)
-            act = decision_store.new_act(conn, command_text(args), at)
-            res = decision_store.upsert(
-                conn,
-                decision_store.DecisionWrite(
-                    series_key=inp.key,
-                    nature="junk",
-                    determiner=determiner,
-                    decided_at=at,
-                    keys=(decision_store.KeySpec("template", key),),
-                    command=command_text(args),
-                    found_by="search",
-                    resolves=args.resolves,
-                    images=name,
-                    geometry=_geometry_json(args),
-                ),
-                act_id=act,
-            )
-            decision_id = cut.require_written(args.chapter, res, is_file=args.is_file)
-            reached = reach.record_for_files(conn, matched, decision_id)
-            conn.execute("DELETE FROM scan WHERE series_id = %s", (inp.chapter["series_id"],))
-    except BaseException:
-        shutil.rmtree(written, ignore_errors=True)
-        raise
-    label = cut.target_label(args.chapter, is_file=args.is_file)
-    return act, [
-        *_lines(args, plan, pages),
-        f"{label} page {plan.page}: paint decision {decision_id} recorded",
-        f"junk act {act}: undo it with junk undo {act}",
-        (
-            f"the series' chapters at junk are scanned again; published files: "
-            f"{reached} added to reach (junk reach --series {inp.chapter['series_id']})"
-        ),
-    ]
+
+    def _check_det(c: db.Connection) -> str:
+        return _check_write_determiner(c, args)
+
+    spec = geometry_cmd.SearchDecisionWrite(
+        _meta(args, plan),
+        "paint",
+        command_text(args),
+        badges.search_key(plan.new.badge),
+        _geometry_json(args),
+        plan.page,
+        mine.box,
+        None,
+        unit_pair(plan.rgb, found_preview, inpainter=preview_inpainter, vertical=args.infill),
+        _sheet(plan.rgb, plan.box, plan.points, plan.found[n]),
+        matched,
+        state,
+        "paint",
+        _check_det,
+    )
+    act, tail = geometry_cmd.write_search_decision(cfg, conn, spec)
+    return act, [*_lines(args, plan, pages), *tail]
 
 
 def record(cfg: config.Config, conn: db.Connection, args: BlankArgs, given: str) -> tuple[int, list[str]]:
     """Record a paint proposal in 1 act when its digest is still `given`; return `(act_id, lines)`."""
-    if resolver_store.active_resolve() is not None:
-        msg = "manual --record override is refused inside junk resolve: use --apply-if-clean"
-        raise workflow.Refused(msg)
+    geometry_cmd.ensure_record_allowed()
     plan, pages = _plan(cfg, args, run_check=False)
-    if plan.digest != given:
-        msg = f"stale: the inputs digest is {plan.digest} now, not {given}"
-        raise workflow.Refused(msg)
-    inp = plan.inputs
-    cached = cut.load_proposal_cache(cfg, plan.digest, inp.key, inp.state)
-    if cached is not None:
-        matched = cached.matched_pub_ids
-    else:
-        with db.read_only_snapshot(cfg) as ro:
-            open_rows, pub_rows = cut.load_series_chapters(ro, inp.chapter["series_id"])
-        summary = _run_paint_check(cfg, open_rows, pub_rows, plan.new)
-        matched = summary.matched_pub_ids
+    matched = geometry_cmd.matched_for_record(
+        cfg,
+        _meta(args, plan),
+        given,
+        lambda open_rows, pub_rows: _run_paint_check(cfg, open_rows, pub_rows, plan.new),
+    )
     return _write_blank(cfg, conn, args, _WriteCtx(plan, pages, matched))
 
 
@@ -1253,7 +1209,7 @@ def _save_resolve_other_sheets(
     inpainter = inpaint.for_config(cfg) if any(lk.infill for lk in top) else None
     tiles: list[tuple[str, Image.Image]] = []
     for lk in top:
-        cbz_pages = cut.read_cbz(lk.cbz)
+        cbz_pages = geometry_cmd.read_cbz(lk.cbz)
         if cbz_pages is None:
             msg = f"{lk.label}: its archive cannot be read ({lk.cbz.name})"
             raise workflow.Refused(msg)
@@ -1261,7 +1217,7 @@ def _save_resolve_other_sheets(
             msg = f"{lk.label}: page {lk.page} is missing from its archive ({lk.cbz.name})"
             raise workflow.Refused(msg)
         idx = cbz_pages.indexes.index(lk.page)
-        rgb = cut.decode_page(lk.label, cbz_pages.raws[idx])
+        rgb = geometry_cmd.decode_page(lk.label, cbz_pages.raws[idx])
         found_m = badges.as_found(lk.label, lk.page, lk.match)
         found_m["flat"] = not lk.infill
         kind_text = "infill" if lk.infill else "flat"
@@ -1271,11 +1227,11 @@ def _save_resolve_other_sheets(
             edge_ink=lk.edge_ink,
         )
         tiles.append((tile_label, unit_pair(rgb, found_m, inpainter=inpainter, vertical=True)))
-    tag = cut.target_tag(args.chapter, is_file=args.is_file)
+    tag = geometry_cmd.target_tag(args.chapter, is_file=args.is_file)
     paths: list[Path] = []
-    with cut.workspace(cfg) as work:
-        dest = cut.sheet_folder(work)
-        for idx, sheet_im in enumerate(cut.stacked_sheets(tiles), 1):
+    with geometry_cmd.workspace(cfg) as work:
+        dest = geometry_cmd.sheet_folder(work)
+        for idx, sheet_im in enumerate(geometry_cmd.stacked_sheets(tiles), 1):
             suffix = "" if idx == 1 else f"-{idx}"
             tp = dest / f"blank-{tag}-{page}-others{suffix}.png"
             sheet_im.save(tp)
@@ -1291,7 +1247,7 @@ def _confirm_full_blank(
     pages: _Pages,
 ) -> tuple[int, list[str]]:
     with db.read_only_snapshot(cfg) as ro:
-        open_rows, pub_rows = cut.load_series_chapters(ro, plan.inputs.chapter["series_id"])
+        open_rows, pub_rows = geometry_cmd.load_series_chapters(ro, plan.inputs.chapter["series_id"])
     summary = _run_paint_check(cfg, open_rows, pub_rows, plan.new)
     return _write_blank(cfg, conn, args, _WriteCtx(plan._replace(summary=summary), pages, summary.matched_pub_ids))
 
@@ -1300,17 +1256,13 @@ def _confirm_cached_blank(
     cfg: config.Config,
     conn: db.Connection,
     args: BlankArgs,
-    state_ctx: tuple[_Plan, _Pages, cut.ProposalCache],
+    state_ctx: tuple[_Plan, _Pages, geometry_cmd.ProposalCache],
 ) -> tuple[int, list[str]]:
     plan, pages, cached = state_ctx
-    if cached.checked_open_ids is None or cached.checked_pub_ids is None:
+    delta = geometry_cmd.delta_series_rows(cfg, int(plan.inputs.chapter["series_id"]), cached)
+    if delta is None:
         return _confirm_full_blank(cfg, conn, args, plan, pages)
-    with db.read_only_snapshot(cfg) as ro:
-        open_rows, pub_rows = cut.load_series_chapters(ro, plan.inputs.chapter["series_id"])
-    checked_open = set(cached.checked_open_ids)
-    checked_pub = set(cached.checked_pub_ids)
-    delta_open = [r for r in open_rows if int(r["id"]) not in checked_open]
-    delta_pub = [r for r in pub_rows if int(r["id"]) not in checked_pub]
+    delta_open, delta_pub, current_pub_ids = delta
     delta_checked = 0
     delta_matched: set[int] = set()
     if delta_open or delta_pub:
@@ -1318,7 +1270,6 @@ def _confirm_cached_blank(
         delta_checked = delta_summary.open_checked + delta_summary.pub_checked
         delta_matched = set(delta_summary.matched_pub_ids)
         plan = plan._replace(summary=delta_summary)
-    current_pub_ids = {int(r["id"]) for r in pub_rows}
     matched = sorted({i for i in cached.matched_pub_ids if i in current_pub_ids} | delta_matched)
     act, lines = _write_blank(cfg, conn, args, _WriteCtx(plan, pages, matched))
     lines.insert(1, f"series check reused from previous call; {delta_checked} new file(s) checked")
@@ -1348,32 +1299,30 @@ def _apply_previewed(
 ) -> tuple[int | None, list[str]]:
     """Preview own file first; on Call 2 flag weak/`edge_ink` cross-file hits before recording on Call 3."""
     plan, pages = _plan(cfg, args, run_check=False)
-    marker = cut.marker_path(folder, plan.digest, "preview")
-    shown = cut.marker_path(folder, plan.digest, "others")
-    cache_file = cut.proposal_cache_path(cfg, plan.digest)
+    marker = geometry_cmd.marker_path(folder, plan.digest, "preview")
+    shown = geometry_cmd.marker_path(folder, plan.digest, "others")
+    cache_file = geometry_cmd.proposal_cache_path(cfg, plan.digest)
     if shown.is_file():
-        cached = cut.load_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state)
+        cached = geometry_cmd.load_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state)
         if cached is not None:
             act, out = _confirm_cached_blank(cfg, conn, args, (plan, pages, cached))
         else:
             act, out = _confirm_full_blank(cfg, conn, args, plan, pages)
-        marker.unlink(missing_ok=True)
-        shown.unlink(missing_ok=True)
-        cache_file.unlink(missing_ok=True)
+        geometry_cmd.clear_resolve_markers(marker, shown, cache_file)
         return act, out
     if marker.is_file():
         with db.read_only_snapshot(cfg) as ro:
-            open_rows, pub_rows = cut.load_series_chapters(ro, plan.inputs.chapter["series_id"])
-        own_label = cut.scan_label(args.chapter, is_file=args.is_file)
+            open_rows, pub_rows = geometry_cmd.load_series_chapters(ro, plan.inputs.chapter["series_id"])
+        own_label = geometry_cmd.scan_label(args.chapter, is_file=args.is_file)
         summary, looks = _run_resolve_paint_check(cfg, open_rows, pub_rows, plan.new, own_label)
         if looks:
             other_paths = _save_resolve_other_sheets(cfg, args, plan.page, looks)
-            cut.save_proposal_cache(
+            geometry_cmd.save_proposal_cache(
                 cfg,
                 plan.digest,
                 plan.inputs.key,
                 plan.inputs.state,
-                cut.ProposalCache(
+                geometry_cmd.ProposalCache(
                     summary.matched_pub_ids,
                     list(summary.checked_open_ids),
                     list(summary.checked_pub_ids),
@@ -1394,9 +1343,7 @@ def _apply_previewed(
         act, out = _write_blank(
             cfg, conn, args, _WriteCtx(plan._replace(summary=summary), pages, summary.matched_pub_ids)
         )
-        marker.unlink(missing_ok=True)
-        shown.unlink(missing_ok=True)
-        cache_file.unlink(missing_ok=True)
+        geometry_cmd.clear_resolve_markers(marker, shown, cache_file)
         return act, out
     saved = _save_sheets(cfg, args, plan, pages)
     marker.write_text("ok\n", encoding="utf-8")
@@ -1421,7 +1368,9 @@ def apply_if_clean(cfg: config.Config, conn: db.Connection, args: BlankArgs) -> 
     plan, pages = _plan(cfg, args, run_check=True)
     matched = plan.summary.matched_pub_ids if plan.summary is not None else []
     if plan.summary is None or plan.summary.stage2_failures:
-        cut.save_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state, cut.ProposalCache(matched))
+        geometry_cmd.save_proposal_cache(
+            cfg, plan.digest, plan.inputs.key, plan.inputs.state, geometry_cmd.ProposalCache(matched)
+        )
         saved = _save_sheets(cfg, args, plan, pages)
         tail = (
             "--apply-if-clean did not record: resolve failures before retrying"

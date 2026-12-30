@@ -355,15 +355,7 @@ def route(fmts: Iterable[str]) -> str:
 
 def _merge_row_spans(spans: Sequence[tuple[int, int]]) -> list[list[int]]:
     """Return sorted spans with overlapping or adjacent intervals merged."""
-    merged: list[list[int]] = []
-    for s, e in sorted(spans):
-        if e <= s:
-            continue
-        if merged and s <= merged[-1][1]:
-            merged[-1][1] = max(merged[-1][1], e)
-        else:
-            merged.append([s, e])
-    return merged
+    return [[s, e] for s, e in edit.merge_intervals(spans)]
 
 
 def _strip_spec_from_ops(

@@ -11,7 +11,7 @@ import statistics
 from enum import Enum
 from pathlib import Path
 
-from manga_pipeline import archive, comicinfo, config, db, handled, names, retention, validation, workflow
+from manga_pipeline import archive, comicinfo, config, db, handled, names, retention, strip, validation, workflow
 from manga_pipeline.db import sql
 
 KEPT = "a numbered notice title kept as a chapter"
@@ -55,20 +55,20 @@ def median(conn: db.Connection, series_id: int) -> float | None:
     series over the files the pipeline published and the adopted ones (a bulk strip file holds re-cut pages; an adopted
     file holds its download's).
     """
-    row = conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series_id,)).fetchone()
+    layout = strip.stored_layout(conn, series_id)
     if (
-        row is None
+        layout is None
         and not conn.execute("SELECT 1 FROM published_file WHERE series_id = %s LIMIT 1", (series_id,)).fetchone()
     ):
         return None  # a new series before its layout is measured: nothing published to compare with
-    if row is None:
+    if layout is None:
         msg = f"series {series_id} has no layout (series_conversion): its page counts cannot be compared"
         raise ValueError(msg)
-    strip = row["layout"] == "strip"
+    is_strip = layout == "strip"
     count = sql.SQL(
-        "CASE WHEN origin = 'library' THEN pages_out ELSE pages_in END" if strip else "coalesce(pages_in, pages_out)"
+        "CASE WHEN origin = 'library' THEN pages_out ELSE pages_in END" if is_strip else "coalesce(pages_in, pages_out)"
     )
-    origin = sql.SQL("AND origin IN ('pipeline', 'library')") if strip else sql.SQL("")
+    origin = sql.SQL("AND origin IN ('pipeline', 'library')") if is_strip else sql.SQL("")
     counts: list[int] = [
         r[0]
         for r in conn.execute(

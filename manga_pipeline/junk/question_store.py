@@ -18,7 +18,7 @@ from typing import Literal, NamedTuple, NotRequired, TypedDict, overload
 
 from PIL import Image, ImageDraw
 
-from manga_pipeline import config, db, errors, images, strip
+from manga_pipeline import config, db, edit, errors, images, strip
 from manga_pipeline.db import sql
 from manga_pipeline.junk import canvas, decision_store, marks, sheet_draw
 from manga_pipeline.replies import Json
@@ -285,16 +285,12 @@ def decided_folder_name(series_key: str, kind: str, key_value: str, tag: str) ->
     return f"d-{kind}-{tag}-{digest}"
 
 
-def write_decided_images(
-    target: config.Config | Path,
-    name: str,
+def _write_unit_dir(
+    dest: Path,
     unit_im: Image.Image,
     context_im: Image.Image,
     info: QuestionInfo | DecidedInfo,
 ) -> Path:
-    """Write `unit.png`, `context.png`, and `info.json` under `target/<name>/` (or `<candidates>/decided/<name>/`)."""
-    base = target if isinstance(target, Path) else config.abs_path(target["paths"]["candidates"]) / DECIDED
-    dest = base / name
     if dest.exists():
         shutil.rmtree(dest)
     dest.mkdir(parents=True)
@@ -308,22 +304,16 @@ def write_decided_images(
     return dest
 
 
-def _keys_match(key_kind: str, a: str, b: str) -> bool:
-    if a == b:
-        return True
-    if key_kind == "signature":
-        try:
-            sa, sb = images.sig_from_str(a), images.sig_from_str(b)
-        except ValueError:
-            return False
-        return not images.unsignable(sa) and not images.unsignable(sb) and images.matches(sa, sb)
-    if key_kind == "template":
-        try:
-            ta, tb = marks.Template.from_key(a), marks.Template.from_key(b)
-        except (ValueError, OSError):
-            return False
-        return bool(marks.same_variant(ta, tb))
-    return False
+def write_decided_images(
+    target: config.Config | Path,
+    name: str,
+    unit_im: Image.Image,
+    context_im: Image.Image,
+    info: QuestionInfo | DecidedInfo,
+) -> Path:
+    """Write `unit.png`, `context.png`, and `info.json` under `target/<name>/` (or `<candidates>/decided/<name>/`)."""
+    base = target if isinstance(target, Path) else config.abs_path(target["paths"]["candidates"]) / DECIDED
+    return _write_unit_dir(base / name, unit_im, context_im, info)
 
 
 def find_open(conn: db.Connection, series_key: str, key_kind: str, key_value: str) -> QuestionRow | None:
@@ -351,7 +341,7 @@ def find_open(conn: db.Connection, series_key: str, key_kind: str, key_value: st
     ).fetchall()
     for raw in rows:
         row = _row_from_db(raw)
-        if _keys_match(key_kind, row.key_value, key_value):
+        if decision_store.keys_match(key_kind, row.key_value, key_value):
             return row
     return None
 
@@ -659,14 +649,7 @@ def render_strip_context(
     pg = sheet_draw.SheetPage(window[0], window[1], scale, _px(h * scale))
     strip_im = im.convert("RGB").resize((_px(w * scale), pg.height))
     if labelled:
-        sorted_ranges = sorted(r for r, _ in labelled)
-        merged: list[tuple[int, int]] = []
-        for a, b in sorted_ranges:
-            if merged and a <= merged[-1][1]:
-                merged[-1] = (merged[-1][0], max(merged[-1][1], b))
-            else:
-                merged.append((a, b))
-        strip_im = sheet_draw.washed(strip_im, pg, merged)
+        strip_im = sheet_draw.washed(strip_im, pg, edit.merge_intervals(r for r, _ in labelled))
     out = Image.new("RGB", (_BAR_LANE + strip_im.width + right, pg.height), "white")
     out.paste(strip_im, (_BAR_LANE, 0))
     draw = ImageDraw.Draw(out)
@@ -691,14 +674,33 @@ def wash_canvas_ranges(
     )
     if not overlapping:
         return im
-    merged: list[tuple[int, int]] = []
-    for a, b in overlapping:
-        if merged and a <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], b))
-        else:
-            merged.append((a, b))
+    merged = edit.merge_intervals(overlapping)
     pg = sheet_draw.SheetPage(lp["top"], pbot, im.height / lp["th"], im.height)
     return sheet_draw.washed(im.copy(), pg, merged)
+
+
+def compose_page_context(
+    near: Sequence[tuple[bool, Image.Image]],
+    target_height: int,
+    box: Sequence[int] | None = None,
+) -> Image.Image:
+    """Place neighbouring page images side by side and outline the target page (or `box`) in red."""
+    gaps = _PAGE_GAP * (len(near) - 1)
+    h = _px(min(_PAGE_CONTEXT_H, (UNIT_WIDTH - gaps) / sum(im.width / im.height for _, im in near)))
+    resized = [(is_target, im.resize((_px(im.width * h / im.height), h))) for is_target, im in near]
+    out = Image.new("RGB", (sum(im.width for _, im in resized) + gaps, h), "white")
+    draw = ImageDraw.Draw(out)
+    x = 0
+    for is_target, im in resized:
+        out.paste(im, (x, 0))
+        if is_target:
+            scale = h / max(1, target_height)
+            x0, y0, x1, y1 = (
+                [round(v * scale) for v in box] if box is not None and len(box) == _BOX_LEN else [0, 0, im.width, h]
+            )
+            draw.rectangle((x + x0, y0, x + max(x0, x1 - 1), max(y0, y1 - 1)), outline=sheet_draw.RED, width=_BOX_W)
+        x += im.width + _PAGE_GAP
+    return out
 
 
 def render_page_context(
@@ -715,48 +717,22 @@ def render_page_context(
         msg = f"page {page_index} not in canvas"
         raise ValueError(msg)
     indices = [i for i in (pos - 1, pos, pos + 1) if 0 <= i < len(cv.pages)]
-    near: list[tuple[int, canvas.CanvasPage, Image.Image]] = []
+    near: list[tuple[bool, Image.Image]] = []
     target_h = 1
     for i in indices:
         lp = cv.pages[i]
         im = page_im if (i == pos and page_im is not None) else images.open_flat(Path(lp["path"]))[0].convert("RGB")
         if i == pos:
             target_h = im.height
-        near.append((i, lp, im))
-    gaps = _PAGE_GAP * (len(near) - 1)
-    h = _px(min(_PAGE_CONTEXT_H, (UNIT_WIDTH - gaps) / sum(im.width / im.height for _, _, im in near)))
-    resized = [(i, lp, im.resize((_px(im.width * h / im.height), h))) for i, lp, im in near]
-    out = Image.new("RGB", (sum(im.width for _, _, im in resized) + gaps, h), "white")
-    draw = ImageDraw.Draw(out)
-    x = 0
-    for i, lp, im in resized:
-        out.paste(wash_canvas_ranges(im, lp, removed), (x, 0))
-        if i == pos:
-            scale = h / max(1, target_h)
-            x0, y0, x1, y1 = (
-                [round(v * scale) for v in box] if box is not None and len(box) == _BOX_LEN else [0, 0, im.width, h]
-            )
-            draw.rectangle((x + x0, y0, x + max(x0, x1 - 1), max(y0, y1 - 1)), outline=sheet_draw.RED, width=_BOX_W)
-        x += im.width + _PAGE_GAP
-    return out
+        near.append((i == pos, wash_canvas_ranges(im, lp, removed)))
+    return compose_page_context(near, target_h, box)
 
 
 def write_images(
     cfg: config.Config, name: str, unit_im: Image.Image, context_im: Image.Image, info: QuestionInfo
 ) -> Path:
     """Write `unit.png`, `context.png`, and `info.json` under `<paths.candidates>/<name>/`, cleaning partial output."""
-    dest = folder(cfg, name)
-    if dest.exists():
-        shutil.rmtree(dest)
-    dest.mkdir(parents=True)
-    try:
-        images.save_png(fit_unit(unit_im), dest / "unit.png")
-        images.save_png(fit_unit(context_im), dest / "context.png")
-        (dest / "info.json").write_bytes(json.dumps(info, ensure_ascii=False, indent=1).encode("utf-8"))
-    except BaseException:
-        shutil.rmtree(dest, ignore_errors=True)
-        raise
-    return dest
+    return _write_unit_dir(folder(cfg, name), unit_im, context_im, info)
 
 
 def _require_str(raw: dict[str, Json], field: str, path: Path) -> str:

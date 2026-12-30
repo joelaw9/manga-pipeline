@@ -410,12 +410,7 @@ def _grad_density(gray: NDArray[np.float32], x0: int, x1: int) -> float:
 
 
 def _native_page(lp: canvas.CanvasPage, native_cache: dict[str, Image.Image] | None) -> Image.Image:
-    if native_cache is not None and lp["path"] in native_cache:
-        return native_cache[lp["path"]]
-    im = strip.open_page(lp["path"])
-    if native_cache is not None:
-        native_cache[lp["path"]] = im
-    return im
+    return strip.cached_page(native_cache, lp["path"])
 
 
 def _detect_asura_side(

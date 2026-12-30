@@ -35,18 +35,15 @@ def digest(cfg: config.MachineConfig) -> dict[str, str]:
 
 def store(conn: db.Connection, cfg: config.MachineConfig, built: Mapping[str, str] | None = None) -> None:
     """Make this machine's digest the fleet's; inside the caller's transaction."""
-    conn.execute(
-        "INSERT INTO meta (key, value) VALUES (%s, %s) ON CONFLICT (key) DO UPDATE SET value = excluded.value",
-        (META_KEY, json.dumps(digest(cfg) if built is None else built, sort_keys=True)),
-    )
+    db.meta_set(conn, META_KEY, json.dumps(digest(cfg) if built is None else built, sort_keys=True))
 
 
 def problem(conn: db.Connection, cfg: config.MachineConfig) -> str | None:
     """Why this machine may not work (no fleet digest stored, or which parts differ), or None."""
-    row = conn.execute("SELECT value FROM meta WHERE key = %s", (META_KEY,)).fetchone()
-    if row is None:
+    stored = db.meta_get(conn, META_KEY)
+    if stored is None:
         return "the database holds no fleet version: run state version --yes once the fleet is deployed"
-    fleet, mine = _read_digest(row[0]), digest(cfg)
+    fleet, mine = _read_digest(stored), digest(cfg)
     differ = [name for name in PART_NAMES if fleet.get(name) != mine[name]]
     if differ:
         return (

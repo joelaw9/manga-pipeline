@@ -14,7 +14,7 @@ from html.parser import HTMLParser
 import numpy as np
 import pytest
 
-from manga_pipeline import cli, config, db, errors, lock, pause, workflow
+from manga_pipeline import cli, config, db, errors, lock, pause
 from manga_pipeline.junk import badges, decision_store, dossier_store, resolver_store
 from scripts.human_review import dashboard, refresh, score, server
 
@@ -81,7 +81,7 @@ def test_pause_writes_the_pause_row_as_state_pause_and_a_second_keeps_the_first(
 def test_stop_runs_terminates_a_held_part_lock_and_records_it_stopped(site):
     cfg, conn, app, _ = site
     with db.transaction(conn):
-        workflow.set_meta(conn, "intake.last_start", "2026-01-01T00:00:00+00:00")
+        db.meta_set(conn, "intake.last_start", "2026-01-01T00:00:00+00:00")
     other = db.open_database(cfg, builds=False)  # a stand-in intake run on its own session
     try:
         with lock.held(other, ("intake",), lock.SHARED, automation=True):
@@ -91,7 +91,7 @@ def test_stop_runs_terminates_a_held_part_lock_and_records_it_stopped(site):
             assert reply["stopped"] == ["intake"], "the run holding intake's lock is stopped"
             assert reply["waiting"] == 0, "its session ended: no scheduled run left"
             assert pause.paused(conn) is not None, "Stop runs pauses first"
-            assert workflow.get_meta(conn, "intake.last_result") == "stopped", "recorded as state pause records it"
+            assert db.meta_get(conn, "intake.last_result") == "stopped", "recorded as state pause records it"
     finally:
         other.close()
 

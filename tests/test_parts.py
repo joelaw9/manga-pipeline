@@ -562,7 +562,7 @@ def test_export_retention_purge_daily_gate_and_zero_days(site, monkeypatch):
     with closing(db.connect(site.cfg)) as conn:
         old = workflow.after(db.now(conn), -export.PURGE_INTERVAL)
         with db.transaction(conn):
-            workflow.set_meta(conn, export.RETENTION_PURGED_AT, old)
+            db.meta_set(conn, export.RETENTION_PURGED_AT, old)
     run_part(site.cfg, export)
     assert calls == [7, 7], "runs again at >= 24 h"
     site.cfg["export"]["retention_days"] = 0

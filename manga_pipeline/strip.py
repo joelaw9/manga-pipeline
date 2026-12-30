@@ -265,6 +265,17 @@ def open_page(path: str | Path, mode: str = "RGB") -> Image.Image:
     return images.open_flat(path)[0].convert(mode)
 
 
+def cached_page(cache: dict[str, Image.Image] | None, path: str | Path) -> Image.Image:
+    """Return `open_page(path)`, caching by `str(path)` when `cache` is provided."""
+    key = str(path)
+    if cache is not None and key in cache:
+        return cache[key]
+    im = open_page(path)
+    if cache is not None:
+        cache[key] = im
+    return im
+
+
 def edge_rows(im: Image.Image, width: int = 400, rows: int = 6) -> EdgeRows:
     """(top rows, bottom rows) of a page at `width`, luma: what seam_score compares across a join."""
     g = im.convert("L")
@@ -1522,6 +1533,12 @@ def edge_indexes(n: int) -> list[int]:
 # ---------------------------------------------------------------- the series' layout
 
 
+def stored_layout(conn: db.Connection, series_id: int) -> str | None:
+    """Return the stored layout (`'strip'` or `'pages'`) from `series_conversion`, or None when unset."""
+    row = conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series_id,)).fetchone()
+    return None if row is None else str(row[0])
+
+
 def ensure_series_layout(
     conn: db.Connection, series_id: int, chapter_pages: Iterable[Sequence[str | Path]], genres: Iterable[str]
 ) -> str:
@@ -1531,9 +1548,9 @@ def ensure_series_layout(
     chapter_pages (the sampled chapters' extracted page paths) and genres (its stored genres), stored with origin
     "computed". The caller holds no transaction.
     """
-    row = conn.execute("SELECT layout FROM series_conversion WHERE series_id = %s", (series_id,)).fetchone()
-    if row is not None:
-        return row[0]
+    existing = stored_layout(conn, series_id)
+    if existing is not None:
+        return existing
     layout, _, _ = classify_layout(chapter_pages, genres)
     with db.transaction(conn):
         inserted = conn.execute(
