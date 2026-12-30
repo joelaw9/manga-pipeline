@@ -178,7 +178,7 @@ class _Inputs(NamedTuple):
 
 def state(conn: db.Connection, key: str) -> Json:
     """Return the database part of the digest: the series' active paint search template decision ids."""
-    tpls = decision_store.Decisions(conn, key).search_templates()
+    tpls = decision_store.search_templates(conn, key)
     return sorted(t.decision.id for t in tpls.values() if t.kind == "paint")
 
 
@@ -208,7 +208,7 @@ def _inputs(conn: db.Connection, args: BlankArgs) -> _Inputs:
             msg = f"{label}: --resolves {args.resolves} is not an active decision of series {key}"
             raise workflow.Refused(msg)
     _check_resolver_args(conn, args)
-    all_tpls = decision_store.Decisions(conn, key).search_templates()
+    all_tpls = decision_store.search_templates(conn, key)
     paints = {tid: t for tid, t in sorted(all_tpls.items()) if t.kind == "paint"}
     return _Inputs(target, key, layout, paints, state(conn, key), pub_fallback)
 

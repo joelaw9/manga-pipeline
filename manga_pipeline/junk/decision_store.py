@@ -1411,8 +1411,19 @@ def ml_retired_matching(conn: db.Connection, series_key: str, sig: images.Signat
 
 
 def search_templates(conn: db.Connection, series_key: str) -> dict[str, SearchTemplate]:
-    """Return active `found_by='search'` templates for `series_key` keyed by `template_id`."""
-    return index(conn).search_templates(series_key)
+    """Return active `found_by='search'` templates for `series_key` keyed by `template_id`, in decision order.
+
+    Reads this series' templates alone; `index` parses every series' decisions, which takes seconds.
+    """
+    rows = conn.execute(
+        sql.SQL("""SELECT d.*, k.key_value
+            FROM (SELECT {} FROM decision WHERE series_key = %s AND found_by = 'search' AND nature = 'junk' AND {}) d
+            JOIN decision_key k ON k.decision_id = d.id AND k.key_kind = 'template' AND k.active
+            ORDER BY d.id, k.key_value""").format(sql.SQL(_DECISION_COLS), ACTIVE),
+        (series_key,),
+    )
+    found = [parse_search_template(_row_from_db(r), str(r["key_value"])) for r in rows]
+    return {t.template_id: t for t in found}
 
 
 class EmbeddingBank(NamedTuple):

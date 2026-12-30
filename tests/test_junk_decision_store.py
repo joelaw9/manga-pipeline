@@ -13,7 +13,7 @@ from manga_pipeline.junk.decision_store import (
     KeySpec,
 )
 
-from tests.builders import site_cfg
+from tests.builders import present, site_cfg
 from tests.timing import budget
 
 
@@ -560,6 +560,49 @@ def test_embeddings_cache_and_ml_retired(tmp_path):
         assert bank3.ids.tolist() == [ids["s3"]]
         assert decision_store.ml_retired_matching(conn, "s1", images.sig_from_str(sig_retired_ml)) is True
         assert decision_store.ml_retired_matching(conn, "s1", images.sig_from_str(sig_own_junk)) is False
+
+
+@budget(load="db")
+def test_search_templates_reads_what_the_index_holds_for_the_series_alone(tmp_path, monkeypatch):
+    cfg = site_cfg(tmp_path)
+    ring, ring_geom = _badge_key_and_geom(fill=None)
+    cut_geom = json.dumps({"kind": "cut", "pad_top": 3, "pad_bottom": 4})
+
+    def write(series, key, *, found_by="search", geometry: str | None = ring_geom):
+        spec = DecisionWrite(
+            series,
+            "junk",
+            "human",
+            "2026-12-20T00:00:00Z",
+            (KeySpec("template", key),),
+            found_by=found_by,
+            geometry=geometry,
+        )
+        return present(decision_store.upsert(conn, spec).decision_id)
+
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            paint = write("s1", ring)
+            cut = write("s1", ring.replace("|800", "|900"), geometry=cut_geom)
+            retired = write("s1", ring.replace("|800", "|700"))
+            write("s1", _spot_key(), found_by="spot", geometry=None)
+            write("s2", ring)
+            decision_store.retire(conn, [retired], decision_store.new_act(conn, "junk undo", "2026-12-20T00:00:00Z"))
+        expected = {
+            k: (t.decision, t.key_value, t.kind, t.pad_top, t.pad_bottom, t.infill)
+            for k, t in decision_store.index(conn).search_templates("s1").items()
+        }
+
+        def no_index(_conn):
+            pytest.fail("search_templates must not load every series' decisions")
+
+        monkeypatch.setattr(decision_store, "index", no_index)
+        found = decision_store.search_templates(conn, "s1")
+        assert [t.decision.id for t in found.values()] == [paint, cut], "active junk search templates, in order"
+        assert {
+            k: (t.decision, t.key_value, t.kind, t.pad_top, t.pad_bottom, t.infill) for k, t in found.items()
+        } == expected, "the same templates as the index holds"
+        assert decision_store.search_templates(conn, "s3") == {}, "a series without templates has none"
 
 
 @budget(load="db")
