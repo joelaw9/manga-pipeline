@@ -134,7 +134,7 @@ def no_train(conn: db.Connection, ids: Sequence[int], at: str, *, clear: bool = 
 
 
 def _own_key_hit(
-    dec: decision_store.Decisions,
+    dec: decision_store.OwnDecisions,
     found_by: str | None,
     k: decision_store.KeySpec,
 ) -> decision_store.DecisionMatch | None:
@@ -149,15 +149,16 @@ def _own_key_hit(
 
 def _check_result(conn: db.Connection, written: Sequence[decision_store.DecisionWrite]) -> None:
     """Refuse (`Blocked`) when a written `junk`/`contains junk` decision's keys are still decided `content`."""
-    if not any(w.nature != "content" for w in written):
+    series_keys = {w.series_key for w in written if w.nature != "content"}
+    if not series_keys:
         return
-    for_series = decision_store.by_series(conn)
+    by_series = decision_store.own_decisions(conn, series_keys)
     blocking: dict[int, str] = {}
     keys_count = 0
     for w in written:
         if w.nature == "content":
             continue
-        dec = for_series(w.series_key)
+        dec = by_series[w.series_key]
         for k in w.keys:
             hit = _own_key_hit(dec, w.found_by, k)
             if hit is not None and hit.row.nature == "content":

@@ -75,7 +75,7 @@ def check[P: Published](
             return Verdict("human", defect.reason, comicinfo_fields=ci_fields, comicinfo_problem=comicinfo_problem)
         return defect
     try:
-        pages = images.measure_pages(cbz, members=members)
+        pages = images.measure_pages(cbz, members=members, workers=images.MEASURE_WORKERS)
     except ValueError as e:
         return Verdict("bad", str(e))
     try:

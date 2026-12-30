@@ -12,8 +12,9 @@ import os
 import struct
 import zipfile
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import IO, ReadOnly, TypedDict
+from typing import IO, NamedTuple, ReadOnly, TypedDict
 
 import cv2
 import imagehash
@@ -790,22 +791,67 @@ def _known_decoded(page: KnownPage, data: bytes, decode: Callable[[bytes], Decod
     }
 
 
+MEASURE_WORKERS = 4  # validation decode threads (Pillow/OpenCV/NumPy release the GIL)
+_DECODED_FIELDS = ("width", "height", "blank", "phash", "junk_signature", "colour_class")
+
+
+class _PageTask(NamedTuple):
+    cbz: Path
+    page_index: int
+    name: str
+    data: bytes
+    digest: str
+    page: KnownPage
+    decode: Callable[[bytes], Decoded]
+
+
+def _measure_one(task: _PageTask) -> MeasuredPage:
+    """Measure 1 archive page; re-raise MemoryError directly and wrap decode errors in ValueError."""
+    try:
+        fmt = task.page["format"] if "format" in task.page else detect(task.data)
+        colour = task.page["chroma"] if "chroma" in task.page else chroma(task.data, fmt)
+        d = _known_decoded(task.page, task.data, task.decode)
+    except MemoryError:
+        raise
+    except Exception as e:  # Pillow raises many types on a page it cannot read
+        msg = f"{task.cbz}: page {task.page_index} ({task.name}) cannot be measured: {e}"
+        raise ValueError(msg) from e
+    return {
+        "index": task.page_index,
+        "name": task.name,
+        "bytes": len(task.data),
+        "sha1": task.digest,
+        "width": d["width"],
+        "height": d["height"],
+        "format": fmt,
+        "blank": d["blank"],
+        "phash": d["phash"],
+        "junk_signature": d["junk_signature"],
+        "colour_class": d["colour_class"],
+        "chroma": colour,
+    }
+
+
 def measure_pages(
     cbz: Path,
     known: Mapping[int, KnownPage] | None = None,
     *,
     decode: Callable[[bytes], Decoded] = _measure_decoded,
     members: Sequence[tuple[str, bytes]] | None = None,
+    workers: int = 1,
 ) -> list[MeasuredPage]:
     """Return [{PAGE_FIELDS}] of a CBZ's pages in archive.archive_pages order: the one page measurement.
 
     known: {index: dict of fields measured before}; a page keeps its known fields and gets only the missing ones, and is
     decoded only when a Decoded field is missing (decode(page bytes): its Decoded fields). members: pre-read
-    [(name, bytes)] in archive.archive_pages order, avoiding a second open of cbz. A known sha1 that is not the page's
-    raises ValueError (stale measurements). Pure: writes nothing.
+    [(name, bytes)] in archive.archive_pages order, avoiding a second open of cbz. workers: decode threads for the
+    default decoder (default 1; parallel paths initialize Pillow plugins on the main thread and preserve page order).
+    A known sha1 that is not the page's raises ValueError (stale measurements). Pure: writes nothing.
     """
+    if isinstance(workers, bool) or workers < 1:
+        msg = f"workers must be a positive integer, got {workers!r}"
+        raise ValueError(msg)
     known = known or {}
-    out: list[MeasuredPage] = []
     page_members = archive.pages(cbz) if members is None else members
     digests = [archive.sha1(data) for _, data in page_members]
     for index, ((name, _data), digest) in enumerate(zip(page_members, digests, strict=True)):
@@ -816,32 +862,18 @@ def measure_pages(
     if known and set(known) != set(range(len(page_members))):
         msg = f"{cbz}: known page indexes {sorted(known)} do not match archive's {len(page_members)} page(s)"
         raise ValueError(msg)
-    for index, ((name, data), digest) in enumerate(zip(page_members, digests, strict=True)):
-        page = known.get(index, {})
-        try:
-            fmt = page["format"] if "format" in page else detect(data)
-            colour = page["chroma"] if "chroma" in page else chroma(data, fmt)
-            d = _known_decoded(page, data, decode)
-        except Exception as e:  # Pillow raises many types on a page it cannot read
-            msg = f"{cbz}: page {index} ({name}) cannot be measured: {e}"
-            raise ValueError(msg) from e
-        out.append(
-            {
-                "index": index,
-                "name": name,
-                "bytes": len(data),
-                "sha1": digest,
-                "width": d["width"],
-                "height": d["height"],
-                "format": fmt,
-                "blank": d["blank"],
-                "phash": d["phash"],
-                "junk_signature": d["junk_signature"],
-                "colour_class": d["colour_class"],
-                "chroma": colour,
-            }
-        )
-    return out
+    tasks = [
+        _PageTask(cbz, index, name, data, digest, known.get(index, {}), decode)
+        for index, ((name, data), digest) in enumerate(zip(page_members, digests, strict=True))
+    ]
+    decode_count = sum(1 for task in tasks if any(k not in task.page for k in _DECODED_FIELDS))
+    if workers == 1 or decode_count <= 1 or decode is not _measure_decoded:
+        return [_measure_one(task) for task in tasks]
+    # Register Pillow plugins (AVIF, non-simple WebP) before spawning workers to avoid a cold-start Image.init() race.
+    Image.init()
+    max_workers = min(workers, os.cpu_count() or 1, decode_count)
+    with ThreadPoolExecutor(max_workers=max_workers) as pool:
+        return list(pool.map(_measure_one, tasks))
 
 
 class PageHash(TypedDict):
@@ -874,6 +906,8 @@ def measure_published(cbz: Path, *, skip: Callable[[str], bool] = lambda _n: Fal
                         raw.load()
                         width, height = raw.size
                         thumb = np.asarray(raw.convert("L").resize(THUMB))
+            except MemoryError:
+                raise
             except Exception as e:  # Pillow raises many types on a page it cannot read
                 msg = f"{cbz}: page {name} cannot be measured: {e}"
                 raise ValueError(msg) from e

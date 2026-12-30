@@ -1,12 +1,14 @@
 """validation.check (SPEC "Validation"): each defect of a download and its outcome, from fixture CBZs."""
 
 import errno
+import io
 import json
 import random
 import struct
 import zipfile
 import zlib
 from contextlib import closing
+from pathlib import Path
 
 import pytest
 from PIL import Image
@@ -565,6 +567,111 @@ def test_validate_skips_missing_and_corrupt_published_files(tmp_path):
     }, "valid and cover-only files are stored (a cover-only one with none) while missing and corrupt ones are skipped"
     ((stage, status),) = world.rows("SELECT stage, status FROM chapter")
     assert (stage, status) == ("junk", "ready"), "unreadable older library files do not block new downloads"
+    incidents = world.rows("SELECT kind, item_id, text, fix FROM notification WHERE kind = 'incident'")
+    assert len(incidents) == 1, "only the corrupt file queues an incident (missing file does not)"
+    _kind, item_id, text, fix = incidents[0]
+    corrupt_id = world.rows("SELECT id FROM published_file WHERE library_path LIKE '%Ch.3.cbz'")[0][0]
+    assert item_id == corrupt_id
+    assert text == f"published file {corrupt_id} (library/Solo Leveling/Ch.3.cbz): unreadable"
+    assert "0x" not in text
+    assert "on the share" in fix
+    assert f"file remove {corrupt_id} --yes" in fix
+
+
+@budget(5.0, load="db")
+def test_validate_skips_unreadable_published_file_once_per_run_and_deduplicates_incident(tmp_path, monkeypatch):
+    world = World(tmp_path)
+    world.kavita_series("Solo Leveling", bulk=(("Ch.1.cbz", "Grp_Chapter 1", "1"), ("Ch.2.cbz", "Grp_Chapter 2", "2")))
+    manga_id = world.manga("Solo Leveling")
+    folder = world.library / "Solo Leveling"
+    cbz(folder / "Ch.1.cbz", pages(n=2, seed=100))
+    (folder / "Ch.2.cbz").write_bytes(b"not a zip")
+    world.download(manga_id, "Chapter 3", data=cbz(tmp_path / "ch3.cbz", pages(n=2, seed=300)).read_bytes())
+    world.download(manga_id, "Chapter 4", data=cbz(tmp_path / "ch4.cbz", pages(n=2, seed=400)).read_bytes())
+    calls: list[str] = []
+    real_measure = images.measure_published
+
+    def counting_measure(path, **kw):
+        calls.append(Path(path).name)
+        return real_measure(path, **kw)
+
+    monkeypatch.setattr(images, "measure_published", counting_measure)
+    world.run(intake)
+    assert calls.count("Ch.2.cbz") == 1, f"corrupt published file should be read once per run, got {calls}"
+    assert len(world.rows("SELECT id FROM notification WHERE kind = 'incident'")) == 1
+
+    # Second run re-encounters Ch.2.cbz once and notification_once keeps 1 row.
+    world.download(manga_id, "Chapter 5", data=cbz(tmp_path / "ch5.cbz", pages(n=2, seed=500)).read_bytes())
+    calls.clear()
+    world.run(intake)
+    assert calls.count("Ch.2.cbz") == 1
+    assert len(world.rows("SELECT id FROM notification WHERE kind = 'incident'")) == 1
+
+
+@budget(5.0, load="db")
+def test_validate_propagates_share_oserror_wrapped_in_badzipfile(tmp_path, monkeypatch):
+    world = World(tmp_path)
+    world.kavita_series("Solo Leveling", bulk=(("Ch.1.cbz", "Grp_Chapter 1", "1"),))
+    manga_id = world.manga("Solo Leveling")
+    cbz(world.library / "Solo Leveling" / "Ch.1.cbz", pages(n=2, seed=100))
+    world.download(manga_id, "Chapter 2", data=cbz(tmp_path / "ch2.cbz", pages(n=2, seed=200)).read_bytes())
+
+    real_open = io.open
+
+    class _DroppedStream:
+        def __init__(self, path):
+            self.name = str(path)
+
+        def seek(self, *_a):
+            raise OSError(errno.EIO, "share dropped")
+
+        def tell(self):
+            return 0
+
+        def read(self, *_a):
+            raise OSError(errno.EIO, "share dropped")
+
+        def close(self):
+            pass
+
+    def open_with_drop(file, mode="r", *args, **kwargs):
+        if str(file).endswith("Ch.1.cbz") and mode == "rb":
+            return _DroppedStream(file)
+        return real_open(file, mode, *args, **kwargs)
+
+    monkeypatch.setattr(io, "open", open_with_drop)
+    world.run(intake)
+    ((stage, status, attempts),) = world.rows("SELECT stage, status, attempts FROM chapter")
+    assert (stage, status, attempts) == ("validate", "ready", 0), (
+        "zipfile-wrapped share OSError must propagate as Unreachable('share')"
+    )
+    assert world.rows("SELECT id FROM notification WHERE kind = 'incident'") == []
+
+
+@budget(5.0, load="db")
+def test_validate_reports_pending_path_when_library_file_missing_and_pending_corrupt(tmp_path):
+    world = World(tmp_path)
+    world.kavita_series("Solo Leveling", bulk=(("Ch.1.cbz", "Grp_Chapter 1", "1"),))
+    manga_id = world.manga("Solo Leveling")
+    folder = world.library / "Solo Leveling"
+    world.download(manga_id, "Chapter 2", data=cbz(tmp_path / "ch2.cbz", pages(n=2, seed=200)).read_bytes())
+    world.run(intake)
+
+    (folder / "Ch.1.cbz").unlink()
+    pending_rel = "library/Solo Leveling/Ch.1.pending.cbz"
+    (folder / "Ch.1.pending.cbz").write_bytes(b"not a zip")
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        conn.execute(
+            """UPDATE published_file
+            SET pending_path = %s, pending_staged = %s, pending_step = 0, page_phashes = NULL, strip_length = NULL""",
+            (pending_rel, "staging/ch1.cbz"),
+        )
+    world.download(manga_id, "Chapter 3", data=cbz(tmp_path / "ch3.cbz", pages(n=2, seed=300)).read_bytes())
+
+    world.run(intake)
+    incidents = world.rows("SELECT item_id, text FROM notification WHERE kind = 'incident'")
+    ((pf_id,),) = world.rows("SELECT id FROM published_file")
+    assert incidents == [(pf_id, f"published file {pf_id} ({pending_rel}): unreadable")]
 
 
 @budget(5.0, load="db")

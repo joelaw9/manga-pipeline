@@ -26,7 +26,7 @@ import hashlib
 import json
 import logging
 import math
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Sequence
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import numpy as np
@@ -591,6 +591,51 @@ def by_series(conn: db.Connection) -> Callable[[str], "Decisions"]:
     """Return a factory building `Decisions` over 1 read of the store index."""
     idx = index(conn)
     return lambda key: Decisions.of_index(idx, key)
+
+
+class OwnDecisions:
+    """Narrow own-series lookup facade (no cross-series agreement or unsure questions)."""
+
+    def __init__(self, dec: "Decisions") -> None:
+        """Wrap `dec` to expose only own-series lookup methods."""
+        self._dec = dec
+
+    def own_sig(self, sig: images.Signature) -> DecisionMatch | None:
+        """Return the winning own-series signature match (including `ml`), or None."""
+        return self._dec.own_sig(sig)
+
+    def own_wording(self, wording: str, unit_height: int) -> DecisionMatch | None:
+        """Return the winning own-series wording match (including `ml`), or None."""
+        return self._dec.own_wording(wording, unit_height)
+
+    def own_spot(self, tpl: marks.Template) -> DecisionMatch | None:
+        """Return the winning own-series `spot` template match."""
+        return self._dec.own_spot(tpl)
+
+
+def own_decisions(conn: db.Connection, series_keys: Collection[str]) -> dict[str, OwnDecisions]:
+    """Return `{series_key: OwnDecisions}` loaded solely from active rows for `series_keys` inside a transaction."""
+    db.require_transaction(conn, "own_decisions")
+    keys_list = list(dict.fromkeys(series_keys))
+    if not keys_list:
+        return {}
+    decisions = [
+        _row_from_db(r)
+        for r in conn.execute(
+            sql.SQL("SELECT {} FROM decision WHERE series_key = ANY(%s) AND active").format(sql.SQL(_DECISION_COLS)),
+            (keys_list,),
+        )
+    ]
+    key_rows = [
+        (int(r[0]), str(r[1]), str(r[2]), None if r[3] is None else int(r[3]))
+        for r in conn.execute(
+            "SELECT decision_id, key_kind, key_value, unit_height FROM decision_key"
+            " WHERE series_key = ANY(%s) AND active",
+            (keys_list,),
+        )
+    ]
+    idx = index_of(decisions, key_rows)
+    return {sk: OwnDecisions(Decisions.of_index(idx, sk)) for sk in keys_list}
 
 
 def _stand_in(hits: Sequence[DecisionRow]) -> DecisionRow:

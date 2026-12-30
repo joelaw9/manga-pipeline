@@ -198,6 +198,10 @@ class Context:
     # {stage: service} for the stages whose service was unreachable, or failed on this machine (MachineFaultError), in
     # this run: not claimed again until a later run.
     unreachable: dict[str, str] = field(default_factory=dict)
+    # Published file ids skipped as missing or unreadable during validate in this run (avoid repeat reads).
+    unmeasured_skipped: set[int] = field(default_factory=set)
+    # {published_file_id: library_path} for corrupt archives / undecodable pages seen at validate (queued by intake).
+    corrupt_published: dict[int, str] = field(default_factory=dict)
     # Outcomes of this run by kind: done, waiting, failed.
     counts: Counter[str] = field(default_factory=Counter)
     # What the run learnt from Kavita once: the library listing, each new series' id search (SPEC "Publishing").
@@ -1612,15 +1616,24 @@ def run_part(ctx: Context, body: Callable[[Context], object]) -> None:
                 services |= set(ctx.unreachable.values())
                 if services:
                     result = f"unreachable: {', '.join(sorted(services))}"
-            with db.transaction(ctx.conn):
-                end = db.now(ctx.conn)
-                set_meta(ctx.conn, f"{ctx.owner}.last_end", end)
-                set_meta(ctx.conn, f"{ctx.owner}.last_result", result)
-                if result == "ok":
-                    set_meta(ctx.conn, f"{ctx.owner}.last_success", end)
-                    ctx.conn.execute("DELETE FROM meta WHERE key = %s", (f"{ctx.owner}.first_start",))
+                _record_run_end(ctx, result)
+            else:
+                try:
+                    _record_run_end(ctx, result)
+                except db.Error as e:
+                    log.warning("%s: could not record run end (%s): %s", ctx.owner, result, e)
             counts = ", ".join(f"{ctx.counts[kind]} {kind}" for kind in ("done", "waiting", "failed"))
             log.info("%s: run ended: %s (%s)", ctx.owner, result, counts)
+
+
+def _record_run_end(ctx: Context, result: str) -> None:
+    with db.transaction(ctx.conn):
+        end = db.now(ctx.conn)
+        set_meta(ctx.conn, f"{ctx.owner}.last_end", end)
+        set_meta(ctx.conn, f"{ctx.owner}.last_result", result)
+        if result == "ok":
+            set_meta(ctx.conn, f"{ctx.owner}.last_success", end)
+            ctx.conn.execute("DELETE FROM meta WHERE key = %s", (f"{ctx.owner}.first_start",))
 
 
 def _finish(ctx: Context, chapter: db.Row, outcome: OUTCOMES | Unreachable) -> bool:
