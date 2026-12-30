@@ -49,13 +49,15 @@ class PageTask(TypedDict):
     """1 AVIF page to encode: source, output, work folder, optional shared ref_dir, format, class, --yuv, JPEG feed.
 
     q: the quality encoded first; retry_q: the quality of the one retry under the floor (None: no retry); ref_dir:
-    shared folder for reference PNGs reused across qualities.
+    shared folder for reference PNGs reused across qualities; ref_ready: True when src is already an 8-bit sRGB PNG
+    with no alpha or non-sRGB ICC profile (so a non-4:0:0 encode uses src directly as its reference and feed).
     """
 
     src: str
     out: str
     tmp: str
     ref_dir: NotRequired[str]
+    ref_ready: NotRequired[bool]
     fmt: str
     cls: str
     yuv: str
@@ -200,12 +202,13 @@ def _tmp(tmp: str | Path, src: str | Path, tag: str, ext: str = "png") -> Path:
 def encode_page(job: tuple[EncodeTask, int, bool]) -> Encoded:
     """Run the worker half of 1 AVIF page attempt (job: (task, q, retry)).
 
-    Decode the page, write its score reference, encode at q at the planned chroma. The reference is our decode
-    (images.open_image), as a gray version for a 4:0:0 encode, written into task["ref_dir"] when given (reused if
-    already present) else task["tmp"]. jpeg_feed: avifenc reads the JPEG page itself, else the reference PNG. retry:
-    whether this is a page's encode after one under the floor; at 4:2:0 from the PNG it uses --sharpyuv (a fed JPEG
-    brings its own chroma planes). The encoded AVIF is decoded directly by Pillow in vship.Scorer.score_files. Returns
-    {"ref", "dec", "bytes_out", "sec"}.
+    Decode the page, write its score reference, encode at q at the planned chroma. When task["ref_ready"] is true (a
+    non-4:0:0, non-JPEG-feed page already rendered as a clean RGB PNG), task["src"] is reused directly as the
+    reference. Otherwise the reference is our decode (images.open_image), as a gray version for a 4:0:0 encode, written
+    into task["ref_dir"] when given (reused if already present) else task["tmp"]. jpeg_feed: avifenc reads the JPEG
+    page itself, else the reference PNG. retry: whether this is a page's encode after one under the floor; at 4:2:0
+    from the PNG it uses --sharpyuv (a fed JPEG brings its own chroma planes). The encoded AVIF is decoded directly by
+    Pillow in vship.Scorer.score_files. Returns {"ref", "dec", "bytes_out", "sec"}.
     """
     task, q, retry = job
     src, out, tmp = Path(task["src"]), Path(task["out"]), Path(task["tmp"])
@@ -213,14 +216,17 @@ def encode_page(job: tuple[EncodeTask, int, bool]) -> Encoded:
     if task["jpeg_feed"] and (task["fmt"] != images.JPEG or task["yuv"] == "400"):
         msg = f"{src.name}: a JPEG feed needs a colour-encoded JPEG page, not {task['fmt']} at --yuv {task['yuv']}"
         raise ValueError(msg)
-    ref_root = Path(task["ref_dir"]) if "ref_dir" in task else tmp
-    ref = _tmp(ref_root, src, "gray" if task["yuv"] == "400" else "ref")
-    if not ("ref_dir" in task and ref.is_file()):
-        im, alpha = images.open_image(src)
-        if task["yuv"] == "400":
-            images.save_png(images.to_gray(im, alpha=alpha), ref)
-        else:
-            images.save_png(im.convert("RGBA" if alpha else "RGB"), ref)
+    if task.get("ref_ready") and task["yuv"] != "400" and not task["jpeg_feed"]:
+        ref = src
+    else:
+        ref_root = Path(task["ref_dir"]) if "ref_dir" in task else tmp
+        ref = _tmp(ref_root, src, "gray" if task["yuv"] == "400" else "ref")
+        if not ("ref_dir" in task and ref.is_file()):
+            im, alpha = images.open_image(src)
+            if task["yuv"] == "400":
+                images.save_png(images.to_gray(im, alpha=alpha), ref)
+            else:
+                images.save_png(im.convert("RGBA" if alpha else "RGB"), ref)
     feed, extra = (src, ("--ignore-exif", "--ignore-xmp")) if task["jpeg_feed"] else (ref, ())
     if retry and task["yuv"] == "420" and not task["jpeg_feed"]:
         extra = ("--sharpyuv",)
@@ -325,7 +331,7 @@ class Encoder:
         encoded once more, as a retry, at task["retry_q"] (None: no retry, a calibration probe). With stop_on_fail, once
         a page fails after its retry the queued work is cancelled and the running work waited for.
         An exception cancels the rest, waits for the running work and is raised.
-        task: {"src", "out", "tmp", "fmt", "cls", "yuv", "jpeg_feed", "q", "retry_q"} (optional "ref_dir").
+        task: {"src", "out", "tmp", "fmt", "cls", "yuv", "jpeg_feed", "q", "retry_q"} (optional "ref_dir", "ref_ready").
         Returns (the finished pages' records in task order, the failing page's record or None): {"name", "fmt",
         "class", "yuv", "jpeg_feed", "bytes_in", "q", "score", "bytes_out", "ok", "retried", "sec"}.
         """
@@ -671,10 +677,12 @@ class _Chapter:
 
     def rendered_avif(self, o: plan.AvifOutcome) -> _AvifStood | _Rejected:
         ch = self.plan
-        tasks = [
-            self.task(p, r["class"], r["yuv"], RENDERED_FMT, jpeg_feed=False)
-            for p, r in zip(self.pages.rendered, ch.render, strict=True)
-        ]
+        tasks: list[PageTask] = []
+        for p, r in zip(self.pages.rendered, ch.render, strict=True):
+            task = self.task(p, r["class"], r["yuv"], RENDERED_FMT, jpeg_feed=False)
+            if strip.composited(r) and r["yuv"] != "400":
+                task["ref_ready"] = True
+            tasks.append(task)
         results, failed = self.encoder.avif_pages(tasks, stop_on_fail=True)
         why = self.avif(results, failed, size_gate=False)
         return _Rejected(why, results) if why is not None else _AvifStood(o, results, self.reshape())

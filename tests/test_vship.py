@@ -340,3 +340,61 @@ def test_score_files_alpha_modes_gray_and_size_mismatch(tmp_path):
         got = scorer.score_files(rgb_path, alpha_path)
         assert len(seen) == 2
         assert got == 88.0
+
+
+@budget(load="pure")
+def test_compute_error_drops_and_frees_cached_handle_preserving_error_detail():
+    """A compute error reads Vship_GetDetailedLastError before freeing, drops the handle, and ignores free errors."""
+    events: list[str] = []
+    err_buf = [b"compute boom"]
+    compute_code = [4]
+
+    def gpu_check(_gpu):
+        return 0
+
+    def init_handler(ptr_ref, _init_ref):
+        events.append("init")
+        ctypes.cast(ptr_ref, ctypes.POINTER(ctypes.c_void_p))[0] = 1234
+        return 0
+
+    def compute_handler(*args):
+        out_ref = args[1]
+        if compute_code[0]:
+            events.append("compute-fail")
+            return compute_code[0]
+        events.append("compute-ok")
+        out_addr = ctypes.cast(out_ref, ctypes.c_void_p).value
+        assert out_addr is not None
+        ctypes.memmove(out_addr + 8, ctypes.byref(ctypes.c_double(91.0)), ctypes.sizeof(ctypes.c_double))
+        return 0
+
+    def free_handler(_ptr):
+        events.append("free")
+        err_buf[0] = b"free clobbered detail"
+        return 99
+
+    def get_err(buf, _size):
+        ctypes.memmove(buf, err_buf[0], len(err_buf[0]))
+        return 0
+
+    lib_class: type[ctypes.CDLL] = type(
+        "ErrVshipLib",
+        (ctypes.CDLL,),
+        {
+            "Vship_GPUFullCheck": staticmethod(gpu_check),
+            "Vship_InitHandler": staticmethod(init_handler),
+            "Vship_ComputeHandler": staticmethod(compute_handler),
+            "Vship_FreeHandler": staticmethod(free_handler),
+            "Vship_GetDetailedLastError": staticmethod(get_err),
+        },
+    )
+    lib = object.__new__(lib_class)
+    scorer = fake_convert.REAL_SCORER("stub.so", loader=lambda _p: lib)
+    a = np.zeros((8, 10, 3), np.uint8)
+    with pytest.raises(vship.VshipError, match=r"score 10x8: Vship error 4: compute boom"):
+        scorer.score(a, a)
+    assert events == ["init", "compute-fail", "free"]
+
+    compute_code[0] = 0
+    assert scorer.score(a, a) == 91.0
+    assert events == ["init", "compute-fail", "free", "init", "compute-ok"]

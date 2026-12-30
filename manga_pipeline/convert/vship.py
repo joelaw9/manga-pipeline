@@ -193,6 +193,10 @@ class Scorer:
         )
         if code:
             msg = f"score {w}x{h}: {_error(self.lib, code)}"
+            hd = getattr(self._local, "handle", None)
+            self._local.handle = None
+            if hd is not None:
+                self.lib.Vship_FreeHandler(hd.ptr)
             raise VshipError(msg)
         return out.score
 

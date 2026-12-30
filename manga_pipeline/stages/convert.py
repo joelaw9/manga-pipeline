@@ -207,8 +207,12 @@ def _spread(
         )
     finally:
         shutil.rmtree(work, ignore_errors=True)
-    for bad in result.left_out:
-        log.warning("series %s spread: left out %s: %s", series_id, bad.name, bad.why)
+    if result.left_out:
+        by_why: dict[str, list[str]] = {}
+        for bad in result.left_out:
+            by_why.setdefault(bad.why, []).append(bad.name)
+        parts = [f"{why} ({len(names)}): {', '.join(names)}" for why, names in by_why.items()]
+        log.warning("series %s spread: left out %d file(s): %s", series_id, len(result.left_out), "; ".join(parts))
     if not result.picked:
         log.info("series %s spread: fewer than %d usable files; it samples", series_id, calibration_spread.PICKED)
         return []
@@ -271,9 +275,9 @@ def _output_pages(out_dir: Path, rec: image.ChapterRecord) -> list[StagedPage]:
     return out
 
 
-def _post_check(staged: Path, rec: image.ChapterRecord, chapter_plan: plan.ChapterPlan) -> None:
+def _post_check(staged: Path, rec: image.ChapterRecord, chapter_plan: plan.ChapterPlan, *, workers: int = 1) -> None:
     """RuntimeError naming every failed post-check of the staged file."""
-    fails = check.check(staged, rec, chapter_plan.kept())
+    fails = check.check(staged, rec, chapter_plan.kept(), workers=workers)
     if fails:
         msg = f"post-check failed: {'; '.join(fails)}"
         raise RuntimeError(msg)
@@ -316,7 +320,13 @@ def _convert(
     cover_file = _volume_cover(ctx, chapter, chapter_plan)
     chapter_plan, rec, cover, calibrated, marks = _encode(ctx, chapter, chapter_plan, cover_file, scratch)
     staged = config.abs_path(ctx.cfg["paths"]["staging"]) / staged_name(ctx.conn, chapter)
-    size = _write_staged(staged, rec, out_dir, chapter_plan, scratch)
+    size = _write_staged(
+        staged,
+        rec,
+        chapter_plan,
+        scratch,
+        workers=min(ctx.cfg["convert"]["workers"], check.CHECK_WORKERS),
+    )
     result = _result(chapter_plan, rec, cover, marks)
     chapter_notes = notes.notes(
         chapter_plan,
@@ -369,7 +379,13 @@ def _plan(
         msg = "; ".join(problems)
         raise plan.NeedsHuman(msg)
     measured = images.measure_pages(cbz, known=page_store.load(ctx.conn, chapter["id"]), members=members)
-    chapter_plan = plan.build(f"chapter {chapter['id']}", measured, files, ch_edit, layout)
+    chapter_plan = plan.build_from_members(
+        f"chapter {chapter['id']}",
+        measured,
+        [(f, raw) for f, (_, raw) in zip(files, members, strict=True)],
+        ch_edit,
+        layout,
+    )
     if not chapter_plan.kept():
         raise plan.NeedsHuman(plan.DROPS_EVERY_PAGE)
     return chapter_plan
@@ -529,15 +545,21 @@ def _pages(chapter_plan: plan.RoutedPlan, scratch: Path, *, sampling: bool, cfg:
 
 
 def _write_staged(
-    staged: Path, rec: image.ChapterRecord, out_dir: Path, chapter_plan: plan.ChapterPlan, scratch: Path
+    staged: Path,
+    rec: image.ChapterRecord,
+    chapter_plan: plan.ChapterPlan,
+    scratch: Path,
+    *,
+    workers: int = 1,
 ) -> int:
     """Build and post-check the CBZ in local scratch, then stream it to staged and verify; return its size.
 
     A staged file that fails is deleted: none is left behind without its chapter's record.
     """
+    out_dir = scratch / OUTPUT
     local_cbz = scratch / "staged.cbz"
     archive.write_local(local_cbz, ((p["name"], (out_dir / p["name"]).read_bytes()) for p in rec["output"]))
-    _post_check(local_cbz, rec, chapter_plan)
+    _post_check(local_cbz, rec, chapter_plan, workers=workers)
     try:
         return archive.stream_copy(local_cbz, staged)
     except BaseException:

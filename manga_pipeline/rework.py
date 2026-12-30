@@ -477,23 +477,20 @@ def _read_live_cbz(
     if not errors.exists(source):
         return source, [], b"", f"{source} is missing"
     try:
-        actual_digest = archive.digest_or_none(source)
+        with zipfile.ZipFile(source) as z:
+            members = [(n, z.read(n)) for n in archive.archive_pages(z.namelist())]
+            actual_digest = archive.sha1s_digest([archive.sha1(d) for _, d in members])
+            if actual_digest != chapter["content_digest"]:
+                return source, [], b"", f"{source} changed since rework scan (digest mismatch)"
+            old_xml = archive.read_comicinfo_zip(z)
+    except FileNotFoundError as e:
+        if errors.dropped_share(e):
+            raise
+        return source, [], b"", f"{source} is missing"
     except archive.UNREADABLE as e:
         return source, [], b"", f"{source} cannot be read: {e}"
-    if actual_digest != chapter["content_digest"]:
-        return (
-            source,
-            [],
-            b"",
-            f"{source} changed since rework scan (digest mismatch)",
-        )
-    old_xml = archive.read_comicinfo(source)
     if old_xml is None:
         return source, [], b"", f"{source} holds no ComicInfo.xml"
-    try:
-        members = archive.pages(source)
-    except archive.UNREADABLE as e:
-        return source, [], b"", f"{source} cannot be read: {e}"
     return source, members, old_xml, None
 
 

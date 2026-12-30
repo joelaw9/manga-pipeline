@@ -94,7 +94,8 @@ def wait_pass(ctx: workflow.Context) -> None:
     except errors.Unreachable as e:
         log.warning("process: wait pass skipped: %s", e)
         return
-    log.info(
+    log_fn = log.info if decided or copies else log.debug
+    log_fn(
         "process: wait pass: %d junk_decision and %d open_copy made ready in %.1f s",
         decided,
         copies,
