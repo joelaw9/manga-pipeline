@@ -818,7 +818,7 @@ def junk_decide(cfg: config.Config, args: argparse.Namespace) -> None:
 
 
 def _decision_line(row: decision_store.DecisionRow, acts: dict[int, list[str]]) -> str:
-    """Return a decision as `junk rows` and `junk row` print it, its state and the acts that changed it."""
+    """Return a decision as `junk rows` prints it, its state and the acts that changed it."""
     if row.superseded_by is not None:
         state = f"superseded by {row.superseded_by}"
     elif row.retired_by is not None:

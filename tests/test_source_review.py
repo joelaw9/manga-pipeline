@@ -117,7 +117,7 @@ def test_candidates_reads_a_library_manga_from_its_stored_chapters_and_never_fet
     assert code == 0, lines
     assert f"manga {manga} {SERIES}" in lines[0], lines
     assert "5 chapter keys" in lines[0], lines
-    assert "in Suwayomi's library" in lines[0], lines
+    assert ", in Suwayomi's library" in lines[0], lines
     assert not [w for w in world.suwayomi.writes if w[0] == "fetch_manga_and_chapters"], "a library manga is read"
 
 

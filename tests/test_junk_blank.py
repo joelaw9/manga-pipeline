@@ -658,9 +658,12 @@ def test_a_solid_template_is_recorded_beside_a_solid_one_that_covers_its_mark_pa
     ch = _clean_and_speckled_stamps(site)
     old, _ = _record(site, blank.parse(f"{ch}:0", LEFT_CLEAN, None, None, INFILL))
     # Keep overlap coverage for pre-existing stored fill+solid rows (infill=False, solid=True).
-    stored_geom = json.dumps({"kind": "paint", "fill": [255, 255, 255], "shape": True, "infill": False, "solid": True})
-    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
-        conn.execute("UPDATE decision SET geometry = %s WHERE id = %s", (stored_geom, old))
+    stored_geom = json.dumps({"kind": "paint", "fill": [1, 2, 3], "shape": True, "infill": False, "solid": True})
+    with closing(db.connect(site.cfg)) as conn:
+        with db.transaction(conn):
+            conn.execute("UPDATE decision SET geometry = %s WHERE id = %s", (stored_geom, old))
+        loaded = next(t for t in decision_store.search_templates(conn, "Alpha").values() if t.decision.id == old)
+    assert (loaded.badge.fill, loaded.badge.solid, loaded.infill) == ((1, 2, 3), True, False)
     new, text = _record(site, blank.parse(f"{ch}:1", WHOLE_SPECKLED, None, None, INFILL))
     active = [r[0] for r in site.rows("SELECT id FROM decision WHERE found_by = 'search' AND active ORDER BY id")]
     assert active == [old, new], "both templates stand side by side"
