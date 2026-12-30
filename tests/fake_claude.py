@@ -154,6 +154,9 @@ def main():
     runs = len(list(dump.glob("argv-*.json")))
     (dump / f"argv-{runs}.json").write_text(json.dumps(sys.argv[1:]), encoding="utf-8")
     (dump / f"env-{runs}.json").write_text(json.dumps(dict(os.environ)), encoding="utf-8")
+    if "--system-prompt-file" in sys.argv[1:]:
+        sp_path = Path(sys.argv[1:][sys.argv[1:].index("--system-prompt-file") + 1])
+        (dump / f"system-{runs}.txt").write_bytes(sp_path.read_bytes())
     prompt_bytes = sys.stdin.buffer.read()
     (dump / f"prompt-{runs}.txt").write_bytes(prompt_bytes)  # the prompt arrives as UTF-8 bytes
     prompt_text = prompt_bytes.decode("utf-8", errors="replace")

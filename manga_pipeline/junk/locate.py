@@ -23,9 +23,11 @@ from manga_pipeline import config, db, errors, images, strip, workflow
 from manga_pipeline.convert import plan
 from manga_pipeline.junk import (
     auto_rules,
+    badges,
     canvas,
     cut,
     decision_store,
+    marks,
     ocr,
     outcome,
     propose_lookup,
@@ -52,6 +54,10 @@ class Place(NamedTuple):
     box: Box
     rows: strip.Rows
     picture: Path
+    page_size: tuple[int, int] | None = None
+    ring_frac: float | None = None
+    infill_limits: tuple[int, int, int] | None = None
+    unit_rows: strip.Rows | None = None
 
 
 class Found(NamedTuple):
@@ -71,6 +77,7 @@ class _File(NamedTuple):
     seg: segment.SegmentResult
     indexes: Sequence[int]
     from_original: bool
+    removed_by_page: Mapping[int, Sequence[tuple[int, int]]]
 
 
 class _Region(NamedTuple):
@@ -183,9 +190,8 @@ def _matches(seg: segment.SegmentResult, item: resolver_store.WorklistItem) -> l
     return sorted(matched, key=lambda u: 0 if u["signature"] == item.key_value else 1)
 
 
-def _draw(path: str, box: Box, dest: Path) -> None:
+def _draw(page: Image.Image, box: Box, dest: Path) -> None:
     """Write the place's picture: the box in red with MARGIN px around it, and rulers in the page's own pixels."""
-    page = Image.fromarray(np.asarray(strip.open_page(path)))
     x0, y0, x1, y1 = box
     cx0, cy0 = max(0, x0 - MARGIN), max(0, y0 - MARGIN)
     cx1, cy1 = min(page.width, x1 + MARGIN), min(page.height, y1 + MARGIN)
@@ -200,12 +206,14 @@ def _draw(path: str, box: Box, dest: Path) -> None:
 def _open(cfg: config.Config, conn: db.Connection, file_id: int, work: Path) -> _File | str:
     """Cut a published file into units as the junk stage does; the reason when it cannot be."""
     row = conn.execute(
-        "SELECT series_id, original, library_path FROM published_file WHERE id = %s AND state = 'confirmed'",
+        """SELECT series_id, original, library_path, junk_dossier
+        FROM published_file WHERE id = %s AND state = 'confirmed'""",
         (file_id,),
     ).fetchone()
     if row is None:
         return "its file is no longer published"
     series = plan.series_layout(conn, row["series_id"])
+    dossier = cut.load_dossier(conn, row, None, is_file=True)
     with workflow.share_errors():
         try:
             cbz = cut.published_cbz(cfg, row)
@@ -220,10 +228,14 @@ def _open(cfg: config.Config, conn: db.Connection, file_id: int, work: Path) -> 
             return f"its file's path is not usable: {e}"
         if cbz is None:
             return "its file is not on this machine"
-        pages = cut.read_cbz(cbz)
+        pages = cut.read_cbz(cbz) if dossier is None else cut.read_cbz(cbz, need_digest=True)
     if pages is None:
         return "its archive cannot be read"
     paths, names, sizes = cut.extract_to(work, cut.target_tag(file_id, is_file=True), pages)
+    removed_by_page: dict[int, list[tuple[int, int]]] = {}
+    if dossier is not None and pages.digest is not None:
+        page_heights = {archive_idx: h for archive_idx, (_, h) in zip(pages.indexes, sizes, strict=True)}
+        removed_by_page, _ = cut.dossier_removed_by_page(dossier[0], dossier[1], pages.digest, page_heights)
     layout: canvas.Layout = "strip" if series.kind == "strip" else "pages"
     aspects = series.page_aspect if layout == "pages" else None
     try:
@@ -232,16 +244,16 @@ def _open(cfg: config.Config, conn: db.Connection, file_id: int, work: Path) -> 
         if errors.is_share_error(e):
             raise
         return f"a page cannot be decoded: {type(e).__name__}"
-    return _File(seg, pages.indexes, from_original)
+    return _File(seg, pages.indexes, from_original, removed_by_page)
 
 
 def _projected_site_lines(
     cfg: config.Config,
     cv: canvas.Canvas,
     units: Sequence[segment.Unit],
-) -> tuple[list[canvas.PageBox], bool]:
-    """Read OCR site lines across `units`, returning projected page boxes and whether any unit had none."""
-    projected: list[canvas.PageBox] = []
+) -> tuple[list[tuple[canvas.PageBox, strip.Rows]], bool]:
+    """Read OCR site lines across `units`, returning `(projected_box, unit_rows)` pairs and if any unit had none."""
+    projected: list[tuple[canvas.PageBox, strip.Rows]] = []
     missing_site = False
     for unit in units:
         top, end = unit["rows"]
@@ -251,8 +263,72 @@ def _projected_site_lines(
         if not unit_proj:
             missing_site = True
             continue
-        projected.extend(unit_proj)
+        projected.extend((s, (top, end)) for s in unit_proj)
     return projected, missing_site
+
+
+def _span_unit_rows(
+    cv: canvas.Canvas, span: canvas.PageBox, items: Sequence[tuple[canvas.PageBox, strip.Rows]]
+) -> strip.Rows | None:
+    sx0, sy0, sx1, sy1 = span.box
+    rows = [
+        ur
+        for s, ur in items
+        if s.pos == span.pos and sx0 <= s.box[0] and s.box[2] <= sx1 and sy0 <= s.box[1] and s.box[3] <= sy1
+    ]
+    if not rows:
+        return None
+    u0, u1 = min(r[0] for r in rows), max(r[1] for r in rows)
+    if cv.layout == "strip":
+        return (u0, u1)
+    p = cv.pages[span.pos]
+    if p["th"] <= 0:
+        return None
+    n0 = max(0, min(p["h"], math.floor((u0 - p["top"]) * p["h"] / p["th"])))
+    n1 = max(0, min(p["h"], math.ceil((u1 - p["top"]) * p["h"] / p["th"])))
+    return (n0, n1) if n1 > n0 else None
+
+
+def _place_ring_frac(rgb: NDArray[np.uint8], box: Box) -> float:
+    h, w = rgb.shape[:2]
+    x0, y0, x1, y1 = box
+    padded = (max(0, x0 - badges.PAD), max(0, y0 - badges.PAD), min(w, x1 + badges.PAD), min(h, y1 + badges.PAD))
+    _, ring_frac = marks.ring_stats(rgb, padded)
+    return ring_frac
+
+
+def _filter_dossier_removed(
+    projected: Sequence[tuple[canvas.PageBox, strip.Rows]],
+    file: _File,
+) -> list[tuple[canvas.PageBox, strip.Rows]]:
+    if not file.removed_by_page:
+        return list(projected)
+    return [
+        entry
+        for entry in projected
+        if not cut.range_covered(
+            entry[0].box[1], entry[0].box[3], file.removed_by_page.get(file.indexes[entry[0].page], ())
+        )
+    ]
+
+
+def _filter_template_covered(
+    cv: canvas.Canvas,
+    series_key: str,
+    projected: Sequence[tuple[canvas.PageBox, strip.Rows]],
+    cov_ctx: _CoverageCtx,
+) -> tuple[list[tuple[canvas.PageBox, strip.Rows]], tuple[int, ...]]:
+    if not cov_ctx.templates_by_key.get(series_key):
+        return list(projected), ()
+    uncovered: list[tuple[canvas.PageBox, strip.Rows]] = []
+    covering_ids: set[int] = set()
+    for s, ur in projected:
+        ids = _covering_ids(s.box, _page_regions(cv, s.pos, series_key, cov_ctx))
+        if ids:
+            covering_ids.update(ids)
+        else:
+            uncovered.append((s, ur))
+    return uncovered, tuple(sorted(covering_ids))
 
 
 def _find(
@@ -270,36 +346,48 @@ def _find(
     projected, missing_site = _projected_site_lines(cfg, cv, units)
     if not projected:
         return _not_found("no text line of its unit names a site")
-    uncovered: list[canvas.PageBox] = projected
-    if cov_ctx.templates_by_key.get(item.series_key):
-        uncovered = []
-        covering_ids: set[int] = set()
-        for s in projected:
-            ids = _covering_ids(s.box, _page_regions(cv, s.pos, item.series_key, cov_ctx))
-            if ids:
-                covering_ids.update(ids)
-            else:
-                uncovered.append(s)
-        if not uncovered:
-            if missing_site:
-                return _not_found("no text line of another matching unit names a site")
-            return Found(
-                (),
-                0,
-                is_strip=cv.layout == "strip",
-                reason=None,
-                covered_by=tuple(sorted(covering_ids)),
-                from_original=file.from_original,
-            )
-    spans = join_spans(cv, uncovered)
+    projected = _filter_dossier_removed(projected, file)
+    if not projected:
+        reason = (
+            "no text line of another matching unit names a site"
+            if missing_site
+            else "all site lines are already removed in its file's current dossier"
+        )
+        return _not_found(reason)
+    uncovered, covering_ids = _filter_template_covered(cv, item.series_key, projected, cov_ctx)
+    if not uncovered:
+        if missing_site:
+            return _not_found("no text line of another matching unit names a site")
+        return Found(
+            (),
+            0,
+            is_strip=cv.layout == "strip",
+            reason=None,
+            covered_by=covering_ids,
+            from_original=file.from_original,
+        )
+    spans = join_spans(cv, [s for s, _ in uncovered])
     out: list[Place] = []
     for n, span in enumerate(spans[:MAX_PLACES], 1):
         p = cv.pages[span.pos]
         sy = p["th"] / p["h"]
         rows = (p["top"] + math.floor(span.box[1] * sy), p["top"] + min(p["th"], math.ceil(span.box[3] * sy)))
         picture = stem.with_name(f"{stem.name}-{n}.png")
-        _draw(p["path"], span.box, picture)
-        out.append(Place(file.indexes[span.page], span.box, rows, picture))
+        page_im = strip.open_page(p["path"])
+        _draw(page_im, span.box, picture)
+        rgb = np.asarray(page_im)
+        out.append(
+            Place(
+                file.indexes[span.page],
+                span.box,
+                rows,
+                picture,
+                page_size=(p["w"], p["h"]),
+                ring_frac=_place_ring_frac(rgb, span.box),
+                infill_limits=outcome.infill_limits(p["w"], p["h"]),
+                unit_rows=_span_unit_rows(cv, span, uncovered),
+            )
+        )
     return Found(tuple(out), len(spans), cv.layout == "strip", None, from_original=file.from_original)
 
 

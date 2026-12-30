@@ -782,6 +782,7 @@ def test_claude_command_isolates_mcp_config_and_setting_sources(tmp_path):
     assert "--strict-mcp-config" in argv
     assert "--setting-sources" in argv
     assert argv[argv.index("--setting-sources") + 1] == ""
+    assert "--disable-slash-commands" in argv
 
 
 @budget(load="db", seconds=15)
@@ -882,6 +883,7 @@ def test_junk_reviews_argv_and_prompt_are_determiner_only(world, tmp_path):
         "--strict-mcp-config",
         "--setting-sources",
         "",
+        "--disable-slash-commands",
         "--output-format",
         "stream-json",
         "--verbose",
@@ -898,10 +900,17 @@ def test_junk_reviews_argv_and_prompt_are_determiner_only(world, tmp_path):
         "--add-dir",
         candidates_dir,
         *(["--model", cfg["junk"]["claude_model"].strip()] if cfg["junk"]["claude_model"].strip() else []),
+        "--system-prompt-file",
+        str(child.parent / f"{child.stem}.system.md"),
     ]
-    prompt = (tmp_path / "claude" / "dump" / "prompt-0.txt").read_bytes().decode("utf-8")
+    assert not (child.parent / f"{child.stem}.system.md").exists(), "system prompt temp file is unlinked after launch"
+    system_text = (tmp_path / "claude" / "dump" / "system-0.txt").read_bytes().decode("utf-8")
     head = review_run.PROMPT.read_text(encoding="utf-8").replace("{prefix}", prefix)
-    assert prompt.startswith(head + "\n\n## Questions to review\n\n")
+    assert system_text == head
+    assert "in the user message" in " ".join(system_text.split())
+    assert "at the bottom of this prompt" not in " ".join(system_text.split())
+    prompt = (tmp_path / "claude" / "dump" / "prompt-0.txt").read_bytes().decode("utf-8")
+    assert prompt.startswith("## Questions to review\n\n")
     assert prompt.endswith("\n")
 
 
@@ -925,9 +934,14 @@ def test_launch_runs_a_session_in_its_folders_and_returns_claudes_final_text(tmp
     assert outcome.status.startswith("ok: 2 turn(s)"), outcome
     (argv,) = dumps(tmp_path / "claude", "argv")
     assert argv[argv.index("--allowedTools") + 1 : argv.index("--add-dir")] == ["Bash(p preview *)"], argv
-    assert argv[argv.index("--add-dir") + 1 :] == [str(work), str(tmp_path / "more")]
-    assert (tmp_path / "claude" / "dump" / "prompt-0.txt").read_bytes() == b"run p now\n\nM\n"
+    assert argv[argv.index("--add-dir") + 1 : argv.index("--system-prompt-file")] == [str(work), str(tmp_path / "more")]
+    assert (tmp_path / "claude" / "dump" / "system-0.txt").read_bytes() == b"run p now"
+    assert (tmp_path / "claude" / "dump" / "prompt-0.txt").read_bytes() == b"M\n"
+    assert not (out / "s1.system.md").exists(), "system prompt temp file is unlinked after launch"
     assert (out / "s1.jsonl").is_file()
+    review_run.launch(review_run.Call(cmd, env, prompt, "p", "s2", "", out, work))
+    assert (tmp_path / "claude" / "dump" / "prompt-1.txt").read_bytes() == b"Begin.\n"
+    assert not (out / "s2.system.md").exists()
 
 
 @budget(load="db")

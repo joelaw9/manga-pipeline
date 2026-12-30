@@ -80,8 +80,8 @@ with a refused call fails:
 - Inspect a chapter's edge and open-question pages, or 1 page among its neighbours:
   {prefix} inspect CHAPTER [PAGE]
 
-The questions to review, their near-group sheet paths, and their full `show` details are provided at the bottom of
-this prompt: do NOT run `{prefix} list` or `{prefix} show` unless you need to re-check a question.
+The questions to review, their near-group sheet paths, and their full `show` details are provided in the user message:
+do NOT run `{prefix} list` or `{prefix} show` unless you need to re-check a question.
 
 The list gives the questions a series at a time. Near-identical signature questions of 1 series and `unit_kind` form
 a group: their lines end in "group N", and a line "group N  ids ...  SHEET..." follows, naming the group's sheets.

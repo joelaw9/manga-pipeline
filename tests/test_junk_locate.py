@@ -774,3 +774,97 @@ def test_locate_strip_mixed_width_and_cache_reuse(site, tmp_path, monkeypatch):
     assert f2.covered_by == (dec,)
     assert f1.is_strip is True
     assert calls == 1
+
+
+@budget(load="pure")
+def test_place_lines_emits_enriched_cues_and_omits_defaults():
+    plain_p = locate.Place(
+        2, (10, 20, 30, 40), (920, 940), Path("p-1.png"), (400, 1200), 0.996, (240, 140, 19200), (0, 200)
+    )
+    art_p = locate.Place(
+        3, (10, 20, 30, 40), (920, 940), Path("p-2.png"), (400, 1200), 0.976, (240, 140, 19200), (100, 300)
+    )
+    partial_p = locate.Place(4, (10, 20, 30, 40), (0, 20), Path("p-3.png"), (30, 100), 0.5, None, None)
+    assert resolve_run.place_lines(locate.Found((plain_p,), 1, is_strip=False, reason=None)) == [
+        (
+            "  place: page=2 box=10,20,30,40 page_size=400x1200 ring=99% (plain)"
+            " max_infill_box=240x140 (padded_area<=19200) unit_rows=0:200 picture=p-1.png"
+        )
+    ]
+    assert resolve_run.place_lines(locate.Found((art_p,), 1, is_strip=True, reason=None)) == [
+        (
+            "  place: page=3 box=10,20,30,40 strip_rows=920:940 page_size=400x1200 ring=97% (check picture)"
+            " max_infill_box=240x140 (padded_area<=19200) strip_unit_rows=100:300 picture=p-2.png"
+        )
+    ]
+    assert resolve_run.place_lines(locate.Found((partial_p,), 1, is_strip=False, reason=None)) == [
+        "  place: page=4 box=10,20,30,40 page_size=30x100 ring=50% (check picture) picture=p-3.png"
+    ]
+
+
+@budget(load="db", seconds=5)
+def test_locate_filters_dossier_removed_lines_with_cover_and_digest_check(site, tmp_path, monkeypatch):
+    """Dossier-removed lines are skipped before template coverage only when archive digest matches."""
+    mark_plain = (120, 300, 280, 340)
+    plain_pg = np.full((1200, 400, 3), 255, np.uint8)
+    plain_pg[:, :10] = 60  # continuous side borders keep the whole page 1 unit while the mark's ring stays 100% plain
+    plain_pg[:, -10:] = 60
+    plain_pg[300:340, 120:280] = RED
+    art_pg = marked(71, mark_plain)
+    cbz = config.abs_path(site.cfg["paths"]["library"]) / "DossierFilter" / "DossierFilter.cbz"
+    write_cbz(cbz, [("000_cover.png", art(70)), ("001.png", plain_pg), ("002.png", art_pg)])
+    actual_digest = archive.pages_digest(cbz)
+    assert actual_digest is not None
+    read_red(monkeypatch, SITE_LINE)
+    monkeypatch.setattr(resolver_store, "keys_match", lambda _kind, _a, _b: True)
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with closing(db.connect(site.cfg)) as conn:
+        fid = publish(conn, site.cfg, cbz)
+        key = key_of_red(cbz, tmp_path, "pages")
+        # 1. Matching dossier removes page 1 (archive index 1, after cover index 0) -> only page 2 survives.
+        with db.transaction(conn):
+            doc = {"edit": {"version": 1, "ops": [{"op": "remove_page", "page": 1, "cause": {"kind": "cleanup"}}]}}
+            did = int(
+                db.one_row(
+                    conn,
+                    """INSERT INTO dossier (
+                        series_key, published_file_id, content_digest, decided_at,
+                        rounds, units, proposals, natures, resolutions, segment_version, document
+                    ) VALUES (%s, %s, %s, %s, 1, 2, 0, '{}', '{}', 1, %s) RETURNING id""",
+                    ("DossierFilter", fid, actual_digest, db.now(conn), json.dumps(doc)),
+                )[0]
+            )
+            conn.execute("UPDATE published_file SET junk_dossier = %s WHERE id = %s", (did, fid))
+        (f_partial,) = locate.locate(site.cfg, conn, [_item_for("DossierFilter", fid, key)], tmp_path / "w1", dest)
+        assert [p.page for p in f_partial.places] == [2]
+        assert f_partial.places[0].page_size == (400, 1200)
+        assert f_partial.places[0].infill_limits == outcome.infill_limits(400, 1200)
+        assert f_partial.places[0].ring_frac is not None
+        assert f_partial.places[0].ring_frac < badges.RING_MIN
+        assert f_partial.places[0].unit_rows == (0, 1200)
+
+        # 2. Matching dossier removing pages 1 and 2 leaves 0 uncovered lines -> not found (dossier reason).
+        with db.transaction(conn):
+            doc2 = {
+                "edit": {
+                    "version": 1,
+                    "ops": [
+                        {"op": "remove_page", "page": 1, "cause": {"kind": "cleanup"}},
+                        {"op": "remove_rows", "page": 2, "rows": [250, 400], "cause": {"kind": "cleanup"}},
+                    ],
+                }
+            }
+            conn.execute("UPDATE dossier SET document = %s WHERE id = %s", (json.dumps(doc2), did))
+        (f_all,) = locate.locate(site.cfg, conn, [_item_for("DossierFilter", fid, key)], tmp_path / "w2", dest)
+        assert f_all.places == ()
+        assert f_all.covered_by == ()
+        assert f_all.reason == "all site lines are already removed in its file's current dossier"
+
+        # 3. Mismatched dossier digest is ignored -> both pages returned again, plain page reports ring >= 98%.
+        with db.transaction(conn):
+            conn.execute("UPDATE dossier SET content_digest = 'deadbeef' WHERE id = %s", (did,))
+        (f_mismatch,) = locate.locate(site.cfg, conn, [_item_for("DossierFilter", fid, key)], tmp_path / "w3", dest)
+        assert [p.page for p in f_mismatch.places] == [1, 2]
+        assert f_mismatch.places[0].ring_frac is not None
+        assert f_mismatch.places[0].ring_frac >= badges.RING_MIN

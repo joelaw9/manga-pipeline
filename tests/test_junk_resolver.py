@@ -852,6 +852,7 @@ def test_review_run_call_timeout_reads_patched_default_dynamically(tmp_path, mon
     assert call.timeout_s is None
     outcome = review_run.launch(call)
     assert "killed after 1 s" in outcome.status
+    assert not (tmp_path / "out" / "s1.system.md").exists(), "temp system prompt unlinked even on timeout"
 
 
 @budget(load="db")
@@ -1063,6 +1064,7 @@ def test_resolver_refuses_fill_omits_fill_hint_sets_timeout_env_and_skips_templa
 @budget(load="pure")
 def test_resolve_prompt_contract():
     text = resolve_run.PROMPT.read_text(encoding="utf-8")
+    flat = " ".join(text.split())
     for required in (
         "inspect --file FILE_ID PAGE --rulers [--rows START:END]",
         "run_in_background",
@@ -1080,8 +1082,16 @@ def test_resolve_prompt_contract():
         "non-blank skipped",
         "cross page boundary",
         "no_safe_geometry",
+        "in the user message",
+        "batching ALL `Read` calls",
+        "resolve-record ITEM_ID",
+        "page_size=WxH",
+        "check picture",
+        "max_infill_box=MWxMH",
+        "strip_unit_rows=A:B",
     ):
-        assert required in text, f"resolve_prompt.md missing {required!r}"
+        assert required in flat, f"resolve_prompt.md missing {required!r}"
+    assert "at the bottom of this prompt" not in flat
     assert "--fill" not in text
     assert "--solid" not in text
 
