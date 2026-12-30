@@ -1,4 +1,4 @@
-"""`junk redecide`, `junk no-train`, `junk undo`, `junk rows` and `junk row --where` (SPEC "Junk decisions").
+"""`junk redecide`, `junk no-train`, `junk undo`, `junk rows` and `junk rows --where` (SPEC "Junk decisions").
 
 Decisions live in `decision` / `decision_key` / `act` / `act_row`; sightings live in `sighting`.
 """
@@ -316,7 +316,7 @@ def test_rows_lists_history_with_states_and_acts(site, tmp_path, capsys):
     act = redecide.redecide(conn, [row], "content", AT)
     path = str(config_file(tmp_path, cfg))
     capsys.readouterr()
-    assert cli.main(["--config", path, "junk", "rows", "S"]) == 0
+    assert cli.main(["--config", path, "junk", "rows", "--series", "S"]) == 0
     lines = capsys.readouterr().out.strip().splitlines()
     assert lines[0].split("\t")[8:10] == [f"retired by act {act}", f"acts: {act} retired"]
     assert lines[1].split("\t")[8:10] == ["active", f"acts: {act} wrote"]
@@ -334,8 +334,8 @@ def test_redecide_carries_the_images_and_row_prints_them(site, tmp_path, capsys)
     assert one(conn, "SELECT images FROM decision WHERE id = %s", (new,)) == "S-a-1", "the new row keeps them"
     path = str(config_file(tmp_path, cfg))
     capsys.readouterr()
-    assert cli.main(["--config", path, "junk", "row", str(new)]) == 0
-    assert str(kept) in capsys.readouterr().out, "junk row prints the kept images' folder"
+    assert cli.main(["--config", path, "junk", "rows", str(new)]) == 0
+    assert str(kept) in capsys.readouterr().out, "junk rows ID prints the kept images' folder"
 
 
 @budget(load="db")
@@ -352,19 +352,42 @@ def test_redecide_refuses_an_unknown_a_twice_named_or_a_same_nature_decision(sit
 
 
 @budget(load="db")
-def test_cli_redecide_and_row_where(site, tmp_path, capsys):
+def test_cli_redecide_and_row_where(site, tmp_path, capsys, monkeypatch):
     cfg, conn = site
     row = decide(conn, "S", FAR[0], "junk")
+    row2 = decide(conn, "S", FAR[1], "junk")
     seen(conn, "S", FAR[0], "c1")
+    seen(conn, "S", FAR[1], "c2")
     path = str(config_file(tmp_path, cfg))
-    assert cli.main(["--config", path, "junk", "row", str(row), "--where"]) == 0
+    calls = 0
+    real_index = decision_store.index
+
+    def counting_index(c):
+        nonlocal calls
+        calls += 1
+        return real_index(c)
+
+    monkeypatch.setattr(decision_store, "index", counting_index)
+    assert cli.main(["--config", path, "junk", "rows", str(row), str(row2), "--where"]) == 0
+    assert calls == 1, f"expected 1 index read for multi-id junk rows --where, got {calls}"
+    out = capsys.readouterr().out
+    assert "S\tc1\tsignature" in out
+    assert "S\tc2\tsignature" in out
+    assert cli.main(["--config", path, "junk", "rows", "--series", "S", str(row), "--where"]) == 0
     assert "S\tc1\tsignature" in capsys.readouterr().out
+    assert cli.main(["--config", path, "junk", "rows", "--where"]) == 2
+    assert cli.main(["--config", path, "junk", "rows", str(row), "--series", "S"]) == 2
+    row_t = decide(conn, "T", FAR[2], "junk")
+    assert cli.main(["--config", path, "junk", "rows", "--series", "S", "--series", "T"]) == 0
+    both_out = capsys.readouterr().out
+    assert f"{row}\tS\t" in both_out
+    assert f"{row_t}\tT\t" in both_out
     assert cli.main(["--config", path, "junk", "redecide", str(row), "content"]) == 0
     assert "junk act" in capsys.readouterr().out
     new = one(conn, "SELECT max(id) FROM decision")
     assert cli.main(["--config", path, "junk", "redecide", str(new), "--retire"]) == 0
     assert "junk act" in capsys.readouterr().out
-    assert active(conn) == []
+    assert [r[0] for r in active(conn)] == [row2, row_t]
 
 
 @budget(load="db")

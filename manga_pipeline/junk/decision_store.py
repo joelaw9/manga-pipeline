@@ -1440,16 +1440,16 @@ def acts_of(conn: db.Connection, decision_ids: Sequence[int]) -> dict[int, list[
     return out
 
 
-def history(conn: db.Connection, series_key: str | None = None) -> tuple[list[DecisionRow], dict[int, list[str]]]:
+def history(conn: db.Connection, series_keys: Sequence[str] = ()) -> tuple[list[DecisionRow], dict[int, list[str]]]:
     """Return `(rows, acts_by_decision)` for all decisions (active and inactive), optionally filtered by series."""
-    if series_key is None:
+    if not series_keys:
         raw_rows = conn.execute(
             sql.SQL("SELECT {} FROM decision ORDER BY id").format(sql.SQL(_DECISION_COLS))
         ).fetchall()
     else:
         raw_rows = conn.execute(
-            sql.SQL("SELECT {} FROM decision WHERE series_key = %s ORDER BY id").format(sql.SQL(_DECISION_COLS)),
-            (series_key,),
+            sql.SQL("SELECT {} FROM decision WHERE series_key = ANY(%s) ORDER BY id").format(sql.SQL(_DECISION_COLS)),
+            (list(series_keys),),
         ).fetchall()
     rows = [_row_from_db(r) for r in raw_rows]
     return rows, acts_of(conn, [r.id for r in rows])

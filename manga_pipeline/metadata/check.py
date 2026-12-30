@@ -596,7 +596,7 @@ def _title_change(conn: db.Connection, series: db.Row, media: AniListMedia | Non
     if not before or not after or before == after:
         return None
     text = f'series {series["id"]} ({series["name"]}): name waiting: "{before}" -> "{after}"'
-    notify.queue(conn, "title", series["id"], text, f"series rename {series['id']}")
+    notify.queue(conn, "title", series["id"], text, f"series rename {series['id']} --yes")
     return text
 
 

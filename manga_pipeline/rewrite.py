@@ -1648,7 +1648,7 @@ def waiting(ctx: workflow.Context) -> int:
     )[0]
 
 
-# --- naming diff
+# --- series diff
 
 
 type Diff = tuple[

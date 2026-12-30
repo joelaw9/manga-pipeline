@@ -88,7 +88,7 @@ def question_rows(cfg):
 def test_claude_gets_no_pipeline_variable_and_no_api_key_and_its_commands_work(world, tmp_path, monkeypatch):
     monkeypatch.setenv("MANGA_PIPELINE_LOGGING_LEVEL", "INFO")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-test")
-    exe = fake_claude(tmp_path / "claude", world.cfg, ["list", "decide:content"])
+    exe = fake_claude(tmp_path / "claude", world.cfg, ["decide:content"])
     code, cfg = review_cmd(tmp_path, world.cfg, exe)
     assert code == 0
     (env,) = dumps(tmp_path / "claude", "env")
@@ -96,9 +96,7 @@ def test_claude_gets_no_pipeline_variable_and_no_api_key_and_its_commands_work(w
     assert "ANTHROPIC_API_KEY" not in env, "no API key reaches Claude"
     assert env["CLAUDE_CODE_OAUTH_TOKEN"] == world.cfg["junk"]["claude_token"], "the token from the config"
     (log,) = dumps(tmp_path / "claude", "log")
-    assert log[0][1] == 0, "Claude's junk list runs on the secret-free config"
-    assert len(log[0][2]) == 1, "Claude's junk list runs on the secret-free config"
-    assert log[1][1] == 0, "Claude's junk decide records its verdict"
+    assert log[0][1] == 0, "Claude's junk decide records its verdict"
     with closing(db.connect(cfg)) as conn:
         assert [tuple(r) for r in conn.execute("SELECT determiner, nature FROM decision")] == [("claude", "content")]
     assert not (config.abs_path(cfg["paths"]["scratch"]) / "junk-review").exists(), "the config copy is deleted"
@@ -146,7 +144,7 @@ def test_the_child_config_holds_no_secret_and_absolute_paths(world):
 def test_nothing_listable_starts_no_claude(world, tmp_path):
     with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
         conn.execute("UPDATE question SET unsure = TRUE")
-    exe = fake_claude(tmp_path / "claude", world.cfg, ["list"])
+    exe = fake_claude(tmp_path / "claude", world.cfg, [])
     assert review_cmd(tmp_path, world.cfg, exe)[0] == 0
     assert dumps(tmp_path / "claude", "argv") == [], "only unsure (or stuck) questions: Claude is not started"
 
@@ -160,8 +158,8 @@ def test_a_crash_before_list_counts_nothing_and_exits_1(world, tmp_path):
 
 
 @budget(load="subprocess", seconds=20)
-def test_2_lists_in_1_review_count_once_and_the_limit_sets_unsure(world, tmp_path):
-    exe = fake_claude(tmp_path / "claude", world.cfg, ["list", "list"])
+def test_review_counts_once_and_the_limit_sets_unsure(world, tmp_path):
+    exe = fake_claude(tmp_path / "claude", world.cfg, [])
     code, cfg = review_cmd(tmp_path, world.cfg, exe)
     assert code == 0
     assert [(r["reviews"], r["review_open"], r["unsure"]) for r in question_rows(cfg)] == [(1, 0, False)]
@@ -177,7 +175,7 @@ def test_2_lists_in_1_review_count_once_and_the_limit_sets_unsure(world, tmp_pat
 
 @budget(load="subprocess", seconds=20)
 def test_an_error_result_exits_1_and_records_no_success(world, tmp_path):
-    exe = fake_claude(tmp_path / "claude", world.cfg, ["list"], reply={"is_error": True, "subtype": "error_auth"})
+    exe = fake_claude(tmp_path / "claude", world.cfg, [], reply={"is_error": True, "subtype": "error_auth"})
     code, cfg = review_cmd(tmp_path, world.cfg, exe)
     assert code == 1
     with closing(db.connect(cfg)) as conn:
@@ -192,7 +190,7 @@ def test_a_review_with_a_refused_call_is_an_error_and_still_counts(world, tmp_pa
     """A refused call (a chained command) fails the review; it still counts, so review_limit stops a loop."""
     refused = {"tool_name": "Bash", "tool_input": {"command": 'C="junk decide"; $C 1 junk; $C 2 content'}}
     reply = {"is_error": False, "num_turns": 3, "permission_denials": [refused]}
-    exe = fake_claude(tmp_path / "claude", world.cfg, ["list"], reply=reply)
+    exe = fake_claude(tmp_path / "claude", world.cfg, [], reply=reply)
     code, cfg = review_cmd(tmp_path, world.cfg, exe)
     assert code == 1, "a refused call fails the review"
     assert [(r["reviews"], r["review_open"]) for r in question_rows(cfg)] == [(1, 0)], "counted, as every review"
@@ -213,7 +211,7 @@ def test_the_prompt_asks_for_1_whole_command_per_call():
 def test_a_review_removes_every_sheets_folder(world, tmp_path):
     stale = config.abs_path(world.cfg["paths"]["candidates"]) / f"{groups.FOLDER_PREFIX}old"
     stale.mkdir(parents=True)
-    exe = fake_claude(tmp_path / "claude", world.cfg, ["list"])
+    exe = fake_claude(tmp_path / "claude", world.cfg, [])
     code, cfg = review_cmd(tmp_path, world.cfg, exe)
     assert code == 0
     left = list(config.abs_path(cfg["paths"]["candidates"]).glob(f"{groups.FOLDER_PREFIX}*"))
@@ -222,12 +220,12 @@ def test_a_review_removes_every_sheets_folder(world, tmp_path):
 
 @budget(load="subprocess", seconds=20)
 def test_a_run_cut_short_records_the_contexts_it_reached(world, tmp_path):
-    exe = fake_claude(tmp_path / "claude", world.cfg, ["call:500", "list", "call:700", "crash"], exit_code=3)
+    exe = fake_claude(tmp_path / "claude", world.cfg, ["call:500", "call:700", "crash"], exit_code=3)
     code, cfg = review_cmd(tmp_path, world.cfg, exe)
     assert code == 1
     with closing(db.connect(cfg)) as conn:
         meta = dict(conn.execute("SELECT key, value FROM meta WHERE key LIKE 'junk-review.%'").fetchall())
-    assert meta["junk-review.last_result"] == "error: claude exited 3; start 500, peak 700, reads 0, shown 0"
+    assert meta["junk-review.last_result"] == "error: claude exited 3; start 500, peak 700, reads 0"
 
 
 @budget(load="subprocess", seconds=20)
@@ -239,13 +237,13 @@ def test_the_review_result_records_turns_seconds_tokens_start_and_peak(world, tm
         "usage": {"input_tokens": 10, "cache_read_input_tokens": 900, "output_tokens": 5},
         "modelUsage": {"claude": {"contextWindow": 1000000}},
     }
-    exe = fake_claude(tmp_path / "claude", world.cfg, ["call:500", "list", "call:700", "call:650"], reply=reply)
+    exe = fake_claude(tmp_path / "claude", world.cfg, ["call:500", "call:700", "call:650"], reply=reply)
     code, cfg = review_cmd(tmp_path, world.cfg, exe)
     assert code == 0
     with closing(db.connect(cfg)) as conn:
         meta = dict(conn.execute("SELECT key, value FROM meta WHERE key LIKE 'junk-review.%'").fetchall())
     assert meta["junk-review.last_result"] == (
-        "ok: 3 turn(s), 4 s, 915 tokens, start 500, peak 700 of 1000000, reads 0, shown 0"
+        "ok: 3 turn(s), 4 s, 915 tokens, start 500, peak 700 of 1000000, reads 0"
     )
 
 
@@ -254,7 +252,7 @@ def review_log(cfg):
 
 
 @budget(load="subprocess", seconds=20)
-def test_the_review_counts_images_read_questions_shown_and_unsure_verdicts(world, tmp_path, monkeypatch):
+def test_the_review_counts_images_read_and_unsure_verdicts(world, tmp_path, monkeypatch):
     monkeypatch.setenv("MANGA_PIPELINE_LOGGING_LEVEL", "INFO")
     with closing(db.connect(world.cfg)) as conn, db.transaction(conn):  # an earlier review's unsure mark
         conn.execute(
@@ -264,48 +262,45 @@ def test_the_review_counts_images_read_questions_shown_and_unsure_verdicts(world
             FROM question""",
             (f"{'0f' * 8}|1.4",),
         )
-    actions = ["list", "read:a/unit.png,a/context.png", "read:b/unit.png", "read:a/info.json", "show", "decide:unsure"]
+    actions = ["read:a/unit.png,a/context.png", "read:b/unit.png", "read:a/info.json", "decide:unsure"]
     exe = fake_claude(tmp_path / "claude", world.cfg, actions)
     code, cfg = review_cmd(tmp_path, world.cfg, exe)
     assert code == 0
     with closing(db.connect(cfg)) as conn:
         result = one(conn, "SELECT value FROM meta WHERE key = 'junk-review.last_result'")
-    assert result.endswith(", reads 3, shown 1"), result
+    assert result.endswith(", reads 3"), result
     assert "1 question(s) reviewed, 1 unsure" in review_log(cfg), (
         "the log line counts this review's unsure verdicts, not an earlier review's"
     )
 
 
 @budget()
-def test_the_review_counts_each_question_its_show_calls_named_once():
-    prefix = review_run.join_command(["python", "-m", "manga_pipeline.cli", "--config", "C:/x/r.yaml", "junk"])
-
-    def bash(n, command) -> review_run.ClaudeReply:
+def test_the_review_counts_images_read():
+    def read(n, path) -> review_run.ClaudeReply:
         return {
             "type": "assistant",
             "message": {
                 "id": f"m{n}",
-                "content": [{"type": "tool_use", "id": f"t{n}", "name": "Bash", "input": {"command": command}}],
+                "content": [{"type": "tool_use", "id": f"t{n}", "name": "Read", "input": {"file_path": path}}],
             },
         }
 
     lines = [
-        bash(1, f"{prefix} show 11 12 13"),
-        bash(2, f"{prefix} show 12 2>&1 'x y'"),
-        bash(3, f"{prefix} decide 14 junk"),
-        bash(4, f"{prefix} show 15 'unclosed"),
+        read(1, "a/unit.png"),
+        read(2, "a/info.json"),
+        read(3, "b/context.png"),
     ]
-    assert review_run.acts(lines, prefix) == "reads 0, shown 3"
+    assert review_run.acts(lines) == "reads 2"
 
 
 @budget(load="subprocess", seconds=20)
 def test_a_review_cut_short_still_counts_what_it_read(world, tmp_path, monkeypatch):
     monkeypatch.setenv("MANGA_PIPELINE_LOGGING_LEVEL", "INFO")
-    exe = fake_claude(tmp_path / "claude", world.cfg, ["list", "read:a/unit.png", "show", "crash"], exit_code=3)
+    exe = fake_claude(tmp_path / "claude", world.cfg, ["read:a/unit.png", "crash"], exit_code=3)
     code, cfg = review_cmd(tmp_path, world.cfg, exe)
     assert code == 1
     log_text = review_log(cfg)
-    assert "error: claude exited 3; start 0, peak 0, reads 1, shown 1" in log_text, "a run cut short counts its acts"
+    assert "error: claude exited 3; start 0, peak 0, reads 1" in log_text, "a run cut short counts its acts"
     assert "0 question(s) reviewed, 0 unsure" in log_text
     assert [(r["reviews"], r["review_open"]) for r in question_rows(cfg)] == [(0, 0)]
 
@@ -324,7 +319,7 @@ def test_a_review_that_cannot_start_claude_records_why(world, tmp_path):
 
 
 @budget(load="subprocess", seconds=20)
-def test_claude_may_read_only_the_candidates_folder_and_run_4_junk_commands(world, tmp_path):
+def test_claude_may_read_only_the_candidates_folder_and_run_2_junk_commands(world, tmp_path):
     exe = fake_claude(tmp_path / "claude", world.cfg, [])
     _, cfg = review_cmd(tmp_path, world.cfg, exe)
     (argv,) = dumps(tmp_path / "claude", "argv")
@@ -333,11 +328,9 @@ def test_claude_may_read_only_the_candidates_folder_and_run_4_junk_commands(worl
     assert candidates.startswith("//"), "Read: the candidates folder only"
     assert allowed[0] == f"Read({candidates}/**)", "Read: the candidates folder only"
     assert [a.split(" junk ")[1] for a in allowed[1:]] == [
-        "list)",
-        "show *)",
         "decide *)",
         "inspect *)",
-    ], "the 4 determiner-only junk commands (no cut, no settle); list exactly, so never list --all"
+    ], "the 2 determiner-only junk commands (no list, no show, no cut, no settle)"
     assert argv[argv.index("--tools") + 1] == "Read,Bash"
     assert "--permission-prompts" in argv
 
@@ -361,7 +354,7 @@ def _review_hiding_the_token(world: World, tmp_path, capsys, monkeypatch, reply)
     monkeypatch.setenv("MANGA_PIPELINE_LOGGING_LEVEL", "DEBUG")
     token = "tok-SECRET-4711"  # noqa: S105  # a fake test token
     cfg: Any = {**world.cfg, "junk": {**world.cfg["junk"], "claude_token": token}}
-    exe = fake_claude(tmp_path / "claude", cfg, ["list", "decide:content"], reply=reply)
+    exe = fake_claude(tmp_path / "claude", cfg, ["decide:content"], reply=reply)
     code, cfg = review_cmd(tmp_path, cfg, exe)
     log_text = review_log(cfg)
     assert "junk review" in log_text, "the token is never logged"
@@ -385,7 +378,7 @@ def test_the_token_is_never_in_an_error(world, tmp_path, capsys, monkeypatch):
 
 @budget(load="subprocess", seconds=20)
 def test_the_review_child_sees_the_reviews_set_values(world: World, tmp_path):
-    exe = fake_claude(tmp_path / "claude", world.cfg, ["list"])
+    exe = fake_claude(tmp_path / "claude", world.cfg, [])
     cfg: Any = {**world.cfg, "junk": {**world.cfg["junk"], "claude_path": str(exe)}}
     path = config_file(tmp_path, cfg)
     assert cli.main(["--config", str(path), "--set", "junk.ocr_workers=3", "junk", "review"]) == 0
@@ -414,13 +407,16 @@ def test_the_junk_command_prefix_is_posix_with_forward_slashes():
 
 
 @budget(load="pure")
-def test_the_prompt_is_version_23_determiner_only():
-    """Prompt v23 is determiner-only: picture-read rule, A1/A3/badge/contains-junk rules, batching, no cut/settle."""
+def test_the_prompt_is_version_24_determiner_only():
+    """Prompt v24 is determiner-only: picture-read rule, A1/A3/badge/contains-junk rules, batching, no list/show/cut."""
     text = review_run.PROMPT.read_text(encoding="utf-8")
-    assert "prompt version 23" in text
+    assert "prompt version 24" in text
     assert "determiner only" in text
     assert "junk cut" not in text
     assert "junk settle" not in text
+    assert "--keep-rest" not in text
+    assert "{prefix} list" not in text
+    assert "{prefix} show" not in text
     assert "NEVER answer `junk` from OCR text alone" in text
     assert "cut-off edge of a panel" in text
     assert "parallel" in text
@@ -428,11 +424,8 @@ def test_the_prompt_is_version_23_determiner_only():
     assert "official next-chapter preview panels" in text
     assert "group sheet" in text
     for form in (
-        "{prefix} list",
-        "{prefix} show ID [ID ...]",
         "{prefix} decide --batch ID:content|junk|contains-junk|unsure[:SUBJECT[:ORIGIN]] [...]",
         "{prefix} decide ID [ID ...] content|junk|contains-junk|unsure [--subject SUBJECT] [--origin ORIGIN]",
-        "{prefix} decide ID [ID ...] junk [--subject SUBJECT] [--origin ORIGIN] --keep-rest",
         "{prefix} inspect CHAPTER [PAGE]",
     ):
         assert form in text, f"the prompt names the form {form!r}"
@@ -514,7 +507,6 @@ def test_review_handles_share_unreachable_during_manifest_build_and_empty_listin
         (["--batch", "badtoken"], "bad --batch item"),
         (["--batch", "1:junk", "1:content"], "named twice"),
         (["2", "content", "--batch", "1:junk"], "not positional arguments"),
-        (["--batch", "1:junk", "--keep-rest"], "not --batch"),
     ],
     ids=[
         "empty",
@@ -524,7 +516,6 @@ def test_review_handles_share_unreachable_during_manifest_build_and_empty_listin
         "bad-batch",
         "dup-id-batch",
         "mixed-pos",
-        "keep-rest",
     ],
 )
 def test_cli_junk_decide_refuses_malformed_inputs_with_exit_2(world, tmp_path, capsys, argv, needle):
@@ -766,7 +757,7 @@ def test_review_run_coalesces_null_json_fields():
         ]"""
     )
     assert review_run.contexts(lines) == "start 0, peak 0"
-    assert review_run.acts(lines, "p") == "reads 0, shown 0"
+    assert review_run.acts(lines) == "reads 0"
     reply = json.loads('{"type": "result", "usage": null, "modelUsage": null, "duration_ms": null}')
     assert review_run.usage(lines, reply) == "0 s, 0 tokens, start 0, peak 0 of 0"
 
@@ -867,12 +858,12 @@ def test_timeout_kills_sleeping_child_in_claudes_process_group(world, tmp_path, 
 
 @budget(load="subprocess", seconds=20)
 def test_junk_reviews_argv_and_prompt_are_determiner_only(world, tmp_path):
-    exe = fake_claude(tmp_path / "claude", world.cfg, ["list"])
+    exe = fake_claude(tmp_path / "claude", world.cfg, [])
     code, cfg = review_cmd(tmp_path, world.cfg, exe)
     assert code == 0, dumps(tmp_path / "claude", "log")
     (argv,) = dumps(tmp_path / "claude", "argv")
-    lister = next(a for a in argv if a.startswith("Bash(") and a.endswith(" list)"))
-    prefix = lister[len("Bash(") : -len(" list)")]
+    decider = next(a for a in argv if a.startswith("Bash(") and a.endswith(" decide *)"))
+    prefix = decider[len("Bash(") : -len(" decide *)")]
     child = config.abs_path(cfg["paths"]["scratch"]) / "junk-review" / PurePosixPath(shlex.split(prefix)[-2]).name
     expected = review_run.join_command([sys.executable, "-m", "manga_pipeline.cli", "--config", str(child), "junk"])
     assert prefix == expected
@@ -893,8 +884,6 @@ def test_junk_reviews_argv_and_prompt_are_determiner_only(world, tmp_path):
         "Read,Bash",
         "--allowedTools",
         f"Read({review_run.rule_path(candidates_dir)}/**)",
-        f"Bash({prefix} list)",
-        f"Bash({prefix} show *)",
         f"Bash({prefix} decide *)",
         f"Bash({prefix} inspect *)",
         "--add-dir",

@@ -270,7 +270,7 @@ def test_file_fallback_resolver_sheets_guards_and_determiner(site, tmp_path, mon
     ins_sheet = next(line.split("sheet: ", 1)[1] for line in ins_lines if line.startswith("sheet: "))
     assert Path(ins_sheet).parent == resolve_dir
 
-    # cut --file --seams renders both-sides candidates and writes into MANGA_JUNK_RESOLVE_DIR.
+    # junk seams --file renders both-sides candidates and writes into MANGA_JUNK_RESOLVE_DIR.
     seam_lines = cut.seams_sheet(site.cfg, [str(pf_id), "0"], is_file=True)
     seam_sheet = next(line.split("sheet: ", 1)[1] for line in seam_lines if line.startswith("sheet: "))
     assert Path(seam_sheet).parent == resolve_dir
@@ -582,6 +582,7 @@ def test_resolve_command_allows_only_resolver_tools(tmp_path):
     resolve_dir = tmp_path / "resolve"
     cmd = resolve_run.command(cfg_data, "junk", resolve_dir)
     joined = " ".join(cmd)
+    assert "Bash(junk seams *)" in joined
     assert "Bash(junk cut *)" in joined
     assert "Bash(junk blank *)" in joined
     assert "Bash(junk inspect *)" in joined
@@ -653,8 +654,8 @@ def test_resolve_run_end_to_end_and_failure_never_sets_needs_human(site, tmp_pat
     assert "[REDACTED]" in transcript_text
     assert token not in transcript_text
 
-    # Verify --retry clears the attempt via CLI.
-    assert cli.main(["--config", str(cfg_path), "junk", "resolve", "--retry", str(sid)]) == 0
+    # Verify junk resolve-retry clears the attempt via CLI.
+    assert cli.main(["--config", str(cfg_path), "junk", "resolve-retry", str(sid)]) == 0
     with closing(db.connect(cfg)) as conn:
         assert db.one_row(conn, "SELECT count(*) FROM resolver_attempt")[0] == 0
 
@@ -675,7 +676,7 @@ def test_resolve_run_end_to_end_and_failure_never_sets_needs_human(site, tmp_pat
         assert db.one_row(conn, "SELECT count(*) FROM chapter WHERE status = 'needs_human'")[0] == 0
 
     # Non-zero exit records error meta, raises ReviewError, and never sets needs_human.
-    assert cli.main(["--config", str(cfg_path), "junk", "resolve", "--retry", str(sid)]) == 0
+    assert cli.main(["--config", str(cfg_path), "junk", "resolve-retry", str(sid)]) == 0
     fail_script = tmp_path / "fail_claude.py"
     fail_script.write_text("import sys; sys.exit(2)\n", encoding="utf-8")
     fail_exe = _write_exe(tmp_path, "claude-fail", fail_script)
@@ -1044,26 +1045,27 @@ def test_resolver_refuses_fill_omits_fill_hint_sets_timeout_env_and_skips_templa
     assert "key_kind=signature" in seen_calls[0].manifest
     assert "key_kind=template" not in seen_calls[0].manifest
 
-    # --fill and --fill --solid refused inside junk resolve before opening CBZ; art-ground hint omits --fill.
+    # --fill refused inside junk resolve before opening CBZ; art-ground hint omits --fill.
     resolver_store.write_scope(resolve_dir, "r1", ["ResGuard"], [])
     monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, "r1")
     monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(resolve_dir))
     real_read_cbz = cut.read_cbz
     monkeypatch.setattr(cut, "read_cbz", lambda *_a, **_kw: pytest.fail("must refuse --fill before CBZ scan"))
-    with closing(db.connect(site.cfg)) as conn:
-        for solid in (False, True):
-            with pytest.raises(workflow.Refused, match="blank --fill is refused inside junk resolve"):
-                blank.apply_if_clean(
-                    site.cfg,
-                    conn,
-                    blank.parse(
-                        f"{pf_id}:0",
-                        "20,20,60,60",
-                        None,
-                        "255,255,255",
-                        blank.BlankOptions(solid=solid, is_file=True),
-                    ),
-                )
+    with (
+        closing(db.connect(site.cfg)) as conn,
+        pytest.raises(workflow.Refused, match="blank --fill is refused inside junk resolve"),
+    ):
+        blank.apply_if_clean(
+            site.cfg,
+            conn,
+            blank.parse(
+                f"{pf_id}:0",
+                "20,20,60,60",
+                None,
+                "255,255,255",
+                blank.BlankOptions(is_file=True),
+            ),
+        )
     monkeypatch.setattr(cut, "read_cbz", real_read_cbz)
     with closing(db.connect(site.cfg)) as conn, pytest.raises(workflow.Refused) as exc:
         blank.apply_if_clean(

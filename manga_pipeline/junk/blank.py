@@ -1,10 +1,10 @@
 """`junk blank` (SPEC "Junk decisions", decision commands): remembered paint templates on `decision`.
 
-- `junk blank CHAPTER:PAGE X0,Y0,X1,Y1 [--fill R,G,B] [--infill] [--solid] [--resolves ID]`
+- `junk blank CHAPTER:PAGE X0,Y0,X1,Y1 [--fill R,G,B] [--infill] [--resolves ID]`
   `[--record DIGEST | --apply-if-clean]`
-- `junk blank CHAPTER X0,Y0,X1,Y1 [--fill R,G,B] [--infill] [--solid] [--resolves ID]`
+- `junk blank CHAPTER X0,Y0,X1,Y1 [--fill R,G,B] [--infill] [--resolves ID]`
   `[--record DIGEST | --apply-if-clean]` (strip rows, 1 page)
-- `junk blank CHAPTER[:PAGE] --shape X,Y X,Y X,Y... [--fill R,G,B] [--infill] [--solid] [--resolves ID]`
+- `junk blank CHAPTER[:PAGE] --shape X,Y X,Y X,Y... [--fill R,G,B] [--infill] [--resolves ID]`
   `[--record DIGEST | --apply-if-clean]`
 
 `--infill` is always solid and cannot be combined with `--fill`; its preview sheets cap CPU LaMa rendering at
@@ -54,7 +54,7 @@ type Points = tuple[tuple[int, int], ...]
 
 
 class BlankArgs(NamedTuple):
-    """`junk blank`'s arguments: target id, page, box, polygon points, fill, infill, solid, resolves, file flag."""
+    """`junk blank`'s arguments: target id, page, box, polygon points, fill, infill, resolves, file flag."""
 
     chapter: int
     page: int | None
@@ -62,7 +62,6 @@ class BlankArgs(NamedTuple):
     points: Points
     fill: tuple[int, int, int] | None
     infill: bool = False
-    solid: bool = False
     resolves: int | None = None
     is_file: bool = False
 
@@ -108,7 +107,6 @@ class BlankOptions(NamedTuple):
     """Optional flags for `blank.parse`."""
 
     infill: bool = False
-    solid: bool = False
     resolves: int | None = None
     is_file: bool = False
 
@@ -138,9 +136,6 @@ def parse(
     if opt.infill and colour is not None:
         msg = "junk blank --infill cannot be combined with --fill"
         raise workflow.Refused(msg)
-    if opt.solid and colour is None and not opt.infill:
-        msg = "junk blank --solid requires --infill or --fill"
-        raise workflow.Refused(msg)
     page = int(parts[1]) if len(parts) == FORM_PARTS else None
     return BlankArgs(
         int(parts[0]),
@@ -149,7 +144,6 @@ def parse(
         points,
         colour,
         infill=opt.infill,
-        solid=opt.solid,
         resolves=opt.resolves,
         is_file=opt.is_file,
     )
@@ -161,11 +155,10 @@ def command_text(args: BlankArgs) -> str:
     where = f"{args.chapter}" if args.page is None else f"{args.chapter}:{args.page}"
     fill = "" if args.fill is None else " --fill " + ",".join(map(str, args.fill))
     inf = " --infill" if args.infill else ""
-    sol = " --solid" if args.solid else ""
     res = "" if args.resolves is None else f" --resolves {args.resolves}"
     if args.points:
-        return f"junk blank {flag}{where} --shape {' '.join(f'{x},{y}' for x, y in args.points)}{fill}{inf}{sol}{res}"
-    return f"junk blank {flag}{where} {','.join(map(str, args.box))}{fill}{inf}{sol}{res}"
+        return f"junk blank {flag}{where} --shape {' '.join(f'{x},{y}' for x, y in args.points)}{fill}{inf}{res}"
+    return f"junk blank {flag}{where} {','.join(map(str, args.box))}{fill}{inf}{res}"
 
 
 class _Inputs(NamedTuple):
@@ -577,11 +570,6 @@ def _run_resolve_paint_check(
     return summary, looks
 
 
-def _is_solid(args: BlankArgs) -> bool:
-    """Return whether `args` paints a solid grown box/polygon mask (`--solid` or `--infill`)."""
-    return args.solid or args.infill
-
-
 def _make_badge(
     args: BlankArgs,
     rgb: np.ndarray,
@@ -589,7 +577,7 @@ def _make_badge(
     points: Points,
     width: int,
 ) -> badges.Badge:
-    solid = _is_solid(args)
+    solid = args.infill
     if points:
         return badges.make_shape(rgb, points, width, args.fill, solid=solid)
     if solid:
@@ -612,8 +600,6 @@ def _plan_form(args: BlankArgs, page: int, box: images.Box, points: Points, badg
         form.append([[x, y] for x, y in points])
     if args.infill:
         form.append("infill")
-    if _is_solid(args):
-        form.append("solid")
     if args.resolves is not None:
         form.append(["resolves", args.resolves])
     return form
@@ -1123,7 +1109,7 @@ def _check_state(conn: db.Connection, inp: _Inputs, args: BlankArgs, given: str)
 
 
 def _geometry_json(args: BlankArgs) -> str:
-    solid = _is_solid(args)
+    solid = args.infill
     obj: dict[str, Json] = {
         "kind": "paint",
         "fill": None if args.fill is None else list(args.fill),

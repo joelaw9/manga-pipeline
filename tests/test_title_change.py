@@ -55,7 +55,7 @@ def test_a_changed_anilist_title_is_reported_once_as_a_name_waiting(world, caplo
     checked_with(world, "Only I Level Up")
     world.run(export)
     world.run(export)
-    assert world.discord.posts == [f"{want} -> series rename {sid}"], "1 Discord message"
+    assert world.discord.posts == [f"{want} -> series rename {sid} --yes"], "1 Discord message"
 
 
 @budget(load="db", seconds=4)

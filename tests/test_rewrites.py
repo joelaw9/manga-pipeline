@@ -415,7 +415,7 @@ def test_a_missing_file_on_an_unmounted_share_ends_the_run_before_the_scan_reque
 
 
 @budget(load="db", seconds=30)
-def test_naming_diff_lists_the_rewrites_and_the_differences_apart(world):
+def test_series_diff_lists_the_rewrites_and_the_differences_apart(world):
     library(world)
     override(world, {2: "2-"})
     with closing(db.connect(world.cfg)) as conn:

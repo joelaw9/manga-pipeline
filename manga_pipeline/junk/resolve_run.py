@@ -9,7 +9,8 @@ starting another session when the worklist is empty, when a `--scheduled` run se
 Environment sets `MANGA_JUNK_RESOLVE_ID` and `MANGA_JUNK_RESOLVE_DIR` (never `MANGA_JUNK_REVIEW_ID`).
 Allowed tools are strictly:
 - `Read(<resolve_dir>/**)` and `Read(<candidates>/decided/**)`
-- `Bash(<prefix> cut *)`, `Bash(<prefix> blank *)`, `Bash(<prefix> inspect *)`, `Bash(<prefix> resolve-record *)`
+- `Bash(<prefix> seams *)`, `Bash(<prefix> cut *)`, `Bash(<prefix> blank *)`,
+  `Bash(<prefix> inspect *)`, `Bash(<prefix> resolve-record *)`
 (No `junk decide`, no `junk show`, no `junk list`.)
 
 A resolver failure records `resolver_attempt` (on clean session exit for unrecorded items) and NEVER sends a chapter
@@ -76,6 +77,7 @@ def command(cfg: config.Config, prefix: str, resolve_dir: Path) -> list[str]:
     allowed = [
         f"Read({review_run.rule_path(resolve_dir)}/**)",
         f"Read({review_run.rule_path(decided_dir)}/**)",
+        f"Bash({prefix} seams *)",
         f"Bash({prefix} cut *)",
         f"Bash({prefix} blank *)",
         f"Bash({prefix} inspect *)",

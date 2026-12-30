@@ -52,7 +52,7 @@ SERIES = "Smoke Strip"
 BAND = ("READ AT SMOKE SCANS",)  # junk: decided at setup, so the ornament below it is beside removed junk
 CREDIT = ("JOIN OUR DISCORD", "for early chapters")  # junk
 LOCALIZATION = ("Translated by Lezhin Entertainment", "Lettering by Kim Min")  # keep: an official credit
-MIN_READS, MIN_SHOWN = 2, 0  # 1 context.png read per strip candidate; show is pre-injected into the prompt
+MIN_READS = 2  # 1 context.png read per strip candidate; show details are pre-injected into the prompt
 WIDTH, PAGE_H, PAGES = 800, 2000, 3
 BAND_TOP, ORNAMENT = 40, (280, 300)  # band 190 px, 50 px gap (>= 40 px void split, <= 80 norm beside_taken)
 TOOLS = ("avifenc", "jpegtran", "oxipng", "vship")  # config.ToolsConfig
@@ -220,7 +220,7 @@ def judge(cfg: config.Config) -> tuple[list[str], bool, bool]:
             verdicts[which].append(d.row.nature if d is not None else ("unsure" if q.unsure else "undecided"))
     line = result["value"] if result is not None else "no review ran"
     head = line.partition("; stderr:")[0]
-    counts = {name: int(n) for name, _, n in (p.partition(" ") for p in head.split(", ")) if name in ("reads", "shown")}
+    counts = {name: int(n) for name, _, n in (p.partition(" ") for p in head.split(", ")) if name == "reads"}
     lines = [
         f"chapters: {', '.join('/'.join(str(v) for v in c) for c in waiting)}",
         f"review: {line}",
@@ -232,7 +232,6 @@ def judge(cfg: config.Config) -> tuple[list[str], bool, bool]:
     acted = (
         line.startswith("ok")
         and counts.get("reads", 0) >= MIN_READS
-        and counts.get("shown", 0) >= MIN_SHOWN
         and bool(verdicts["credit"])
         and bool(verdicts["ornament"])
         and bool(verdicts["localization"])

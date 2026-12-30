@@ -352,7 +352,7 @@ def test_a_crash_in_a_same_name_title_rewrite_recovers(world, monkeypatch, step)
 
 
 @budget(load="db", seconds=30)
-def test_a_disorder_the_series_already_has_does_not_block_an_edit_and_naming_diff_lists_edits(world):
+def test_a_disorder_the_series_already_has_does_not_block_an_edit_and_series_diff_lists_edits(world):
     library(world)
     world.rows("UPDATE published_file SET comicinfo_volume = '2' WHERE library_path LIKE '%%Ch.1.cbz' RETURNING id")
     edit(world, {"1": {"title": "Awakening"}})  # chapter 1 in volume 2 before chapter 2 in volume 1: not this edit's

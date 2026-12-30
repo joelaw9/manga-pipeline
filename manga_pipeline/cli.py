@@ -138,14 +138,14 @@ RESOLVE_CHECKS = (
     preflight.INPAINT_MODEL,
     preflight.JUNK_WORD_LISTS,
 )
-# junk cut reads downloads and retention originals on the share, extracts them into the scratch folder, and scans a
-# named chapter that holds no current scan again (OCR); it writes decisions, so it checks the fleet's version.
+# junk cut reads downloads and retention originals on the share, extracts them into the scratch folder, and runs
+# OCR for official staff credits (skipped inside junk resolve, whose startup already checked OCR device); it writes
+# decisions, so it checks the fleet's version.
 CUT_CHECKS = (
     *LOCKED_CHECKS,
     preflight.WORKFLOW_SETTINGS,
     preflight.FLEET_VERSION,
     preflight.SCRATCH_SPACE,
-    preflight.OCR_DEVICE,
 )
 # junk blank reads a download or its kept copy on the share and writes a sheet and a decision's kept images.
 BLANK_CHECKS = (*LOCKED_CHECKS, preflight.WORKFLOW_SETTINGS, preflight.FLEET_VERSION, preflight.SCRATCH_SPACE)
@@ -171,8 +171,7 @@ EDIT_CHECKS = (preflight.WORKFLOW_SETTINGS, preflight.SHARE_FOLDERS_PRESENT, pre
 # series names reads Kavita, the override files and every file of a series due a rename; series rename writes them.
 NAMES_CHECKS = (*EDIT_CHECKS, preflight.SERVICE_SETTINGS)
 RENAME_CHECKS = tuple(dict.fromkeys((*RESET_CHECKS, *NAMES_CHECKS)))
-# source survey, measure, search and candidates read the clients and scope; survey and measure read library
-# files.
+# source survey, measure and candidates read the clients and scope; survey and measure read library files.
 SOURCE_READ_CHECKS = SMOKE_CHECKS
 SOURCE_MEASURE_CHECKS = (*SMOKE_CHECKS, preflight.SHARE_FOLDERS_PRESENT)
 # rewrite rebuild reads originals in retention and queues work that keeps the replaced files there.
@@ -476,7 +475,7 @@ def series_rename(cfg: config.Config, args: argparse.Namespace, conn: db.Connect
         raise errors.CommandError(msg)
 
 
-def naming_diff(cfg: config.Config, args: argparse.Namespace) -> None:
+def series_diff(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print what the comparison would rewrite, and the differences 7e never applies (SPEC "Retroactive updates").
 
     Read-only.
@@ -581,12 +580,6 @@ def source_measure(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print a series' published files' measures and its linked manga (`source measure`)."""
     with closing(db.read_only(cfg)) as conn:
         _lines(source_review.measure(workflow.context(cfg, conn, "source"), args.series_id))
-
-
-def source_search(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Print what each source's search finds for a series (`source search`)."""
-    with closing(db.read_only(cfg)) as conn:
-        _lines(source_review.search(workflow.context(cfg, conn, "source"), args.series_id, args.source))
 
 
 def source_candidates(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -758,12 +751,12 @@ def junk_list(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print the open junk candidates to decide, 1 line each with its image paths (`junk list`).
 
     `--all` prints every open candidate; `--unsure` prints only open unsure candidates with the chapters each holds.
-    A candidate's line names its rest-of-card bundles (`bundle N`, each listed bundle of more than 1 member). Inside a
-    review, then 1 line per group of near candidates and 1 per bundle: its ids and its sheets.
+    Inside a review, then 1 line per group of near candidates: its ids and its sheets.
     """
     review_id = os.environ.get(review.REVIEW_ID_VARIABLE)
     mode: Literal["default", "all", "unsure"] = "all" if args.all else "unsure" if args.unsure else "default"
-    with _junk_db(cfg) as conn:
+    opener = closing(db.connect(cfg)) if review_id else db.read_only_snapshot(cfg)
+    with opener as conn:
         rows = review.listing(conn, cfg, review_id, everything=args.all, unsure=args.unsure)
         _lines(review.format_listing(cfg, conn, rows, review_id, mode=mode))
 
@@ -771,8 +764,10 @@ def junk_list(cfg: config.Config, args: argparse.Namespace) -> None:
 def junk_show(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print open junk candidates as junk/show.py words them (`junk show`), all or none."""
     review_id = os.environ.get(review.REVIEW_ID_VARIABLE)
-    with _junk_db(cfg) as conn:
-        rows = [review.get_open(conn, i, review_id) for i in args.ids]
+    with db.read_only_snapshot(cfg) as conn:
+        waited = question_store.waited_on(conn)
+        idx = decision_store.index(conn)
+        rows = [review.get_open(conn, i, review_id, waited=waited, idx=idx) for i in args.ids]
         for row in rows:
             print("\n".join(show.lines(cfg, conn, row)))
 
@@ -780,9 +775,6 @@ def junk_show(cfg: config.Config, args: argparse.Namespace) -> None:
 def _junk_decide_batch(cfg: config.Config, args: argparse.Namespace, review_id: str | None, decider: str) -> None:
     if args.tokens:
         msg = "--batch takes ID:NATURE[:SUBJECT[:ORIGIN]] items, not positional arguments"
-        raise workflow.Refused(msg)
-    if args.keep_rest:
-        msg = "--keep-rest goes with positional IDs junk, not --batch"
         raise workflow.Refused(msg)
     if args.subject is not None or args.origin is not None:
         msg = "--subject and --origin go with positional IDs, not --batch (use ID:NATURE:SUBJECT:ORIGIN)"
@@ -814,27 +806,17 @@ def junk_decide(cfg: config.Config, args: argparse.Namespace) -> None:
         _junk_decide_batch(cfg, args, review_id, decider)
         return
     ids, verdict = _parse_decide_tokens(args.tokens)
-    if args.keep_rest and verdict != "junk":
-        msg = f"--keep-rest goes with junk, not {verdict}"
-        raise workflow.Refused(msg)
-    labels = review.DecideLabels(subject=args.subject, origin=args.origin)
     with _junk_db(cfg) as conn:
-        if args.keep_rest:
-            kept, written = review.decide_junk_keeping_rest(conn, ids, review_id, db.now(conn), labels=labels)
-        elif args.subject is not None or args.origin is not None:
+        if args.subject is not None or args.origin is not None:
             items = [review.BatchItem(i, verdict, args.subject, args.origin) for i in ids]
             written = review.decide_batch(conn, items, review_id, db.now(conn))
-            kept = []
         else:
             written = review.decide(conn, ids, verdict, review_id, db.now(conn))
-            kept = []
     log.info("junk question(s) %s decided %s by %s (decisions %s)", ids, verdict, decider, written)
-    if kept:
-        log.info("junk question(s) %s kept as content by %s", [r.id for r in kept], decider)
 
 
 def _decision_line(row: decision_store.DecisionRow, acts: dict[int, list[str]]) -> str:
-    """Return a decision as `junk rows` and `junk row` print it, its state and the acts that changed it."""
+    """Return a decision as `junk rows` prints it, its state and the acts that changed it."""
     if row.superseded_by is not None:
         state = f"superseded by {row.superseded_by}"
     elif row.retired_by is not None:
@@ -859,42 +841,51 @@ def _decision_line(row: decision_store.DecisionRow, acts: dict[int, list[str]]) 
     return "\t".join(fields)
 
 
-def junk_rows(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Print the decisions of a series, or every decision, active and not (`junk rows`)."""
-    with _junk_db(cfg) as conn:
-        if args.series is not None and decision_store.unknown_series(conn, [args.series]):
-            msg = f"no series has the key {args.series!r}"
-            raise workflow.Refused(msg)
-        rows, acts = decision_store.history(conn, args.series)
-        for row in rows:
-            print(_decision_line(row, acts))
-
-
-def junk_row(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Print decisions with their kept images, or (--where) the sighted units each decides now (`junk row`)."""
-    if args.series and not args.where:
-        msg = "--series goes with --where"
+def _check_unknown_series(conn: db.Connection, series_keys: Sequence[str]) -> None:
+    missing = decision_store.unknown_series(conn, series_keys)
+    if missing:
+        msg = f"no series has the key(s) {missing}"
         raise workflow.Refused(msg)
-    with _junk_db(cfg) as conn:
-        rows: list[decision_store.DecisionRow] = []
-        for i in args.ids:
-            row = decision_store.get(conn, i)
-            if row is None:
-                msg = f"no junk decision {i}"
-                raise workflow.Refused(msg)
-            rows.append(row)
-        missing = decision_store.unknown_series(conn, args.series)
-        if missing:
-            msg = f"no series has the key(s) {missing}"
+
+
+def _print_decision_details(
+    cfg: config.Config, conn: db.Connection, ids: Sequence[int], series_keys: Sequence[str], *, show_where: bool
+) -> None:
+    rows: list[decision_store.DecisionRow] = []
+    for i in ids:
+        row = decision_store.get(conn, i)
+        if row is None:
+            msg = f"no junk decision {i}"
             raise workflow.Refused(msg)
-        acts = decision_store.acts_of(conn, args.ids)
-        for row in rows:
-            print(_decision_line(row, acts))
-            if args.where:
-                units = where.decided_by(conn, row, args.series)
-                print("\n".join(f"  {u.series_key}\t{u.identity}\t{u.key_kind}" for u in units) or "  no sighted unit")
-            else:
-                print(f"  {question_store.kept_images(cfg, row.images)}")
+        rows.append(row)
+    _check_unknown_series(conn, series_keys)
+    acts = decision_store.acts_of(conn, ids)
+    idx = decision_store.index(conn) if show_where else None
+    for row in rows:
+        print(_decision_line(row, acts))
+        if show_where:
+            units = where.decided_by(conn, row, series_keys, idx=idx)
+            print("\n".join(f"  {u.series_key}\t{u.identity}\t{u.key_kind}" for u in units) or "  no sighted unit")
+        else:
+            print(f"  {question_store.kept_images(cfg, row.images)}")
+
+
+def junk_rows(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Print decision history, or with decision ids their kept images or (--where) sighted units (`junk rows`)."""
+    if args.where and not args.ids:
+        msg = "--where requires at least 1 decision id"
+        raise workflow.Refused(msg)
+    if args.ids and args.series and not args.where:
+        msg = "--series with decision ids goes with --where"
+        raise workflow.Refused(msg)
+    with db.read_only_snapshot(cfg) as conn:
+        if not args.ids:
+            _check_unknown_series(conn, args.series)
+            rows, acts = decision_store.history(conn, args.series)
+            for row in rows:
+                print(_decision_line(row, acts))
+            return
+        _print_decision_details(cfg, conn, args.ids, args.series, show_where=args.where)
 
 
 def _parse_redecide_tokens(tokens: Sequence[str], *, retire: bool) -> tuple[list[int], str | None]:
@@ -962,24 +953,24 @@ def junk_restore(args: argparse.Namespace, conn: db.Connection) -> None:
     log.info("junk knowledge restored from %s: %s", args.dir, counts)
 
 
+def _ocr_device_outside_resolve(_args: argparse.Namespace) -> tuple[preflight.Check, ...]:
+    """Skip OCR_DEVICE inside an active `junk resolve` session (its parent already verified it).
+
+    Checks env presence without calling `active_resolve()` because `_machine_settings` invokes `all_checks` outside
+    `_run`'s `workflow.Refused` handler.
+    """
+    if os.environ.get(resolver_store.RESOLVE_ID_VARIABLE) and os.environ.get(resolver_store.RESOLVE_DIR_VARIABLE):
+        return ()
+    return (preflight.OCR_DEVICE,)
+
+
+def junk_seams(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Draw seam sheets for a question, chapter, or published file (`junk seams`, read only)."""
+    _lines(cut.seams_sheet(cfg, args.args, is_file=args.file))
+
+
 def junk_cut(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
-    """Draw seam sheets (`--seams`), or propose/record a remembered cut (`junk cut`)."""
-    if args.seams:
-        if (
-            args.where
-            or args.range
-            or args.box
-            or args.resolves is not None
-            or args.record is not None
-            or args.apply_if_clean
-        ):
-            msg = "--seams draws sheets only: no position, range, --box, --resolves, --record, or --apply-if-clean"
-            raise workflow.Refused(msg)
-        _lines(cut.seams_sheet(cfg, args.seams, is_file=args.file))
-        return
-    if not args.where or not args.range:
-        msg = "junk cut takes --seams ... or [--file] ID[:PAGE] START:END"
-        raise workflow.Refused(msg)
+    """Propose or record a remembered cut (`junk cut`)."""
     if args.record is not None and args.apply_if_clean:
         msg = "--record and --apply-if-clean go apart"
         raise workflow.Refused(msg)
@@ -1003,7 +994,7 @@ def junk_blank(cfg: config.Config, args: argparse.Namespace, conn: db.Connection
     if args.record is not None and args.apply_if_clean:
         msg = "--record and --apply-if-clean go apart"
         raise workflow.Refused(msg)
-    opts = blank.BlankOptions(infill=args.infill, solid=args.solid, resolves=args.resolves, is_file=args.file)
+    opts = blank.BlankOptions(infill=args.infill, resolves=args.resolves, is_file=args.file)
     request = blank.parse(args.where, args.box, args.shape, args.fill, opts)
     if args.apply_if_clean:
         act, lines = blank.apply_if_clean(cfg, locked_connection(conn), request)
@@ -1020,26 +1011,19 @@ def junk_blank(cfg: config.Config, args: argparse.Namespace, conn: db.Connection
 
 
 def junk_resolve(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
-    """Run Claude's geometry resolver, or clear attempts for a series/key with `--retry`."""
+    """Run Claude's geometry resolver (`junk resolve`)."""
+    resolve_run.run(cfg, locked_connection(conn), scheduled=args.scheduled)
+
+
+def junk_resolve_retry(_cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
+    """Clear `resolver_attempt` rows at the current `METHOD_VERSION` for a series/key (`junk resolve-retry`)."""
     locked = locked_connection(conn)
-    if args.retry is not None:
-        if args.scheduled:
-            msg = "--retry is for a person, not --scheduled"
-            raise workflow.Refused(msg)
-        max_retry_args = 2
-        if not (1 <= len(args.retry) <= max_retry_args) or not args.retry[0].isdecimal():
-            msg = "junk resolve --retry takes SERIES_ID [KEY]"
-            raise workflow.Refused(msg)
-        series_id = int(args.retry[0])
-        key_val = args.retry[1] if len(args.retry) == max_retry_args else None
-        series = locked.execute("SELECT id, rules_key FROM series WHERE id = %s", (series_id,)).fetchone()
-        if series is None or not series["rules_key"]:
-            msg = f"series {series_id} not found or has no rules_key"
-            raise workflow.Refused(msg)
-        cleared = resolver_store.clear_attempt(locked, str(series["rules_key"]), key_value=key_val)
-        print(f"cleared {cleared} resolver attempt(s) for series {series_id} ({series['rules_key']})")
-        return
-    resolve_run.run(cfg, locked, scheduled=args.scheduled)
+    series = locked.execute("SELECT id, rules_key FROM series WHERE id = %s", (args.series_id,)).fetchone()
+    if series is None or not series["rules_key"]:
+        msg = f"series {args.series_id} not found or has no rules_key"
+        raise workflow.Refused(msg)
+    cleared = resolver_store.clear_attempt(locked, str(series["rules_key"]), key_value=args.key)
+    print(f"cleared {cleared} resolver attempt(s) for series {args.series_id} ({series['rules_key']})")
 
 
 def junk_resolve_record(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -1166,7 +1150,7 @@ COMMANDS: dict[str, Command] = {
     "series edit": Command((), None, None, EDIT_CHECKS, _unlocked(series_edit)),
     "series names": Command((), None, None, NAMES_CHECKS, _unlocked(series_names)),
     "series rename": Command((), X, "rename", RENAME_CHECKS, series_rename),
-    "naming diff": Command((), None, None, (), _unlocked(naming_diff)),
+    "series diff": Command((), None, None, EDIT_CHECKS, _unlocked(series_diff)),
     "rewrite drop": Command((), None, None, (), _unlocked(rewrite_drop)),
     "rewrite retry": Command((), None, None, (), _unlocked(rewrite_retry)),
     "rewrite rebuild": Command((), None, None, REBUILD_CHECKS, _unlocked(rewrite_rebuild)),
@@ -1175,12 +1159,14 @@ COMMANDS: dict[str, Command] = {
     "junk show": Command((), None, None, (), _unlocked(junk_show)),
     "junk decide": Command((), None, None, (), _unlocked(junk_decide)),
     "junk rows": Command((), None, None, (), _unlocked(junk_rows)),
-    "junk row": Command((), None, None, (), _unlocked(junk_row)),
     "junk redecide": Command((), None, None, (), _unlocked(junk_redecide)),
     "junk no-train": Command((), None, None, (), _unlocked(junk_no_train)),
     "junk undo": Command((), None, None, (), _unlocked(junk_undo)),
     "junk backup": Command((), None, None, (), _unlocked(junk_backup)),
-    "junk cut": Command((), S, None, CUT_CHECKS, junk_cut),
+    "junk seams": Command(
+        (), None, None, INSPECT_CHECKS, _unlocked(junk_seams), extra_checks=_ocr_device_outside_resolve
+    ),
+    "junk cut": Command((), S, None, CUT_CHECKS, junk_cut, extra_checks=_ocr_device_outside_resolve),
     "junk blank": Command((), S, None, BLANK_CHECKS, junk_blank, extra_checks=_blank_extra_checks),
     "junk inspect": Command((), None, None, INSPECT_CHECKS, _unlocked(junk_inspect)),
     "junk offer": Command((), None, None, (), _unlocked(junk_offer), extra_checks=_offer_extra_checks),
@@ -1207,11 +1193,11 @@ COMMANDS: dict[str, Command] = {
         junk_resolve,
         automated=True,
     ),
+    "junk resolve-retry": Command(("junk-resolve",), None, None, (), junk_resolve_retry),
     "junk resolve-record": Command((), None, None, (), _unlocked(junk_resolve_record)),
     "junk worklist": Command((), None, None, (), _unlocked(junk_worklist)),
     "source survey": Command((), None, None, SOURCE_MEASURE_CHECKS, _unlocked(source_survey)),
     "source measure": Command((), None, None, SOURCE_MEASURE_CHECKS, _unlocked(source_measure)),
-    "source search": Command((), None, None, SOURCE_READ_CHECKS, _unlocked(source_search)),
     "source candidates": Command((), None, None, SOURCE_READ_CHECKS, _unlocked(source_candidates)),
     "source sample": Command(("source",), S, "source", SAMPLE_CHECKS, source_sample_command),
     "source switch": Command(("intake", "source"), S, "source", INTAKE_CHECKS, source_switch),
@@ -1269,7 +1255,6 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("watch", help="report stalled parts and downloads not taken, and send the queued reports")
     _retry_command(commands.add_parser("retry", help="make a needs_human chapter or series ready again"))
     _series_commands(commands.add_parser("series", help="series identification"))
-    _naming_commands(commands.add_parser("naming", help="chapter naming"))
     _rewrite_commands(commands.add_parser("rewrite", help="retroactive rewrites of published files"))
     _junk_commands(commands.add_parser("junk", help="junk decisions"))
     _chapter_commands(commands.add_parser("chapter", help="settle a needs_human chapter"))
@@ -1330,15 +1315,11 @@ def _series_commands(command: argparse.ArgumentParser) -> None:
     rename_.add_argument(
         "--wait", type=float, default=60, metavar="MINUTES", help="how long to wait for Kavita's scan (default 60)"
     )
+    rename_.add_argument("--yes", action="store_true", required=True, help="confirm")
     rename_.set_defaults(command="series rename")
-
-
-def _naming_commands(command: argparse.ArgumentParser) -> None:
-    """Add the naming command's actions to its parser."""
-    naming = command.add_subparsers(dest="naming_command", required=True, metavar="ACTION")
-    diff = naming.add_parser("diff", help="list what retroactive updates would rewrite, and what they never apply")
+    diff = series.add_parser("diff", help="list what retroactive updates would rewrite, and what they never apply")
     diff.add_argument("series_id", nargs="?", type=int, help="series id (default: every series in scope)")
-    diff.set_defaults(command="naming diff")
+    diff.set_defaults(command="series diff")
 
 
 def _rewrite_commands(command: argparse.ArgumentParser) -> None:
@@ -1375,16 +1356,17 @@ def _junk_no_train_command(no_train: argparse.ArgumentParser) -> None:
 
 
 def _junk_resolve_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
-    """Add `junk resolve`, `junk resolve-record`, and `junk worklist` subparsers."""
+    """Add `junk resolve`, `junk resolve-retry`, `junk resolve-record`, and `junk worklist` subparsers."""
     resolve_ = add_parser("resolve", help="let Claude resolve kept worklist geometry (claude -p)")
-    resolve_.add_argument(
-        "--retry",
-        nargs="+",
-        metavar="ARG",
-        help="SERIES_ID [KEY]: clear resolver_attempt rows at the current METHOD_VERSION",
-    )
     resolve_.set_defaults(command="junk resolve")
-    res_rec = add_parser("resolve-record", help="record a resolver outcome (inside junk resolve only)")
+    res_retry = add_parser(
+        "resolve-retry",
+        help="clear resolver_attempt rows at the current METHOD_VERSION for a series or key",
+    )
+    res_retry.add_argument("series_id", type=int, metavar="SERIES_ID", help="series id (as status shows it)")
+    res_retry.add_argument("key", nargs="?", metavar="KEY", help="only this resolver key value")
+    res_retry.set_defaults(command="junk resolve-retry")
+    res_rec = add_parser("resolve-record")
     res_rec.add_argument("item", type=int, metavar="ITEM_ID", help="1-based item id from the resolver manifest")
     res_rec.add_argument("result", choices=resolver_store.ATTEMPT_RESULTS, help="attempt outcome")
     res_rec.set_defaults(command="junk resolve-record")
@@ -1417,20 +1399,20 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
     )
     decide.add_argument("--subject", choices=decision_store.SUBJECTS, help="optional subject label (not with unsure)")
     decide.add_argument("--origin", choices=decision_store.ORIGINS, help="optional origin label (not with unsure)")
-    decide.add_argument(
-        "--keep-rest",
-        action="store_true",
-        help="with junk, inside a review: keep the rest of the series it listed as content",
-    )
     decide.set_defaults(command="junk decide")
-    rows = junk.add_parser("rows", help="the decisions of a series, or every decision, with history")
-    rows.add_argument("series", nargs="?", help="a series key (its rules key); none: every decision")
+    rows = junk.add_parser(
+        "rows", help="decision history, or for ROWs their kept images or (--where) what each decides now"
+    )
+    rows.add_argument("ids", type=int, nargs="*", metavar="ROW", help="decision ids (default: every decision)")
+    rows.add_argument("--where", action="store_true", help="with ROWs: the sighted chapter units each decides now")
+    rows.add_argument(
+        "--series",
+        action="append",
+        default=[],
+        metavar="SERIES",
+        help="series key to filter history or --where (repeatable)",
+    )
     rows.set_defaults(command="junk rows")
-    row = junk.add_parser("row", help="decisions with their kept images, or (--where) what each decides now")
-    row.add_argument("ids", type=int, nargs="+", metavar="ROW", help="decision ids")
-    row.add_argument("--where", action="store_true", help="the sighted chapter units each decides now")
-    row.add_argument("--series", nargs="+", default=[], help="with --where: only these series")
-    row.set_defaults(command="junk row")
     redecide_ = junk.add_parser("redecide", help="re-decide or retire decisions in 1 act, which junk undo reverses")
     redecide_.add_argument(
         "tokens",
@@ -1528,11 +1510,19 @@ def _junk_list_command(list_: argparse.ArgumentParser) -> None:
 
 
 def _junk_cut_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
-    """Add the junk decision commands that propose and record by digest: `junk cut` and `junk blank`."""
-    _junk_cut_command(add_parser("cut", help="seam sheets, and remembered cut proposals and their record"))
+    """Add the junk geometry commands: `junk seams`, `junk cut`, and `junk blank`."""
+    _junk_seams_command(add_parser("seams", help="draw seam sheets for a question, chapter, or published file"))
+    _junk_cut_command(add_parser("cut", help="remembered cut proposals and their record"))
     _junk_blank_command(
         add_parser("blank", help="name a mark's box or shape: a paint template the junk scan finds and blanks")
     )
+
+
+def _junk_seams_command(seams_: argparse.ArgumentParser) -> None:
+    """Add the `junk seams` arguments to its subparser."""
+    seams_.add_argument("args", nargs="+", metavar="ARG", help="QUESTION_ID, ID, or ID PAGE|START:END|head|tail")
+    seams_.add_argument("--file", action="store_true", help="target ID is a confirmed published file id")
+    seams_.set_defaults(command="junk seams")
 
 
 def _junk_blank_command(blank_: argparse.ArgumentParser) -> None:
@@ -1549,14 +1539,6 @@ def _junk_blank_command(blank_: argparse.ArgumentParser) -> None:
     )
     blank_.add_argument("--fill", metavar="R,G,B", help="the blank's colour (default: the ring around each match)")
     blank_.add_argument("--infill", action="store_true", help="allow infill on art ground (gated by infill_safety)")
-    blank_.add_argument(
-        "--solid",
-        action="store_true",
-        help=(
-            "paint the full grown box/polygon mask without luma-agreement holes"
-            " (--infill always implies solid; --solid is for --fill or synonym with --infill)"
-        ),
-    )
     blank_.add_argument("--resolves", type=int, metavar="ID", help="active same-series decision this paint resolves")
     blank_.add_argument("--file", action="store_true", help="target ID is a confirmed published file id")
     blank_.add_argument("--record", metavar="DIGEST", help="record the proposal its digest names")
@@ -1566,14 +1548,8 @@ def _junk_blank_command(blank_: argparse.ArgumentParser) -> None:
 
 def _junk_cut_command(cut_: argparse.ArgumentParser) -> None:
     """Add the `junk cut` arguments to its subparser."""
-    cut_.add_argument("where", nargs="?", metavar="ID[:PAGE]", help="chapter/file id, and optional archive page index")
-    cut_.add_argument("range", nargs="?", metavar="START:END", help="rows to cut (native with :PAGE, canvas otherwise)")
-    cut_.add_argument(
-        "--seams",
-        nargs="+",
-        metavar="ARG",
-        help="QUESTION_ID, ID, or ID PAGE|START:END|head|tail: seam sheets",
-    )
+    cut_.add_argument("where", metavar="ID[:PAGE]", help="chapter/file id, and optional archive page index")
+    cut_.add_argument("range", metavar="START:END", help="rows to cut (native with :PAGE, canvas otherwise)")
     cut_.add_argument("--box", metavar="X0,Y0,X1,Y1", help="explicit anchor box inside the cut rows")
     cut_.add_argument("--resolves", type=int, metavar="ID", help="active same-series decision this cut resolves")
     cut_.add_argument("--file", action="store_true", help="target ID is a confirmed published file id")
@@ -1613,8 +1589,6 @@ def _source_commands(command: argparse.ArgumentParser) -> None:
     source = command.add_subparsers(dest="source_command", required=True, metavar="ACTION")
     source.add_parser("survey", help="every series in scope by the triggers it crosses (reaches no service)")
     measure = source.add_parser("measure", help="a series' published files' measures and its linked manga")
-    search = source.add_parser("search", help="search the ranked sources (or the named ones) for a series")
-    search.add_argument("--source", action="append", default=[], metavar="NAME", help='a source, e.g. "Src (EN)"')
     sample = source.add_parser("sample", help="judge a manga's copies of a series' latest files (stores nothing)")
     sample.add_argument("--chapters", type=int, default=source_review.SAMPLE_CHAPTERS, help="files to sample")
     switch = source.add_parser("switch", help="link a manga to a series and add it to Suwayomi's library")
@@ -1636,7 +1610,7 @@ def _source_commands(command: argparse.ArgumentParser) -> None:
     migrate.add_argument(
         "--retire", type=int, action="append", default=[], metavar="MANGA_ID", help="a linked manga to retire first"
     )
-    for sub in (measure, search, sample, switch, replace, retire, candidates, migrate):
+    for sub in (measure, sample, switch, replace, retire, candidates, migrate):
         sub.add_argument("series_id", type=int, help="series id (as status shows it)")
     for sub in (sample, switch, replace, retire, migrate):
         sub.add_argument("manga_id", type=int, help="Suwayomi manga id")

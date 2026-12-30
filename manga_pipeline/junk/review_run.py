@@ -6,8 +6,7 @@ It exits at once when none is, or when fewer than `junk.review_min` are and the 
 Claude's environment is built from nothing: OS variables, `CLAUDE_CODE_OAUTH_TOKEN`, and `review.REVIEW_ID_VARIABLE`.
 Claude's `junk` commands read a copy of this machine's settings with every secret set to null and every path absolute,
 written to `<paths.scratch>/junk-review/<id>.yaml`, and the shared settings from the database. Claude is a determiner
-only: it may read the candidates folder and run `list`, `show`, `decide`, and `inspect` — nothing else (no `cut`, no
-`settle`).
+only: it may read the candidates folder and run `decide` and `inspect` — nothing else (no `cut`, no `settle`).
 """
 
 import json
@@ -56,10 +55,9 @@ class Usage(TypedDict, total=False):
 
 
 class ToolInput(TypedDict, total=False):
-    """The fields junk review reads of a tool use's input: a Read's path, a Bash call's command."""
+    """The fields junk review reads of a tool use's input: a Read's path."""
 
     file_path: str
-    command: str
 
 
 class ContentBlock(TypedDict, total=False):
@@ -142,12 +140,10 @@ def rule_path(path: str | PurePath) -> str:
 
 
 def command(cfg: config.Config, prefix: str) -> list[str]:
-    """Return junk review's claude -p command line (determiner-only: `list`, `show`, `decide`, `inspect`)."""
+    """Return junk review's claude -p command line (determiner-only: `decide`, `inspect`)."""
     candidates_dir = config.abs_path(cfg["paths"]["candidates"])
     allowed = [
         f"Read({rule_path(candidates_dir)}/**)",
-        f"Bash({prefix} list)",  # exactly: `list --all` is a person's
-        f"Bash({prefix} show *)",
         f"Bash({prefix} decide *)",
         f"Bash({prefix} inspect *)",
     ]
@@ -454,12 +450,9 @@ def launch(call: Call) -> Outcome:
     tail = _stderr_tail(err, token)
     suffix = f"; stderr: {tail}" if tail else ""
     if done is None:
-        why = (
-            f"error: claude was killed after {_call_timeout(call)} s;"
-            f" {contexts(lines)}, {acts(lines, call.prefix)}{suffix}"
-        )
+        why = f"error: claude was killed after {_call_timeout(call)} s; {contexts(lines)}, {acts(lines)}{suffix}"
         return Outcome(why, ran=False, text=None)
-    seen = acts(lines, call.prefix)
+    seen = acts(lines)
     results = [line for line in lines if line.get("type") == "result"]
     reply = results[-1] if results else None
     if reply is None:
@@ -499,8 +492,8 @@ def contexts(lines: list[ClaudeReply]) -> str:
     return f"start {start}, peak {peak}"
 
 
-def acts(lines: list[ClaudeReply], prefix: str) -> str:
-    """Return the images Claude read and the questions its `show` calls named."""
+def acts(lines: list[ClaudeReply]) -> str:
+    """Return the images Claude read."""
     uses: dict[str, ContentBlock] = {}
     for line in lines:
         message = line.get("message")
@@ -514,19 +507,7 @@ def acts(lines: list[ClaudeReply], prefix: str) -> str:
         for u in uses.values()
         if u.get("name") == "Read" and ((u.get("input") or {}).get("file_path") or "").endswith(".png")
     )
-    show_cmd = f"{prefix} show "
-    commands = ((u.get("input") or {}).get("command") or "" for u in uses.values() if u.get("name") == "Bash")
-    shown = {c for command_s in commands if command_s.startswith(show_cmd) for c in _ids(command_s[len(show_cmd) :])}
-    return f"reads {reads}, shown {len(shown)}"
-
-
-def _ids(args: str) -> list[int]:
-    """Return the whole-number arguments of a show call's argument text; none when its quoting does not parse."""
-    try:
-        words = shlex.split(args)
-    except ValueError:
-        return []
-    return [int(w) for w in words if w.isdecimal()]
+    return f"reads {reads}"
 
 
 def usage(lines: list[ClaudeReply], reply: ClaudeReply) -> str:

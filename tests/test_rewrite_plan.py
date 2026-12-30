@@ -111,7 +111,7 @@ def test_a_source_moving_or_dropping_a_published_volume_changes_nothing(now):
         "7e never moves or removes a volume"
     )
     want = {2: (1, names.to_volume(now.get("2")))}
-    assert rewrite_plan.differences("mangadex", rows, None, naming.MangaDex(now)) == want, "naming diff lists it"
+    assert rewrite_plan.differences("mangadex", rows, None, naming.MangaDex(now)) == want, "series diff lists it"
 
 
 @budget(load="pure")

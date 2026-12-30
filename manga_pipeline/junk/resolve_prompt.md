@@ -31,7 +31,7 @@ Run exactly these commands, nothing else, written out in full, 1 command per Bas
 - Draw native X/Y pixel rulers on 1 page (optionally cropped to native rows `[START, END)`):
   {prefix} inspect --file FILE_ID PAGE --rulers [--rows START:END]
 - Draw seam sheets (showing voids, gutters, junctions, and both-sides top/bottom cut candidates):
-  {prefix} cut --file --seams FILE_ID [PAGE|START:END|head|tail]
+  {prefix} seams --file FILE_ID [PAGE|START:END|head|tail]
 - Propose and apply a remembered cut when clean (`--box` only when all rows outside the box are blank):
   {prefix} cut --file FILE_ID[:PAGE] START:END [--box X0,Y0,X1,Y1] [--resolves DECISION_ID] --apply-if-clean
 - Propose and apply a paint template when clean (`--infill` implies solid mask; plain `blank` keeps auto-ring flat):
@@ -61,7 +61,7 @@ This is a non-interactive headless run: never ask whether to continue, and proce
    - `box`, `unit_rows`, the place picture's rulers, and `inspect --rulers`/`--rows` are native page pixels
      (`FILE_ID:PAGE` only). Never pass `strip_rows`, `strip_unit_rows`, or strip `target: rows=` to `inspect --rows`,
      and never pass ruler rows to strip `cut --file FILE_ID START:END` without `:PAGE`.
-   - On a strip series, `strip_rows`, `strip_unit_rows`, and every row a seam sheet prints are strip rows. `--seams` takes ONLY `head`,
+   - On a strip series, `strip_rows`, `strip_unit_rows`, and every row a seam sheet prints are strip rows. `seams` takes ONLY `head`,
      `tail`, or `START:END` (never a page number), and `cut` takes them without a page: `cut --file FILE_ID START:END`.
      If `cut` refuses with `rows cross page boundary at row Y`, split at `Y` into 2 cuts (or use `FILE_ID:PAGE` per page).
    Then, per item, follow this 3-branch geometry tree:
@@ -117,7 +117,7 @@ This is a non-interactive headless run: never ask whether to continue, and proce
        `resolve-record ITEM_ID resolved` ONLY when every distinct mark of the item is settled; if distinct marks
        remain unsettled or uncovered extra places remain, record `failed` (or `no_safe_geometry` when no safe geometry
        exists).
-   - No mark shown, or `place: not found`: run `cut --file --seams` first using the manifest's `target:` line
+   - No mark shown, or `place: not found`: run `seams --file` first using the manifest's `target:` line
      (`zone=first`/`zone=last` maps to `head`/`tail`; `page_rows=` are native page rows, not strip rows) and skip any
      rows washed grey / marked `already removed` visually (never cut ranges washed grey or `already removed`).
      When `page=` is missing or `(origin chapter; approximate)`, call `inspect --file FILE_ID` (no `PAGE`) first to

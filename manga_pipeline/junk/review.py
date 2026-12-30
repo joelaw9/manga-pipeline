@@ -1,7 +1,8 @@
-"""The junk commands Claude and a person use (SPEC "Junk decisions", review; "CLI").
+"""The junk commands a person uses (`junk list`, `junk show`, `junk decide`), and `junk decide` when Claude runs it.
 
-`junk list`, `junk show`, `junk decide`. No lock; 1 short transaction each. `junk review` (the command that starts
-Claude) is review_run. Operates on the `question`, `offer`, `decision`, `decision_key`, and `act` tables.
+SPEC "Junk decisions", review; "CLI". No lock; 1 short transaction each. `junk review` (the command that starts Claude,
+allowing only `junk decide` and `junk inspect`) is review_run. Operates on the `question`, `offer`, `decision`,
+`decision_key`, and `act` tables.
 """
 
 from collections.abc import Container, Sequence
@@ -229,10 +230,21 @@ def _get_open(
     return row
 
 
-def get_open(conn: db.Connection, question_id: int, review_id: str | None) -> question_store.QuestionRow:
+def get_open(
+    conn: db.Connection,
+    question_id: int,
+    review_id: str | None,
+    *,
+    waited: set[int] | None = None,
+    idx: decision_store.Index | None = None,
+) -> question_store.QuestionRow:
     """Return the `QuestionRow` of `question_id`; `Refused` unless it is open (and listed by `review_id` if given)."""
     return _get_open(
-        conn, question_id, review_id, waited=question_store.waited_on(conn), idx=decision_store.index(conn)
+        conn,
+        question_id,
+        review_id,
+        waited=question_store.waited_on(conn) if waited is None else waited,
+        idx=decision_store.index(conn) if idx is None else idx,
     )
 
 
@@ -565,50 +577,3 @@ def decide_batch(
         _check_batch_conflicts(conn, rows, normalized, set(written))
         _flush_reach(conn, reach_queue)
     return written
-
-
-def decide_junk_keeping_rest(
-    conn: db.Connection,
-    question_ids: Sequence[int],
-    review_id: str | None,
-    at: str,
-    *,
-    labels: DecideLabels = NO_LABELS,
-) -> tuple[list[question_store.QuestionRow], list[int]]:
-    """Record `junk` on questions of 1 series and `content` on the rest listed by `review_id` (`--keep-rest`).
-
-    `labels` apply only to the named `junk` questions, never to the kept rest. Returns `(kept_rows,
-    written_decision_ids)`.
-    """
-    if not review_id:
-        msg = "--keep-rest is for a review: a person names every question"
-        raise Refused(msg)
-    _validate_labels("junk", labels.subject, labels.origin)
-    with db.transaction(conn):
-        rows, idx = _open_all(conn, question_ids, review_id)
-        series_keys = {r.series_key for r in rows}
-        if len(series_keys) != 1:
-            msg = f"--keep-rest takes questions of 1 series, got {sorted(series_keys)}"
-            raise Refused(msg)
-        series_key = series_keys.pop()
-        written = _record(conn, rows, "junk", review_id, _RecordOpts(at, idx, labels))
-        rest_ids = [
-            int(r[0])
-            for r in conn.execute(
-                """SELECT id FROM question
-                WHERE review_id = %s AND review_open = 1 AND series_key = %s
-                  AND closed_at IS NULL AND NOT unsure AND NOT (id = ANY(%s))
-                ORDER BY id""",
-                (review_id, series_key, list(question_ids)),
-            )
-        ]
-        waited = question_store.waited_on(conn)
-        kept_idx = decision_store.index(conn)
-        decisions = decision_store.Decisions.of_index(kept_idx, series_key)
-        kept = [
-            r
-            for r in question_store.open_by_ids(conn, rest_ids)
-            if r.id in waited and question_store.is_open(r, decisions) and not _sole_block_keys(decisions, r, "junk")
-        ]
-        written.extend(_record(conn, kept, "content", review_id, _RecordOpts(at, kept_idx)))
-    return kept, written

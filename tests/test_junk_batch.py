@@ -1,4 +1,4 @@
-"""Series batching, several ids, --keep-rest, labels and group sheets of a junk review (SPEC "Junk decisions", review).
+"""Series batching, several ids, labels and group sheets of a junk review (SPEC "Junk decisions", review).
 
 Questions are rows made open by a junk chapter waiting on them via `scan.questions`; their images are small PNGs.
 """
@@ -206,69 +206,6 @@ def test_unsure_on_several_ids_marks_each(site):
 
 
 @budget(load="db")
-def test_keep_rest_keeps_every_other_listed_open_question_and_labels_only_junk(site):
-    cfg, conn = site
-    a, b = Series(cfg, conn, "A"), Series(cfg, conn, "B")
-    junk = a.question(FAR[0])
-    rest = a.question(FAR[1])
-    unsure = a.question(FAR[2])
-    b.question(FAR[3])
-    listed(cfg, conn)
-    review.decide(conn, [unsure], "unsure", "r1", AT)
-    subj = decision_store.JUNK_SUBJECTS[0]
-    orig = decision_store.ORIGINS[0]
-    kept, _ = review.decide_junk_keeping_rest(
-        conn, [junk], "r1", AT, labels=review.DecideLabels(subject=subj, origin=orig)
-    )
-    assert [r.id for r in kept] == [rest], "the rest of A it listed, except the unsure one; B untouched"
-    got = {(r["key_value"], r["nature"], r["subject"], r["origin"]) for r in decisions(conn)}
-    assert got == {
-        (key(FAR[0]), "junk", subj, orig),
-        (key(FAR[1]), "content", None, None),
-    }, "labels apply only to named junk, never to the kept rest"
-    assert {r["series_key"] for r in decisions(conn)} == {"A"}, "B's question is not kept"
-
-
-@budget(load="db")
-def test_keep_rest_skips_a_near_question_the_new_junk_covers(site):
-    cfg, conn = site
-    a = Series(cfg, conn, "A")
-    first = a.question(FAR[0], unit_kind="block")
-    near = a.question(FAR[0] ^ 1, unit_kind="block")
-    listed(cfg, conn)
-    kept, _ = review.decide_junk_keeping_rest(conn, [first], "r1", AT)
-    assert kept == [], "the near question the new junk covers is not kept"
-    assert [r["nature"] for r in decisions(conn)] == ["junk"], "only the junk row"
-    q_near = question_store.open_by_ids(conn, [near])[0]
-    assert not question_store.is_open(q_near, decision_store.Decisions(conn, "A")), "near question is covered"
-
-
-@budget(load="db")
-def test_keep_rest_leaves_alone_a_page_whose_block_the_new_junk_covers(site):
-    """2 pages of different margins around near blocks: `content` on the 2nd would outvote the new `junk`."""
-    cfg, conn = site
-    a = Series(cfg, conn, "A")
-    first = a.question(FAR[0], unit_kind="leaf", block=FAR[2])
-    a.question(FAR[1], unit_kind="leaf", block=FAR[2] ^ 1)
-    listed(cfg, conn)
-    kept, _ = review.decide_junk_keeping_rest(conn, [first], "r1", AT)
-    assert kept == [], "the page of the near block is not kept"
-    assert {r["nature"] for r in decisions(conn)} == {"junk"}
-
-
-@budget(load="db")
-def test_keep_rest_keeps_a_page_whose_block_contains_junk(site):
-    cfg, conn = site
-    a = Series(cfg, conn, "A")
-    review.decide(conn, [a.question(FAR[2])], "contains junk", None, AT)
-    ad = a.question(FAR[0])
-    page = a.question(FAR[1], unit_kind="leaf", block=FAR[2])
-    listed(cfg, conn)
-    kept, _ = review.decide_junk_keeping_rest(conn, [ad], "r1", AT)
-    assert [r.id for r in kept] == [page]
-
-
-@budget(load="db")
 @pytest.mark.parametrize("review_id", ["r1", None], ids=["Claude", "a person"])
 @pytest.mark.parametrize("flip", [0, 1], ids=["the same block", "a near block"])
 def test_content_on_a_page_leaves_its_blocks_contains_junk_in_force(site, review_id, flip):
@@ -310,22 +247,6 @@ def test_a_batch_conflicts_with_its_own_answers_only(site):
     with pytest.raises(errors.Refused, match="another verdict in this batch"):
         review.decide_batch(conn, _batch((p1, "content"), (p2, "junk")), "r2", AT)
     assert [tuple(r) for r in decisions(conn)] == before, "nothing is written"
-
-
-@budget(load="db")
-def test_keep_rest_refuses_2_series_another_verdict_and_a_person(site, tmp_path, capsys):
-    cfg, conn = site
-    a, b = Series(cfg, conn, "A"), Series(cfg, conn, "B")
-    ia, ib = a.question(FAR[0]), b.question(FAR[1])
-    listed(cfg, conn)
-    with pytest.raises(errors.Refused, match="1 series"):
-        review.decide_junk_keeping_rest(conn, [ia, ib], "r1", AT)
-    with pytest.raises(errors.Refused, match="for a review"):
-        review.decide_junk_keeping_rest(conn, [ia], None, AT)
-    path = str(config_file(tmp_path, cfg))
-    assert cli.main(["--config", path, "junk", "decide", str(ia), "content", "--keep-rest"]) == 2, "content refused"
-    assert "goes with junk" in capsys.readouterr().err, "the refusal says why"
-    assert decisions(conn) == [], "nothing is written"
 
 
 @budget(load="db")
@@ -427,7 +348,7 @@ def test_questions_of_2_series_or_2_unit_kinds_are_never_grouped(site):
 
 
 @budget(load="db")
-def test_a_review_lists_once_and_keep_rest_keeps_only_what_it_was_shown(site):
+def test_a_review_lists_once(site):
     cfg, conn = site
     x = Series(cfg, conn, "X")
     ids = [x.question(f) for f in FAR]
@@ -437,8 +358,6 @@ def test_a_review_lists_once_and_keep_rest_keeps_only_what_it_was_shown(site):
     review.decide(conn, [first[0]], "content", "r1", AT)
     again = [r.id for r in review.listing(conn, small, "r1")]
     assert again == first[1:], "a second list returns what the review listed and is still open, and nothing new"
-    kept, _ = review.decide_junk_keeping_rest(conn, [first[1]], "r1", AT)
-    assert [r.id for r in kept] == [first[2]], "--keep-rest keeps only what the review was shown"
     assert one(conn, "SELECT count(*) FROM question WHERE review_id = 'r1'") == 3, "nothing new is marked"
 
 
@@ -952,7 +871,7 @@ def test_human_content_answer_keeps_unrelated_offers_and_decide_batch_normalizes
 
 @budget(load="db")
 def test_decide_decide_batch_and_refusal_read_index_once(site, monkeypatch):
-    """Multi-series decide, decide_batch, get_open refusal, and keep-rest bound decision_store.index reads."""
+    """Multi-series decide, decide_batch, and get_open refusal bound decision_store.index reads."""
     cfg, conn = site
     sigs_decide = (0x0000_0000_0000_FFFF, 0x0000_0000_FFFF_0000, 0x0000_FFFF_0000_0000)
     sigs_batch = (0xFFFF_0000_0000_0000, 0x00FF_00FF_00FF_00FF, 0xFF00_FF00_FF00_FF00)
@@ -962,12 +881,6 @@ def test_decide_decide_batch_and_refusal_read_index_once(site, monkeypatch):
     qids_mixed = [
         mixed_series.question(0x3333_3333_3333_3333),
         mixed_series.question(0xCCCC_CCCC_CCCC_CCCC),
-    ]
-    keep_series = Series(cfg, conn, "Keep")
-    keep_junk = keep_series.question(0x5555_5555_5555_5555)
-    keep_rest = [
-        keep_series.question(0xAAAA_AAAA_AAAA_AAAA),
-        keep_series.question(0x6969_6969_6969_6969),
     ]
     listed(cfg, conn)
     covered_qid = Series(cfg, conn, "Cov").question(0x0F0F_F0F0_0F0F_F0F0)
@@ -1022,13 +935,36 @@ def test_decide_decide_batch_and_refusal_read_index_once(site, monkeypatch):
     assert [r.nature if r is not None else None for r in mixed_rows] == ["junk", "content"]
 
     calls = 0
-    kept, keep_written = review.decide_junk_keeping_rest(conn, [keep_junk], "r1", AT)
-    assert calls == 2, f"expected 2 index reads for keep-rest with 2 kept questions, got {calls}"
-    assert [r.id for r in kept] == keep_rest
-    keep_rows = [decision_store.get(conn, did) for did in keep_written]
-    assert [r.nature if r is not None else None for r in keep_rows] == ["junk", "content", "content"]
-
-    calls = 0
     with pytest.raises(errors.Refused, match="not open"):
         review.get_open(conn, covered_qid, None)
     assert calls == 1, f"expected 1 index read on get_open refusal, got {calls}"
+
+
+@budget(load="db")
+def test_junk_show_reads_index_once(site, tmp_path, capsys, monkeypatch):
+    """Multi-id `junk show` under a read-only snapshot builds decision_store.index once."""
+    cfg, conn = site
+    ser = Series(cfg, conn, "Show")
+    q1 = ser.question(FAR[0])
+    q2 = ser.question(FAR[1])
+    for tile in (FAR[0], FAR[1]):
+        info_path = question_store.folder(cfg, f"Show-block-{tile:x}") / "info.json"
+        info = json.loads(info_path.read_text(encoding="utf-8"))
+        info.update(removed=[], cited=[])
+        info_path.write_text(json.dumps(info), encoding="utf-8")
+
+    calls = 0
+    real_index = decision_store.index
+
+    def counting_index(c):
+        nonlocal calls
+        calls += 1
+        return real_index(c)
+
+    monkeypatch.setattr(decision_store, "index", counting_index)
+    path = str(config_file(tmp_path, cfg))
+    assert cli.main(["--config", path, "junk", "show", str(q1), str(q2)]) == 0
+    assert calls == 1, f"expected 1 index read for multi-id junk show, got {calls}"
+    out = capsys.readouterr().out
+    assert f"question {q1}:" in out
+    assert f"question {q2}:" in out

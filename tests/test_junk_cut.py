@@ -184,7 +184,7 @@ def sheets_of(out):
     return out_paths
 
 
-# ---------------------------------------------------------------- --seams
+# ---------------------------------------------------------------- junk seams
 
 
 @budget(load="db", seconds=30)
@@ -237,6 +237,8 @@ def test_seams_strip_window_and_question_id(site):
         )
     q_lines = cut.seams_sheet(site.cfg, [str(qid)])
     assert any("sheet: " in ln for ln in q_lines), q_lines
+    with pytest.raises(workflow.Refused, match=r"junk seams takes START:END"):
+        cut.seams_sheet(site.cfg, [str(ch), "a:b"])
 
 
 # ---------------------------------------------------------------- propose / record / apply-if-clean
@@ -694,7 +696,7 @@ def _setup_wash_file(site, series, layout, arrays, ops):
 
 @budget(load="db", seconds=30)
 def test_seams_file_washes_and_lists_dossier_removed_ranges_and_notes_digest_mismatch(site):
-    """`cut --file --seams` washes dossier-removed rows before paste on strip/pages and skips on digest mismatch."""
+    """`junk seams --file` washes dossier-removed rows before paste on strip/pages and skips on digest mismatch."""
     pf_pages, did_pages = _setup_wash_file(
         site,
         "BookWash",
