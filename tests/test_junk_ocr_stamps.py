@@ -499,6 +499,52 @@ def test_likemanga_line_below_a_seam_is_painted_from_row_4(tmp_path: Path, gap: 
 
 
 @budget(load="fs")
+@pytest.mark.parametrize(
+    ("top", "off_px", "first_row"),
+    [(0, 25, 0), (0, 27, 4), (0, None, 4), (1, 0, 4)],
+    ids=["89-percent-plain", "88-percent-plain", "art", "read-below-row-0"],
+)
+def test_likemanga_line_read_from_row_0_below_a_seam_is_painted_from_row_0_on_plain_ground(
+    tmp_path: Path, top: int, off_px: int | None, first_row: int
+):
+    """Lettering tops above row 4 are painted too, but only where 89 % of those rows is 1 colour: art has to join."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, 500))])
+    if off_px is not None:
+        page = Image.new("RGB", (800, 500), (255, 255, 255))
+        page.paste((215, 215, 215), (310, 0, 310 + off_px, 4))  # of the 236 px painted; too light for edge ink
+        page.save(seg.cv.pages[1]["path"])
+    unit = seg.units[0]
+    unit["rows"] = (0, 1000)
+    res = ocr_stamps.find_stamps(seg.cv, unit, [((300, 500 + top, 520, 545), "LIKEMANGA.IO")], _ctx())
+    assert res.refused is None
+    assert [(m.page, m.box) for m in res.matches] == [(1, (292, first_row, 528, 53))]
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("box", "text", "mark"),
+    [
+        ((112, 7567, 328, 7596), "violetscans.org", (0, 7522, 386, 7620)),
+        ((94, 3826, 294, 3861), "nightscans.org", (14, 3808, 332, 3880)),
+        ((669, 329, 736, 349), "bibimanga.com", (608, 262, 738, 375)),
+    ],
+    ids=["violet", "nightscans", "bibimanga"],
+)
+def test_pill_mask_clears_the_whole_mark(tmp_path: Path, box: images.Box, text: str, mark: images.Box):
+    """The mask of an address read on a real page holds its site's whole mark, logo and arrow tip, with clearance."""
+    top = box[1] - 200
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    line = (box[0], 200, box[2], 200 + box[3] - box[1])
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [(line, text)], _ctx())
+    (m,) = res.matches
+    x0, y0, x1, y1 = mark
+    assert m.box[0] <= max(0, x0 - 4), "left"
+    assert m.box[1] <= y0 - top - 4, "top"
+    assert m.box[2] >= min(800, x1 + 4), "right"
+    assert m.box[3] >= y1 - top + 4, "bottom"
+
+
+@budget(load="fs")
 def test_likemanga_line_at_the_top_of_the_first_page_is_painted_from_row_0(tmp_path: Path):
     """Row 4 is the first painted row only below a page seam: with no page above, the mask starts at row 0."""
     seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, 500))])

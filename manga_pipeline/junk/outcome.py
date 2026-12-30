@@ -191,6 +191,16 @@ def infill_safety_for_size(
     return True, None
 
 
+def plain_share(off: NDArray[np.float64]) -> float:
+    """Return the share of pixels that count as plain ground, given each one's distance from the median colour."""
+    return float((off <= EDGE_PLAIN_DELTA).mean())
+
+
+def median_distance(pixels: NDArray[np.int16]) -> NDArray[np.float64]:
+    """Return each `(n, 3)` pixel's largest channel distance from the pixels' median colour."""
+    return np.abs(pixels - np.median(pixels, axis=0)).max(axis=1)
+
+
 def mask_edge_ink(rgb: NDArray[np.uint8], box: images.Box, mask: str) -> bool:
     """Return whether drawn ink crosses the paint mask's edge on plain ground.
 
@@ -212,8 +222,8 @@ def mask_edge_ink(rgb: NDArray[np.uint8], box: images.Box, mask: str) -> bool:
     ring = patch[(cv2.dilate(painted, np.ones((side, side), dtype=np.uint8)) > 0) & (painted == 0)]
     if ring.size == 0:
         return False
-    off = np.abs(ring - np.median(ring, axis=0)).max(axis=1)
-    plain = float((off <= EDGE_PLAIN_DELTA).mean())
+    off = median_distance(ring)
+    plain = plain_share(off)
     ink = float((off > EDGE_INK_DELTA).mean())
     return plain >= EDGE_PLAIN_MIN and ink >= EDGE_INK_MIN
 
