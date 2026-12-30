@@ -647,6 +647,63 @@ def test_residual_clean_checks_non_overlaid_boxes(tmp_path: Path):
 
 
 @budget(load="fs")
+def test_promo_phrase_blocks_find_stamps_and_residual_clean_unless_suppressed(tmp_path: Path):
+    """Unsuppressed promo phrases refuse `find_stamps` and `residual_clean`; suppressed ones pass."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    u = seg.units[0]
+    for phrase in ("THANKS FOR READING THIS CHAPTER", "ON OUR WEBSITE"):
+        assert not ocr_stamps.residual_clean(seg.cv, u, [((100, 100, 400, 130), phrase)], _ctx()), phrase
+        res = ocr_stamps.find_stamps(
+            seg.cv,
+            u,
+            [((300, 400, 520, 432), "likemanga.io"), ((100, 100, 400, 130), phrase)],
+            _ctx(),
+        )
+        assert res.matches == ()
+        assert res.refused == "residual junk promo phrase"
+
+    sup_ctx = ocr_stamps.StampContext(
+        words={**_WORDS, "suppress": ["official release"]},
+        domains=junk_domains.PURE_JUNK_DOMAINS,
+    )
+    boxes: list[ocr.TextBox] = [
+        ((300, 400, 520, 432), "likemanga.io"),
+        ((100, 100, 400, 130), "official release THANKS FOR READING THIS CHAPTER"),
+    ]
+    assert ocr_stamps.residual_clean(seg.cv, u, boxes[1:], sup_ctx)
+    assert ocr_stamps.find_stamps(seg.cv, u, boxes, sup_ctx).refused is None
+
+
+@budget(load="fs")
+def test_multibox_and_split_tld_promo_preserve_reading_order_over_area_sort(tmp_path: Path):
+    """Area-descending dedup must preserve reading order so split-TLD and multi-box promos still refuse."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    u = seg.units[0]
+    stamp: ocr.TextBox = ((300, 400, 520, 432), "likemanga.io")
+
+    # Split-TLD promo where box 3 ("TO READ", area 5400) is larger than box 2 (".NET", area 2400).
+    split_tld_boxes: list[ocr.TextBox] = [
+        ((100, 100, 350, 136), "VISIT FOOMANGA"),
+        ((100, 140, 180, 170), ".NET"),
+        ((100, 174, 280, 204), "TO READ"),
+    ]
+    assert not ocr_stamps.residual_clean(seg.cv, u, split_tld_boxes, _ctx())
+    res_split = ocr_stamps.find_stamps(seg.cv, u, [*split_tld_boxes, stamp], _ctx())
+    assert res_split.matches == ()
+    assert res_split.refused == "residual junk promo phrase"
+
+    # Two-box promo where box 2 ("WEBSITE", area 8400) is larger than box 1 ("ON OUR", area 2250).
+    two_box_promo: list[ocr.TextBox] = [
+        ((100, 100, 190, 125), "ON OUR"),
+        ((100, 130, 340, 165), "WEBSITE"),
+    ]
+    assert not ocr_stamps.residual_clean(seg.cv, u, two_box_promo, _ctx())
+    res_two = ocr_stamps.find_stamps(seg.cv, u, [*two_box_promo, stamp], _ctx())
+    assert res_two.matches == ()
+    assert res_two.refused == "residual junk promo phrase"
+
+
+@budget(load="fs")
 @pytest.mark.parametrize(
     ("text", "lines", "box"),
     [

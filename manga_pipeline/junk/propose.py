@@ -23,6 +23,7 @@ The rules (SPEC "Junk decisions", Questions & proposals):
   overlays (`template_id` 32-hex MD5 for placements, base64 PNG for spots), excluding uniform/unsignable and `reserve`.
 """
 
+import re
 from collections import Counter
 from collections.abc import Callable, Container, Iterable, Mapping, Sequence
 from types import MappingProxyType
@@ -165,6 +166,30 @@ REASON_WORDING_SIZE = "wording_size_mismatch"
 REASON_PAGE_END_TEXT = "page_end_text"
 REASON_OFFERED = "offered"
 
+STAMP_TLDS = r"(?:com|net|org|io|ink|top|me|xyz|gg|to|site|co)"
+_DOTLESS_STAMP_TLDS = r"(?:com|net|org|io|ink|xyz|gg)"
+_SPLIT_TLD_RE = re.compile(rf"(?i)([a-z0-9-])\s*\n\s*\.({STAMP_TLDS})\b")
+_PROMO_PHRASE_RE = re.compile(
+    rf"(?i)(?:(?<![a-z])(?:on\s*)?our\s*website(?![a-z])"
+    rf"|(?<![a-z])visit\s*our\s*site(?![a-z])"
+    rf"|thanks?\s+for\s+reading\s+this\s+chapter"
+    rf"|dsc\.gg\.?/[a-z0-9-]+"
+    rf"|paypal\.?me/[a-z0-9-]+"
+    rf"|(?<![a-z])visit\s+[a-z0-9-]+(?:\.{STAMP_TLDS}|\.in|\s+{_DOTLESS_STAMP_TLDS})\s+to\s+read(?![a-z])"
+    rf"|(?<![a-z])visit\s*[a-z0-9-]*(?:manga|scans|comic|toon)[a-z0-9-]*\s*to\s*read(?![a-z]))"
+)
+
+
+def join_split_tlds(text: str) -> str:
+    """Join cross-line `.<tld>` continuations such as `ASURACOMIC` + newline + `.NET` into `ASURACOMIC.NET`."""
+    return _SPLIT_TLD_RE.sub(r"\1.\2", text)
+
+
+def has_promo_phrase(text: str) -> bool:
+    """Return True when `text` matches a known scanlator/aggregator promo phrase."""
+    return bool(_PROMO_PHRASE_RE.search(text))
+
+
 _DEFAULT_FILL = (255, 255, 255)
 
 
@@ -231,6 +256,7 @@ class ProposeOptions(NamedTuple):
     subsplit_clean_remainders: Container[tuple[int, int]] = ()
     split_off: Sequence[tuple[int, int]] = ()
     split_junk: Sequence[tuple[int, int]] = ()
+    split_protected: Container[tuple[int, int]] = ()
 
 
 class ProposeResult(NamedTuple):
@@ -242,7 +268,9 @@ class ProposeResult(NamedTuple):
     evidence: dict[int, UnitEvidence]
     sightings: tuple[scan_store.Sighting, ...]
     skipped_ocr_ids: frozenset[int]
-    split_off_ids: frozenset[int] = frozenset()  # units inside the rows of `ProposeOptions.split_off`
+    split_off_ids: frozenset[int] = (
+        frozenset()
+    )  # units protected by `split_off` or `split_protected` (including lifted margined leaves)
 
 
 def norm_height(rows_h: int, width: int) -> int:
@@ -255,6 +283,22 @@ def norm_height(rows_h: int, width: int) -> int:
 def within_any(rows: tuple[int, int], spans: Iterable[tuple[int, int]]) -> bool:
     """Return True if `rows` lie inside 1 of `spans`."""
     return any(lo <= rows[0] and rows[1] <= hi for lo, hi in spans)
+
+
+def is_split_protected(
+    u: segment.Unit,
+    margined_leaves: Mapping[int, int],
+    by_id: Mapping[int, segment.Unit],
+    split_off: Sequence[tuple[int, int]],
+    split_protected: Container[tuple[int, int]],
+) -> bool:
+    """Return True if `u` (or, for a margined leaf, its sole block) lies in `split_off` or `split_protected`."""
+    if within_any(u["rows"], split_off) or u["rows"] in split_protected:
+        return True
+    sole_id = margined_leaves.get(u["id"])
+    if sole_id is None or (sole := by_id.get(sole_id)) is None:
+        return False
+    return within_any(sole["rows"], split_off) or sole["rows"] in split_protected
 
 
 def body_block(u: segment.Unit, width: int, *, max_height: int | None = None) -> bool:
@@ -598,7 +642,7 @@ def _add_unit_cheap_reasons(
         pj = judgements.get(parent_id)
         if pj is not None and pj.nature == "contains junk":
             found.append(REASON_MEMBER_OF_PROPOSED)
-    if within_any(u["rows"], opts.split_junk):
+    if within_any(u["rows"], opts.split_junk) or u["rows"] in opts.split_protected:
         found.append(REASON_KEYWORD)
     return found
 
@@ -899,7 +943,11 @@ def _finish_unit(ctx: _EvidenceContext, item: _PendingUnit, raw_text: str) -> Un
         raise NeedsHumanError(msg)
 
     # A site's text also stands over art, which a wording match says nothing of: a split-off piece goes by its picture.
-    wording = None if within_any(u["rows"], opts.split_off) else keys.wording_key(raw_text)
+    wording = (
+        None
+        if is_split_protected(u, ctx.lookup.margined_leaves, ctx.by_id, ctx.opts.split_off, ctx.opts.split_protected)
+        else keys.wording_key(raw_text)
+    )
     hits = tuple(ocr.text_hits(raw_text, item.nh, opts.words)) if raw_text else ()
     suppressed = bool(raw_text) and ocr.is_suppressed(raw_text, opts.words)
     domain_hit = bool(raw_text) and not suppressed and auto_rules.matches_junk_domain(raw_text, opts.domains)
@@ -958,6 +1006,15 @@ def _finish_spot(ctx: _EvidenceContext, item: _PendingSpot, raw_text: str) -> Un
     )
 
 
+def _has_promo_hit(u: segment.Unit, ev: UnitEvidence, words: ocr.WordLists) -> bool:
+    return (
+        bool(ev.ocr_text)
+        and u["zone"] != "body"
+        and not ocr.is_suppressed(ev.ocr_text, words)
+        and has_promo_phrase(join_split_tlds(ev.ocr_text))
+    )
+
+
 def _unit_evidence_reasons(
     u: segment.Unit,
     ev: UnitEvidence,
@@ -969,7 +1026,7 @@ def _unit_evidence_reasons(
         found.append(REASON_DOMAIN)
     if ev.qr_junk:
         found.append(REASON_QR)
-    if ev.text_hits:
+    if ev.text_hits or _has_promo_hit(u, ev, opts.words):
         found.append(REASON_PAGE_END_TEXT if u["page_end"] is not None else REASON_KEYWORD)
     if ev.semantic_hit:
         found.append(REASON_SEMANTIC)
@@ -1035,18 +1092,22 @@ def _apply_evidence_reasons(
 
 
 def _filter_art_page_end(
-    cv: canvas.Canvas,
     units: Sequence[segment.Unit],
     evidence: Mapping[int, UnitEvidence],
     judgements: Mapping[int, propose_lookup.Judgement],
+    opts: ProposeOptions,
     reasons: dict[int, list[str]],
 ) -> None:
     """On `pages`, keep only `recurring` on art `page_end` blocks with `seam_ink > 0.25` and no text/domain/QR."""
-    if cv.layout != "pages":
-        return
     for u in units:
         uid = u["id"]
-        if u["page_end"] is None or uid in judgements or uid not in reasons:
+        if (
+            u["page_end"] is None
+            or uid in judgements
+            or uid not in reasons
+            or within_any(u["rows"], opts.split_junk)
+            or u["rows"] in opts.split_protected
+        ):
             continue
         ev = evidence.get(uid)
         if ev is None or ev.band_metrics is None:
@@ -1054,6 +1115,7 @@ def _filter_art_page_end(
         if (
             ev.band_metrics["seam_ink"] > auto_rules.BAND_KEEP_SEAM_MIN
             and not ev.text_hits
+            and not _has_promo_hit(u, ev, opts.words)
             and not ev.domain_hit
             and not ev.qr_junk
         ):
@@ -1285,6 +1347,22 @@ def _apply_spot_evidence_reasons(
             _add_reason(reasons, sid, REASON_KEYWORD)
 
 
+def _scrub_protected_wordings(
+    units: Sequence[segment.Unit],
+    margined_leaves: Mapping[int, int],
+    by_id: Mapping[int, segment.Unit],
+    opts: ProposeOptions,
+    evidence: dict[int, UnitEvidence],
+) -> None:
+    for u in units:
+        uid = u["id"]
+        if not is_split_protected(u, margined_leaves, by_id, opts.split_off, opts.split_protected):
+            continue
+        ev = evidence.get(uid)
+        if ev is not None and ev.wording is not None:
+            evidence[uid] = ev._replace(wording=None)
+
+
 def run(
     cv: canvas.Canvas,
     units: Sequence[segment.Unit],
@@ -1312,6 +1390,7 @@ def run(
         reasons = _cheap_reasons(cv, units, lookup, decisions, opts)
         ctx = _EvidenceContext(cv, by_id, lookup, opts, render_cache, native_cache)
         _collect_needed_evidence(ctx, units, reasons, evidence, skipped_ocr)
+        _scrub_protected_wordings(units, lookup.margined_leaves, by_id, opts, evidence)
         wordings = {uid: (ev.wording, ev.unit_height) for uid, ev in evidence.items() if ev.wording is not None}
         new_judgements = _merge_prior(
             propose_lookup.lookup_units(units, lookup.extras, decisions, wordings=wordings),
@@ -1339,7 +1418,9 @@ def run(
     _apply_semantic_lookup(undecided, evidence, opts.semantic_fn)
     _apply_evidence_reasons(undecided, evidence, decisions, opts, reasons)
     _apply_spot_evidence_reasons(lookup.extras.spots, evidence, lookup.judgements, reasons)
-    _filter_art_page_end(cv, units, evidence, lookup.judgements, reasons)
+    _scrub_protected_wordings(units, lookup.margined_leaves, by_id, opts, evidence)
+    if cv.layout == "pages":
+        _filter_art_page_end(units, evidence, lookup.judgements, opts, reasons)
     _lift_margined_leaf_reasons(lookup.margined_leaves, lookup.judgements, reasons, evidence)
     proposals, suppressed = _suppress_parents(units, reasons, lookup.judgements, lookup.members_of)
     for s in lookup.extras.spots:
@@ -1349,5 +1430,9 @@ def run(
 
     kept_units = [u for u in units if opts.unit_is_reserve is None or not opts.unit_is_reserve(u)]
     sightings = _collect_sightings(kept_units, lookup, proposals, suppressed, evidence)
-    split_off_ids = frozenset(u["id"] for u in units if within_any(u["rows"], opts.split_off))
+    split_off_ids = frozenset(
+        u["id"]
+        for u in units
+        if is_split_protected(u, lookup.margined_leaves, by_id, opts.split_off, opts.split_protected)
+    )
     return ProposeResult(lookup, proposals, suppressed, evidence, sightings, frozenset(skipped_ocr), split_off_ids)

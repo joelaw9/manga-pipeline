@@ -9,9 +9,9 @@ on the native page. An anchor touching an existing overlay is painted already an
 unit: refuses the entire unit if any other anchor splits across pages (including <20% slivers via
 `canvas.box_to_pages(..., min_share=0.0)`), any padded stamp crosses onto a neighboring page
 (the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
-(`ocr.text_hits(residual, 0, words)`) or pure-junk domain, any stamp overlaps a non-stamp OCR box within
-`STORY_OCR_MARGIN` px, exceeds its profile's size/area cap, fails `outcome.infill_safety_for_size`, or has drawn ink
-crossing its mask's edge on plain ground (`_ink_crosses_edge`).
+(`ocr.text_hits(residual, 0, words)`), pure-junk domain, or unsuppressed promo phrase, any stamp overlaps a non-stamp
+OCR box within `STORY_OCR_MARGIN` px, exceeds its profile's size/area cap, fails `outcome.infill_safety_for_size`, or
+has drawn ink crossing its mask's edge on plain ground (`_ink_crosses_edge`).
 """
 
 import math
@@ -26,7 +26,7 @@ from numpy.typing import NDArray
 from PIL import Image
 
 from manga_pipeline import images, strip
-from manga_pipeline.junk import auto_rules, canvas, ocr, outcome, segment
+from manga_pipeline.junk import auto_rules, canvas, ocr, outcome, propose, segment
 
 DEDUP_IOU_MIN = 0.5
 LINE_DILATE_PX = 8
@@ -334,15 +334,16 @@ def _box_area(box: images.Box) -> int:
 
 
 def _dedup_boxes(boxes: Sequence[ocr.TextBox]) -> list[tuple[images.Box, str, str]]:
-    kept: list[tuple[images.Box, str, str]] = []
-    for box, text in sorted(boxes, key=lambda item: -_box_area(item[0])):
+    kept: list[tuple[int, images.Box, str, str]] = []
+    for orig_idx, (box, text) in sorted(enumerate(boxes), key=lambda item: -_box_area(item[1][0])):
         norm = ocr.normalize(text)
         if not norm:
             continue
-        if any(kn == norm and _iou(kb, box) > DEDUP_IOU_MIN for kb, _, kn in kept):
+        if any(kn == norm and _iou(kb, box) > DEDUP_IOU_MIN for _, kb, _, kn in kept):
             continue
-        kept.append((box, text, norm))
-    return kept
+        kept.append((orig_idx, box, text, norm))
+    kept.sort(key=lambda item: item[0])
+    return [(box, text, norm) for _, box, text, norm in kept]
 
 
 def _row_overlaps(y0: int, y1: int, ranges: Sequence[tuple[int, int]]) -> bool:
@@ -557,6 +558,8 @@ def _check_residual(
     dom_rule = auto_rules.domain_or_qr_junk(residual_text, (), words, domains=domains)
     if dom_rule is not None:
         return f"residual junk domain: {dom_rule}"
+    if not ocr.is_suppressed(residual_text, words) and propose.has_promo_phrase(propose.join_split_tlds(residual_text)):
+        return "residual junk promo phrase"
     return None
 
 
@@ -651,7 +654,7 @@ def residual_clean(
     ocr_boxes: Sequence[ocr.TextBox],
     ctx: StampContext,
 ) -> bool:
-    """Return whether `unit`'s non-taken, non-overlaid OCR boxes hold no junk keyword or pure-junk domain."""
+    """Return whether `unit`'s non-taken, non-overlaid OCR boxes hold no junk keyword, domain, or promo phrase."""
     items, _, proj_err = _project_unit_boxes(
         cv,
         unit["rows"][0],

@@ -385,7 +385,7 @@ def test_only_a_split_the_runner_took_is_shown(tmp_path):
     assert "cut at strip row 96: top banner 0:" in taken, "the gutter's middle, which no piece touches"
     assert "new: [" in taken
     whole = unit(0, (0, 400))
-    cut = subsplit.SubsplitCandidate(96, "top", (0, 96), "keyword", "gutter", (96, 400), remainder_clean=True)
+    cut = subsplit.SubsplitCandidate(96, "top", (0, 96), "keyword", "gutter", (96, 400), remainder_kind="clean")
     report = junk_stages.Report(seg.cv, ("segment",), None)
     report.segment([whole])
     report.events([junk_stages.Event("find_subsplit", (), cut)], waiting=False)

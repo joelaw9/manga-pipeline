@@ -239,10 +239,15 @@ class _LoopState:
     carve_attempted: set[tuple[int, int]] = field(default_factory=set)
     carved: list[tuple[int, int]] = field(default_factory=list)
     subsplit_banners: list[tuple[int, int]] = field(default_factory=list)
-    # On `strip`: the rows of each carved block, of each `contains junk` block an edge split divided, and of each banner
-    # it cut off. Whatever unit lies inside is removed only by a decision stored for its picture or by an answer.
+    # Each carved `strip` block, each `contains junk` `strip` sub-split, each banner a `strip` sub-split cut off,
+    # and each `lone_junction` or `paired_url` `pages` sub-split. Whatever unit lies inside is removed only by a
+    # decision stored for its picture or by an answer.
     split_off: list[tuple[int, int]] = field(default_factory=list)
-    split_junk: list[tuple[int, int]] = field(default_factory=list)  # their junk pieces: always asked about
+    # Split-off junk pieces plus hard-seam `pages` sub-split banners (proposed and guarded from `ocr_stamps` /
+    # `_filter_art_page_end`; hard-seam `pages` banners are not in `split_off`).
+    split_junk: list[tuple[int, int]] = field(default_factory=list)
+    # Non-clean remainders of `pages` sub-splits and undecided non-CJ stamped `carve`s: proposed and split-protected.
+    split_protected: dict[tuple[int, int], Literal["stamped", "dirty"]] = field(default_factory=dict)
     stamp_rows: dict[int, tuple[int, int]] = field(default_factory=dict)
     unpainted_stamps: list[Json] = field(default_factory=list)  # {page, rows, reason} of each, native page rows
     ml_kept_ids: set[int] = field(default_factory=set)
@@ -331,6 +336,40 @@ def _affected_regions(
     return kept_units, newly_retired, regions
 
 
+def _pop_retired_protected(
+    state: _LoopState,
+    newly_retired: set[int],
+) -> list[tuple[tuple[int, int], Literal["stamped", "dirty"]]]:
+    return [
+        (r, state.split_protected.pop(r))
+        for uid in newly_retired
+        if uid in state.all_units_by_id and (r := state.all_units_by_id[uid]["rows"]) in state.split_protected
+    ]
+
+
+def _mark_split_protected(
+    state: _LoopState,
+    rows: tuple[int, int],
+    kind: Literal["stamped", "dirty"],
+) -> None:
+    if state.split_protected.get(rows) != "dirty":
+        state.split_protected[rows] = kind
+
+
+def _carry_over_protected(
+    state: _LoopState,
+    rem_rows: tuple[int, int],
+    retired_protected: Sequence[tuple[tuple[int, int], Literal["stamped", "dirty"]]],
+) -> None:
+    if not retired_protected:
+        return
+    matched = [kind for r, kind in retired_protected if propose.within_any(rem_rows, [r])]
+    if not matched:
+        return
+    carried: Literal["stamped", "dirty"] = "dirty" if "dirty" in matched else "stamped"
+    _mark_split_protected(state, rem_rows, carried)
+
+
 def _retire_and_resegment(state: _LoopState, new_taken: Sequence[tuple[int, int]]) -> None:
     if not new_taken:
         return
@@ -351,6 +390,7 @@ def _retire_and_resegment(state: _LoopState, new_taken: Sequence[tuple[int, int]
     merged_all = _merge_taken(state.all_taken)
     existing_rows: set[tuple[int, int]] = {u["rows"] for u in out_units if u["kind"] == "block"}
     next_id = _next_unit_id(out_units, state.retired_ids)
+    retired_protected = _pop_retired_protected(state, newly_retired)
     for lo, hi in _merge_taken(affected_regions):
         remainders = segment.resegment_range(
             segment.with_extra_splits(state.seg, state.extra_splits),
@@ -361,6 +401,7 @@ def _retire_and_resegment(state: _LoopState, new_taken: Sequence[tuple[int, int]
         )
         for rem in remainders:
             next_id = max(next_id, rem["id"] + 1)
+            _carry_over_protected(state, rem["rows"], retired_protected)
             if rem["rows"] in existing_rows:
                 continue
             existing_rows.add(rem["rows"])
@@ -1010,11 +1051,17 @@ def _protected_ranges(state: _LoopState) -> list[tuple[int, int]]:
         if uid in rows_by_id and (res.nature == "content" or res.resolution in ("blanked", "infilled", "kept"))
     ]
     # A mid-chapter block nobody decided may be a caption between 2 ad lines.
+    active_by_id = {u["id"]: u for u in state.active_units}
     undecided = [
         u["rows"]
         for u in state.active_units
         if u["id"] not in state.all_resolutions
-        and (propose.body_block(u, state.seg.cv.width) or propose.within_any(u["rows"], state.split_off))
+        and (
+            propose.body_block(u, state.seg.cv.width)
+            or propose.is_split_protected(
+                u, state.margined_leaves, active_by_id, state.split_off, state.split_protected
+            )
+        )
     ]
     # A page that lost rows is no longer the unit ML kept: protecting it would publish what is left of a junk page.
     ml_kept = [
@@ -1116,7 +1163,7 @@ def _apply_acted_ml_sigs(
         if (
             uid not in det.remaining_proposals
             or uid in det.judgements
-            or propose.within_any(u["rows"], state.split_off)
+            or propose.is_split_protected(u, state.margined_leaves, by_id, state.split_off, state.split_protected)
         ):
             continue
         pid = determine.match_acted_ml_sig(u["signature"], _sole_block_sig(state, u), state.acted_ml_sigs)
@@ -1239,7 +1286,9 @@ def _score_proposals_for_ml(
                 chapters=chapters,
                 semantic_own_series=sem_ev.semantic_own_series if sem_ev is not None else False,
                 sole_block_sig=_sole_block_sig(state, u),
-                unsafe_junk=propose.within_any(u["rows"], state.split_off)
+                unsafe_junk=propose.is_split_protected(
+                    u, state.margined_leaves, by_id, state.split_off, state.split_protected
+                )
                 or determine.is_unsafe_junk(
                     u,
                     prop,
@@ -1433,6 +1482,7 @@ def _run_round(state: _LoopState) -> bool:
         subsplit_clean_remainders=state.subsplit_clean_remainders,
         split_off=state.split_off,
         split_junk=state.split_junk,
+        split_protected=state.split_protected,
     )
     p_res = propose.run(state.seg.cv, state.active_units, state.decisions, p_opts)
     state.margined_leaves.update(p_res.lookup.margined_leaves)
@@ -1798,8 +1848,18 @@ def _leaf_or_sole_open_question(
     return False
 
 
+def _is_dirty_protected(state: _LoopState, u: segment.Unit) -> bool:
+    if state.split_protected.get(u["rows"]) == "dirty":
+        return True
+    sole_id = state.margined_leaves.get(u["id"])
+    sole = state.all_units_by_id.get(sole_id) if sole_id is not None else None
+    return sole is not None and state.split_protected.get(sole["rows"]) == "dirty"
+
+
 def _unit_proposal_guarded(state: _LoopState, u: segment.Unit) -> bool:
     if u["id"] in state.offered_by_id or propose.within_any(u["rows"], state.split_junk):
+        return True
+    if _is_dirty_protected(state, u):
         return True
     prop = state.final_proposals.get(u["id"])
     return prop is not None and (propose.REASON_OFFERED in prop.reasons or propose.REASON_RECURRING in prop.reasons)
@@ -2219,6 +2279,9 @@ def _replace_with_children(
     if target.retire_id is not None:
         _retire_subsplit_unit(state, work, target, target.retire_id)
     state.subsplit_clean_remainders.discard(target.scan_rows)
+    state.split_protected.pop(target.scan_rows, None)
+    if state.seg.cv.layout == "pages":
+        state.split_junk = [r for r in state.split_junk if not propose.within_any(r, [target.scan_rows])]
     for child in children:
         work.next_id = max(work.next_id, child["id"] + 1)
         work.out_units.append(child)
@@ -2231,9 +2294,46 @@ def _replace_with_children(
     work.changed = True
 
 
+def _from_cj(
+    state: _LoopState,
+    uid: int,
+    retire_id: int | None,
+    scan_rows: tuple[int, int],
+) -> bool:
+    if _is_unresolved_cj(state, uid) or (retire_id is not None and _is_unresolved_cj(state, retire_id)):
+        return True
+    target_unit = state.all_units_by_id.get(retire_id if retire_id is not None else uid)
+    if (
+        target_unit is not None
+        and (parent_id := target_unit["parent"]) is not None
+        and _is_unresolved_cj(state, parent_id)
+    ):
+        return True
+    cj_spans = [
+        state.all_units_by_id[cj_id]["rows"] for cj_id in state.subsplit_cj_uids if cj_id in state.all_units_by_id
+    ]
+    return bool(cj_spans) and propose.within_any(scan_rows, cj_spans)
+
+
 def _makes_split_off(state: _LoopState, target: _SubsplitTarget) -> bool:
-    """Tell whether every piece of a split `strip` target is a split-off piece, and not its banner alone."""
-    return _is_unresolved_cj(state, target.uid) or propose.within_any(target.scan_rows, state.split_off)
+    """Tell whether every piece of a split target is a split-off piece, and not its banner alone."""
+    return _from_cj(state, target.uid, target.retire_id, target.scan_rows) or propose.within_any(
+        target.scan_rows, state.split_off
+    )
+
+
+class _SplitResult(NamedTuple):
+    cand: subsplit.SubsplitCandidate
+    new_children: Sequence[segment.Unit]
+
+
+class _SubsplitCommit(NamedTuple):
+    cand: subsplit.SubsplitCandidate
+    new_children: Sequence[segment.Unit]
+    banner_children: list[tuple[int, int]]
+    split_off_rows: tuple[int, int] | None
+    clean_remainders: list[tuple[int, int]]
+    protected_remainders: dict[tuple[int, int], Literal["stamped", "dirty"]]
 
 
 def _record_split_off(
@@ -2245,24 +2345,63 @@ def _record_split_off(
     state.split_junk.extend(c["rows"] for c in children if propose.within_any(c["rows"], junk))
 
 
+def _plan_subsplit_commit(
+    state: _LoopState,
+    target: _SubsplitTarget,
+    sub_ctx: subsplit.SubsplitContext,
+    split: _SplitResult,
+) -> _SubsplitCommit:
+    cand, new_children = split
+    if state.seg.cv.layout != "pages":
+        will_split_off = _makes_split_off(state, target)
+        clean: list[tuple[int, int]] = []
+        if will_split_off and subsplit.classify_remainder(sub_ctx, cand.remainder_rows) == "clean":
+            clean = [c["rows"] for c in new_children if propose.within_any(c["rows"], [cand.remainder_rows])]
+        split_off_rows = target.scan_rows if will_split_off else cand.banner_rows
+        return _SubsplitCommit(cand, new_children, [], split_off_rows, clean, {})
+
+    banner_children = [c["rows"] for c in new_children if propose.within_any(c["rows"], [cand.banner_rows])]
+    rem_children = [c["rows"] for c in new_children if propose.within_any(c["rows"], [cand.remainder_rows])]
+    from_cj = _from_cj(state, target.uid, target.retire_id, target.scan_rows)
+    will_split_off = cand.seam_kind == "lone_junction" or cand.reason == "paired_url"
+    skip_protect = from_cj and will_split_off
+    if cand.remainder_kind is not None:
+        clean = rem_children if cand.remainder_kind == "clean" else []
+        protected: dict[tuple[int, int], Literal["stamped", "dirty"]] = {}
+        if not skip_protect and cand.remainder_kind != "clean":
+            rem_kind: Literal["stamped", "dirty"] = "dirty" if cand.remainder_kind == "dirty" else "stamped"
+            protected = dict.fromkeys(rem_children, rem_kind)
+    else:
+        classed = [(r, subsplit.classify_remainder(sub_ctx, r)) for r in rem_children]
+        clean = [r for r, cls in classed if cls == "clean"]
+        protected = (
+            {}
+            if skip_protect
+            else {r: ("dirty" if cls == "dirty" else "stamped") for r, cls in classed if cls != "clean"}
+        )
+    split_off_rows = target.scan_rows if will_split_off else None
+    return _SubsplitCommit(cand, new_children, banner_children, split_off_rows, clean, protected)
+
+
 def _commit_subsplit(
     state: _LoopState,
     work: _SubsplitWork,
     target: _SubsplitTarget,
-    cand: subsplit.SubsplitCandidate,
-    children: Sequence[segment.Unit],
+    commit: _SubsplitCommit,
 ) -> None:
-    if cand.split_row not in state.extra_splits:
-        state.extra_splits.append(cand.split_row)
+    if commit.cand.split_row not in state.extra_splits:
+        state.extra_splits.append(commit.cand.split_row)
     if state.seg.cv.layout == "strip":
-        state.subsplit_banners.append(cand.banner_rows)
-        rows = target.scan_rows if _makes_split_off(state, target) else cand.banner_rows
-        _record_split_off(state, rows, children, [cand.banner_rows])
-    _replace_with_children(state, work, target, children)
-    if cand.remainder_clean:
-        state.subsplit_clean_remainders.update(
-            c["rows"] for c in children if propose.within_any(c["rows"], [cand.remainder_rows])
-        )
+        state.subsplit_banners.append(commit.cand.banner_rows)
+    _replace_with_children(state, work, target, commit.new_children)
+    if commit.split_off_rows is not None:
+        _record_split_off(state, commit.split_off_rows, commit.new_children, [commit.cand.banner_rows])
+    for span in commit.banner_children:
+        if span not in state.split_junk:
+            state.split_junk.append(span)
+    for span, kind in commit.protected_remainders.items():
+        _mark_split_protected(state, span, kind)
+    state.subsplit_clean_remainders.update(commit.clean_remainders)
 
 
 def _try_subsplit_unit(
@@ -2289,14 +2428,18 @@ def _try_subsplit_unit(
     existing_rows = {
         unit["rows"] for unit in work.out_units if unit["kind"] == "block" and unit["id"] != target.retire_id
     }
-    if len(children) < _MIN_SPLIT_CHILDREN or any(c["zone"] == "body" for c in children):
+    bad_zone = (
+        any(c["zone"] == "body" for c in children if propose.within_any(c["rows"], [cand.banner_rows]))
+        if state.seg.cv.layout == "pages"
+        else any(c["zone"] == "body" for c in children)
+    )
+    if len(children) < _MIN_SPLIT_CHILDREN or bad_zone:
         return
     if target.retire_id is None and any(c["rows"] in existing_rows for c in children):
         return
     new_children = [c for c in children if c["rows"] not in existing_rows]
-    if state.seg.cv.layout == "strip" and _makes_split_off(state, target):
-        cand = cand._replace(remainder_clean=subsplit.is_clean(sub_ctx, cand.remainder_rows))
-    _commit_subsplit(state, work, target, cand, new_children)
+    commit = _plan_subsplit_commit(state, target, sub_ctx, _SplitResult(cand, new_children))
+    _commit_subsplit(state, work, target, commit)
 
 
 def _pages_unit_eligible(
@@ -2456,17 +2599,27 @@ def _carve_block(
     if len(children) < _MIN_SPLIT_CHILDREN:
         return
     undecided = not _is_unresolved_cj(state, uid)
+    from_cj = _from_cj(state, uid, uid, rows)
     if undecided and _answer_would_take_block(rows, children, carving):
         return
     others = [c["rows"] for c in children if not propose.within_any(c["rows"], carving.junk_rows)]
-    clean = [r for r in others if subsplit.is_clean(sub_ctx, r)]
-    if undecided and len(clean) < len(others):
+    classed = [(r, subsplit.classify_remainder(sub_ctx, r)) for r in others]
+    clean = [r for r, cls in classed if cls == "clean"]
+    stamped = [r for r, cls in classed if cls == "stamped"]
+    dirty = [r for r, cls in classed if cls == "dirty"]
+    short_stamped = [
+        r for r in stamped if propose.norm_height(r[1] - r[0], state.seg.cv.width) < PROACTIVE_MIN_NORM_HEIGHT
+    ]
+    if undecided and (dirty or short_stamped):
         return
     state.extra_splits.extend(new_splits)
     _replace_with_children(state, work, _SubsplitTarget(uid, "block", rows, None, uid), children)
     state.carved.append(rows)
     _record_split_off(state, rows, children, carving.junk_rows)
     state.subsplit_clean_remainders.update(clean)
+    if not from_cj:
+        for span in stamped:
+            _mark_split_protected(state, span, "stamped")
 
 
 def _maybe_carve(state: _LoopState) -> bool:

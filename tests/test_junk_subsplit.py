@@ -1,6 +1,7 @@
 """Unit tests for `manga_pipeline/junk/subsplit.py`."""
 
 from collections.abc import Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Literal
 
@@ -8,6 +9,7 @@ import numpy as np
 from PIL import Image
 
 from manga_pipeline.junk import (
+    canvas,
     decision_store,
     junk_domains,
     ocr,
@@ -193,7 +195,7 @@ def test_top_and_bottom_gutter_and_break_border_splits(tmp_path):
         _ev("join our discord\nhello there", 800),
     )
     assert got_top == subsplit.SubsplitCandidate(
-        192, "top", (0, 180), "strong_keyword", "gutter", (204, 800), remainder_clean=False
+        192, "top", (0, 180), "strong_keyword", "gutter", (204, 800), remainder_kind=None
     )
 
     # Bottom gutter at [596, 620) -> split_row 608.
@@ -206,7 +208,7 @@ def test_top_and_bottom_gutter_and_break_border_splits(tmp_path):
         _ev("chapter ends\njoin our discord", 800),
     )
     assert got_bot == subsplit.SubsplitCandidate(
-        608, "bottom", (620, 800), "strong_keyword", "gutter", (0, 596), remainder_clean=False
+        608, "bottom", (620, 800), "strong_keyword", "gutter", (0, 596), remainder_kind=None
     )
 
     # Break + horizontal border (solid dark banner meeting solid bright panel at row 200).
@@ -439,7 +441,7 @@ def test_pages_stamp_only_banner_gates_on_height_and_plainness(tmp_path):
         is None
     )
 
-    # Plain white 180 px stamp-only header (plain_frac >= 0.75) -> splits cleanly with remainder_clean=True.
+    # Plain white 180 px stamp-only header (plain_frac >= 0.75) -> splits cleanly with remainder_kind="clean".
     arr_plain = _textured(1000, 1000)
     arr_plain[:180] = 255
     arr_plain[180:200] = 255
@@ -455,7 +457,7 @@ def test_pages_stamp_only_banner_gates_on_height_and_plainness(tmp_path):
         _ev("LIKEMANGA.NET\nDialogue", 1000),
     )
     assert got is not None
-    assert (got.side, got.reason, got.remainder_clean) == ("top", "url_keyword", True)
+    assert (got.side, got.reason, got.remainder_kind) == ("top", "url_keyword", "clean")
 
 
 @budget(load="pure")
@@ -475,7 +477,7 @@ def test_split_compact_stamps_handles_dedup_interleaved_two_line_and_excludes_di
 
 @budget(load="fs")
 def test_pages_remainder_outside_ocr_band_marks_remainder_not_clean(tmp_path):
-    """A >1800 px page whose remainder extends past the read band gets remainder_clean=False."""
+    """A >1800 px page whose remainder extends past the read band gets remainder_kind=None."""
     arr = _textured(2200, 1000)
     arr[400:424] = 255
     seg = _make_strip(tmp_path, arr, "tall.png", layout="pages")
@@ -488,7 +490,7 @@ def test_pages_remainder_outside_ocr_band_marks_remainder_not_clean(tmp_path):
         _ev("join our discord\nhello", 2200),
     )
     assert got is not None
-    assert (got.side, got.split_row, got.remainder_rows, got.remainder_clean) == ("top", 412, (424, 2200), False)
+    assert (got.side, got.split_row, got.remainder_rows, got.remainder_kind) == ("top", 412, (424, 2200), None)
 
 
 @budget(load="fs")
@@ -654,7 +656,7 @@ def test_pages_weak_prefilter_excludes_safe_tlds_and_remainder_guards_scans_and_
         )
         is None
     )
-    # Longer *scans sentence in remainder marks remainder_clean=False.
+    # Longer *scans sentence in remainder marks remainder_kind="dirty".
     got_rem = subsplit.find_subsplit(
         _ctx(
             seg,
@@ -668,7 +670,7 @@ def test_pages_weak_prefilter_excludes_safe_tlds_and_remainder_guards_scans_and_
         _ev("JOIN OUR DISCORD\nChapter brought to you by NightScans", 1000),
     )
     assert got_rem is not None
-    assert got_rem.remainder_clean is False
+    assert got_rem.remainder_kind == "dirty"
 
 
 _CARD = "JOIN OUR DISCORD FOR MORE"
@@ -729,7 +731,8 @@ def test_a_remainder_is_clean_without_stamps_and_junk_words(tmp_path):
     seg = _carve_seg(tmp_path)
     texts = {"Hello there": True, "asurascans.com": False, "see mangadot.net/x": False, _CARD: False}
     for text, clean in texts.items():
-        assert subsplit.is_clean(_ctx(seg, lambda _im, t=text: [(20, 40, t)]), (0, 200)) is clean, text
+        got = subsplit.classify_remainder(_ctx(seg, lambda _im, t=text: [(20, 40, t)]), (0, 200))
+        assert (got == "clean") is clean, text
 
 
 @budget(load="fs", seconds=1.0)
@@ -780,3 +783,350 @@ def test_carve_leaves_a_suppressed_text(tmp_path):
     ctx = _ctx(_carve_seg(tmp_path), lambda _im: [(230, 260, "read the official one at asuracomic.net")])
     ctx = ctx._replace(words={**ctx.words, "suppress": ["official"]})
     assert subsplit.carve(ctx, (0, 500), _ev("join discord", 500)) is None
+
+
+@budget(load="fs", seconds=1.0)
+def test_carve_prefilter_respects_suppress_on_promo_and_url(tmp_path):
+    ctx = _ctx(_carve_seg(tmp_path), lambda _im: [(230, 260, "visit our website"), (400, 430, "hello")])
+    assert subsplit.carve(ctx, (0, 500), _ev("TAPAS MEDIA\nvisit our website", 500)) is None
+    assert subsplit.carve(ctx, (0, 500), _ev("TAPAS MEDIA\nhttps://example.org", 500)) is None
+
+
+@budget(load="fs", seconds=1.0)
+def test_merge_near_break_borders_excludes_gutter_walls_and_keeps_strip_edge_seams(tmp_path, monkeypatch):
+    raw: list[seams.Seam] = [
+        {"row": 100, "start": 90, "end": 110, "kinds": ("gutter",), "score": 20.0},
+        {"row": 110, "start": 110, "end": 110, "kinds": ("break",), "score": 4.0},
+        {"row": 112, "start": 112, "end": 112, "kinds": ("border",), "score": 0.45},
+        {"row": 200, "start": 200, "end": 200, "kinds": ("break",), "score": 5.5},
+        {"row": 203, "start": 203, "end": 203, "kinds": ("border",), "score": 0.40},
+    ]
+    arr = _textured(500, 500)
+    monkeypatch.setattr(seams, "interior_seams", lambda *_a, **_kw: raw)
+    seg_pages = _make_strip(tmp_path, arr, "p.png", layout="pages")
+    seg_strip = _make_strip(tmp_path, arr, "s.png", layout="strip")
+
+    def lines(_im: Image.Image) -> list[ocr.Line]:
+        return [(30, 60, "JOIN OUR DISCORD"), (300, 330, "Story")]
+
+    got_p = subsplit.find_subsplit(
+        _ctx(seg_pages, lines, decisions=_decisions(wordings=[("s1", "join our discord", 406)])),
+        (0, 500),
+        _ev("join our discord\nstory", 1000, wording="join our discord"),
+    )
+    assert got_p is not None
+    assert (got_p.split_row, got_p.seam_kind) == (203, "break+border")
+    got_s = subsplit.find_subsplit(_ctx(seg_strip, lines), (0, 500), _ev("join our discord\nstory", 1000))
+    assert got_s is not None
+    assert (got_s.split_row, got_s.seam_kind) == (100, "gutter")
+
+    # `strip` `carve` merges the near-offset break+border at 203 and ignores the gutter-wall break/border at 110/112.
+    def carve_lines(_im: Image.Image) -> list[ocr.Line]:
+        return [(30, 60, "Story"), (140, 170, _CARD), (300, 330, "Story")]
+
+    assert subsplit.carve(_ctx(seg_strip, carve_lines), (0, 500), None) == subsplit.Carving((100, 203), ((100, 203),))
+
+
+@budget(load="fs", seconds=1.0)
+def test_pages_lone_junction_requires_split_and_ranks_last(tmp_path, monkeypatch):
+    arr = _textured(1000, 500)
+    seg_unsplit = _make_strip(tmp_path, arr, "u.png", layout="pages")
+    assert seg_unsplit.cv.split is None
+    seg_stitched = replace(seg_unsplit, cv=replace(seg_unsplit.cv, split=canvas.Split("stitched")))
+    lone_only: list[seams.Seam] = [
+        {"row": 200, "start": 200, "end": 200, "kinds": ("lone_junction",), "score": 1.0},
+    ]
+    found: list[seams.Seam] = [
+        {"row": 150, "start": 150, "end": 150, "kinds": ("border", "lone_junction"), "score": 0.70},
+        *lone_only,
+    ]
+    known = _decisions(wordings=[("s1", "join our discord", 400)])
+
+    def lines(_im: Image.Image) -> list[ocr.Line]:
+        return [(40, 70, "JOIN OUR DISCORD"), (400, 440, "Story")]
+
+    monkeypatch.setattr(seams, "interior_seams", lambda *_a, **_kw: lone_only)
+    assert (
+        subsplit.find_subsplit(
+            _ctx(seg_unsplit, lines, decisions=known), (0, 1000), _ev("join our discord\nstory", 2000)
+        )
+        is None
+    )
+    monkeypatch.setattr(seams, "interior_seams", lambda *_a, **_kw: found)
+    got = subsplit.find_subsplit(
+        _ctx(seg_stitched, lines, decisions=known), (0, 1000), _ev("join our discord\nstory", 2000)
+    )
+    assert got is not None
+    assert (got.split_row, got.seam_kind) == (150, "border")
+    monkeypatch.setattr(
+        seams,
+        "interior_seams",
+        lambda *_a, **_kw: [
+            {"row": 160, "start": 150, "end": 170, "kinds": ("gutter",), "score": 12.0},
+            {"row": 220, "start": 220, "end": 220, "kinds": ("lone_junction",), "score": 1.0},
+        ],
+    )
+    got_g = subsplit.find_subsplit(
+        _ctx(seg_stitched, lines, decisions=known), (0, 1000), _ev("join our discord\nstory", 2000)
+    )
+    assert got_g is not None
+    assert (got_g.split_row, got_g.seam_kind) == (160, "gutter")
+
+
+@budget(load="fs", seconds=1.0)
+def test_pages_body_remainder_accepted_while_body_banner_rejected(tmp_path):
+    arr = _textured(3000, 500)
+    arr[150:170] = 255
+    seg = _make_strip(tmp_path, arr, "tall.png", layout="pages")
+    cv = replace(seg.cv, end_zones=seg.cv.end_zones._replace(first_end=160, last_start=2900))
+    seg = replace(seg, cv=cv)
+    got = subsplit.find_subsplit(
+        _ctx(seg, lambda _im: [(30, 60, "JOIN OUR DISCORD"), (300, 340, "Story")]),
+        (0, 3000),
+        _ev("join our discord\nstory", 6000),
+    )
+    assert got is not None
+    assert (got.side, got.split_row, got.remainder_rows, got.remainder_kind) == ("top", 160, (170, 3000), None)
+    calls = 0
+
+    def ocr_never(_im: Image.Image) -> list[ocr.Line]:
+        nonlocal calls
+        calls += 1
+        return [(20, 40, "JOIN OUR DISCORD")]
+
+    assert subsplit.find_subsplit(_ctx(seg, ocr_never), (1500, 2000), _ev("join our discord", 1000)) is None
+    assert calls == 0
+
+
+@budget(load="fs", seconds=1.0)
+def test_split_tlds_promo_phrases_and_paired_url(tmp_path):
+    assert propose.join_split_tlds("ASURACOMIC\n.NET") == "ASURACOMIC.NET"
+    stamps, non_stamps = subsplit.split_compact_stamps(
+        [(10, 30, "PLEASE READ AT"), (36, 56, "ASURACOMIC"), (60, 80, ".NET"), (200, 230, "Hello there")]
+    )
+    assert len(stamps) == 3
+    assert [t for _, _, t in non_stamps] == ["Hello there"]
+    # Backward jump (gap < STAMP_LINE_GAP_MIN) must not fuse unrelated lines.
+    s_bad, _ = subsplit.split_compact_stamps([(200, 220, "ASURACOMIC"), (20, 40, ".NET")])
+    assert s_bad == []
+
+    arr = np.full((600, 1000, 3), 240, dtype=np.uint8)
+    arr[180:200] = 255
+    arr[200:] = _textured(400, 1000)
+    seg_p = _make_strip(tmp_path, arr, "promo_p.png", layout="pages")
+    seg_s = _make_strip(tmp_path, arr, "promo_s.png", layout="strip")
+    for text in (
+        "THANKS FOR READING THIS CHAPTER\nONOURWEBSITE",
+        "dsc.gg./foo",
+        "paypalme/foo",
+    ):
+        assert subsplit.passes_prefilter(_ctx(seg_p, lambda _im: []), 600, _ev(text, 600))[0], text
+    for text in (
+        "THANKS FOR READING THIS CHAPTER\nONOURWEBSITE",
+        "paypalme/foo",
+    ):
+        assert not subsplit.passes_prefilter(_ctx(seg_s, lambda _im: []), 600, _ev(text, 600))[0], text
+    for benign in ("your website is cool", "colour website"):
+        assert not subsplit.passes_prefilter(_ctx(seg_p, lambda _im: []), 600, _ev(benign, 600))[0], benign
+
+    words_scans: ocr.WordLists = {
+        **WORDS,
+        "keywords": [*WORDS["keywords"], "*scans"],
+        "weak": [*WORDS["weak"], "*scans"],
+    }
+
+    # Cross-stamp `paired` on plain <=250 px returns reason="paired_url" on pages.
+    def lines(_im: Image.Image) -> list[ocr.Line]:
+        return [(20, 50, "READ AT VIOLETSCANS.ORG"), (60, 90, "TO SUPPORT US"), (300, 340, "Story")]
+
+    got = subsplit.find_subsplit(
+        _ctx(seg_p, lines, words=words_scans),
+        (0, 600),
+        _ev("READ AT VIOLETSCANS.ORG\nTO SUPPORT US\nStory", 600),
+    )
+    assert got is not None
+    assert (got.reason, got.side) == ("paired_url", "top")
+
+    # `strip` `find_subsplit` stays at HEAD: promo phrase or split-TLD in remainder does NOT block strip split.
+    def strip_lines(_im: Image.Image) -> list[ocr.Line]:
+        return [(20, 50, "JOIN OUR DISCORD"), (300, 340, "THANKS FOR READING THIS CHAPTER")]
+
+    got_s = subsplit.find_subsplit(
+        _ctx(seg_s, strip_lines),
+        (0, 600),
+        _ev("JOIN OUR DISCORD\nTHANKS FOR READING THIS CHAPTER", 600),
+    )
+    assert got_s is not None
+    assert got_s.side == "top"
+
+    def strip_tld(_im: Image.Image) -> list[ocr.Line]:
+        return [(20, 50, "JOIN OUR DISCORD"), (300, 320, "FOO"), (330, 350, ".NET")]
+
+    assert subsplit.find_subsplit(_ctx(seg_s, strip_tld), (0, 600), _ev("JOIN OUR DISCORD\nFOO\n.NET", 600)) is not None
+    # `classify_remainder` distinguishes clean, stamped, and dirty uniformly across layouts.
+    assert subsplit.classify_remainder(_ctx(seg_p, lambda _im: [(20, 40, "Hello there")]), (0, 200)) == "clean"
+    assert (
+        subsplit.classify_remainder(_ctx(seg_p, lambda _im: [(20, 40, "ASURACOMIC"), (44, 64, ".NET")]), (0, 200))
+        == "stamped"
+    )
+    assert (
+        subsplit.classify_remainder(_ctx(seg_s, lambda _im: [(20, 40, "ASURACOMIC"), (44, 64, ".NET")]), (0, 200))
+        == "stamped"
+    )
+    assert (
+        subsplit.classify_remainder(_ctx(seg_s, lambda _im: [(20, 40, "VISIT FOOMANGA"), (44, 64, ".NET")]), (0, 200))
+        == "dirty"
+    )
+    assert (
+        subsplit.classify_remainder(_ctx(seg_p, lambda _im: [(20, 40, "THANKS FOR READING THIS CHAPTER")]), (0, 200))
+        == "dirty"
+    )
+    assert (
+        subsplit.classify_remainder(
+            _ctx(seg_p, lambda _im: [(20, 40, "NightScans brought this")], words=words_scans), (0, 200)
+        )
+        == "dirty"
+    )
+
+
+@budget(load="fs", seconds=1.0)
+def test_carve_keeps_tall_cards_over_2100px(tmp_path):
+    # Restores HEAD carving for >2100 norm px cards (e.g. pf=41760 2248 px, pf=54528 2914 px).
+    for card_nh in (2248, 2914):
+        card_h = round(card_nh * 0.5)
+        total = 100 + 20 + card_h + 20 + 100
+        arr = _textured(total, 500)
+        arr[100:120] = 255
+        arr[120 + card_h : 140 + card_h] = 255
+        seg = _make_strip(tmp_path, arr, f"tall_{card_nh}.png")
+        lines = [(25, 45, "Hello"), (160, 190, _CARD), (total - 60, total - 35, "World")]
+        got = subsplit.carve(_ctx(seg, lambda _im, ln=lines: ln), (0, total), None)
+        assert got is not None, card_nh
+        assert got.cuts == (110, 130 + card_h), (card_nh, got)
+
+
+@budget(load="fs", seconds=1.0)
+def test_carve_bridge_guards(tmp_path):
+    # Adjacent plain <=250 px stamp footer (d=107678 shape) bridges into surviving junk.
+    # Vertical 10 px dark bar keeps every band row non-blank with plain_frac >= 0.98 and zero interior edges.
+    arr_adj = np.full((900, 1000, 3), 240, dtype=np.uint8)
+    arr_adj[0:200, 100:110] = 30
+    arr_adj[200:220] = 255
+    arr_adj[220:468, 100:110] = 30
+    arr_adj[468:488] = 255
+    arr_adj[488:] = _textured(412, 1000)
+    seg_adj = _make_strip(tmp_path, arr_adj, "adj.png")
+    lines_adj = [(50, 90, _CARD), (260, 290, "ManhwaNex"), (300, 330, ".com"), (600, 640, "Story")]
+    got_adj = subsplit.carve(_ctx(seg_adj, lambda _im: lines_adj), (0, 900), None)
+    assert got_adj == subsplit.Carving((478,), ((0, 478),))
+
+    # Plain inner <=400 px positive-evidence slice bridges; 2-line split-TLD bridges; textured/dialogue/SAFE_URL do not.
+    arr_in = np.full((1000, 1000, 3), 240, dtype=np.uint8)
+    arr_in[0:200, 100:110] = 30
+    arr_in[220:480, 100:110] = 30
+    arr_in[500:1000, 100:110] = 30
+    for g0 in (200, 480):
+        arr_in[g0 : g0 + 20] = 255
+    seg_in = _make_strip(tmp_path, arr_in, "in.png")
+    lines_in = [(50, 90, _CARD), (260, 290, "VISIT ASURACOMIC"), (300, 330, ".NET"), (600, 640, _CARD)]
+    assert subsplit.carve(_ctx(seg_in, lambda _im: lines_in), (0, 1000), None) is None  # all junk, 0 cuts
+
+    arr_in2 = np.full((1200, 1000, 3), 240, dtype=np.uint8)
+    arr_in2[0:200, 100:110] = 30
+    arr_in2[220:460, 100:110] = 30
+    arr_in2[480:700, 100:110] = 30
+    for g0 in (200, 460, 700):
+        arr_in2[g0 : g0 + 20] = 255
+    arr_in2[720:] = _textured(480, 1000)
+    seg_in2 = _make_strip(tmp_path, arr_in2, "in2.png")
+    for mid_text, should_bridge in (
+        ("VISIT ASURACOMIC\n.NET", True),
+        ("CLEAN IT UP", False),
+        ("RECRUIT HIM", False),
+        ("twitter.com/author", False),
+        ("SUPPORT US ON PIXIV.NET", False),
+    ):
+        parts = mid_text.split("\n")
+        mid_lines = [(260 + i * 35, 290 + i * 35, t) for i, t in enumerate(parts)]
+        lines_t = [(50, 90, _CARD), *mid_lines, (550, 590, _CARD), (850, 890, "Story")]
+        got_t = subsplit.carve(_ctx(seg_in2, lambda _im, ln=lines_t: ln), (0, 1200), None)
+        expect_cuts = (710,) if should_bridge else (210, 470, 710)
+        assert got_t is not None, (mid_text, got_t)
+        assert got_t.cuts == expect_cuts, (mid_text, got_t)
+
+    # Textured inner stamped story panel (plain_frac < 0.75) does NOT bridge.
+    arr_tex = np.full((1200, 1000, 3), 240, dtype=np.uint8)
+    arr_tex[0:200, 100:110] = 30
+    arr_tex[220:460] = _textured(240, 1000)
+    arr_tex[480:700, 100:110] = 30
+    for g0 in (200, 460, 700):
+        arr_tex[g0 : g0 + 20] = 255
+    arr_tex[720:] = _textured(480, 1000)
+    seg_tex = _make_strip(tmp_path, arr_tex, "tex.png")
+    lines_tex = [(50, 90, _CARD), (260, 290, "asurascans.com"), (550, 590, _CARD), (850, 890, "Story")]
+    got_tex = subsplit.carve(_ctx(seg_tex, lambda _im: lines_tex), (0, 1200), None)
+    assert got_tex is not None
+    assert got_tex.cuts == (210, 470, 710)
+
+
+@budget(load="fs", seconds=1.0)
+def test_banner_url_plus_paired_routes_to_paired_url_uniformly(tmp_path):
+    words_paired: ocr.WordLists = {**WORDS, "keywords": [*WORDS["keywords"], "join us"], "paired": ["join us"]}
+    # Tall (300 px > 250 px) banner with `foo.com` + paired word must NOT bypass paired_url guards via url_keyword.
+    arr_tall = np.full((900, 1000, 3), 240, dtype=np.uint8)
+    arr_tall[300:320] = 255
+    arr_tall[320:] = _textured(580, 1000)
+    seg_tall = _make_strip(tmp_path, arr_tall, "paired_tall.png", layout="pages")
+    assert (
+        subsplit.find_subsplit(
+            _ctx(seg_tall, lambda _im: [(40, 70, "foo.com join us"), (500, 540, "Story")], words=words_paired),
+            (0, 900),
+            _ev("foo.com join us\nStory", 900),
+        )
+        is None
+    )
+
+    # Textured <= 250 px banner with `foo.com` + paired word must NOT bypass plain_frac guard.
+    arr_tex = _textured(700, 1000)
+    arr_tex[180:200] = 255
+    seg_tex = _make_strip(tmp_path, arr_tex, "paired_tex.png", layout="pages")
+    assert (
+        subsplit.find_subsplit(
+            _ctx(seg_tex, lambda _im: [(40, 70, "foo.com join us"), (400, 440, "Story")], words=words_paired),
+            (0, 700),
+            _ev("foo.com join us\nStory", 700),
+        )
+        is None
+    )
+
+    # Plain <= 250 px banner with `foo.com` + paired word returns `paired_url` (matching `foo.gg`).
+    arr_plain = np.full((700, 1000, 3), 240, dtype=np.uint8)
+    arr_plain[180:200] = 255
+    arr_plain[200:] = _textured(500, 1000)
+    seg_plain = _make_strip(tmp_path, arr_plain, "paired_plain.png", layout="pages")
+    for dom in ("foo.com", "foo.gg"):
+        got = subsplit.find_subsplit(
+            _ctx(
+                seg_plain,
+                lambda _im, d=dom: [(40, 70, f"{d} join us"), (400, 440, "Story")],
+                words=words_paired,
+            ),
+            (0, 700),
+            _ev(f"{dom} join us\nStory", 700),
+        )
+        assert got is not None, dom
+        assert got.reason == "paired_url", dom
+
+
+@budget(load="pure")
+def test_split_tld_gap_scales_with_line_height():
+    # Line height 50 px -> max gap 60 px: 48 px raw gap pairs even though > old 40 px raw cap.
+    stamps_wide, non_wide = subsplit.split_compact_stamps(
+        [(10, 60, "ASURACOMIC"), (108, 158, ".NET"), (300, 340, "Hello")]
+    )
+    assert [t for _, _, t in stamps_wide] == ["ASURACOMIC", ".NET"]
+    assert [t for _, _, t in non_wide] == ["Hello"]
+
+    # Line height 12 px -> max gap 14.4 px: 30 px raw gap does NOT pair even though < old 40 px raw cap.
+    stamps_small, _ = subsplit.split_compact_stamps([(10, 22, "ASURACOMIC"), (52, 64, ".NET")])
+    assert stamps_small == []
