@@ -7,7 +7,6 @@ import errno
 import io
 import json
 import os
-import traceback
 import zipfile
 import zlib
 from contextlib import closing
@@ -2322,7 +2321,7 @@ def test_run_options_series_has_ocr_stamp_excludes_bad_audit(tmp_path, monkeypat
 
 
 def claim_pictures(tmp_path):
-    """Return a config, a claim's scratch folder with 2 audit and 2 ML picture folders, and what to move."""
+    """Return a claim's scratch folder with 2 audit and 2 ML picture folders, the call that moves them, and where to."""
     cfg = base_cfg()
     cfg["paths"]["candidates"] = str(tmp_path / "candidates")
     claim = tmp_path / "claim"
@@ -2331,12 +2330,12 @@ def claim_pictures(tmp_path):
         (claim / rel).mkdir(parents=True)
         (claim / rel / "unit.png").write_bytes(b"png")
     audit = [(claim / rel, rel) for rel in rels[:2]]
-    return cfg, claim, (cfg, audit, ["m1", "m2"], claim), [tmp_path / "candidates" / rel for rel in rels]
+    return claim, (cfg, audit, ["m1", "m2"], claim), [tmp_path / "candidates" / rel for rel in rels]
 
 
 @budget(load="fs")
 def test_a_folder_reported_as_existing_right_after_its_creation_still_gets_its_pictures(tmp_path, monkeypatch):
-    _cfg, claim, args, dsts = claim_pictures(tmp_path)
+    claim, args, dsts = claim_pictures(tmp_path)
     real_mkdir, real_rename = os.mkdir, os.rename
     faults = [dsts[0].resolve()]
 
@@ -2362,23 +2361,23 @@ def test_a_folder_reported_as_existing_right_after_its_creation_still_gets_its_p
 
 
 @budget(load="fs")
-def test_a_folder_that_cannot_be_moved_leaves_the_others_moved_and_is_named(tmp_path, monkeypatch):
-    _cfg, claim, args, dsts = claim_pictures(tmp_path)
-    bad = [dsts[0].resolve(), dsts[2].resolve()]
+def test_folders_that_cannot_be_moved_leave_the_others_moved_and_are_all_named(tmp_path, monkeypatch):
+    claim, (cfg, audit, ml_folders, _claim), dsts = claim_pictures(tmp_path)
+    denied = [f"infill-audit/denied{n}" for n in range(20)]
+    for rel in denied:
+        (claim / rel).mkdir()
     real_mkdir = os.mkdir
 
     def mkdir(path, *a, **kw):
-        if Path(path) in bad:
+        if Path(path).name.startswith("denied"):
             raise PermissionError(errno.EACCES, "denied", str(path))
         real_mkdir(path, *a, **kw)
 
     monkeypatch.setattr(os, "mkdir", mkdir)
 
     with pytest.raises(ExceptionGroup) as raised:
-        junk_stage.move_claim_outputs(*args)
+        junk_stage.move_claim_outputs(cfg, [(claim / rel, rel) for rel in denied] + audit, ml_folders, claim)
 
-    report = "".join(traceback.format_exception(raised.value))
-    assert all(f"folder: {dst}" in report and "denied" in report for dst in bad), "each failed folder is named"
-    assert len(raised.value.exceptions) == 2, "only the denied folders fail"
-    assert all((dsts[i] / "unit.png").is_file() for i in (1, 3)), "the other audit and ML folders are moved"
+    assert raised.value.message.endswith(": " + ", ".join(denied)), "every failed folder is named, and no other"
+    assert all((dst / "unit.png").is_file() for dst in dsts), "the other audit and ML folders are moved"
     assert not claim.exists(), "the scratch claim folder is removed"
