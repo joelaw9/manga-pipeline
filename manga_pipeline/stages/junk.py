@@ -1209,8 +1209,9 @@ def _decide_outcome(
         raise RuntimeError(msg)
     chapter_id = int(chapter["id"])
     model_id = ctx.cfg["junk"]["ml_model"].strip()
-    ml_folders = _stage_ml_decision_images(claim_dir, chapter, seg, key, res.ml_decisions)
     dossier, kept_notes, audit_files = res.dossier, res.kept_notes, res.audit_files
+    dossier_store.validate_draft(dossier)
+    ml_folders = _stage_ml_decision_images(claim_dir, chapter, seg, key, res.ml_decisions)
     empty_rework = workflow.is_rework(chapter) and not res.edit["ops"]
 
     def done_record(conn: db.Connection) -> None:
@@ -1219,7 +1220,7 @@ def _decide_outcome(
             spec = MlCommitSpec(key, chapter_id, model_id, at, ml_folders)
             id_map = commit_ml_decisions(conn, spec, res.ml_decisions)
             patched = patch_dossier_ml_ids(dossier, id_map) if id_map else dossier
-            dossier_id = dossier_store.save_dossier(conn, patched)
+            dossier_id = dossier_store.save_dossier(conn, patched, validated_edit=True)
             if empty_rework:
                 conn.execute(
                     "UPDATE published_file SET junk_dossier = %s, junk_chapter = NULL WHERE id = %s",

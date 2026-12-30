@@ -15,6 +15,7 @@ import zipfile
 from contextlib import closing
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from manga_pipeline import (
@@ -24,11 +25,13 @@ from manga_pipeline import (
     db,
     edit,
     export,
+    images,
     intake,
     names,
     process,
     retention,
     rewrite,
+    rewrite_covers,
     state,
     workflow,
 )
@@ -1663,7 +1666,7 @@ def test_publish_and_rewrite_finish_fsync_parent_folder_after_replace(world, mon
             content_digest, staged_path, staged_size, library_path, comicinfo_series, comicinfo_number, naming_kind,
             naming_volume_source, convert_result, discovered_at, updated_at)
         VALUES (%s, 'download', '["",null,null,4,""]', 4, 'publish', 'claimed', 'export', 'downloads/Src/S/Ch.4.cbz',
-            'digest4', 'staging/pub-ch4.cbz', %s, %s, %s, '4', 'main', 'none', '{"cover":null}',
+            'digest4', 'staging/pub-ch4.cbz', %s, %s, %s, '4', 'main', 'none', '{"cover":null,"reshape":null}',
             '2026-01-01', '2026-01-01')
         RETURNING id""",
         sid,
@@ -1755,3 +1758,150 @@ def test_copy_replacing_without_replace_is_byte_identical_and_rejects_conflicts(
         rewrite.copy_replacing(src, tmp_path / "bad2.cbz", xml, replace={archive.COMICINFO: b"x"})
     with pytest.raises(ValueError, match="not found"):
         rewrite.copy_replacing(src, tmp_path / "bad3.cbz", xml, replace={"999.png": b"x"})
+
+
+def _seed_publish_lock_case(world: World, sid: int, idx: int, *, already_renamed: bool) -> int:
+    series_dir = config.abs_path(world.cfg["paths"]["library"]) / SERIES
+    staged = config.abs_path(world.cfg["paths"]["staging"]) / f"pub-lock-{idx}.cbz"
+    staged.write_bytes(cbz(pages=2, seed=f"pub-lock-{idx}"))
+    target = series_dir / f"Ch.{10 + idx}.cbz"
+    if already_renamed:
+        staged.replace(target)
+    size = target.stat().st_size if already_renamed else staged.stat().st_size
+    convert_json = json.dumps(
+        {
+            "cover": {
+                "volume": "1",
+                "name": "000_cover.avif",
+                "format": "avif",
+                "score": 90,
+                "bytes": 1,
+                "width": 1,
+                "height": 1,
+            },
+            "reshape": None,
+        }
+    )
+    ((cid,),) = world.rows(
+        """INSERT INTO chapter (series_id, kind, identity, number, stage, status, claimed_by, download_path,
+            content_digest, staged_path, staged_size, library_path, comicinfo_series, comicinfo_number,
+            naming_kind, naming_volume_source, convert_result, discovered_at, updated_at)
+        VALUES (%s, 'download', %s, %s, 'publish', 'claimed', 'export', 'downloads/Src/S/Ch.cbz',
+            %s, %s, %s, %s, %s, %s, 'main', 'none', %s, '2026-01-01', '2026-01-01')
+        RETURNING id""",
+        sid,
+        f'["",null,null,{10 + idx},""]',
+        10 + idx,
+        f"digest-lock-{idx}",
+        f"staging/pub-lock-{idx}.cbz",
+        size,
+        f"library/{SERIES}/Ch.{10 + idx}.cbz",
+        SERIES,
+        str(10 + idx),
+        convert_json,
+    )
+    blank_edit = {
+        "version": 1,
+        "ops": [
+            {
+                "op": "blank",
+                "page": 0,
+                "box": [0, 0, 4, 4],
+                "fill": [255, 255, 255],
+                "mask": images.mask_text(np.ones((4, 4), dtype=bool)),
+                "cause": {"kind": "unit", "unit": 0, "decision": None, "rule": "ocr_stamp:asura"},
+            }
+        ],
+    }
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        conn.execute(
+            "INSERT INTO page (chapter_id, page_index, name, bytes, sha1, width, height, format, blank, phash,"
+            " junk_signature, colour_class, chroma) VALUES (%s, 0, '001.png', 10, 's', 10, 10, 'png', 0,"
+            " '0', NULL, 'gray', '4:4:4')",
+            (cid,),
+        )
+        conn.execute(
+            "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'pages', 'computed')"
+            " ON CONFLICT (series_id) DO NOTHING",
+            (sid,),
+        )
+        dossier_store.save_dossier(
+            conn,
+            dossier_store.DossierDraft(
+                series_key=SERIES,
+                chapter_id=cid,
+                content_digest=f"digest-lock-{idx}",
+                decided_at="2026-01-01T00:00:00+00:00",
+                rounds=1,
+                units=1,
+                proposals=0,
+                natures={"junk": 1},
+                resolutions={"blanked": 1},
+                segment_version=5,
+                ocr_version="v1",
+                document={"edit": blank_edit},
+                judged_units=(),
+                infill_audits=(),
+            ),
+        )
+        conn.execute(
+            "INSERT INTO volume_cover (chapter_id, path, sha256, volume) VALUES (%s, 'covers/1.jpg', 'old-sha', '1')",
+            (cid,),
+        )
+        conn.execute(
+            "INSERT INTO series_volume_cover (series_id, volume, source_url, path, sha256)"
+            " VALUES (%s, 1, 'https://example/c.jpg', 'covers/1.jpg', 'old-sha')"
+            " ON CONFLICT (series_id, volume) DO UPDATE SET sha256 = 'old-sha'",
+            (sid,),
+        )
+    return cid
+
+
+@budget(load="db", seconds=15)
+@pytest.mark.parametrize("already_renamed", [False, True])
+def test_publish_validates_edit_outside_transaction_and_rechecks_cover_state_inside(
+    world, monkeypatch, *, already_renamed
+):
+    """`publish.run` runs mask decoding outside `record(conn)` and re-checks `cover_state` inside it."""
+    library(world)
+    ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+    idx = int(already_renamed)
+    cid = _seed_publish_lock_case(world, sid, idx, already_renamed=already_renamed)
+    calls: list[str] = []
+    in_tx = False
+    real_mask_of = images.mask_of
+    real_current_state = rewrite_covers.current_state
+
+    def spy_mask_of(text, box):
+        calls.append("mask_of_in_tx" if in_tx else "mask_of_out_tx")
+        return real_mask_of(text, box)
+
+    def spy_current_state(c, ch_id, s_id, state_val):
+        if in_tx:
+            calls.append("current_state_in_tx")
+        return real_current_state(c, ch_id, s_id, state_val)
+
+    monkeypatch.setattr(images, "mask_of", spy_mask_of)
+    monkeypatch.setattr(rewrite_covers, "current_state", spy_current_state)
+    with closing(db.connect(world.cfg)) as conn:
+        ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        outcome = publish.run(world.context(conn, "export"), ch)
+        assert isinstance(outcome, workflow.Done)
+        with db.transaction(conn):
+            conn.execute(
+                "UPDATE series_volume_cover SET sha256 = 'new-sha' WHERE series_id = %s AND volume = 1",
+                (sid,),
+            )
+        in_tx = True
+        with db.transaction(conn):
+            assert outcome.record is not None
+            outcome.record(conn)
+        in_tx = False
+    ((cover_state,),) = world.rows(
+        "SELECT cover_state FROM published_file WHERE library_path = %s",
+        f"library/{SERIES}/Ch.{10 + idx}.cbz",
+    )
+    assert "mask_of_in_tx" not in calls
+    assert "mask_of_out_tx" in calls
+    assert "current_state_in_tx" in calls
+    assert cover_state == "stale:1"

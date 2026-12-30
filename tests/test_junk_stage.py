@@ -39,6 +39,7 @@ from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.junk import (
     badges,
     decision_store,
+    dossier_store,
     keys,
     marks,
     ml_scorer,
@@ -2316,3 +2317,83 @@ def test_run_options_series_has_ocr_stamp_excludes_bad_audit(tmp_path, monkeypat
                 (did,),
             )
         assert not junk_stage.run_options(site.cfg, conn, rcfg, with_semantic=True).series_has_ocr_stamp
+
+
+@budget(load="db")
+def test_decide_outcome_validates_mask_outside_done_record(tmp_path, monkeypatch):
+    """`junk` validates dossier edit masks before entering `Done.record`."""
+    site = Site(tmp_path, monkeypatch)
+    site.download("Alpha", 2, cbz(2, credit=True))
+    run_part(site.cfg, intake)
+    with closing(db.connect(site.cfg)) as conn:
+        ch = db.one_row(conn, "SELECT * FROM chapter")
+    blank_edit: edit_mod.Edit = {
+        "version": 1,
+        "ops": [
+            {
+                "op": "blank",
+                "page": 0,
+                "box": [0, 0, 4, 4],
+                "fill": [255, 255, 255],
+                "mask": images.mask_text(np.ones((4, 4), dtype=bool)),
+                "cause": {"kind": "unit", "unit": 0, "decision": None, "rule": "ocr_stamp:asura"},
+            }
+        ],
+    }
+    draft = dossier_store.DossierDraft(
+        series_key="Alpha",
+        chapter_id=int(ch["id"]),
+        content_digest=ch["content_digest"],
+        decided_at="2026-01-01T00:00:00+00:00",
+        rounds=1,
+        units=1,
+        proposals=0,
+        natures={"junk": 1},
+        resolutions={"blanked": 1},
+        segment_version=5,
+        ocr_version="v1",
+        document={"edit": json.loads(json.dumps(blank_edit))},
+        judged_units=(),
+        infill_audits=(),
+    )
+    calls: list[str] = []
+    real_mask_of = images.mask_of
+    real_save = dossier_store.save_dossier
+    real_tx = db.transaction
+    depth = 0
+
+    class _TxSpy:
+        def __init__(self, conn):
+            self._cm = real_tx(conn)
+
+        def __enter__(self):
+            nonlocal depth
+            depth += 1
+            return self._cm.__enter__()
+
+        def __exit__(self, *args):
+            nonlocal depth
+            try:
+                return self._cm.__exit__(*args)
+            finally:
+                depth -= 1
+
+    def spy_mask_of(text, box):
+        calls.append("mask_in_tx" if depth else "mask_out_tx")
+        return real_mask_of(text, box)
+
+    def spy_save(conn, d, *, validated_edit=False):
+        calls.append(f"save:{validated_edit}")
+        return real_save(conn, d, validated_edit=validated_edit)
+
+    def fake_run_chapter(_seg, _decisions, _opts, **_kwargs):
+        return runner.RunResult(status="done", rounds=1, edit=blank_edit, dossier=draft)
+
+    monkeypatch.setattr(images, "mask_of", spy_mask_of)
+    monkeypatch.setattr(dossier_store, "save_dossier", spy_save)
+    monkeypatch.setattr(db, "transaction", _TxSpy)
+    monkeypatch.setattr(runner, "run_chapter", fake_run_chapter)
+    run_part(site.cfg, process)
+    assert "mask_in_tx" not in calls
+    assert "mask_out_tx" in calls
+    assert "save:True" in calls, (calls, site.rows("SELECT stage, status, waiting_on, last_error FROM chapter"))

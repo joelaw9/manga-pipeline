@@ -177,6 +177,7 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
         return workflow.NeedsHuman(f"{target} is queued for another file; a library file is never overwritten")
     if _row_busy(ctx.conn, library_path, chapter["id"]):
         return workflow.NeedsHuman(f"{target} has open work on its gone file's row; settle it first")
+    file_values = row_values(ctx.conn, chapter)
     if errors.exists(staged):
         if errors.exists(target):
             return workflow.NeedsHuman(f"{target} is already in the library; a library file is never overwritten")
@@ -198,7 +199,10 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
         values: dict[str, object] = {
             "library_path": library_path,
             "state": "unconfirmed",
-            **row_values(conn, chapter),
+            **file_values,
+            "cover_state": rewrite_covers.current_state(
+                conn, chapter["id"], chapter["series_id"], file_values["cover_state"]
+            ),
             # a reused row's are a gone file's: reset every non-PK column cleanly
             "junk_chapter": None,
             "original": None,
