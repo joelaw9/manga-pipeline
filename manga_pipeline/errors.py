@@ -33,7 +33,7 @@ class Unreachable(Exception):  # noqa: N818  # a signal, not an error (PEP 8: th
 
 
 class MachineFaultError(Exception):
-    """The machine cannot do a stage's work, whichever chapter it is given.
+    """A part of the machine a stage works with, such as its GPU, failed.
 
     From a stage: the chapter fails 1 attempt, and the part claims no chapter at that stage for the rest of the run.
     """

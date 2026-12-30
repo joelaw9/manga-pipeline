@@ -413,7 +413,7 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None, *, 
     A chapter that replaces an adopted file (REPLACES_ADOPTED) after every other, then series Kavita knows before new
     series, then the oldest discovery, then id. Chapters of a needs_human series, out of scope, failed or deferred in
     this run, or
-    at a stage whose service was unreachable in this run are not picked; nor is a convert-stage chapter while its
+    at a stage in ctx.unreachable are not picked; nor is a convert-stage chapter while its
     series has a ready junk-stage chapter (a series' junk is decided before any of it converts), nor a scanned
     junk-stage chapter while its series has a ready junk-stage chapter not yet scanned (every one is scanned before any
     is decided; a scan is current while its series and content digest are the chapter's). In both of those gates a
