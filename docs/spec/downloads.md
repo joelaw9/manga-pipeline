@@ -16,7 +16,7 @@ The re-download state is workflow state: `state reset` clears it. A replacement 
 
 ### Validation
 
-Validate reads every page of the download in full, in archive order, in this order of checks: each page's bytes and format, page by page; then every page decoded; then every page's orientation; then the series-wide checks. The first defect found decides. The page measurements (bytes, sha1, width, height, format, blank flag, pHash, junk signature, colour class, chroma) are stored for `process`; they describe the download's pages and are never changed afterwards. For both sound and `needs_human` verdicts, validate stores the validated download's content digest and `ComicInfo.xml` fields on the chapter (so a file changed after discover does not keep discover's stale values).
+Validate reads every page of the download in full, in archive order, in this order of checks: each page's bytes and format, page by page; then every page decoded; then every page's orientation; then the series-wide checks. The first defect found decides. The page measurements (bytes, sha1, width, height, format, blank flag, pHash, colour class, chroma) are stored for `process`; they describe the download's pages and are never changed afterwards. For both sound and `needs_human` verdicts, validate stores the validated download's content digest and `ComicInfo.xml` fields on the chapter (so a file changed after discover does not keep discover's stale values).
 
 | Found | Outcome |
 |---|---|

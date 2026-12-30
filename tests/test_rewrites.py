@@ -1816,8 +1816,8 @@ def _seed_publish_lock_case(world: World, sid: int, idx: int, *, already_renamed
     with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
         conn.execute(
             "INSERT INTO page (chapter_id, page_index, name, bytes, sha1, width, height, format, blank, phash,"
-            " junk_signature, colour_class, chroma) VALUES (%s, 0, '001.png', 10, 's', 10, 10, 'png', 0,"
-            " '0', NULL, 'gray', '4:4:4')",
+            " colour_class, chroma) VALUES (%s, 0, '001.png', 10, 's', 10, 10, 'png', 0,"
+            " '0', 'gray', '4:4:4')",
             (cid,),
         )
         conn.execute(

@@ -960,8 +960,7 @@ def test_an_edge_page_decided_junk_frees_its_chapter_though_its_band_is_unsure(s
     assert all(q.meta.unit_kind == "page_end" for q in got), got
     with zipfile.ZipFile(io.BytesIO(band_cbz("e2", on=0, on_seed="shared-edge"))) as z:
         page0 = Image.open(io.BytesIO(z.read("001.png"))).convert("RGB")
-    leaf_sig = images.junk_key(page0)
-    assert leaf_sig is not None
+    leaf_sig = images.sig_to_str(images.signature(page0))
     with closing(db.connect(site.cfg)) as conn:
         for q in got:
             review.decide(conn, [q.id], "unsure", None, db.now(conn))

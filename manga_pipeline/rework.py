@@ -1064,7 +1064,6 @@ class FileOfferTarget(NamedTuple):
 class FileOfferOptions(NamedTuple):
     """Runtime options for `rework.offer_file`."""
 
-    review_limit: int
     dry_run: bool = False
     withdraw: bool = False
 
@@ -1151,9 +1150,7 @@ def offer_file(
         return _withdraw_file_offer(conn, open_ch, target, dry_run=opts.dry_run)
     region = raw_region if raw_region is not None else offer.WHOLE_PAGE
     if open_ch is not None and is_rework(open_ch) and open_ch["stage"] in offer.STAGES:
-        return offer.offer(
-            conn, int(open_ch["id"]), page, opts.review_limit, offer.OfferOptions(region, dry_run=opts.dry_run)
-        )
+        return offer.offer(conn, int(open_ch["id"]), page, offer.OfferOptions(region, dry_run=opts.dry_run))
     if file["busy"] or file["series_status"] != "ok":
         why = "busy" if file["busy"] else f"its series is {file['series_status']}"
         msg = f"published file {file_id} cannot be offered now ({why})"

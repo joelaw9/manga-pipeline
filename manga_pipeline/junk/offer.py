@@ -8,8 +8,7 @@ chapter's open scan (`scan`) so the next process run evaluates the updated offer
 import json
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
-from manga_pipeline import db, images, strip, workflow
-from manga_pipeline.junk import decision_store, question_store
+from manga_pipeline import db, strip, workflow
 
 if TYPE_CHECKING:
     from manga_pipeline.replies import Json
@@ -144,7 +143,6 @@ def offer(
     conn: db.Connection,
     chapter_id: int,
     page: int,
-    review_limit: int,
     opts: OfferOptions | None = None,
 ) -> list[str]:
     """Record a person's offer of `region` on `page` of a chapter (both layouts), in 1 transaction."""
@@ -155,12 +153,6 @@ def offer(
         raise workflow.Refused(msg)
     with conn.transaction() if dry_run else db.transaction(conn):
         chapter = chapter_for_offer(conn, chapter_id)
-        series = db.one_row(
-            conn,
-            """SELECT s.id, s.rules_key, sc.layout FROM series s
-            LEFT JOIN series_conversion sc ON sc.series_id = s.id WHERE s.id = %s""",
-            (chapter["series_id"],),
-        )
         existing = _page_offers(conn, chapter_id, page)
         same_digest = [o for o in existing if o.content_digest == chapter["content_digest"]]
         stale = [o for o in existing if o.content_digest != chapter["content_digest"]]
@@ -177,7 +169,7 @@ def offer(
             lines.append(f"it replaces {len(replaced_rows)} row offer(s) on the page")
         if stale:
             lines.append(f"it replaces {len(stale)} offer(s) made for another download")
-        lines += [*_page_lines(conn, chapter, series, (page, region, review_limit)), _next_step(conn, chapter)]
+        lines += [*_page_lines(conn, chapter, (page, region)), _next_step(conn, chapter)]
         if dry_run:
             return [*lines, DRY_RUN]
         if stale:
@@ -267,13 +259,12 @@ def chapter_for_offer(conn: db.Connection, chapter_id: int, *, withdraw: bool = 
 def _page_lines(
     conn: db.Connection,
     chapter: db.Row,
-    series: db.Row,
-    target: tuple[int, OfferRegion, int],
+    target: tuple[int, OfferRegion],
 ) -> list[str]:
-    """Return what stored page measures and decisions say of the offer (stored `content` does not refuse it)."""
-    page, region, review_limit = target
+    """Return what stored page measures say of the offer; the chapter's junk scan evaluates the region."""
+    page, region = target
     rows = conn.execute(
-        "SELECT page_index, name, height, junk_signature FROM page WHERE chapter_id = %s ORDER BY page_index",
+        "SELECT page_index, name, height, blank FROM page WHERE chapter_id = %s ORDER BY page_index",
         (chapter["id"],),
     ).fetchall()
     if not rows:
@@ -291,44 +282,10 @@ def _page_lines(
             msg = f"chapter {chapter['id']}: page {page} rows {region.start}:{region.end} exceed height {page_h}"
             raise workflow.Refused(msg)
         return ["its junk scan evaluates the offered rows as a block"]
-    return _whole_page_lines(conn, series, rows[page]["junk_signature"], (chapter["id"], page, review_limit))
-
-
-def _whole_page_lines(
-    conn: db.Connection,
-    series: db.Row,
-    sig_text: object,
-    target: tuple[int, int, int],
-) -> list[str]:
-    chapter_id, page, review_limit = target
-    if sig_text is None:
-        msg = f"chapter {chapter_id}: page {page} is uniform or unsignable: no decision can be written on it"
+    if rows[page]["blank"]:
+        msg = f"chapter {chapter['id']}: page {page} is blank: no decision can be written on it"
         raise workflow.Refused(msg)
-    sig = images.sig_from_str(str(sig_text))
-    if images.unsignable(sig):
-        msg = f"chapter {chapter_id}: page {page} is uniform or unsignable: no decision can be written on it"
-        raise workflow.Refused(msg)
-    if not series["rules_key"]:
-        msg = f"chapter {chapter_id}: series {series['id']} has no folder yet: offer once it is admitted"
-        raise workflow.Refused(msg)
-    unit_kind = "block" if series["layout"] == "strip" else "leaf"
-    decisions = decision_store.Decisions(conn, decision_store.series_key(series))
-    deciding = decisions.decide_unit(unit_kind, sig=sig)
-    if deciding is not None and deciding.row.nature == "content":
-        return [
-            (
-                f"decision {deciding.row.id} (content) currently covers it: "
-                "its junk scan opens an unsure offered question (needs_human, D18)"
-            )
-        ]
-    if deciding is not None and deciding.row.nature == "junk":
-        return [f"decision {deciding.row.id} (junk) removes it: no question needed"]
-    found = question_store.find_open(conn, decision_store.series_key(series), "signature", str(sig_text))
-    if found is None:
-        return ["its junk scan opens it as a question"]
-    holds = found.unsure or found.reviews >= review_limit
-    held = " (it holds the chapter: decide it first)" if holds else ""
-    return [f"it joins question {found.id}{held}"]
+    return ["its junk scan evaluates the offered page"]
 
 
 def _next_step(conn: db.Connection, chapter: db.Row) -> str:

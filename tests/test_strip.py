@@ -1244,7 +1244,6 @@ def test_junk_width_uses_mode_width_over_non_cover_pages_matching_strip_scan():
             "format": "jpg",
             "blank": False,
             "phash": None,
-            "junk_signature": None,
             "colour_class": "colour",
             "chroma": "420",
         }

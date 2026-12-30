@@ -1108,7 +1108,6 @@ def test_measure_pages_skips_thread_pool_when_not_needed(tmp_path: Path, monkeyp
             "height": measured2[0]["height"],
             "blank": measured2[0]["blank"],
             "phash": measured2[0]["phash"],
-            "junk_signature": measured2[0]["junk_signature"],
             "colour_class": measured2[0]["colour_class"],
         }
 
