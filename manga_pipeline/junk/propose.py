@@ -33,7 +33,7 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
-from manga_pipeline import images, strip
+from manga_pipeline import edit, images, strip
 from manga_pipeline.junk import (
     auto_rules,
     canvas,
@@ -425,7 +425,7 @@ def _page_junk_spans(
         u0, u1 = u["rows"]
         if u1 > p_top and u0 < p_end:
             raw.append((max(p_top, u0), min(p_end, u1)))
-    return canvas.merge_spans(raw)
+    return tuple(edit.merge_intervals(raw))
 
 
 def _clamp_cropped_sizes(
@@ -753,10 +753,7 @@ def _untrimmed_band_metrics(
     lp = next((p for p in cv.pages if p["page"] == sp["page"]), None)
     if lp is None:
         return None
-    im = native_cache.get(lp["path"])
-    if im is None:
-        im = strip.open_page(lp["path"])
-        native_cache[lp["path"]] = im
+    im = strip.cached_page(native_cache, lp["path"])
     arr = np.asarray(im)
     if u["page_end"] == "top":
         y0 = 0
@@ -838,7 +835,9 @@ def _mask_overlay_box(
 def _masked_taken_for(ctx: _EvidenceContext, u: segment.Unit) -> tuple[tuple[int, int], ...]:
     """Return merged rows of `opts.masked_taken` overlapping `u`, skipping self-masking of removed junk units."""
     r0, r1 = u["rows"]
-    merged = canvas.merge_spans([(max(r0, a), min(r1, b)) for a, b in ctx.opts.masked_taken if b > r0 and a < r1])
+    merged = tuple(
+        edit.merge_intervals((max(r0, a), min(r1, b)) for a, b in ctx.opts.masked_taken if b > r0 and a < r1)
+    )
     if not merged:
         return ()
     # Because spans are filtered and clamped to [r0, r1), sibling spans outside u cannot appear in merged.

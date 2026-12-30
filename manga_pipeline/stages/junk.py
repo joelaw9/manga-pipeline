@@ -154,17 +154,8 @@ class PageFiles(NamedTuple):
 
 
 def _write_raw_pages(pages: Sequence[tuple[str, bytes]], work: Path) -> tuple[list[Path], list[str]]:
-    if work.exists():
-        shutil.rmtree(work)
-    work.mkdir(parents=True)
-    paths: list[Path] = []
-    names: list[str] = []
-    for i, (name, data) in enumerate(pages):
-        path = work / f"{i:04d}{Path(name).suffix.lower()}"
-        path.write_bytes(data)
-        paths.append(path)
-        names.append(name)
-    return paths, names
+    paths = archive.write_page_files(pages, work)
+    return paths, [name for name, _ in pages]
 
 
 def extract(

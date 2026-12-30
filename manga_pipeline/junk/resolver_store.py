@@ -16,9 +16,9 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
-from manga_pipeline import db, images, workflow
+from manga_pipeline import db, workflow
 from manga_pipeline.db import sql
-from manga_pipeline.junk import dossier_store, keys, marks
+from manga_pipeline.junk import decision_store, dossier_store
 from manga_pipeline.replies import Json
 
 METHOD_VERSION = 1
@@ -198,34 +198,6 @@ def check_series_in_scope(series_key: str | None, environ: Mapping[str, str] | N
     return resolve_id, resolve_dir
 
 
-def _sig_matches(a: str, b: str) -> bool:
-    try:
-        sa, sb = images.sig_from_str(a), images.sig_from_str(b)
-    except ValueError:
-        return False
-    return not images.unsignable(sa) and not images.unsignable(sb) and images.matches(sa, sb)
-
-
-def _tpl_matches(a: str, b: str) -> bool:
-    try:
-        return bool(marks.same_variant(marks.Template.from_key(a), marks.Template.from_key(b)))
-    except (ValueError, OSError):
-        return False
-
-
-def keys_match(key_kind: str, a: str, b: str) -> bool:
-    """Return whether 2 keys of 1 kind are equal or near."""
-    if a == b:
-        return True
-    if key_kind == "signature":
-        return _sig_matches(a, b)
-    if key_kind == "wording":
-        return keys.wording_matches(a, b)
-    if key_kind == "template":
-        return _tpl_matches(a, b)
-    return False
-
-
 class _RawUnit(NamedTuple):
     series_id: int
     series_key: str
@@ -256,7 +228,7 @@ def _cluster_units(units: Sequence[_RawUnit]) -> list[list[_RawUnit]]:
         hit_indices = [
             idx
             for idx, keys_set in enumerate(cluster_keys)
-            if any(keys_match(u.key_kind, k, u.key_value) for k in keys_set)
+            if any(decision_store.keys_match(u.key_kind, k, u.key_value) for k in keys_set)
         ]
         if not hit_indices:
             idx = len(clusters)
@@ -354,8 +326,8 @@ def worklist(
 ) -> list[WorklistItem]:
     """Return near-key-grouped worklist items from current dossiers' `kept` judged units.
 
-    Matches `resolver_attempt` rows in Python via `keys_match` (never exact `md5` SQL joins) so near signatures,
-    similar wordings, and spot template variants share their attempt status.
+    Matches `resolver_attempt` rows in Python via `decision_store.keys_match` (never exact `md5` SQL joins) so near
+    signatures, similar wordings, and spot template variants share their attempt status.
     """
     raw = _load_kept_units(conn, series_key)
     if not raw:
@@ -371,7 +343,9 @@ def worklist(
         for group in _cluster_units(bucket):
             member_keys = tuple(dict.fromkeys(u.key_value for u in group))
             matched = [
-                att for att in bucket_attempts if any(keys_match(kkind, att.key_value, mk) for mk in member_keys)
+                att
+                for att in bucket_attempts
+                if any(decision_store.keys_match(kkind, att.key_value, mk) for mk in member_keys)
             ]
             last_att = matched[0] if matched else None
             attempted_current = any(att.method_version == METHOD_VERSION for att in matched)
@@ -484,7 +458,7 @@ def clear_attempt(
         deleted = 0
         for row in rows:
             rk, rv = str(row[0]), str(row[1])
-            if rv == key_value or keys_match(rk, rv, key_value):
+            if rv == key_value or decision_store.keys_match(rk, rv, key_value):
                 cur = conn.execute(
                     """DELETE FROM resolver_attempt
                        WHERE series_key = %s AND key_kind = %s

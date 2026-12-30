@@ -8,7 +8,7 @@ All coordinates are in native page pixels `[0, w] x [0, h]`, naming pages by dow
 """
 
 import itertools
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from typing import Literal, NotRequired, ReadOnly, TypedDict
 
 from manga_pipeline import images
@@ -517,18 +517,20 @@ def validate_edit(raw: Json) -> Edit:
     return {"version": 1, "ops": ops}
 
 
-def _subtract_intervals(lo: int, hi: int, taken: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
-    merged: list[tuple[int, int]] = []
-    for a, b in sorted(taken):
-        if b <= lo or a >= hi:
-            continue
-        ca, cb = max(lo, a), min(hi, b)
-        if ca >= cb:
-            continue
-        if merged and ca <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], cb))
+def merge_intervals(intervals: Iterable[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return sorted, merged non-empty half-open intervals `[a, b)` (overlapping or adjacent joined)."""
+    out: list[tuple[int, int]] = []
+    for a, b in sorted((s, e) for s, e in intervals if s < e):
+        if out and a <= out[-1][1]:
+            out[-1] = (out[-1][0], max(out[-1][1], b))
         else:
-            merged.append((ca, cb))
+            out.append((a, b))
+    return out
+
+
+def subtract_intervals(lo: int, hi: int, taken: Sequence[tuple[int, int]]) -> list[tuple[int, int]]:
+    """Return sorted non-empty sub-intervals of `[lo, hi)` not covered by `taken`."""
+    merged = merge_intervals((max(lo, a), min(hi, b)) for a, b in taken if b > lo and a < hi)
     out: list[tuple[int, int]] = []
     pos = lo
     for a, b in merged:
@@ -547,11 +549,11 @@ def surviving_row_spans(height: int, removed: Sequence[tuple[int, int]]) -> list
         raise ValueError(msg)
     if height == 0:
         return []
-    return _subtract_intervals(0, height, removed)
+    return subtract_intervals(0, height, removed)
 
 
 def _interval_covered(lo: int, hi: int, taken: Sequence[tuple[int, int]]) -> bool:
-    return not _subtract_intervals(lo, hi, taken)
+    return not subtract_intervals(lo, hi, taken)
 
 
 def _collect_removed_pages(ops: Sequence[EditOp], page_heights: Mapping[int, int]) -> dict[int, RemovePageOp]:
@@ -595,7 +597,7 @@ def _clip_row_ops(
             msg = f"edit remove_rows {op['rows']!r} is out of bounds for page {p} height {h}"
             raise EditError(msg)
         taken = taken_by_page.setdefault(p, [])
-        parts = _subtract_intervals(y0, y1, taken)
+        parts = subtract_intervals(y0, y1, taken)
         if not parts:
             continue
         causes_by_page.setdefault(p, []).append(op["cause"])

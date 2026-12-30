@@ -246,19 +246,6 @@ def _read_cbz(cbz: Path) -> tuple[list[tuple[str, bytes, strip.Size]], str]:
     return pages, archive.sha1s_digest(sha1s) or ""
 
 
-def _write_extracted(pages: Sequence[tuple[str, bytes, strip.Size]], work: Path) -> list[Path]:
-    """Write pre-read page bytes to local scratch `work` (never wrapped in `share_errors()`)."""
-    if work.exists():
-        shutil.rmtree(work)
-    work.mkdir(parents=True)
-    paths: list[Path] = []
-    for i, (name, data, _size) in enumerate(pages):
-        path = work / f"{i:04d}{Path(name).suffix.lower()}"
-        path.write_bytes(data)
-        paths.append(path)
-    return paths
-
-
 def _sweep_file(
     cfg: config.Config,
     series: SeriesInfo,
@@ -282,7 +269,7 @@ def _sweep_file(
         return SweepEntry(file, unreadable="no content pages")
     sizes = [size for _, _, size in raw_pages]
     try:
-        paths = _write_extracted(raw_pages, file_work)
+        paths = archive.write_page_files([(name, data) for name, data, _ in raw_pages], file_work)
         layout = "strip" if series.layout == "strip" else "pages"
         aspects = series.aspects if layout == "pages" else None
         seg = segment.segment_chapter(paths, names, sizes, layout=layout, aspects=aspects)

@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from manga_pipeline import archive, config, db, errors, images, retention, strip, workflow
 from manga_pipeline.junk import (
@@ -30,15 +30,7 @@ from manga_pipeline.junk import (
     resolver_store,
     review,
     scan_store,
-    sheet_draw,
 )
-
-BOX_W = 4
-PAGE_CONTEXT_H, PAGE_GAP = 800, 8
-
-
-def _px(size: float) -> int:
-    return max(1, int(size + 1e-6))
 
 
 def _page_context(
@@ -51,24 +43,11 @@ def _page_context(
     """Return page `index` among its neighbours (`index - 1`, `index`, `index + 1`), boxed red."""
     decoded = images.open_flat(sources[index])[0].convert("RGB") if page is None else page
     near = [
-        (j, decoded if j == index else images.open_flat(sources[j])[0].convert("RGB"))
+        (j == index, decoded if j == index else images.open_flat(sources[j])[0].convert("RGB"))
         for j in (index - 1, index, index + 1)
         if 0 <= j < len(sources)
     ]
-    gaps = PAGE_GAP * (len(near) - 1)
-    h = _px(min(PAGE_CONTEXT_H, (question_store.UNIT_WIDTH - gaps) / sum(im.width / im.height for _, im in near)))
-    near = [(j, im.resize((_px(im.width * h / im.height), h))) for j, im in near]
-    context = Image.new("RGB", (sum(im.width for _, im in near) + gaps, h), "white")
-    draw = ImageDraw.Draw(context)
-    x = 0
-    for j, im in near:
-        context.paste(im, (x, 0))
-        if j == index:
-            scale = h / decoded.height
-            x0, y0, x1, y1 = [round(v * scale) for v in box] if box is not None else [0, 0, im.width, h]
-            draw.rectangle((x + x0, y0, x + max(x0, x1 - 1), max(y0, y1 - 1)), outline=sheet_draw.RED, width=BOX_W)
-        x += im.width + PAGE_GAP
-    return context
+    return question_store.compose_page_context(near, decoded.height, box)
 
 
 SCRATCH = "junk-inspect"
@@ -192,16 +171,21 @@ def _read_contact_pages(
     return len(names), selected, decoded
 
 
+def _open_page_names(z: zipfile.ZipFile, label: str, page: int) -> list[str]:
+    names = archive.archive_pages(z.namelist())
+    if not names:
+        msg = f"{label} has no pages"
+        raise workflow.Refused(msg)
+    if page < 0 or page >= len(names):
+        msg = f"{label}: page {page} out of range (0..{len(names) - 1})"
+        raise workflow.Refused(msg)
+    return names
+
+
 def _read_single_page(cbz: Path, label: str, page: int) -> tuple[int, tuple[int, int], Image.Image]:
     """Open `cbz`, validate `page`, and render `page` among its neighbours reading only those 1-3 members."""
     with _open_zip(cbz, label) as z:
-        names = archive.archive_pages(z.namelist())
-        if not names:
-            msg = f"{label} has no pages"
-            raise workflow.Refused(msg)
-        if page < 0 or page >= len(names):
-            msg = f"{label}: page {page} out of range (0..{len(names) - 1})"
-            raise workflow.Refused(msg)
+        names = _open_page_names(z, label, page)
         lo, hi = max(0, page - 1), min(len(names), page + 2)
         try:
             raw = [z.read(names[j]) for j in range(lo, hi)]
@@ -234,13 +218,7 @@ def _validate_options(page: int | None, opts: InspectOptions) -> None:
 def _read_target_page(cbz: Path, label: str, page: int) -> tuple[int, Image.Image]:
     """Open `cbz`, validate `page`, and decode only `names[page]`."""
     with _open_zip(cbz, label) as z:
-        names = archive.archive_pages(z.namelist())
-        if not names:
-            msg = f"{label} has no pages"
-            raise workflow.Refused(msg)
-        if page < 0 or page >= len(names):
-            msg = f"{label}: page {page} out of range (0..{len(names) - 1})"
-            raise workflow.Refused(msg)
+        names = _open_page_names(z, label, page)
         try:
             target = images.open_flat(z.read(names[page]))[0].convert("RGB")
         except images.DECODE_ERRORS as e:
@@ -319,6 +297,55 @@ def _render_target(
     ]
 
 
+class _InspectReq(NamedTuple):
+    target_id: int
+    page: int | None
+    review_id: str | None
+    opts: InspectOptions | None
+    is_file: bool
+
+
+def _inspect(cfg: config.Config, req: _InspectReq) -> list[str]:
+    target_id, page, review_id, is_file = req.target_id, req.page, req.review_id, req.is_file
+    opt = InspectOptions() if req.opts is None else req.opts
+    _validate_options(page, opt)
+    label = f"file {target_id}" if is_file else f"chapter {target_id}"
+    with db.read_only_snapshot(cfg) as conn:
+        if is_file:
+            row = conn.execute(
+                "SELECT * FROM published_file WHERE id = %s AND state = 'confirmed'",
+                (target_id,),
+            ).fetchone()
+            missing = f"no confirmed published file {target_id}"
+        else:
+            row = conn.execute("SELECT * FROM chapter WHERE id = %s", (target_id,)).fetchone()
+            missing = f"no chapter {target_id}"
+        if row is None:
+            raise workflow.Refused(missing)
+        series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (row["series_id"],))
+        review.check_series_in_scope(conn, series, label, review_id)
+        resolver_store.check_series_in_scope(series["rules_key"])
+        by_page = {} if is_file else _open_questions_by_page(cfg, conn, series, row)
+        pub_fallback = None if is_file else cut.published_file_for_chapter(conn, row)
+    if is_file:
+        cbz = _usable_local(cfg, row["original"]) or _usable_local(cfg, row["library_path"])
+        no_cbz = f"file {target_id}: no usable original or library file found"
+        target_info = (f"inspect-f{target_id}", f"--file {target_id}")
+    else:
+        cbz = _find_cbz(cfg, row, pub_fallback)
+        no_cbz = f"chapter {target_id}: no usable download, retention original, or published file found"
+        target_info = (f"inspect-{target_id}", str(target_id))
+    if cbz is None:
+        raise workflow.Refused(no_cbz)
+    return _render_target(
+        cfg,
+        _RenderTarget(cbz, label, target_info[0], target_info[1], by_page),
+        page,
+        review_id,
+        opt,
+    )
+
+
 def inspect_chapter(
     cfg: config.Config,
     chapter_id: int,
@@ -328,29 +355,7 @@ def inspect_chapter(
     opts: InspectOptions | None = None,
 ) -> list[str]:
     """Render edge + open-question pages (or 1 page with neighbours or rulers) of `chapter_id`."""
-    opt = InspectOptions() if opts is None else opts
-    _validate_options(page, opt)
-    with db.read_only_snapshot(cfg) as conn:
-        chapter = conn.execute("SELECT * FROM chapter WHERE id = %s", (chapter_id,)).fetchone()
-        if chapter is None:
-            msg = f"no chapter {chapter_id}"
-            raise workflow.Refused(msg)
-        series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (chapter["series_id"],))
-        review.check_series_in_scope(conn, series, f"chapter {chapter_id}", review_id)
-        resolver_store.check_series_in_scope(series["rules_key"])
-        by_page = _open_questions_by_page(cfg, conn, series, chapter)
-        pub_fallback = cut.published_file_for_chapter(conn, chapter)
-    cbz = _find_cbz(cfg, chapter, pub_fallback)
-    if cbz is None:
-        msg = f"chapter {chapter_id}: no usable download, retention original, or published file found"
-        raise workflow.Refused(msg)
-    return _render_target(
-        cfg,
-        _RenderTarget(cbz, f"chapter {chapter_id}", f"inspect-{chapter_id}", str(chapter_id), by_page),
-        page,
-        review_id,
-        opt,
-    )
+    return _inspect(cfg, _InspectReq(chapter_id, page, review_id, opts, is_file=False))
 
 
 def inspect_file(
@@ -362,27 +367,4 @@ def inspect_file(
     opts: InspectOptions | None = None,
 ) -> list[str]:
     """Render edge pages (or 1 page with neighbours or rulers) of confirmed published `file_id`."""
-    opt = InspectOptions() if opts is None else opts
-    _validate_options(page, opt)
-    with db.read_only_snapshot(cfg) as conn:
-        pub = conn.execute(
-            "SELECT * FROM published_file WHERE id = %s AND state = 'confirmed'",
-            (file_id,),
-        ).fetchone()
-        if pub is None:
-            msg = f"no confirmed published file {file_id}"
-            raise workflow.Refused(msg)
-        series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (pub["series_id"],))
-        review.check_series_in_scope(conn, series, f"file {file_id}", review_id)
-        resolver_store.check_series_in_scope(series["rules_key"])
-    cbz = _usable_local(cfg, pub["original"]) or _usable_local(cfg, pub["library_path"])
-    if cbz is None:
-        msg = f"file {file_id}: no usable original or library file found"
-        raise workflow.Refused(msg)
-    return _render_target(
-        cfg,
-        _RenderTarget(cbz, f"file {file_id}", f"inspect-f{file_id}", f"--file {file_id}", {}),
-        page,
-        review_id,
-        opt,
-    )
+    return _inspect(cfg, _InspectReq(file_id, page, review_id, opts, is_file=True))

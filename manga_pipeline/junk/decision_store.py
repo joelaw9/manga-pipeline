@@ -1542,6 +1542,34 @@ def _emb_version(conn: db.Connection, model_sha: str) -> EmbeddingVersion:
     )
 
 
+def _sig_matches(a: str, b: str) -> bool:
+    try:
+        sa, sb = images.sig_from_str(a), images.sig_from_str(b)
+    except ValueError:
+        return False
+    return not images.unsignable(sa) and not images.unsignable(sb) and images.matches(sa, sb)
+
+
+def _tpl_matches(a: str, b: str) -> bool:
+    try:
+        return bool(marks.same_variant(marks.Template.from_key(a), marks.Template.from_key(b)))
+    except (ValueError, OSError):
+        return False
+
+
+def keys_match(key_kind: str, a: str, b: str) -> bool:
+    """Return whether 2 keys of 1 kind are equal or near."""
+    if a == b:
+        return True
+    if key_kind == "signature":
+        return _sig_matches(a, b)
+    if key_kind == "wording":
+        return keys.wording_matches(a, b)
+    if key_kind == "template":
+        return _tpl_matches(a, b)
+    return False
+
+
 # SQL fragment matching active non-ML signature-keyed `content`/`junk` decisions eligible for embeddings.
 # Table alias must be `d`; placeholder order is `(ML, NO_TRAIN)`.
 EMBEDDABLE_DECISION_SQL = """d.active

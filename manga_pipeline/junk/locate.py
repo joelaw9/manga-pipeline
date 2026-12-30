@@ -186,7 +186,7 @@ def _names_site(line: str, words: ocr.WordLists) -> bool:
 def _matches(seg: segment.SegmentResult, item: resolver_store.WorklistItem) -> list[segment.Unit]:
     """Return every unit matching the item's own key or another key of its group, exact own-key matches first."""
     keys = (item.key_value, *(k for k in item.member_keys if k != item.key_value))
-    matched = [u for u in seg.units if any(resolver_store.keys_match("signature", u["signature"], k) for k in keys)]
+    matched = [u for u in seg.units if any(decision_store.keys_match("signature", u["signature"], k) for k in keys)]
     return sorted(matched, key=lambda u: 0 if u["signature"] == item.key_value else 1)
 
 

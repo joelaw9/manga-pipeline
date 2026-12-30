@@ -265,6 +265,17 @@ def open_page(path: str | Path, mode: str = "RGB") -> Image.Image:
     return images.open_flat(path)[0].convert(mode)
 
 
+def cached_page(cache: dict[str, Image.Image] | None, path: str | Path) -> Image.Image:
+    """Return `open_page(path)`, caching by `str(path)` when `cache` is provided."""
+    key = str(path)
+    if cache is not None and key in cache:
+        return cache[key]
+    im = open_page(path)
+    if cache is not None:
+        cache[key] = im
+    return im
+
+
 def edge_rows(im: Image.Image, width: int = 400, rows: int = 6) -> EdgeRows:
     """(top rows, bottom rows) of a page at `width`, luma: what seam_score compares across a join."""
     g = im.convert("L")

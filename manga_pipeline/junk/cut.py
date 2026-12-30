@@ -29,7 +29,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-from manga_pipeline import archive, config, db, errors, images, retention, strip, workflow
+from manga_pipeline import archive, config, db, edit, errors, images, retention, strip, workflow
 from manga_pipeline.junk import (
     badges,
     canvas,
@@ -335,7 +335,7 @@ def dossier_removed_by_page(
             span = _op_removed_span(op, page_heights)
             if span is not None:
                 raw.setdefault(span[0], []).append(span[1])
-    return {p: list(canvas.merge_spans(spans)) for p, spans in raw.items()}, False
+    return {p: edit.merge_intervals(spans) for p, spans in raw.items()}, False
 
 
 class _DossierRefusalCtx(NamedTuple):
@@ -788,15 +788,11 @@ def _draw_strip_seam_sheet(
     strip_im = canvas.render_rows(cv, a, b).resize((sw, sh))
     pg = sheet_draw.SheetPage(a, b, scale, sh)
     visible_pages = {p["page"] for p in cv.pages if p["th"] > 0}
-    canvas_removed = list(
-        canvas.merge_spans(
-            [
-                canvas.from_page_span(cv, p_idx, y0, y1)
-                for p_idx, spans in ctx.removed_by_page.items()
-                if p_idx in visible_pages
-                for y0, y1 in spans
-            ]
-        )
+    canvas_removed = edit.merge_intervals(
+        canvas.from_page_span(cv, p_idx, y0, y1)
+        for p_idx, spans in ctx.removed_by_page.items()
+        if p_idx in visible_pages
+        for y0, y1 in spans
     )
     if canvas_removed:
         sheet_draw.washed(strip_im, pg, canvas_removed)
@@ -1325,16 +1321,7 @@ def _kept_violation(
 
 
 def _remaining_px(height: int, intervals: Sequence[tuple[int, int]]) -> int:
-    merged: list[tuple[int, int]] = []
-    for a, b in sorted(intervals):
-        lo, hi = max(0, a), min(height, b)
-        if lo >= hi:
-            continue
-        if merged and lo <= merged[-1][1]:
-            merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
-        else:
-            merged.append((lo, hi))
-    return height - sum(b - a for a, b in merged)
+    return sum(b - a for a, b in edit.surviving_row_spans(height, intervals))
 
 
 class _Band(NamedTuple):

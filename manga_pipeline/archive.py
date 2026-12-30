@@ -9,11 +9,12 @@ fsynced on POSIX), so a reader never sees half a file and a failed write leaves 
 import hashlib
 import os
 import re
+import shutil
 import struct
 import sys
 import zipfile
 import zlib
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from pathlib import Path, PurePosixPath
 
 from manga_pipeline import errors
@@ -403,6 +404,19 @@ def test(cbz: Path, size: int) -> None:
     if bad is not None:
         msg = f"{cbz}: member {bad} fails its CRC"
         raise zipfile.BadZipFile(msg)
+
+
+def write_page_files(pages: Sequence[tuple[str, bytes]], work: Path) -> list[Path]:
+    """Empty `work` and write `(name, data)` pages as `{i:04d}{suffix.lower()}`; return the written paths."""
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+    paths: list[Path] = []
+    for i, (name, data) in enumerate(pages):
+        path = work / f"{i:04d}{Path(name).suffix.lower()}"
+        path.write_bytes(data)
+        paths.append(path)
+    return paths
 
 
 def place_new(staged: Path, target: Path) -> None:

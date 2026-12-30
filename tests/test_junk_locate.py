@@ -226,7 +226,7 @@ def test_the_exact_unit_wins_over_an_earlier_near_one_and_places_are_capped(site
     with closing(db.connect(site.cfg)) as conn:
         fid = publish(conn, site.cfg, cbz)
         key = key_of_red(cbz, tmp_path, "pages")
-        monkeypatch.setattr(resolver_store, "keys_match", lambda _kind, _a, _b: True)  # every unit is near the key
+        monkeypatch.setattr(decision_store, "keys_match", lambda _kind, _a, _b: True)  # every unit is near the key
         (found,) = locate.locate(site.cfg, conn, [item(fid, key)], tmp_path / "work", dest)
     assert found.total == len(boxes)
     assert [p.page for p in found.places] == [1] * locate.MAX_PLACES, "the unit with the item's own key is read"
@@ -816,7 +816,7 @@ def test_locate_filters_dossier_removed_lines_with_cover_and_digest_check(site, 
     actual_digest = archive.pages_digest(cbz)
     assert actual_digest is not None
     read_red(monkeypatch, SITE_LINE)
-    monkeypatch.setattr(resolver_store, "keys_match", lambda _kind, _a, _b: True)
+    monkeypatch.setattr(decision_store, "keys_match", lambda _kind, _a, _b: True)
     dest = tmp_path / "dest"
     dest.mkdir()
     with closing(db.connect(site.cfg)) as conn:
