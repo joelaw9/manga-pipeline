@@ -111,8 +111,12 @@ def child_config(cfg: config.Config) -> config.MachineConfig:
     return out
 
 
-def child_env(token: str | None, review_id: str, environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Return Claude's environment: the OS variables present, PYTHONPATH, the token, and the review id."""
+def base_env(
+    token: str | None,
+    extra: Mapping[str, str],
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return Claude's minimal OS environment, PYTHONPATH, OAuth token, and caller `extra` variables."""
     if token is None:
         msg = "junk.claude_token is not set: Claude cannot log in"
         raise ReviewError(msg)
@@ -121,8 +125,13 @@ def child_env(token: str | None, review_id: str, environ: Mapping[str, str] | No
     env = {n: environ[n] for n in names if n in environ}
     env["PYTHONPATH"] = str(config.ROOT)
     env["CLAUDE_CODE_OAUTH_TOKEN"] = token
-    env[review.REVIEW_ID_VARIABLE] = review_id
+    env.update(extra)
     return env
+
+
+def child_env(token: str | None, review_id: str, environ: Mapping[str, str] | None = None) -> dict[str, str]:
+    """Return Claude's environment: the OS variables present, PYTHONPATH, the token, and the review id."""
+    return base_env(token, {review.REVIEW_ID_VARIABLE: review_id}, environ)
 
 
 def join_command(parts: Iterable[str]) -> str:
@@ -181,19 +190,40 @@ def claude_command(cfg: config.Config, allowed: Sequence[str], add_dirs: Sequenc
     return argv
 
 
-def _meta(
+def record_run_meta(
     conn: db.Connection,
+    owner: str,
     values: Iterable[tuple[str, str]],
     *,
     first_start: str | None = None,
     clear_first_start: bool = False,
 ) -> None:
+    """Persist `<owner>.*` run metadata keys (and optional `first_start` set/clear) in 1 transaction."""
     with db.transaction(conn):
-        db.meta_set_many(conn, [(f"junk-review.{k}", v) for k, v in values])
+        db.meta_set_many(conn, [(f"{owner}.{k}", v) for k, v in values])
         if first_start is not None:
-            db.meta_set_if_absent(conn, "junk-review.first_start", first_start)
+            db.meta_set_if_absent(conn, f"{owner}.first_start", first_start)
         if clear_first_start:
-            db.meta_delete(conn, "junk-review.first_start")
+            db.meta_delete(conn, f"{owner}.first_start")
+
+
+def record_session_end(conn: db.Connection, owner: str, result: str) -> bool:
+    """Record `last_end`, `last_result` (and `last_success` + clear `first_start` when ok); return `ok`."""
+    end = db.now(conn)
+    ok = result.startswith("ok")
+    pairs = [("last_end", end), ("last_result", result)]
+    if ok:
+        pairs.append(("last_success", end))
+    record_run_meta(conn, owner, pairs, clear_first_start=ok)
+    return ok
+
+
+def prepare_child_cli(cfg: config.Config, folder: Path, session_id: str) -> str:
+    """Create `folder`, write redacted child config YAML `<session_id>.yaml`, and return the CLI prefix."""
+    folder.mkdir(parents=True, exist_ok=True)
+    child = folder / f"{session_id}.yaml"
+    child.write_bytes(yaml.safe_dump(child_config(cfg), sort_keys=False).encode("utf-8"))
+    return join_command([sys.executable, "-m", "manga_pipeline.cli", "--config", str(child), "junk"])
 
 
 class Call(NamedTuple):
@@ -238,10 +268,7 @@ def _build_manifest(
 
 def _run_session(cfg: config.Config, conn: db.Connection, folder: Path, review_id: str) -> tuple[str, bool, bool]:
     """Build config, list questions, build manifest, and invoke Claude; returns `(result, ran, unreachable)`."""
-    folder.mkdir(parents=True)
-    child = folder / f"{review_id}.yaml"
-    child.write_bytes(yaml.safe_dump(child_config(cfg), sort_keys=False).encode("utf-8"))
-    prefix = join_command([sys.executable, "-m", "manga_pipeline.cli", "--config", str(child), "junk"])
+    prefix = prepare_child_cli(cfg, folder, review_id)
     try:
         cmd = command(cfg, prefix)
         env = child_env(cfg["junk"]["claude_token"], review_id)
@@ -290,7 +317,7 @@ def _run_cleanup(cfg: config.Config, conn: db.Connection) -> bool:
             gone_q = question_store.cleanup(cfg, conn)
     except workflow.Unreachable as e:
         log.warning("junk review: unreachable (%s), review ended", e)
-        _meta(conn, [("last_end", db.now(conn)), ("last_result", f"unreachable: {e.service}")])
+        record_run_meta(conn, "junk-review", [("last_end", db.now(conn)), ("last_result", f"unreachable: {e.service}")])
         return False
     if gone_q:
         log.info("junk review: %d closed question(s) cleaned up", gone_q)
@@ -312,7 +339,7 @@ def _sync_embeddings(cfg: config.Config, conn: db.Connection) -> None:
 def run(cfg: config.Config, conn: db.Connection) -> None:
     """Run 1 review. Raises ReviewError when Claude's run failed; reviews count on ok or permission denials only."""
     start = db.now(conn)
-    _meta(conn, [("last_start", start)], first_start=start)
+    record_run_meta(conn, "junk-review", [("last_start", start)], first_start=start)
     with db.transaction(conn):
         conn.execute("UPDATE question SET review_open = 0 WHERE review_open = 1")  # left by a killed review
     if not _run_cleanup(cfg, conn):
@@ -324,8 +351,7 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
     held = _held(cfg, conn)
     if held is not None:
         log.info("junk review: %s", held)
-        end = db.now(conn)
-        _meta(conn, [("last_end", end), ("last_result", held), ("last_success", end)], clear_first_start=True)
+        record_session_end(conn, "junk-review", held)
         return
     review_id = uuid.uuid4().hex
     result, ran, unreachable, terminated, ok = "error: not run", False, False, False, False
@@ -341,13 +367,7 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
         if not terminated:
             with db.transaction(conn):
                 counted, unsure = question_store.finish_review(conn, review_id, ran=ran, review_limit=limit)
-            end = db.now(conn)
-            ok = result.startswith("ok")
-            _meta(
-                conn,
-                [("last_end", end), ("last_result", result)] + ([("last_success", end)] if ok else []),
-                clear_first_start=ok,
-            )
+            ok = record_session_end(conn, "junk-review", result)
             log.info("junk review %s: %s; %d question(s) reviewed, %d unsure", review_id, result, counted, unsure)
     if ran:
         _sync_embeddings(cfg, conn)

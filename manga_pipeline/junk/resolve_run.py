@@ -21,16 +21,12 @@ safeguarded for unapplied files in the cluster) without invoking Claude when non
 
 import logging
 import math
-import os
 import shutil
-import sys
 import time
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
-
-import yaml
 
 from manga_pipeline import config, db, errors, pause, workflow
 from manga_pipeline.junk import badges, locate, question_store, reach, resolver_store, review_run
@@ -54,20 +50,17 @@ def child_env(
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     """Return Claude's minimal environment with `MANGA_JUNK_RESOLVE_ID` and `MANGA_JUNK_RESOLVE_DIR`."""
-    if token is None:
-        msg = "junk.claude_token is not set: Claude cannot log in"
-        raise review_run.ReviewError(msg)
-    environ = os.environ if environ is None else environ
-    names = review_run.OS_VARIABLES + (review_run.WINDOWS_VARIABLES if os.name == "nt" else ())
-    env = {n: environ[n] for n in names if n in environ}
-    env["PYTHONPATH"] = str(config.ROOT)
-    env["CLAUDE_CODE_OAUTH_TOKEN"] = token
-    env[resolver_store.RESOLVE_ID_VARIABLE] = resolve_id
-    env[resolver_store.RESOLVE_DIR_VARIABLE] = str(resolve_dir)
-    env["BASH_DEFAULT_TIMEOUT_MS"] = BASH_TIMEOUT_MS
-    env["BASH_MAX_TIMEOUT_MS"] = BASH_TIMEOUT_MS
-    env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] = "1"
-    return env
+    return review_run.base_env(
+        token,
+        {
+            resolver_store.RESOLVE_ID_VARIABLE: resolve_id,
+            resolver_store.RESOLVE_DIR_VARIABLE: str(resolve_dir),
+            "BASH_DEFAULT_TIMEOUT_MS": BASH_TIMEOUT_MS,
+            "BASH_MAX_TIMEOUT_MS": BASH_TIMEOUT_MS,
+            "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
+        },
+        environ,
+    )
 
 
 def command(cfg: config.Config, prefix: str, resolve_dir: Path) -> list[str]:
@@ -84,21 +77,6 @@ def command(cfg: config.Config, prefix: str, resolve_dir: Path) -> list[str]:
         f"Bash({prefix} resolve-record *)",
     ]
     return review_run.claude_command(cfg, allowed, [resolve_dir, candidates_dir])
-
-
-def _meta(
-    conn: db.Connection,
-    values: Iterable[tuple[str, str]],
-    *,
-    first_start: str | None = None,
-    clear_first_start: bool = False,
-) -> None:
-    with db.transaction(conn):
-        db.meta_set_many(conn, [(f"{OWNER}.{k}", v) for k, v in values])
-        if first_start is not None:
-            db.meta_set_if_absent(conn, "junk-resolve.first_start", first_start)
-        if clear_first_start:
-            db.meta_delete(conn, "junk-resolve.first_start")
 
 
 def _select_batch(conn: db.Connection, cfg: config.Config) -> list[resolver_store.WorklistItem]:
@@ -345,12 +323,9 @@ def _record_covered(
 
 def _run_session(cfg: config.Config, conn: db.Connection, session: _SessionCtx) -> _SessionResult:
     items, folder, resolve_id, resolve_dir = session
-    folder.mkdir(parents=True, exist_ok=True)
     resolve_dir.mkdir(parents=True, exist_ok=True)
     # Keep redacted child YAML in parent `folder` so Read(<resolve_dir>/**) sees only sheets, pictures & scope.json.
-    child = folder / f"{resolve_id}.yaml"
-    child.write_bytes(yaml.safe_dump(review_run.child_config(cfg), sort_keys=False).encode("utf-8"))
-    prefix = review_run.join_command([sys.executable, "-m", "manga_pipeline.cli", "--config", str(child), "junk"])
+    prefix = review_run.prepare_child_cli(cfg, folder, resolve_id)
     try:
         cmd = command(cfg, prefix, resolve_dir)
         env = child_env(cfg["junk"]["claude_token"], resolve_id, resolve_dir)
@@ -402,7 +377,7 @@ def _run_one_batch(
 ) -> bool:
     """Run 1 session over `items`, updating meta and cleaning scratch; return whether the drain may continue."""
     start = db.now(conn)
-    _meta(conn, [("last_start", start)], first_start=start)
+    review_run.record_run_meta(conn, OWNER, [("last_start", start)], first_start=start)
     resolve_id = uuid.uuid4().hex
     resolve_dir = folder / resolve_id
     scope_items: tuple[resolver_store.ScopeItem, ...] = ()
@@ -420,15 +395,9 @@ def _run_one_batch(
     finally:
         shutil.rmtree(folder, ignore_errors=True)
         if not terminated:
-            ok = result.startswith("ok")
-            if ok:
+            if result.startswith("ok"):
                 _record_missing_attempts(conn, scope_items)
-            end = db.now(conn)
-            _meta(
-                conn,
-                [("last_end", end), ("last_result", result)] + ([("last_success", end)] if ok else []),
-                clear_first_start=ok,
-            )
+            ok = review_run.record_session_end(conn, OWNER, result)
         log.info("junk resolve %s: %s; %d item(s)", resolve_id, "terminated" if terminated else result, len(items))
     if not unreachable and not ok:
         raise review_run.ReviewError(result)
@@ -444,7 +413,7 @@ def run(cfg: config.Config, conn: db.Connection, *, scheduled: bool = False) -> 
     folder = config.abs_path(cfg["paths"]["scratch"]) / SCRATCH
     shutil.rmtree(folder, ignore_errors=True)
     start = db.now(conn)
-    _meta(conn, [("last_start", start)], first_start=start)
+    review_run.record_run_meta(conn, OWNER, [("last_start", start)], first_start=start)
     sessions = 0
     while True:
         if sessions > 0:
@@ -462,12 +431,7 @@ def run(cfg: config.Config, conn: db.Connection, *, scheduled: bool = False) -> 
         if not items:
             if sessions == 0:
                 log.info("junk resolve: nothing on worklist")
-                end = db.now(conn)
-                _meta(
-                    conn,
-                    [("last_end", end), ("last_result", "ok: nothing to resolve"), ("last_success", end)],
-                    clear_first_start=True,
-                )
+                review_run.record_session_end(conn, OWNER, "ok: nothing to resolve")
             else:
                 log.info("junk resolve: worklist drained after %d session(s)", sessions)
             return
