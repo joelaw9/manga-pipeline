@@ -18,12 +18,13 @@ import time
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import ClassVar
 
 import numpy as np
 from numpy.typing import NDArray
 from PIL import Image
 
-from manga_pipeline import images
+from manga_pipeline import errors, images
 
 log = logging.getLogger(__name__)
 
@@ -37,8 +38,10 @@ _INIT_STRUCT, _SCORE_STRUCT = 1, 4
 RGB_NDIM = 3  # an RGB image array: (height, width, channel)
 
 
-class VshipError(RuntimeError):
+class VshipError(errors.MachineFaultError):
     """The Vship library did not load, the GPU check failed, or a Vship call returned an error."""
+
+    service: ClassVar[str] = "gpu"
 
 
 class _Sub(ctypes.Structure):

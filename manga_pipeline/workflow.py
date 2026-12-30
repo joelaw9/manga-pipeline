@@ -195,7 +195,8 @@ class Context:
     failed: set[int] = field(default_factory=set)
     # Chapters left ready for the next run (RecordRetryError): not claimed again in this run.
     deferred: set[int] = field(default_factory=set)
-    # {stage: service} for the stages whose service was unreachable in this run: not claimed again until a later run.
+    # {stage: service} for the stages whose service was unreachable, or failed on this machine (MachineFaultError), in
+    # this run: not claimed again until a later run.
     unreachable: dict[str, str] = field(default_factory=dict)
     # Outcomes of this run by kind: done, waiting, failed.
     counts: Counter[str] = field(default_factory=Counter)
@@ -412,7 +413,7 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None, *, 
     A chapter that replaces an adopted file (REPLACES_ADOPTED) after every other, then series Kavita knows before new
     series, then the oldest discovery, then id. Chapters of a needs_human series, out of scope, failed or deferred in
     this run, or
-    at a stage whose service was unreachable in this run are not picked; nor is a convert-stage chapter while its
+    at a stage in ctx.unreachable are not picked; nor is a convert-stage chapter while its
     series has a ready junk-stage chapter (a series' junk is decided before any of it converts), nor a scanned
     junk-stage chapter while its series has a ready junk-stage chapter not yet scanned (every one is scanned before any
     is decided; a scan is current while its series and content digest are the chapter's). In both of those gates a
@@ -577,8 +578,9 @@ def work(ctx: Context, chapter: db.Row, stage: Stage) -> OUTCOMES | ClaimLost | 
     Any exception from the stage is Failed, except Unreachable (and a share error, a full disk included, which is
     Unreachable("share"): share_errors): that leaves the chapter ready with its attempts unchanged, and the chapter's
     stage is not claimed again in this run; and except database lock timeouts and broken connections
-    (db.LockNotAvailable, db.OperationalError), which propagate so the run ends without charging an attempt. Returns the
-    outcome (the Unreachable for that case). An outcome dropped because a person changed the row meanwhile is neither
+    (db.LockNotAvailable, db.OperationalError), which propagate so the run ends without charging an attempt. After a
+    MachineFaultError, which is Failed too, the chapter's stage is not claimed again in this run. Returns the outcome
+    (the Unreachable for that case). An outcome dropped because a person changed the row meanwhile is neither
     logged as an outcome nor counted.
     """
     if db.in_transaction(ctx.conn):
@@ -606,6 +608,9 @@ def work(ctx: Context, chapter: db.Row, stage: Stage) -> OUTCOMES | ClaimLost | 
         raise
     except Exception as e:  # noqa: BLE001  # the stage boundary: whatever a stage raises is its chapter's failure
         outcome = Failed(f"{type(e).__name__}: {e}")
+        if isinstance(e, errors.MachineFaultError):
+            ctx.unreachable[chapter["stage"]] = e.service
+            log.warning("%s: %s failed; stage %s skipped for this run", ctx.part, e.service, chapter["stage"])
     checked = _checked_outcome(outcome, stage)
     outcome, recorded = _record_outcome(ctx, chapter, checked)
     if recorded:  # else _finish logged that it was dropped

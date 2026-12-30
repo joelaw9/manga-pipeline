@@ -10,7 +10,7 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import config, errors, images, rebuild_encode
-from manga_pipeline.convert import tools
+from manga_pipeline.convert import tools, vship
 from manga_pipeline.stages import convert
 
 from tests.builders import site_cfg
@@ -328,3 +328,24 @@ def test_encode_rebuilt_refuses_gif_animated_webp_and_cleans_up_on_tool_error(en
             rebuild_encode.EncodeOptions(11, "page", "rework-work-", rebuild_encode.PAGE_FORMATS),
         )
     assert _work_dirs(enc_cfg, "rework-work-") == [], "work dir removed after ToolError"
+
+
+@budget(load="fs", seconds=5)
+def test_encode_rebuilt_passes_a_scorer_error_on_and_cleans_up(enc_cfg):
+    """A scorer error is the machine's: it comes out as VshipError, not as the page's CommandError."""
+    im = _textured(42, 40, 40)
+    raw_avif = _encode_bytes(im, "AVIF", quality=85, speed=10, subsampling="4:2:0")
+
+    def gpu_lost(_ref, _dec):
+        msg = "GPU lost"
+        raise vship.VshipError(msg)
+
+    fake_convert.SCORE[0] = gpu_lost
+    with pytest.raises(vship.VshipError, match="GPU lost"):
+        rebuild_encode.encode_rebuilt(
+            enc_cfg,
+            [rebuild_encode.RebuiltMember(0, "001.avif", im, images.AVIF, raw_avif)],
+            {"gray": 75, "colour": 75},
+            rebuild_encode.EncodeOptions(12, "page", "rework-work-", rebuild_encode.PAGE_FORMATS),
+        )
+    assert _work_dirs(enc_cfg, "rework-work-") == [], "work dir removed after a scorer error"
