@@ -760,12 +760,12 @@ def junk_list(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print the open junk candidates to decide, 1 line each with its image paths (`junk list`).
 
     `--all` prints every open candidate; `--unsure` prints only open unsure candidates with the chapters each holds.
-    A candidate's line names its rest-of-card bundles (`bundle N`, each listed bundle of more than 1 member). Inside a
-    review, then 1 line per group of near candidates and 1 per bundle: its ids and its sheets.
+    Inside a review, then 1 line per group of near candidates: its ids and its sheets.
     """
     review_id = os.environ.get(review.REVIEW_ID_VARIABLE)
     mode: Literal["default", "all", "unsure"] = "all" if args.all else "unsure" if args.unsure else "default"
-    with _junk_db(cfg) as conn:
+    opener = closing(db.connect(cfg)) if review_id else db.read_only_snapshot(cfg)
+    with opener as conn:
         rows = review.listing(conn, cfg, review_id, everything=args.all, unsure=args.unsure)
         _lines(review.format_listing(cfg, conn, rows, review_id, mode=mode))
 
@@ -773,7 +773,7 @@ def junk_list(cfg: config.Config, args: argparse.Namespace) -> None:
 def junk_show(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print open junk candidates as junk/show.py words them (`junk show`), all or none."""
     review_id = os.environ.get(review.REVIEW_ID_VARIABLE)
-    with _junk_db(cfg) as conn:
+    with db.read_only_snapshot(cfg) as conn:
         rows = [review.get_open(conn, i, review_id) for i in args.ids]
         for row in rows:
             print("\n".join(show.lines(cfg, conn, row)))
@@ -863,7 +863,7 @@ def _decision_line(row: decision_store.DecisionRow, acts: dict[int, list[str]]) 
 
 def junk_rows(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print the decisions of a series, or every decision, active and not (`junk rows`)."""
-    with _junk_db(cfg) as conn:
+    with db.read_only_snapshot(cfg) as conn:
         if args.series is not None and decision_store.unknown_series(conn, [args.series]):
             msg = f"no series has the key {args.series!r}"
             raise workflow.Refused(msg)
@@ -877,7 +877,7 @@ def junk_row(cfg: config.Config, args: argparse.Namespace) -> None:
     if args.series and not args.where:
         msg = "--series goes with --where"
         raise workflow.Refused(msg)
-    with _junk_db(cfg) as conn:
+    with db.read_only_snapshot(cfg) as conn:
         rows: list[decision_store.DecisionRow] = []
         for i in args.ids:
             row = decision_store.get(conn, i)
@@ -1168,7 +1168,7 @@ COMMANDS: dict[str, Command] = {
     "series edit": Command((), None, None, EDIT_CHECKS, _unlocked(series_edit)),
     "series names": Command((), None, None, NAMES_CHECKS, _unlocked(series_names)),
     "series rename": Command((), X, "rename", RENAME_CHECKS, series_rename),
-    "naming diff": Command((), None, None, (), _unlocked(naming_diff)),
+    "naming diff": Command((), None, None, EDIT_CHECKS, _unlocked(naming_diff)),
     "rewrite drop": Command((), None, None, (), _unlocked(rewrite_drop)),
     "rewrite retry": Command((), None, None, (), _unlocked(rewrite_retry)),
     "rewrite rebuild": Command((), None, None, REBUILD_CHECKS, _unlocked(rewrite_rebuild)),

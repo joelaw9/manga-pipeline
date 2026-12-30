@@ -443,6 +443,26 @@ def test_status_on_a_database_lacking_a_step_exits_4(tmp_path, monkeypatch, caps
 
 
 @budget(load="db")
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["junk", "list"],
+        ["junk", "show", "1"],
+        ["junk", "rows"],
+        ["junk", "row", "1"],
+    ],
+)
+def test_read_only_junk_commands_on_a_database_lacking_a_step_exit_4(tmp_path, monkeypatch, capsys, argv):
+    cfg = adopted(tmp_path)
+    monkeypatch.delenv("MANGA_JUNK_REVIEW_ID", raising=False)
+    steps_with(tmp_path, monkeypatch, "0002_newer")
+    assert main(tmp_path, cfg, *argv) == 4
+    assert "not applied yet: 0002_newer" in capsys.readouterr().err
+    with closing(db.open_database(cfg, builds=False)) as conn:
+        assert conn.execute("SELECT 1 FROM schema_step WHERE name = '0002_newer'").fetchall() == []
+
+
+@budget(load="db")
 def test_part_on_a_database_from_a_newer_version_exits_4(tmp_path, capsys):
     cfg = adopted(tmp_path)
     with closing(db.connect(cfg)) as conn, db.transaction(conn):

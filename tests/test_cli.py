@@ -149,7 +149,7 @@ SPEC = {
         "rename.log",
         [*LOCKED, "share ownership", "workflow settings", "naming overrides", "service settings"],
     ),
-    "naming diff": (set(), None, []),
+    "naming diff": (set(), None, ["workflow settings", "share folders", "naming overrides"]),
     "rewrite drop": (set(), None, []),
     "rewrite retry": (set(), None, []),
     "rewrite rebuild": (set(), None, ["workflow settings", "share folders", "share free space"]),
@@ -1048,3 +1048,14 @@ def test_junk_offer_adds_share_folders_check_only_with_file(site, monkeypatch):
     assert cli.main([*prefix, "junk", "offer", "1", "3"]) == 0
     assert cli.main([*prefix, "junk", "offer", "--file", "1", "3"]) == 0
     assert seen == [[], ["share folders"]]
+
+
+@budget(load="db", seconds=5)
+def test_naming_diff_without_naming_overrides_exits_4(tmp_path, monkeypatch, capsys):
+    """`naming diff` runs EDIT_CHECKS and exits 4 when paths.naming_overrides is missing."""
+    site = Site(tmp_path, monkeypatch)
+    cfg = site.cfg
+    cfg["paths"]["naming_overrides"] = str(tmp_path / "missing-overrides")
+    cfg_path = str(config_file(tmp_path, cfg))
+    assert cli.main(["--config", cfg_path, "naming", "diff"]) == 4
+    assert "naming overrides" in capsys.readouterr().err
