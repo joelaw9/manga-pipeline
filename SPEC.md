@@ -29,7 +29,7 @@ discover, validate, junk, convert, comicinfo, publish, confirm. A stage ends don
 
 ## Conversion
 
-The convert stage re-encodes a chapter with the bulk converter's tools, route and gates (AVIF where the quality gates pass, else lossless, else untouched) into a store-mode CBZ in staging; it never writes the series folder. Rules: [docs/spec/pipeline.md](docs/spec/pipeline.md#conversion)
+The convert stage re-encodes a chapter (AVIF where the quality gates pass, else lossless, else untouched) into a store-mode CBZ in staging; it never writes the series folder. Rules: [docs/spec/pipeline.md](docs/spec/pipeline.md#conversion)
 
 ## Calibration
 
