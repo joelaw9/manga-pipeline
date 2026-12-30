@@ -18,6 +18,7 @@ wins against those templates count: on the sheets, in the printed totals and for
 import hashlib
 import json
 import shutil
+import threading
 import uuid
 import zipfile
 from collections.abc import Collection, Sequence
@@ -43,6 +44,8 @@ TILE_W = 480  # a flat matches sheet's tile width at most (px)
 TILE_COLUMNS = 3  # a flat matches sheet's tiles per row
 INFILL_PREVIEW_PAD = 48  # px surrounding page context around infill previews
 RESOLVE_INFILL_PREVIEW_MAX = 6  # max CPU LaMa infill tiles rendered on Call 1 inside `junk resolve`
+RESOLVE_WEAK_GRAD = 0.32  # cross-file edge-correlation floor flagging weak solid matches inside `junk resolve`
+PAINT_LOOKS_MAX = 6  # max flagged cross-file hits rendered on Call 2 inside `junk resolve`
 SOURCE = "junk blank"
 
 type Points = tuple[tuple[int, int], ...]
@@ -448,36 +451,93 @@ def _check_paint_overlap(args: BlankArgs, inp: _Inputs, rgb: np.ndarray, new: _P
         raise workflow.Refused(msg)
 
 
+class PaintLook(NamedTuple):
+    """Worst flagged cross-file hit for a `junk resolve` `blank --infill` Call 2 check."""
+
+    label: str
+    cbz: Path
+    page: int
+    match: badges.Match
+    infill: bool
+    edge_ink: bool
+    flagged_count: int = 1
+
+
+def _edge_ink_label(label: str, *, edge_ink: bool) -> str:
+    return f"[edge ink!] {label}" if edge_ink else label
+
+
+def _paint_hit_key(m: badges.Match, page: int, *, edge_ink: bool) -> tuple[bool, float, float, float, int, images.Box]:
+    return (not edge_ink, m.grad, m.corr, -m.delta, page, m.tight)
+
+
+def _pick_worse_look(
+    rgb: np.ndarray,
+    surviving: Sequence[tuple[badges.Match, bool]],
+    where: tuple[str, Path, int],
+    best: tuple[tuple[bool, float, float, float, int, images.Box], PaintLook] | None,
+) -> tuple[tuple[tuple[bool, float, float, float, int, images.Box], PaintLook] | None, int]:
+    label, cbz, own_page = where
+    flagged = 0
+    for m, is_infill in surviving:
+        ei = outcome.mask_edge_ink(rgb, m.box, m.mask)
+        if not ei and m.grad >= RESOLVE_WEAK_GRAD:
+            continue
+        flagged += 1
+        cand_key = _paint_hit_key(m, own_page, edge_ink=ei)
+        if best is None or cand_key < best[0]:
+            best = (cand_key, PaintLook(label, cbz, own_page, m, is_infill, ei))
+    return best, flagged
+
+
+def _page_surviving_hits(
+    rgb: np.ndarray,
+    finds: badges.Finds,
+    new: _Proposed,
+) -> tuple[list[tuple[badges.Match, bool]], int]:
+    surviving: list[tuple[badges.Match, bool]] = [(m, False) for m in finds.matches]
+    if not new.infill:
+        return surviving, len(finds.skipped)
+    rejected = 0
+    for m in finds.skipped:
+        if (
+            outcome.paint_mask_covers_search(m.mask, m.box, new.badge.mask, m.tight)
+            and (outcome.infill_safety(rgb, m.box, m.mask)[0])
+        ):
+            surviving.append((m, True))
+        else:
+            rejected += 1
+    return surviving, rejected
+
+
 def _scan_one_paint_cbz(
     cbz: Path,
     new: _Proposed,
-) -> cut.Scan | None:
+    *,
+    label: str = "",
+    collect_look: bool = False,
+) -> tuple[cut.Scan, PaintLook | None] | None:
     pages = cut.read_cbz(cbz)
     if pages is None:
         return None
     hits = 0
     rejected = 0
-    for raw in pages.raws:
+    flagged = 0
+    best: tuple[tuple[bool, float, float, float, int, images.Box], PaintLook] | None = None
+    for i, raw in enumerate(pages.raws):
         try:
             rgb = cut.decode_scan_page(raw)
         except images.DECODE_ERRORS as e:
             if errors.is_share_error(e):
                 raise
             return None
-        finds = _won(rgb, new, pages.width)
-        hits += len(finds.matches)
-        if new.infill:
-            for m in finds.skipped:
-                if (
-                    outcome.paint_mask_covers_search(m.mask, m.box, new.badge.mask, m.tight)
-                    and (outcome.infill_safety(rgb, m.box, m.mask)[0])
-                ):
-                    hits += 1
-                else:
-                    rejected += 1
-        else:
-            rejected += len(finds.skipped)
-    return cut.Scan(hits, rejected)
+        surviving, rej = _page_surviving_hits(rgb, _won(rgb, new, pages.width), new)
+        hits += len(surviving)
+        rejected += rej
+        if collect_look and surviving:
+            best, page_flagged = _pick_worse_look(rgb, surviving, (label, cbz, pages.indexes[i]), best)
+            flagged += page_flagged
+    return cut.Scan(hits, rejected), None if best is None else best[1]._replace(flagged_count=flagged)
 
 
 def _run_paint_check(
@@ -486,12 +546,40 @@ def _run_paint_check(
     pub_rows: Sequence[db.Row],
     new: _Proposed,
 ) -> cut.CheckSummary:
-    return cut.scan_series_cbzs(
-        cfg,
-        open_rows,
-        pub_rows,
-        lambda _label, cbz: _scan_one_paint_cbz(cbz, new),
+    def _scan(_label: str, cbz: Path) -> cut.Scan | None:
+        res = _scan_one_paint_cbz(cbz, new)
+        return None if res is None else res[0]
+
+    return cut.scan_series_cbzs(cfg, open_rows, pub_rows, _scan)
+
+
+def _run_resolve_paint_check(
+    cfg: config.Config,
+    open_rows: Sequence[db.Row],
+    pub_rows: Sequence[db.Row],
+    new: _Proposed,
+    own_label: str,
+) -> tuple[cut.CheckSummary, list[PaintLook]]:
+    """Run the series paint check and collect worst cross-file `edge_ink` or low-`grad` looks."""
+    looks_by_label: dict[str, PaintLook] = {}
+    lock = threading.Lock()
+
+    def _scan(label: str, cbz: Path) -> cut.Scan | None:
+        res = _scan_one_paint_cbz(cbz, new, label=label, collect_look=label != own_label)
+        if res is None:
+            return None
+        scan, look = res
+        if look is not None:
+            with lock:
+                looks_by_label[label] = look
+        return scan
+
+    summary = cut.scan_series_cbzs(cfg, open_rows, pub_rows, _scan)
+    looks = sorted(
+        looks_by_label.values(),
+        key=lambda lk: (*_paint_hit_key(lk.match, lk.page, edge_ink=lk.edge_ink), lk.label),
     )
+    return summary, looks
 
 
 def _is_solid(args: BlankArgs) -> bool:
@@ -830,6 +918,8 @@ class _SavedSheets(NamedTuple):
     tile_paths: list[Path]
     rendered_infill: int
     total_infill: int
+    edge_ink_pages: tuple[int, ...] = ()
+    edge_ink_count: int = 0
 
 
 class _ResolveInfillPlan(NamedTuple):
@@ -840,8 +930,13 @@ class _ResolveInfillPlan(NamedTuple):
     total_infill: int
 
 
-def _partition_resolve_infill_hits(plan: _Plan, pages: _Pages, target_idx: int) -> _ResolveInfillPlan:
-    """Rank infill-eligible hits (named target first, then worst-scoring) and split at `RESOLVE_INFILL_PREVIEW_MAX`."""
+def _partition_resolve_infill_hits(
+    plan: _Plan,
+    pages: _Pages,
+    target_idx: int,
+    edge_ink_keys: Collection[tuple[int, images.Box]] = (),
+) -> _ResolveInfillPlan:
+    """Rank infill-eligible hits (target, own `edge_ink`, then worst score) and split at cap."""
     infill_hits: list[tuple[int, int, badges.Match]] = []
     ineligible_by_page: dict[int, list[badges.Match]] = {}
     for i, finds in enumerate(plan.found):
@@ -856,6 +951,7 @@ def _partition_resolve_infill_hits(plan: _Plan, pages: _Pages, target_idx: int) 
         infill_hits,
         key=lambda item: (
             not (item[0] == target_idx and badges.overlaps(item[2].tight, plan.box)),
+            (item[0], item[2].tight) not in edge_ink_keys,
             item[2].grad,
             item[2].corr,
             -item[2].delta,
@@ -906,6 +1002,33 @@ def _write_resolve_sheets(
     return path, tile_paths
 
 
+def _collect_own_edge_ink(
+    label: str,
+    plan: _Plan,
+    pages: _Pages,
+    target_idx: int,
+) -> tuple[list[int], set[tuple[int, images.Box]], tuple[int, ...]]:
+    """Scan hit pages 1 at a time and return indices with tiles, own `edge_ink` keys, and their pages."""
+    hit_indices: list[int] = []
+    edge_keys: set[tuple[int, images.Box]] = set()
+    edge_pages: set[int] = set()
+    for i, r in enumerate(pages.raws):
+        finds = plan.found[i]
+        if not (finds.matches or finds.skipped):
+            continue
+        hit_indices.append(i)
+        eligible = [m for m in finds.skipped if _infill_eligible(plan.new.badge, pages.laid[i], m)]
+        if not (finds.matches or eligible):
+            continue
+        page_rgb = plan.rgb if i == target_idx else cut.decode_page(label, r)
+        own_page = pages.indexes[i]
+        for m in (*finds.matches, *eligible):
+            if outcome.mask_edge_ink(page_rgb, m.box, m.mask):
+                edge_keys.add((i, m.tight))
+                edge_pages.add(own_page)
+    return hit_indices, edge_keys, tuple(sorted(edge_pages))
+
+
 def _save_resolve_infill_sheets(
     cfg: config.Config,
     args: BlankArgs,
@@ -915,44 +1038,45 @@ def _save_resolve_infill_sheets(
     """Save capped 1:1 LaMa infill previews plus all flat hits and paginated outlined crops for remaining hits."""
     label = cut.target_label(args.chapter, is_file=args.is_file)
     n = pages.indexes.index(plan.page)
-    part = _partition_resolve_infill_hits(plan, pages, n)
+    hit_indices, edge_ink_keys, edge_ink_pages = _collect_own_edge_ink(label, plan, pages, n)
+    part = _partition_resolve_infill_hits(plan, pages, n, edge_ink_keys)
     preview = InfillPreview(inpaint.for_config(cfg), plan.new.badge) if part.selected_by_page else None
     stacked_tiles: list[tuple[str, Image.Image]] = []
     grid_tiles: list[tuple[str, Image.Image]] = []
-    for i, r in enumerate(pages.raws):
-        flat_hits = plan.found[i].matches
-        sel_infill = part.selected_by_page.get(i, [])
-        ov_infill = part.overflow_by_page.get(i, [])
-        inel = part.ineligible_by_page.get(i, [])
-        if not (flat_hits or sel_infill or ov_infill or inel):
-            continue
-        page_rgb = plan.rgb if i == n else cut.decode_page(label, r)
+    for i in hit_indices:
+        page_rgb = plan.rgb if i == n else cut.decode_page(label, pages.raws[i])
         own_page = pages.indexes[i]
-        for m in flat_hits:
+        for m in plan.found[i].matches:
             found_m = badges.as_found("", own_page, m)
-            tile_label = f"page {own_page} {badges.paint_text(found_m['fill'], shape=found_m['shape'])}"
+            base_lbl = f"page {own_page} {badges.paint_text(found_m['fill'], shape=found_m['shape'])}"
+            tile_label = _edge_ink_label(base_lbl, edge_ink=(i, m.tight) in edge_ink_keys)
             stacked_tiles.append((tile_label, unit_pair(page_rgb, found_m, vertical=True)))
-        if sel_infill:
-            sel_found = [badges.as_found("", own_page, m) for m in sel_infill]
-            stacked_tiles.extend(page_tiles(f"page {own_page}", page_rgb, [], sel_found, preview=preview))
+        for m in part.selected_by_page.get(i, []):
+            base_lbl, tile_im = page_tiles(
+                f"page {own_page}", page_rgb, [], [badges.as_found("", own_page, m)], preview=preview
+            )[0]
+            stacked_tiles.append((_edge_ink_label(base_lbl, edge_ink=(i, m.tight) in edge_ink_keys), tile_im))
         grid_tiles.extend(
             (
-                f"page {own_page} infill outline, ring {round(100 * m.ring_frac)}%",
+                _edge_ink_label(
+                    f"page {own_page} infill outline, ring {round(100 * m.ring_frac)}%",
+                    edge_ink=(i, m.tight) in edge_ink_keys,
+                ),
                 _outlined_crop(page_rgb, m, FOUND),
             )
-            for m in ov_infill
+            for m in part.overflow_by_page.get(i, [])
         )
         grid_tiles.extend(
             (
                 f"page {own_page} skipped on art, ring {round(100 * m.ring_frac)}%",
                 _outlined_crop(page_rgb, m, SKIPPED),
             )
-            for m in inel
+            for m in part.ineligible_by_page.get(i, [])
         )
     eligible_on_target = {m.tight for m in [*part.selected_by_page.get(n, ()), *part.overflow_by_page.get(n, ())]}
     target_sheet = _sheet(plan.rgb, plan.box, plan.points, plan.found[n], eligible_skipped=eligible_on_target)
     path, tile_paths = _write_resolve_sheets(cfg, args, plan.page, target_sheet, (stacked_tiles, grid_tiles))
-    return _SavedSheets(path, tile_paths, part.rendered_infill, part.total_infill)
+    return _SavedSheets(path, tile_paths, part.rendered_infill, part.total_infill, edge_ink_pages, len(edge_ink_keys))
 
 
 def _save_sheets(cfg: config.Config, args: BlankArgs, plan: _Plan, pages: _Pages) -> _SavedSheets:
@@ -1157,19 +1281,161 @@ def record(cfg: config.Config, conn: db.Connection, args: BlankArgs, given: str)
     return _write_blank(cfg, conn, args, _WriteCtx(plan, pages, matched))
 
 
+def _save_resolve_other_sheets(
+    cfg: config.Config,
+    args: BlankArgs,
+    page: int,
+    looks: Sequence[PaintLook],
+) -> list[Path]:
+    """Render up to `PAINT_LOOKS_MAX` flagged cross-file hits at 1:1 vertical (`INFILL_PREVIEW_PAD`)."""
+    top = list(looks[:PAINT_LOOKS_MAX])
+    inpainter = inpaint.for_config(cfg) if any(lk.infill for lk in top) else None
+    tiles: list[tuple[str, Image.Image]] = []
+    for lk in top:
+        cbz_pages = cut.read_cbz(lk.cbz)
+        if cbz_pages is None:
+            msg = f"{lk.label}: its archive cannot be read ({lk.cbz.name})"
+            raise workflow.Refused(msg)
+        if lk.page not in cbz_pages.indexes:
+            msg = f"{lk.label}: page {lk.page} is missing from its archive ({lk.cbz.name})"
+            raise workflow.Refused(msg)
+        idx = cbz_pages.indexes.index(lk.page)
+        rgb = cut.decode_page(lk.label, cbz_pages.raws[idx])
+        found_m = badges.as_found(lk.label, lk.page, lk.match)
+        found_m["flat"] = not lk.infill
+        kind_text = "infill" if lk.infill else "flat"
+        hits_note = f" ({lk.flagged_count} flagged hits)" if lk.flagged_count > 1 else ""
+        tile_label = _edge_ink_label(
+            f"{lk.label} page {lk.page} {kind_text} grad={lk.match.grad:.2f}{hits_note}",
+            edge_ink=lk.edge_ink,
+        )
+        tiles.append((tile_label, unit_pair(rgb, found_m, inpainter=inpainter, vertical=True)))
+    tag = cut.target_tag(args.chapter, is_file=args.is_file)
+    paths: list[Path] = []
+    with cut.workspace(cfg) as work:
+        dest = cut.sheet_folder(work)
+        for idx, sheet_im in enumerate(cut.stacked_sheets(tiles), 1):
+            suffix = "" if idx == 1 else f"-{idx}"
+            tp = dest / f"blank-{tag}-{page}-others{suffix}.png"
+            sheet_im.save(tp)
+            paths.append(tp)
+    return paths
+
+
+def _confirm_full_blank(
+    cfg: config.Config,
+    conn: db.Connection,
+    args: BlankArgs,
+    plan: _Plan,
+    pages: _Pages,
+) -> tuple[int, list[str]]:
+    with db.read_only_snapshot(cfg) as ro:
+        open_rows, pub_rows = cut.load_series_chapters(ro, plan.inputs.chapter["series_id"])
+    summary = _run_paint_check(cfg, open_rows, pub_rows, plan.new)
+    return _write_blank(cfg, conn, args, _WriteCtx(plan._replace(summary=summary), pages, summary.matched_pub_ids))
+
+
+def _confirm_cached_blank(
+    cfg: config.Config,
+    conn: db.Connection,
+    args: BlankArgs,
+    state_ctx: tuple[_Plan, _Pages, cut.ProposalCache],
+) -> tuple[int, list[str]]:
+    plan, pages, cached = state_ctx
+    if cached.checked_open_ids is None or cached.checked_pub_ids is None:
+        return _confirm_full_blank(cfg, conn, args, plan, pages)
+    with db.read_only_snapshot(cfg) as ro:
+        open_rows, pub_rows = cut.load_series_chapters(ro, plan.inputs.chapter["series_id"])
+    checked_open = set(cached.checked_open_ids)
+    checked_pub = set(cached.checked_pub_ids)
+    delta_open = [r for r in open_rows if int(r["id"]) not in checked_open]
+    delta_pub = [r for r in pub_rows if int(r["id"]) not in checked_pub]
+    delta_checked = 0
+    delta_matched: set[int] = set()
+    if delta_open or delta_pub:
+        delta_summary = _run_paint_check(cfg, delta_open, delta_pub, plan.new)
+        delta_checked = delta_summary.open_checked + delta_summary.pub_checked
+        delta_matched = set(delta_summary.matched_pub_ids)
+        plan = plan._replace(summary=delta_summary)
+    current_pub_ids = {int(r["id"]) for r in pub_rows}
+    matched = sorted({i for i in cached.matched_pub_ids if i in current_pub_ids} | delta_matched)
+    act, lines = _write_blank(cfg, conn, args, _WriteCtx(plan, pages, matched))
+    lines.insert(1, f"series check reused from previous call; {delta_checked} new file(s) checked")
+    return act, lines
+
+
+def _flagged_other_lines(looks: Sequence[PaintLook]) -> list[str]:
+    edge_cnt = sum(1 for lk in looks if lk.edge_ink)
+    weak_cnt = sum(1 for lk in looks if lk.match.grad < RESOLVE_WEAK_GRAD)
+    lines = [
+        (
+            f"flagged {len(looks)} other file(s) for inspection"
+            f" ({edge_cnt} edge ink, {weak_cnt} grad < {RESOLVE_WEAK_GRAD:.2f})"
+        )
+    ]
+    if len(looks) > PAINT_LOOKS_MAX:
+        extra = ", ".join(
+            f"{lk.label} page {lk.page}" + (f" ({lk.flagged_count} flagged hits)" if lk.flagged_count > 1 else "")
+            for lk in looks[PAINT_LOOKS_MAX:]
+        )
+        lines.append(f"other flagged files not shown ({len(looks) - PAINT_LOOKS_MAX}): {extra}")
+    return lines
+
+
 def _apply_previewed(
     cfg: config.Config, conn: db.Connection, args: BlankArgs, folder: Path
 ) -> tuple[int | None, list[str]]:
-    """Preview an infill on its own target first; given again, check the series and record."""
+    """Preview own file first; on Call 2 flag weak/`edge_ink` cross-file hits before recording on Call 3."""
     plan, pages = _plan(cfg, args, run_check=False)
     marker = cut.marker_path(folder, plan.digest, "preview")
+    shown = cut.marker_path(folder, plan.digest, "others")
+    cache_file = cut.proposal_cache_path(cfg, plan.digest)
+    if shown.is_file():
+        cached = cut.load_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state)
+        if cached is not None:
+            act, out = _confirm_cached_blank(cfg, conn, args, (plan, pages, cached))
+        else:
+            act, out = _confirm_full_blank(cfg, conn, args, plan, pages)
+        marker.unlink(missing_ok=True)
+        shown.unlink(missing_ok=True)
+        cache_file.unlink(missing_ok=True)
+        return act, out
     if marker.is_file():
         with db.read_only_snapshot(cfg) as ro:
             open_rows, pub_rows = cut.load_series_chapters(ro, plan.inputs.chapter["series_id"])
-        summary = _run_paint_check(cfg, open_rows, pub_rows, plan.new)
-        ctx = _WriteCtx(plan._replace(summary=summary), pages, summary.matched_pub_ids)
-        act, out = _write_blank(cfg, conn, args, ctx)
+        own_label = cut.scan_label(args.chapter, is_file=args.is_file)
+        summary, looks = _run_resolve_paint_check(cfg, open_rows, pub_rows, plan.new, own_label)
+        if looks:
+            other_paths = _save_resolve_other_sheets(cfg, args, plan.page, looks)
+            cut.save_proposal_cache(
+                cfg,
+                plan.digest,
+                plan.inputs.key,
+                plan.inputs.state,
+                cut.ProposalCache(
+                    summary.matched_pub_ids,
+                    list(summary.checked_open_ids),
+                    list(summary.checked_pub_ids),
+                ),
+            )
+            shown.write_text("ok\n", encoding="utf-8")
+            return None, [
+                *_lines(args, plan._replace(summary=summary), pages),
+                *_flagged_other_lines(looks),
+                *(f"matches: {tp}" for tp in other_paths),
+                (
+                    "other-file preview written (nothing recorded): Read every matches sheet above; if clean,"
+                    " re-run the exact same command with --apply-if-clean to record, else adjust the box/shape"
+                    " or record no_safe_geometry"
+                ),
+                f"digest: {plan.digest}",
+            ]
+        act, out = _write_blank(
+            cfg, conn, args, _WriteCtx(plan._replace(summary=summary), pages, summary.matched_pub_ids)
+        )
         marker.unlink(missing_ok=True)
+        shown.unlink(missing_ok=True)
+        cache_file.unlink(missing_ok=True)
         return act, out
     saved = _save_sheets(cfg, args, plan, pages)
     marker.write_text("ok\n", encoding="utf-8")
@@ -1183,9 +1449,20 @@ def _apply_previewed(
         if saved.rendered_infill < saved.total_infill
         else []
     )
+    edge_lines = (
+        [
+            (
+                f"warning: {saved.edge_ink_count} hit(s) on this file have ink crossing the mask edge"
+                f" (pages: {', '.join(map(str, saved.edge_ink_pages))}); inspect [edge ink!] tiles carefully"
+            )
+        ]
+        if saved.edge_ink_count > 0
+        else []
+    )
     return None, [
         *_lines(args, plan, pages),
         *cap_lines,
+        *edge_lines,
         f"sheet: {saved.sheet}",
         *(f"matches: {tp}" for tp in saved.tile_paths),
         (

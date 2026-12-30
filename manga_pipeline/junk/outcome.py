@@ -39,6 +39,11 @@ INFILL_AUDIT_RATE = 1.0  # above 0 every surviving infill gets an `infill_audit`
 CUT_BLANK_TOL = badges.MASK_TOL  # JPEG ringing tolerance outside remembered-cut search mask
 BLANK_STD = 3
 BLANK_INK = 40
+EDGE_RING_PX = 6
+EDGE_PLAIN_DELTA = 24
+EDGE_PLAIN_MIN = 0.89
+EDGE_INK_DELTA = 60
+EDGE_INK_MIN = 0.025
 _RESOLVABLE_ERRORS = (ValueError, KeyError, IndexError, OSError, cv2.error)
 
 
@@ -172,6 +177,33 @@ def infill_safety_for_size(
     if not bool(contour.any()):
         return False, "empty infill contour"
     return True, None
+
+
+def mask_edge_ink(rgb: NDArray[np.uint8], box: images.Box, mask: str) -> bool:
+    """Return whether drawn ink crosses the paint mask's edge on plain ground.
+
+    Lettering that touches a stamp and that OCR does not read shows only here: the ring just outside the mask is nearly
+    all 1 colour, with a share strongly off it. On art a line crossing the edge is normal and LaMa continues it.
+    Slices `rgb` internally to `box` padded by `EDGE_RING_PX` so callers pass full pages without pre-copying.
+    """
+    h, w = rgb.shape[:2]
+    x0, y0, x1, y1 = box
+    if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
+        msg = f"mask_edge_ink box {box} out of bounds for {w}x{h}"
+        raise ValueError(msg)
+    cx0, cy0 = max(0, x0 - EDGE_RING_PX), max(0, y0 - EDGE_RING_PX)
+    cx1, cy1 = min(w, x1 + EDGE_RING_PX), min(h, y1 + EDGE_RING_PX)
+    patch = np.asarray(rgb[cy0:cy1, cx0:cx1], dtype=np.int16)
+    painted = np.zeros(patch.shape[:2], dtype=np.uint8)
+    painted[y0 - cy0 : y1 - cy0, x0 - cx0 : x1 - cx0] = images.mask_of(mask, box)
+    side = 2 * EDGE_RING_PX + 1
+    ring = patch[(cv2.dilate(painted, np.ones((side, side), dtype=np.uint8)) > 0) & (painted == 0)]
+    if ring.size == 0:
+        return False
+    off = np.abs(ring - np.median(ring, axis=0)).max(axis=1)
+    plain = float((off <= EDGE_PLAIN_DELTA).mean())
+    ink = float((off > EDGE_INK_DELTA).mean())
+    return plain >= EDGE_PLAIN_MIN and ink >= EDGE_INK_MIN
 
 
 def infill_safety(

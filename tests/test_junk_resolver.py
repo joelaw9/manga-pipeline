@@ -1080,6 +1080,9 @@ def test_resolve_prompt_contract():
         "non-blank skipped",
         "cross page boundary",
         "no_safe_geometry",
+        "[edge ink!]",
+        "grad < 0.32",
+        "*-others*.png",
     ):
         assert required in text, f"resolve_prompt.md missing {required!r}"
     assert "--fill" not in text

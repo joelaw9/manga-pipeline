@@ -32,11 +32,6 @@ DEDUP_IOU_MIN = 0.5
 LINE_DILATE_PX = 8
 MIN_PAD_PX = 8
 STORY_OCR_MARGIN = 4
-_EDGE_RING_PX = 6
-_EDGE_PLAIN_DELTA = 24
-_EDGE_PLAIN_MIN = 0.89
-_EDGE_INK_DELTA = 60
-_EDGE_INK_MIN = 0.025
 COMPANION_H_GAP = 0.5
 COMPANION_V_GAP = 1.2
 _COMPANION_CW_FACTOR = 2.0
@@ -575,23 +570,14 @@ def _stamp_cap_error(profile: StampProfile, lp: canvas.CanvasPage, box: images.B
 
 
 def _ink_crosses_edge(page: Image.Image, box: images.Box, mask: str) -> bool:
-    """Return whether drawn ink crosses the paint mask's edge on plain ground.
-
-    Lettering that touches a stamp and that OCR does not read shows only here: the ring just outside the mask is nearly
-    all 1 colour, with a share strongly off it. On art a line crossing the edge is normal and LaMa continues it.
-    """
+    """Return whether drawn ink crosses the paint mask's edge on plain ground (delegates to `outcome.mask_edge_ink`)."""
     x0, y0, x1, y1 = box
-    cx0, cy0 = max(0, x0 - _EDGE_RING_PX), max(0, y0 - _EDGE_RING_PX)
-    cx1, cy1 = min(page.width, x1 + _EDGE_RING_PX), min(page.height, y1 + _EDGE_RING_PX)
-    rgb = np.asarray(page.crop((cx0, cy0, cx1, cy1)).convert("RGB"), dtype=np.int16)
-    painted = np.zeros(rgb.shape[:2], dtype=np.uint8)
-    painted[y0 - cy0 : y1 - cy0, x0 - cx0 : x1 - cx0] = images.mask_of(mask, box)
-    side = 2 * _EDGE_RING_PX + 1
-    ring = rgb[(cv2.dilate(painted, np.ones((side, side), dtype=np.uint8)) > 0) & (painted == 0)]
-    off = np.abs(ring - np.median(ring, axis=0)).max(axis=1)
-    plain = float((off <= _EDGE_PLAIN_DELTA).mean())
-    ink = float((off > _EDGE_INK_DELTA).mean())
-    return plain >= _EDGE_PLAIN_MIN and ink >= _EDGE_INK_MIN
+    pad = outcome.EDGE_RING_PX
+    cx0, cy0 = max(0, x0 - pad), max(0, y0 - pad)
+    cx1, cy1 = min(page.width, x1 + pad), min(page.height, y1 + pad)
+    crop = np.asarray(page.crop((cx0, cy0, cx1, cy1)).convert("RGB"), dtype=np.uint8)
+    shifted = (x0 - cx0, y0 - cy0, x1 - cx0, y1 - cy0)
+    return outcome.mask_edge_ink(crop, shifted, mask)
 
 
 def _build_one_stamp(

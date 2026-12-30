@@ -7,7 +7,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from manga_pipeline import archive, config, db, images, intake, process, workflow
 from manga_pipeline.junk import badges, blank, cut, decision_store, groups, ocr, outcome, question_store, resolver_store
@@ -916,3 +916,332 @@ def test_resolve_infill_ranking_ineligible_orange_and_other_matches_pagination(s
             has_orange = has_orange or bool(np.all(arr == blank.SKIPPED, axis=2).any())
     assert has_red, "overflow eligible hits must be outlined in FOUND red"
     assert has_orange, "ineligible hits must be outlined in SKIPPED orange"
+
+
+def _enter_resolve(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    resolve_dir = tmp_path / "resolve"
+    resolver_store.write_scope(resolve_dir, "r1", ["Alpha"], [])
+    monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, "r1")
+    monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(resolve_dir))
+    return resolve_dir
+
+
+def _publish_alpha(site: Site, name: str, arr: np.ndarray) -> int:
+    path = config.abs_path(site.cfg["paths"]["library"]) / "Alpha" / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    archive.write(path, [("001.png", _png_bytes(arr))])
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        return int(
+            db.one_row(
+                conn,
+                """INSERT INTO published_file (series_id, library_path, identity, state, origin)
+                SELECT id, %s, %s, 'confirmed', 'pipeline' FROM series WHERE rules_key = 'Alpha' RETURNING id""",
+                (config.to_stored(site.cfg, path), json.dumps(["", None, None, name, ""])),
+            )[0]
+        )
+
+
+def _match_for(
+    box: tuple[int, int, int, int], mask: str, *, grad: float, ring_frac: float, flat: bool = True
+) -> badges.Match:
+    return badges.Match(
+        badge=0,
+        tight=box,
+        box=box,
+        fill=(255, 255, 255),
+        ring_frac=ring_frac,
+        delta=5.0,
+        corr=0.9,
+        mask=mask,
+        flat=flat,
+        shape=False,
+        grad=grad,
+    )
+
+
+@budget(load="db", seconds=30)
+def test_resolve_infill_call1_edge_ink_prioritizes_labels_and_warns(site, tmp_path, monkeypatch):
+    """Call 1 checks own-file `edge_ink` without ring gate, prioritizes it after target, and warns with pages."""
+    box = (60, 60, 140, 120)
+    mask_ok = images.mask_text(np.ones((60, 80), bool))
+    pages_arr: list[np.ndarray] = []
+    for i in range(9):
+        pg = np.full((300, 300, 3), 255, np.uint8)
+        pg[0, 0, 0] = 100 + i
+        if i == 0:
+            _draw_mark(pg, box)
+        if i in (1, 2, 3, 4, 5, 6, 8):
+            pg[80:88, 54:60] = 0  # black ink bar crossing the left mask edge on plain white ground
+        pages_arr.append(pg)
+    ch = _write_pages(site, *pages_arr)
+    _enter_resolve(tmp_path, monkeypatch)
+
+    def _fake_find(rgb, _badges, _width):
+        idx = int(rgb[0, 0, 0]) - 100
+        if idx == 8:
+            # Flat hit with ring >= 98% still triggers edge_ink warning (no ring < 98% gate).
+            return badges.Finds([_match_for(box, mask_ok, grad=0.95, ring_frac=0.99)], [])
+        grad = 0.99 if idx == 0 else (0.10 if idx == 7 else 0.80 + idx * 0.01)
+        return badges.Finds([], [_match_for(box, mask_ok, grad=grad, ring_frac=0.50)])
+
+    rendered: list[int] = []
+    monkeypatch.setattr(badges, "find", _fake_find)
+    monkeypatch.setattr(
+        blank.inpaint, "for_config", lambda _cfg: lambda prgb, _m: (rendered.append(int(prgb[0, 0, 0]) - 100), prgb)[1]
+    )
+    args = blank.parse(f"{ch}:0", "60,60,140,120", None, None, blank.BlankOptions(infill=True))
+    with closing(db.connect(site.cfg)) as conn:
+        act, lines = blank.apply_if_clean(site.cfg, conn, args)
+    assert act is None
+    assert sorted(rendered) == [0, 1, 2, 3, 4, 5], "target + 5 own edge_ink beats lower-grad page 7"
+    assert any(
+        "warning: 7 hit(s) on this file have ink crossing the mask edge (pages: 1, 2, 3, 4, 5, 6, 8)" in ln
+        for ln in lines
+    ), lines
+    assert any("LaMa rendered 6 of 8 infill hits" in ln for ln in lines), lines
+
+
+@budget(load="db", seconds=30)
+def test_resolve_infill_call2_flags_weak_and_edge_ink_and_reuses_cache_on_call3(site, tmp_path, monkeypatch):
+    """Call 2 flags cross-file weak/edge_ink (excluding own_label), caches, and Call 3 scans only delta files."""
+    box = (60, 60, 140, 120)
+    mask_ok = images.mask_text(np.ones((60, 80), bool))
+    target_pg = np.full((300, 300, 3), 255, np.uint8)
+    target_pg[0, 0, 0] = 100
+    _draw_mark(target_pg, box)
+    target_pg[80:88, 54:60] = 0  # own-file edge_ink must be excluded by own_label guard on Call 2
+    ch = _write_pages(site, target_pg)
+    pub_ids: list[int] = []
+    for i in range(1, 9):
+        pg = np.full((300, 300, 3), 255, np.uint8)
+        pg[0, 0, 0] = 100 + i
+        if 1 <= i <= 6:
+            pg[80:88, 54:60] = 0  # flat edge_ink -> no LaMa needed when top 6 are all flat
+        pub_ids.append(_publish_alpha(site, f"ch{i:02d}.cbz", pg))
+    resolve_dir = _enter_resolve(tmp_path, monkeypatch)
+
+    def _fake_find(rgb, _badges, _width):
+        if rgb.shape[0] < 300 or rgb.shape[1] < 300:
+            return badges.Finds([], [])
+        idx = int(rgb[0, 0, 0]) - 100
+        if idx == 0:
+            return badges.Finds([_match_for(box, mask_ok, grad=0.90, ring_frac=0.99)], [])
+        if 1 <= idx <= 6:
+            return badges.Finds([_match_for(box, mask_ok, grad=0.85, ring_frac=0.99)], [])
+        if idx == 7:
+            return badges.Finds(
+                [
+                    _match_for(box, mask_ok, grad=0.25, ring_frac=0.99),
+                    _match_for((150, 60, 230, 120), mask_ok, grad=0.28, ring_frac=0.99),
+                ],
+                [],
+            )
+        return badges.Finds([_match_for(box, mask_ok, grad=0.90, ring_frac=0.99)], [])  # idx 8 clean
+
+    lama_loads: list[int] = []
+    monkeypatch.setattr(badges, "find", _fake_find)
+    monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: (lama_loads.append(1), (lambda prgb, _m: prgb))[1])
+    opened: list[str] = []
+    real_read = cut.read_cbz
+    monkeypatch.setattr(cut, "read_cbz", lambda cbz, **kw: (opened.append(cbz.name), real_read(cbz, **kw))[1])
+    args = blank.parse(f"{ch}:0", "60,60,140,120", None, None, blank.BlankOptions(infill=True))
+    with closing(db.connect(site.cfg)) as conn:
+        assert blank.apply_if_clean(site.cfg, conn, args)[0] is None  # Call 1
+        act2, lines2 = blank.apply_if_clean(site.cfg, conn, args)  # Call 2
+        assert act2 is None
+        assert lama_loads == [], "top 6 flagged cross-file hits are flat so LaMa is not loaded"
+        assert any("flagged 7 other file(s) for inspection (6 edge ink, 1 grad < 0.32)" in ln for ln in lines2), lines2
+        assert any(
+            f"other flagged files not shown (1): published file {pub_ids[6]} page 0 (2 flagged hits)" in ln
+            for ln in lines2
+        ), lines2
+        assert any("-others" in ln for ln in lines2), lines2
+        assert list(resolve_dir.glob("others-*.ok"))
+
+        # Add pf9 and unconfirm pf8 before Call 3 -> scans only pf9 and drops pf8 from reach.
+        pg9 = np.full((300, 300, 3), 255, np.uint8)
+        pg9[0, 0, 0] = 109
+        pf9 = _publish_alpha(site, "ch09.cbz", pg9)
+        conn.execute("UPDATE published_file SET state = 'unconfirmed' WHERE id = %s", (pub_ids[7],))
+        opened.clear()
+        act3, lines3 = blank.apply_if_clean(site.cfg, conn, args)  # Call 3
+        assert act3 is not None
+        assert any("series check reused from previous call; 1 new file(s) checked" in ln for ln in lines3), lines3
+        assert opened == ["ch09.cbz"], opened
+        reached = {r[0] for r in conn.execute("SELECT published_file_id FROM reach").fetchall()}
+        assert reached == {*pub_ids[:7], pf9}
+        assert not list(resolve_dir.glob("*.ok"))
+
+
+@budget(load="db", seconds=30)
+def test_resolve_infill_call2_clean_records_in_2_calls_and_call3_legacy_cache_falls_back(site, tmp_path, monkeypatch):
+    """Clean cross-files record on Call 2; missing or legacy cache on Call 3 falls back to a full scan."""
+    box = (60, 60, 140, 120)
+    mask_ok = images.mask_text(np.ones((60, 80), bool))
+    target_pg = np.full((300, 300, 3), 255, np.uint8)
+    target_pg[0, 0, 0] = 100
+    _draw_mark(target_pg, box)
+    ch = _write_pages(site, target_pg)
+    clean_pg = np.full((300, 300, 3), 255, np.uint8)
+    clean_pg[0, 0, 0] = 101
+    _publish_alpha(site, "clean.cbz", clean_pg)
+    resolve_dir = _enter_resolve(tmp_path, monkeypatch)
+
+    monkeypatch.setattr(
+        badges,
+        "find",
+        lambda rgb, _b, _w: (
+            badges.Finds([], [])
+            if rgb.shape[0] < 300 or rgb.shape[1] < 300
+            else badges.Finds([_match_for(box, mask_ok, grad=0.90, ring_frac=0.99)], [])
+        ),
+    )
+    args = blank.parse(f"{ch}:0", "60,60,140,120", None, None, blank.BlankOptions(infill=True))
+    with closing(db.connect(site.cfg)) as conn:
+        assert blank.apply_if_clean(site.cfg, conn, args)[0] is None  # Call 1
+        act2, lines2 = blank.apply_if_clean(site.cfg, conn, args)  # Call 2
+        assert act2 is not None
+        assert not any("-others" in ln for ln in lines2), lines2
+        assert not list(resolve_dir.glob("*.ok"))
+
+        # Legacy cache lacking checked_*_ids triggers full scan on Call 3 without "series check reused".
+        conn.execute("DELETE FROM reach")
+        conn.execute("DELETE FROM act_row")
+        conn.execute("DELETE FROM decision_key")
+        conn.execute("DELETE FROM decision WHERE found_by = 'search'")
+        conn.execute("DELETE FROM act")
+        _, lines1 = blank.apply_if_clean(site.cfg, conn, args)
+        dig = next(ln.split("digest: ", 1)[1] for ln in lines1 if ln.startswith("digest: "))
+        cut.marker_path(resolve_dir, dig, "others").write_text("ok\n", encoding="utf-8")
+        cut.save_proposal_cache(site.cfg, dig, "Alpha", blank.state(conn, "Alpha"), cut.ProposalCache([]))
+        act3, lines3 = blank.apply_if_clean(site.cfg, conn, args)
+        assert act3 is not None
+        assert not any("series check reused" in ln for ln in lines3), lines3
+        assert any("published files: checked 2, 1 clean hit(s)" in ln for ln in lines3), lines3
+
+        # Missing cache JSON on Call 3 also falls back to a full scan without "series check reused".
+        conn.execute("DELETE FROM reach")
+        conn.execute("DELETE FROM act_row")
+        conn.execute("DELETE FROM decision_key")
+        conn.execute("DELETE FROM decision WHERE found_by = 'search'")
+        conn.execute("DELETE FROM act")
+        cut.marker_path(resolve_dir, dig, "preview").write_text("ok\n", encoding="utf-8")
+        cut.marker_path(resolve_dir, dig, "others").write_text("ok\n", encoding="utf-8")
+        cut.proposal_cache_path(site.cfg, dig).unlink(missing_ok=True)
+        act4, lines4 = blank.apply_if_clean(site.cfg, conn, args)
+        assert act4 is not None
+        assert not any("series check reused" in ln for ln in lines4), lines4
+        assert any("published files: checked 2, 1 clean hit(s)" in ln for ln in lines4), lines4
+
+
+@budget(load="pure")
+def test_stacked_sheets_widens_for_edge_ink_label_within_tile_cap():
+    """Narrow tiles widen `cut.stacked_sheets` so `[edge ink!]` labels fit without clipping."""
+    tiny = Image.new("RGB", (80, 60), "white")
+    long_lbl = "[edge ink!] published file 123 page 45 infill grad=0.12 (3 flagged hits)"
+    sheet = cut.stacked_sheets([(long_lbl, tiny)])[0]
+    need_w = int(ImageDraw.Draw(Image.new("RGB", (1, 1))).textlength(long_lbl)) + 6
+    assert sheet.width >= need_w
+    assert sheet.width <= cut.TILE_W + 8
+
+
+@budget(load="db", seconds=30)
+def test_resolve_infill_call2_infill_and_ineligible_and_flagged_count(site, tmp_path, monkeypatch):
+    """Call 2 invokes LaMa lazily for `infill=True`, skips ineligible cross-files, and counts multi-hit files."""
+    box = (60, 60, 140, 120)
+    mask_ok = images.mask_text(np.ones((60, 80), bool))
+    mask_big = images.mask_text(np.ones((680, 280), bool))
+    target_pg = np.full((300, 300, 3), 255, np.uint8)
+    target_pg[0, 0, 0] = 100
+    _draw_mark(target_pg, box)
+    ch = _write_pages(site, target_pg)
+    inf_pg = np.full((300, 300, 3), 255, np.uint8)
+    inf_pg[0, 0, 0] = 101
+    other_pf = _publish_alpha(site, "infill_weak.cbz", inf_pg)
+    big_pg = np.full((700, 300, 3), 255, np.uint8)
+    big_pg[0, 0, 0] = 102
+    _publish_alpha(site, "ineligible.cbz", big_pg)
+    _enter_resolve(tmp_path, monkeypatch)
+
+    def _fake_find(rgb, _badges, _width):
+        if rgb.shape[0] < 300 or rgb.shape[1] < 300:
+            return badges.Finds([], [])
+        idx = int(rgb[0, 0, 0]) - 100
+        if idx == 0:
+            return badges.Finds([_match_for(box, mask_ok, grad=0.90, ring_frac=0.99)], [])
+        if idx == 1:
+            m1 = _match_for(box, mask_ok, grad=0.20, ring_frac=0.50, flat=False)
+            m2 = _match_for((150, 60, 230, 120), mask_ok, grad=0.25, ring_frac=0.50, flat=False)
+            return badges.Finds([], [m1, m2])
+        return badges.Finds([], [_match_for((10, 10, 290, 690), mask_big, grad=0.10, ring_frac=0.50, flat=False)])
+
+    lama_calls: list[int] = []
+    monkeypatch.setattr(badges, "find", _fake_find)
+    monkeypatch.setattr(
+        blank.inpaint, "for_config", lambda _cfg: lambda prgb, _m: (lama_calls.append(1), prgb.copy())[1]
+    )
+    args = blank.parse(f"{ch}:0", "60,60,140,120", None, None, blank.BlankOptions(infill=True))
+    with closing(db.connect(site.cfg)) as conn:
+        assert blank.apply_if_clean(site.cfg, conn, args)[0] is None
+        act2, lines2 = blank.apply_if_clean(site.cfg, conn, args)
+    assert act2 is None
+    assert lama_calls == [1], "Call 2 must run LaMa for the flagged infill=True cross-file hit"
+    assert any("flagged 1 other file(s) for inspection (0 edge ink, 1 grad < 0.32)" in ln for ln in lines2), lines2
+    other_paths = [Path(ln.split("matches: ", 1)[1]) for ln in lines2 if "-others" in ln]
+    assert len(other_paths) == 1
+    expected_lbl = f"published file {other_pf} page 0 infill grad=0.20 (2 flagged hits)"
+    need_w = int(ImageDraw.Draw(Image.new("RGB", (1, 1))).textlength(expected_lbl)) + 6
+    with Image.open(other_paths[0]) as im:
+        assert im.width >= need_w
+
+
+@budget(load="db", seconds=30)
+def test_resolve_infill_file_mode_excludes_own_label_and_refuses_unreadable_other(site, tmp_path, monkeypatch):
+    """`--file` mode excludes own published file on Call 2; unreadable other CBZ raises Refused before `shown`."""
+    box = (60, 60, 140, 120)
+    mask_ok = images.mask_text(np.ones((60, 80), bool))
+    target_pg = np.full((300, 300, 3), 255, np.uint8)
+    target_pg[0, 0, :2] = (100, 77)
+    _draw_mark(target_pg, box)
+    target_pg[80:88, 54:60] = 0
+    pf_own = _publish_alpha(site, "own.cbz", target_pg)
+    other_pg = np.full((300, 300, 3), 255, np.uint8)
+    other_pg[0, 0, :2] = (101, 77)
+    other_pg[80:88, 54:60] = 0
+    _publish_alpha(site, "other.cbz", other_pg)
+    resolve_dir = _enter_resolve(tmp_path, monkeypatch)
+
+    monkeypatch.setattr(
+        badges,
+        "find",
+        lambda rgb, _b, _w: (
+            badges.Finds([], [])
+            if rgb.shape[0] < 300 or rgb.shape[1] < 300 or int(rgb[0, 0, 1]) != 77
+            else badges.Finds([_match_for(box, mask_ok, grad=0.85, ring_frac=0.99)], [])
+        ),
+    )
+    args = blank.parse(f"{pf_own}:0", "60,60,140,120", None, None, blank.BlankOptions(infill=True, is_file=True))
+    with closing(db.connect(site.cfg)) as conn:
+        assert blank.apply_if_clean(site.cfg, conn, args)[0] is None
+        orig_read = cut.read_cbz
+        call_n = 0
+
+        def _break_on_render(cbz, **kw):
+            nonlocal call_n
+            if cbz.name == "other.cbz":
+                call_n += 1
+                if call_n >= 2:
+                    return None
+            return orig_read(cbz, **kw)
+
+        monkeypatch.setattr(cut, "read_cbz", _break_on_render)
+        with pytest.raises(workflow.Refused, match="archive cannot be read"):
+            blank.apply_if_clean(site.cfg, conn, args)
+    assert not list(resolve_dir.glob("others-*.ok"))
+
+    # Without the read failure, only `other.cbz` is flagged (own published file excluded).
+    monkeypatch.setattr(cut, "read_cbz", orig_read)
+    with closing(db.connect(site.cfg)) as conn:
+        act2, lines2 = blank.apply_if_clean(site.cfg, conn, args)
+    assert act2 is None
+    assert any("flagged 1 other file(s) for inspection (1 edge ink, 0 grad < 0.32)" in ln for ln in lines2), lines2
