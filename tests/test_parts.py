@@ -548,3 +548,41 @@ def test_idle_wait_pass_logs_debug_and_nonzero_logs_info(site, caplog):
     active = [r for r in caplog.records if "process: wait pass:" in r.getMessage()]
     assert len(active) == 1
     assert active[0].levelno == logging.INFO
+
+
+@budget(load="db", seconds=3)
+def test_export_retention_purge_daily_gate_and_zero_days(site, monkeypatch):
+    """Export runs retention.purge at most once per 24 h when retention_days > 0 and every run when 0."""
+    calls: list[int] = []
+    monkeypatch.setattr(export.retention, "purge", lambda cfg, **_kw: calls.append(cfg["export"]["retention_days"]))
+    run_part(site.cfg, export)
+    assert calls == [7]
+    run_part(site.cfg, export)
+    assert calls == [7], "skipped within 24 h"
+    with closing(db.connect(site.cfg)) as conn:
+        old = workflow.after(db.now(conn), -export.PURGE_INTERVAL)
+        with db.transaction(conn):
+            workflow.set_meta(conn, export.RETENTION_PURGED_AT, old)
+    run_part(site.cfg, export)
+    assert calls == [7, 7], "runs again at >= 24 h"
+    site.cfg["export"]["retention_days"] = 0
+    run_part(site.cfg, export)
+    run_part(site.cfg, export)
+    assert calls == [7, 7, 0, 0], "runs every time at retention_days 0"
+
+
+@budget(load="db", seconds=3)
+def test_export_still_awaited_logs_at_debug(site, caplog):
+    """request_scan logs 'still awaited' at DEBUG, not INFO."""
+    site.download("Alpha", 2)
+    run_part(site.cfg, intake)
+    run_part(site.cfg, process)
+    run_part(site.cfg, export)
+    caplog.clear()
+    with closing(db.connect(site.cfg)) as conn:
+        ctx = workflow.context(site.cfg, conn, "export")
+        with caplog.at_level(logging.DEBUG, logger="manga_pipeline.export"):
+            export.request_scan(ctx)
+    awaited = [r for r in caplog.records if "still awaited" in r.getMessage()]
+    assert len(awaited) == 1
+    assert awaited[0].levelno == logging.DEBUG

@@ -100,11 +100,10 @@ def test_a_rebuild_replaces_the_file_from_its_original_keeping_its_name_source_a
     run_rebuild(world)
     after = file_row(world, before["id"])
     assert {k: after[k] for k in KEPT} == {k: before[k] for k in KEPT}, "the row keeps the file's own fields"
-    assert after["original"] != before["original"], "the rebuild's download is the original now"
-    assert after["original"].startswith(f"retention/adopted/{before['id']}/"), "kept where a link is put aside"
-    assert archive.pages_digest(config.to_local(world.cfg, after["original"])) == archive.pages_digest(
-        config.to_local(world.cfg, before["original"])
-    ), "the same pages: 1 inode under 2 names"
+    assert after["original"] == before["original"], "rebuild touches original and unlinks the staging link in place"
+    assert not (config.abs_path(world.cfg["paths"]["staging"]) / "adopted" / str(before["id"]) / f"{name}.cbz").exists()
+    adopted_dir = config.abs_path(world.cfg["paths"]["retention"]) / "adopted" / str(before["id"])
+    assert not adopted_dir.exists() or list(adopted_dir.iterdir()) == [], "no duplicate hard link in retention/adopted/"
     assert after["previous"] is not None, "the replaced file is kept"
     now = fields(world, after)
     assert (now.get("Notes"), now.get("Web")) == (xml.get("Notes"), xml.get("Web")), "its source and URL kept"
@@ -127,7 +126,8 @@ def test_a_second_rebuild_takes_the_url_and_suwayomi_chapter_of_the_first(world)
     run_rebuild(world)
     after = file_row(world, before["id"])
     assert {k: after[k] for k in KEPT} == {k: before[k] for k in KEPT}, "a second rebuild keeps them too"
-    assert "(2)" in after["original"], "the original under its next free name, parsed by its source name"
+    assert after["original"] == before["original"], "a second rebuild keeps original without creating (2).cbz"
+    assert "(2)" not in after["original"]
 
 
 @budget(load="db", seconds=30)
@@ -322,10 +322,7 @@ def test_a_converted_adopted_file_is_rebuilt_from_its_adopted_original(tmp_path)
         world.run(part)
     after = file_row(world, file_id)
     assert after["library_path"] == f"library/{ADOPTED}/Ch.1.cbz"
-    assert after["original"] != original, "converted again from the adopted bytes"
-    assert archive.pages_digest(config.to_local(world.cfg, after["original"])) == archive.pages_digest(
-        config.to_local(world.cfg, original)
-    )
+    assert after["original"] == original, "rebuilt from the adopted bytes without creating a duplicate in retention"
 
 
 @budget(load="db", seconds=20)
@@ -410,8 +407,38 @@ def test_rebuild_touches_original_and_export_purge_protects_it_while_open(world)
     assert rebuild(world, row["id"]) == (1, [])
     assert original.stat().st_mtime > time.time() - 60, "queuing a rebuild refreshes its original's mtime"
     os.utime(original, (old, old))
+    unprotected = config.abs_path(world.cfg["paths"]["retention"]) / "unprotected" / "expired.cbz"
+    unprotected.parent.mkdir(parents=True, exist_ok=True)
+    unprotected.write_bytes(b"expired")
+    os.utime(unprotected, (old, old))
+    world.rows("DELETE FROM meta WHERE key = %s RETURNING key", export.RETENTION_PURGED_AT)
     world.run(export)
+    assert not unprotected.exists(), "confirm retention.purge actually ran"
     assert original.exists(), "export's retention purge protects an open rebuild's original even past retention_days"
+
+
+@budget(load="db", seconds=30)
+def test_keep_copy_download_recovers_after_unlink_crash(world, monkeypatch):
+    """If the staging link was already unlinked before commit, rebuild publish keeps the recorded original."""
+    before = published(world)
+    assert rebuild(world, before["id"]) == (1, [])
+    for part in (intake, process):
+        world.run(part)
+    real_publish = rewrite.publish_run
+
+    def unlink_then_publish(ctx, ch):
+        config.to_local(ctx.cfg, ch["download_path"]).unlink(missing_ok=True)
+        return real_publish(ctx, ch)
+
+    orig = config.to_local(world.cfg, before["original"])
+    old_mtime = time.time() - 3600
+    os.utime(orig, (old_mtime, old_mtime))
+    monkeypatch.setattr(rewrite, "publish_run", unlink_then_publish)
+    world.run(export)
+    after = file_row(world, before["id"])
+    assert after["original"] == before["original"]
+    assert after["previous"] is not None, "publish actually settled"
+    assert orig.stat().st_mtime > old_mtime, "os.utime refreshed original mtime"
 
 
 # ---------------------------------------------------------------- --offer (SPEC "Junk decisions", Decision commands)

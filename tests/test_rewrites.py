@@ -1508,10 +1508,16 @@ def test_restore_all_and_refresh_covers_continue_past_skipped_unready_or_failing
                 RETURNING id""",
                 (sid2,),
             )[0]
-    world.rows("UPDATE published_file SET carry_cover = true, indexed_since = NULL WHERE id = %s RETURNING id", fid3)
+    world.rows(
+        "UPDATE published_file SET carry_cover = true, indexed_since = NULL WHERE id = %s RETURNING id",
+        fid3,
+    )
+    world.rows("UPDATE published_file SET indexed_since = NULL WHERE id IN (%s, %s) RETURNING id", fid1, fid2)
+    attempted: list[int] = []
     refreshed: list[int] = []
 
     def flaky_refresh(_lib_id, series_id):
+        attempted.append(series_id)
         if series_id == kid:
             raise rewrite.http.HttpError(500, "http://kavita/refresh", b"boom")
         refreshed.append(series_id)
@@ -1519,6 +1525,7 @@ def test_restore_all_and_refresh_covers_continue_past_skipped_unready_or_failing
     monkeypatch.setattr(world.kavita, "refresh_covers", flaky_refresh)
     with closing(db.connect(world.cfg)) as conn:
         rewrite.refresh_covers(world.context(conn, "export"))
+    assert attempted == [kid, kid2]
     assert refreshed == [kid2]
     assert world.rows("SELECT id, carry_cover FROM published_file WHERE id IN (%s, %s) ORDER BY id", fid3, fid_s2) == [
         (fid3, True),
@@ -1755,3 +1762,162 @@ def test_copy_replacing_without_replace_is_byte_identical_and_rejects_conflicts(
         rewrite.copy_replacing(src, tmp_path / "bad2.cbz", xml, replace={archive.COMICINFO: b"x"})
     with pytest.raises(ValueError, match="not found"):
         rewrite.copy_replacing(src, tmp_path / "bad3.cbz", xml, replace={"999.png": b"x"})
+
+
+def _first_page(seed: str) -> bytes:
+    data = cbz(pages=1, seed=seed)
+    with zipfile.ZipFile(io.BytesIO(data)) as z:
+        return z.read(archive.archive_pages(z.namelist())[0])
+
+
+def _corrupt_member(path: Path, needle: bytes) -> None:
+    raw = bytearray(path.read_bytes())
+    raw[raw.index(needle)] ^= 0xFF
+    path.write_bytes(bytes(raw))
+
+
+def _publish_copy_row(world, ids: tuple[int, int], paths: tuple[Path, Path, Path], digest: str) -> workflow.OUTCOMES:
+    sid, fid = ids
+    dl, staged, target_lib = paths
+    dl.write_bytes(staged.read_bytes())
+    ((cid,),) = world.rows(
+        """INSERT INTO chapter (series_id, kind, identity, number, stage, status, claimed_by, download_path,
+            content_digest, staged_path, staged_size, library_path, published_file_id, comicinfo_series,
+            comicinfo_number, naming_kind, naming_volume_source, convert_result, discovered_at, updated_at)
+        VALUES (%s, 'download', '["",null,null,3,""]', 3, 'publish', 'claimed', 'export', %s,
+            %s, %s, %s, %s, %s, %s, '3', 'main', 'none', '{"cover":null,"reshape":null}',
+            '2026-01-01', '2026-01-01')
+        RETURNING id""",
+        sid,
+        config.to_stored(world.cfg, dl),
+        digest,
+        config.to_stored(world.cfg, staged),
+        staged.stat().st_size,
+        config.to_stored(world.cfg, target_lib),
+        fid,
+        SERIES,
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "export")
+        ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        out = rewrite.publish_run(ctx, ch)
+        if isinstance(out, workflow.Done) and out.record is not None:
+            with db.transaction(conn):
+                out.record(conn)
+        return out
+
+
+@budget(load="db", seconds=20)
+def test_copy_publish_carry_cover_uses_cover_member_bytes(world):
+    """publish_run checks Kavita cover member bytes (no KeyError) and only tolerates corrupt old files."""
+    library(world)
+    ((sid, fid, lib_path),) = world.rows(
+        "SELECT series_id, id, library_path FROM published_file WHERE library_path = %s",
+        f"library/{SERIES}/Ch.3.cbz",
+    )
+    old_cbz = config.to_local(world.cfg, lib_path)
+    img0, cover_a, cover_b = _first_page("same0"), _first_page("covA"), _first_page("covB")
+    xml = comicinfo_xml.build({"Series": SERIES, "Number": "3", "PageCount": 2})
+
+    archive.write(old_cbz, [("001.png", img0), ("cover.png", cover_a), (archive.COMICINFO, xml)])
+    staging = config.abs_path(world.cfg["paths"]["staging"])
+    staged_same, staged_diff, staged_bad = staging / "same.cbz", staging / "diff.cbz", staging / "bad.cbz"
+    archive.write(staged_same, [("001.png", img0), ("cover.png", cover_a), (archive.COMICINFO, xml)])
+    archive.write(staged_diff, [("001.png", img0), ("cover.png", cover_b), (archive.COMICINFO, xml)])
+    archive.write(staged_bad, [("001.png", img0), ("cover.png", cover_a), (archive.COMICINFO, xml)])
+    _corrupt_member(staged_bad, cover_a)
+    dl = config.abs_path(world.cfg["paths"]["downloads"]) / "Src" / SERIES / "Ch.3.cbz"
+    dl.parent.mkdir(parents=True, exist_ok=True)
+    world.kavita.run_scans()
+
+    def _reset() -> None:
+        sets = db.sql.SQL(", ").join(
+            db.sql.SQL("{} = NULL").format(db.sql.Identifier(c)) for c in (*workflow.FILE_PENDING, *workflow.FILE_CARRY)
+        )
+        world.rows(db.sql.SQL("UPDATE published_file SET {} WHERE id = %s RETURNING id").format(sets), fid)
+        world.rows(
+            "UPDATE chapter SET status = 'done', claimed_by = NULL WHERE published_file_id = %s RETURNING id", fid
+        )
+
+    assert isinstance(_publish_copy_row(world, (sid, fid), (dl, staged_same, old_cbz), "d-same"), workflow.Done)
+    assert world.rows("SELECT carry_cover FROM published_file WHERE id = %s", fid) == [(False,)]
+
+    _reset()
+    assert isinstance(_publish_copy_row(world, (sid, fid), (dl, staged_diff, old_cbz), "d-diff"), workflow.Done)
+    assert world.rows("SELECT carry_cover FROM published_file WHERE id = %s", fid) == [(True,)]
+
+    _reset()
+    with pytest.raises(archive.UNREADABLE):
+        _publish_copy_row(world, (sid, fid), (dl, staged_bad, old_cbz), "d-bad-staged")
+
+    _reset()
+    _corrupt_member(old_cbz, cover_a)
+    assert isinstance(_publish_copy_row(world, (sid, fid), (dl, staged_same, old_cbz), "d-bad-old"), workflow.Done)
+    assert world.rows("SELECT carry_cover FROM published_file WHERE id = %s", fid) == [(True,)]
+
+
+@budget(load="db", seconds=20)
+def test_refresh_covers_defers_only_active_ok_work_up_to_one_hour(world, monkeypatch):
+    """refresh_covers defers while s.status='ok' and active work exists, ignores waiting/needs_human, caps at 1 h."""
+    kid = library(world)
+    ((sid, fid1, fid2),) = world.rows(
+        "SELECT min(series_id), min(id), max(id) FROM published_file WHERE series_id = (SELECT id FROM series LIMIT 1)"
+    )
+    world.rows("UPDATE published_file SET carry_cover = true WHERE id = %s RETURNING id", fid1)
+    refreshed: list[int] = []
+    monkeypatch.setattr(world.kavita, "refresh_covers", lambda _lib, s: refreshed.append(s))
+
+    # Active ready replacement chapter defers and writes meta stamp
+    ((ch_id,),) = world.rows(
+        """INSERT INTO chapter (series_id, kind, identity, number, stage, status, published_file_id,
+            discovered_at, updated_at)
+        VALUES (%s, 'download', '["",null,null,99,""]', 99, 'junk', 'ready', %s, '2026-01-01', '2026-01-01')
+        RETURNING id""",
+        sid,
+        fid2,
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        rewrite.refresh_covers(world.context(conn, "export"))
+    assert refreshed == []
+    key = f"{rewrite.COVER_REFRESH_PREFIX}{sid}"
+    assert world.rows("SELECT value FROM meta WHERE key = %s", key)
+
+    # 2nd call while deferral stamp is still fresh (since > cutoff) must still defer
+    with closing(db.connect(world.cfg)) as conn:
+        rewrite.refresh_covers(world.context(conn, "export"))
+    assert refreshed == []
+
+    # Waiting chapter does NOT defer; non-stuck indexed_since DOES defer; failed indexed_since does NOT defer
+    world.rows("UPDATE chapter SET status = 'waiting', waiting_on = 'junk_decision' WHERE id = %s RETURNING id", ch_id)
+    world.rows("UPDATE published_file SET indexed_since = '2026-01-01T00:00:00+00:00' WHERE id = %s RETURNING id", fid2)
+    with closing(db.connect(world.cfg)) as conn:
+        rewrite.refresh_covers(world.context(conn, "export"))
+    assert refreshed == [], "non-stuck indexed_since must defer"
+    world.rows("UPDATE published_file SET pending_error = 'stuck' WHERE id = %s RETURNING id", fid2)
+    with closing(db.connect(world.cfg)) as conn:
+        rewrite.refresh_covers(world.context(conn, "export"))
+    assert refreshed == [kid]
+    assert world.rows("SELECT value FROM meta WHERE key = %s", key) == []
+    world.rows("UPDATE published_file SET indexed_since = NULL, pending_error = NULL WHERE id = %s RETURNING id", fid2)
+
+    # Re-arm with active chapter, verify needs_human series does NOT defer
+    refreshed.clear()
+    world.rows("UPDATE published_file SET carry_cover = true WHERE id = %s RETURNING id", fid1)
+    world.rows("UPDATE chapter SET status = 'ready', waiting_on = NULL WHERE id = %s RETURNING id", ch_id)
+    world.rows("UPDATE series SET status = 'needs_human' WHERE id = %s RETURNING id", sid)
+    with closing(db.connect(world.cfg)) as conn:
+        rewrite.refresh_covers(world.context(conn, "export"))
+    assert refreshed == [kid]
+
+    # Re-arm ok series with 1h+ expired deferral stamp: refreshes and deletes meta key
+    refreshed.clear()
+    world.rows("UPDATE series SET status = 'ok' WHERE id = %s RETURNING id", sid)
+    world.rows("UPDATE published_file SET carry_cover = true WHERE id = %s RETURNING id", fid1)
+    with closing(db.connect(world.cfg)) as conn:
+        old_stamp = workflow.after(db.now(conn), -(rewrite.COVER_REFRESH_MAX_WAIT))
+        with db.transaction(conn):
+            workflow.set_meta(conn, key, old_stamp)
+        rewrite.refresh_covers(world.context(conn, "export"))
+    assert refreshed == [kid]
+    assert world.rows("SELECT value FROM meta WHERE key = %s", key) == []
+    assert world.rows("SELECT carry_cover FROM published_file WHERE id = %s", fid1) == [(None,)]
