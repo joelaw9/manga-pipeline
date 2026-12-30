@@ -284,8 +284,7 @@ def test_inspect_draws_and_tags_open_question_on_activated_reserve_page(site):
             im.save(b, format="PNG")
             z.writestr(f"{i:03d}.png", b.getvalue())
     site.download("Alpha", 2, buf.getvalue())
-    p0_sig = images.junk_key(ims[0])
-    assert p0_sig is not None
+    p0_sig = images.sig_to_str(images.signature(ims[0]))
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
         decision_store.upsert(
             conn,

@@ -215,7 +215,8 @@ def _validate_infill_audits(draft: DossierDraft) -> None:
             raise ValueError(msg)
 
 
-def _validate_draft(draft: DossierDraft) -> None:
+def validate_draft(draft: DossierDraft, *, skip_edit: bool = False) -> None:
+    """Validate a dossier draft; set `skip_edit=True` when the caller already validated `document['edit']`."""
     if not draft.series_key:
         msg = "dossier.series_key must be non-empty"
         raise ValueError(msg)
@@ -225,10 +226,11 @@ def _validate_draft(draft: DossierDraft) -> None:
     _check_nonneg_int(draft.segment_version, "dossier.segment_version", minimum=1)
     _validate_counts(draft.natures, "dossier.natures")
     _validate_counts(draft.resolutions, "dossier.resolutions")
-    if "edit" not in draft.document:
-        msg = "dossier.document must contain 'edit'"
-        raise edit.EditError(msg)
-    edit.validate_edit(draft.document["edit"])
+    if not skip_edit:
+        if "edit" not in draft.document:
+            msg = "dossier.document must contain 'edit'"
+            raise edit.EditError(msg)
+        edit.validate_edit(draft.document["edit"])
     for u in draft.judged_units:
         _validate_judged_unit(u)
     _validate_infill_audits(draft)
@@ -254,10 +256,10 @@ def _row_to_dossier(row: db.Row) -> DossierRow:
     )
 
 
-def save_dossier(conn: db.Connection, draft: DossierDraft) -> int:
+def save_dossier(conn: db.Connection, draft: DossierDraft, *, validated_edit: bool = False) -> int:
     """Insert 1 `dossier` row plus its `judged_unit` and `infill_audit` rows in caller's transaction."""
     db.require_transaction(conn, "save_dossier")
-    _validate_draft(draft)
+    validate_draft(draft, skip_edit=validated_edit)
     dossier_id = int(
         db.one_row(
             conn,

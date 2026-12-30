@@ -1171,6 +1171,18 @@ def get(conn: db.Connection, decision_id: int) -> DecisionRow | None:
     return _row_from_db(row) if row is not None else None
 
 
+def get_many(conn: db.Connection, decision_ids: Sequence[int]) -> dict[int, DecisionRow]:
+    """Return `{id: row}` for all matching decision rows (active or inactive)."""
+    ids = list(dict.fromkeys(decision_ids))
+    if not ids:
+        return {}
+    rows = conn.execute(
+        sql.SQL("SELECT {} FROM decision WHERE id = ANY(%s)").format(sql.SQL(_DECISION_COLS)),
+        (ids,),
+    ).fetchall()
+    return {row.id: row for row in (_row_from_db(r) for r in rows)}
+
+
 def keys_of(conn: db.Connection, decision_id: int) -> list[KeySpec]:
     """Return all `decision_key` rows belonging to `decision_id`."""
     rows = conn.execute(
@@ -1178,6 +1190,22 @@ def keys_of(conn: db.Connection, decision_id: int) -> list[KeySpec]:
         (decision_id,),
     )
     return [KeySpec(str(r[0]), str(r[1]), None if r[2] is None else int(r[2])) for r in rows]
+
+
+def keys_of_many(conn: db.Connection, decision_ids: Sequence[int]) -> dict[int, list[KeySpec]]:
+    """Return `{decision_id: [KeySpec, ...]}` for all matching `decision_key` rows."""
+    ids = list(dict.fromkeys(decision_ids))
+    if not ids:
+        return {}
+    out: dict[int, list[KeySpec]] = {}
+    rows = conn.execute(
+        "SELECT decision_id, key_kind, key_value, unit_height FROM decision_key"
+        " WHERE decision_id = ANY(%s) ORDER BY decision_id, key_kind, key_value",
+        (ids,),
+    )
+    for r in rows:
+        out.setdefault(int(r[0]), []).append(KeySpec(str(r[1]), str(r[2]), None if r[3] is None else int(r[3])))
+    return out
 
 
 def active_on(conn: db.Connection, series_key: str, key_kind: str, key_value: str) -> DecisionRow | None:

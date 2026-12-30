@@ -226,16 +226,15 @@ def _collect_decision_keys(
     decision_ids: Sequence[int],
     extra_keys: Mapping[int, Sequence[decision_store.KeySpec]] | None,
 ) -> dict[str, list[tuple[decision_store.DecisionRow, tuple[decision_store.KeySpec, ...]]]]:
+    unique_ids = list(dict.fromkeys(decision_ids))
+    rows = decision_store.get_many(conn, unique_ids)
+    keys_by_id = decision_store.keys_of_many(conn, list(rows))
     by_series: dict[str, list[tuple[decision_store.DecisionRow, tuple[decision_store.KeySpec, ...]]]] = {}
-    seen: set[int] = set()
-    for did in decision_ids:
-        if did in seen:
-            continue
-        seen.add(did)
-        row = decision_store.get(conn, did)
+    for did in unique_ids:
+        row = rows.get(did)
         if row is None:
             continue
-        combined: list[decision_store.KeySpec] = list(decision_store.keys_of(conn, did))
+        combined: list[decision_store.KeySpec] = list(keys_by_id.get(did, ()))
         if extra_keys and did in extra_keys:
             seen_keys = {(k.key_kind, k.key_value) for k in combined}
             for ek in extra_keys[did]:

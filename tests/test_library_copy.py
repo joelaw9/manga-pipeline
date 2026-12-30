@@ -1187,7 +1187,6 @@ def _measured_strip_pages() -> list[images.MeasuredPage]:
             "format": "jpg",
             "blank": False,
             "phash": f"{i:016x}",
-            "junk_signature": None,
             "colour_class": "colour",
             "chroma": "420",
         }

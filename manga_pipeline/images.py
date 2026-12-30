@@ -537,11 +537,6 @@ def is_uniform(im: Image.Image, tolerance: int = UNIFORM_TOLERANCE) -> bool:
     return all(hi - lo <= tolerance for lo, hi in rgb_extrema(im))
 
 
-def junk_key(im: Image.Image) -> str | None:
-    """Return a page's whole-page junk signature text, or None when it is uniform (as _measure_decoded records it)."""
-    return None if is_uniform(im) else sig_to_str(signature(im))
-
-
 @functools.cache
 def uniform_tiles() -> frozenset[int]:
     """Return the tile hashes of uniform images (the pHash of every gray level)."""
@@ -697,24 +692,21 @@ PAGE_FIELDS = (
     "format",
     "blank",
     "phash",
-    "junk_signature",
     "colour_class",
     "chroma",
 )
 
 
 class Decoded(TypedDict):
-    """The fields of a page that need it decoded: width and height in px, blank, pHash, junk signature text, class.
+    """The fields of a page that need it decoded: width and height in px, blank, pHash, page class.
 
-    phash (16 hex digits) is None for a blank page, junk_signature (sig_to_str) None for a uniform one; colour_class a
-    page class.
+    phash (16 hex digits) is None for a blank page; colour_class is a page class.
     """
 
     width: int
     height: int
     blank: bool
     phash: str | None
-    junk_signature: str | None
     colour_class: str
 
 
@@ -744,7 +736,6 @@ class KnownPage(TypedDict, total=False):
     format: ReadOnly[str]
     blank: ReadOnly[bool]
     phash: ReadOnly[str | None]
-    junk_signature: ReadOnly[str | None]
     colour_class: ReadOnly[str]
     chroma: ReadOnly[str]
 
@@ -753,8 +744,7 @@ def _measure_decoded(data: bytes) -> Decoded:
     """Return the Decoded fields of a page from one decode.
 
     width, height, blank and phash from the stored pixels' 64x64 luma thumbnail (phash None for a blank page),
-    junk_signature and colour_class from the page composited onto white (as open_flat; junk_signature None for a uniform
-    page).
+    colour_class from the page composited onto white (as open_flat).
     """
     if (cv_rgb := _decode_simple_webp(data)) is not None:
         rgb = Image.fromarray(cv_rgb, "RGB")
@@ -773,7 +763,6 @@ def _measure_decoded(data: bytes) -> Decoded:
         "height": rgb.height,
         "blank": blank,
         "phash": None if blank else f"{phash(thumb):016x}",
-        "junk_signature": junk_key(rgb),
         "colour_class": classify(rgb_arr, COLOUR_BLOCK, TINT_P99, MARK_LIMITS)[0],
     }
 
@@ -786,13 +775,12 @@ def _known_decoded(page: KnownPage, data: bytes, decode: Callable[[bytes], Decod
         "height": page["height"] if "height" in page else fresh()["height"],
         "blank": page["blank"] if "blank" in page else fresh()["blank"],
         "phash": page["phash"] if "phash" in page else fresh()["phash"],
-        "junk_signature": page["junk_signature"] if "junk_signature" in page else fresh()["junk_signature"],
         "colour_class": page["colour_class"] if "colour_class" in page else fresh()["colour_class"],
     }
 
 
 MEASURE_WORKERS = 4  # validation decode threads (Pillow/OpenCV/NumPy release the GIL)
-_DECODED_FIELDS = ("width", "height", "blank", "phash", "junk_signature", "colour_class")
+_DECODED_FIELDS = ("width", "height", "blank", "phash", "colour_class")
 
 
 class _PageTask(NamedTuple):
@@ -826,7 +814,6 @@ def _measure_one(task: _PageTask) -> MeasuredPage:
         "format": fmt,
         "blank": d["blank"],
         "phash": d["phash"],
-        "junk_signature": d["junk_signature"],
         "colour_class": d["colour_class"],
         "chroma": colour,
     }
@@ -951,7 +938,7 @@ type Inpainter = Callable[[NDArray[np.uint8], NDArray[np.bool_]], NDArray[np.uin
 def inpaint_patch_bounds(w: int, h: int, box: Sequence[int]) -> Box:
     """Return the clamped `(x0, y0, x1, y1)` context patch window centered on `box` for LaMa ONNX.
 
-    Shared by `inpaint_blank` and `runner.render_infill_audit_pair` so audit previews match published pixels exactly.
+    `inpaint_blank` hands the inpainter this window of the page.
     """
     x0, y0, x1, y1 = (int(v) for v in box)
     bw, bh = x1 - x0, y1 - y0

@@ -116,8 +116,7 @@ def _archive_synthetic_credit_pack(
     """Build a synthetic 1-series renamed page regression archive in `tmp_path/regression`; return `(reg_dir, sid)`."""
     src_cfg = builders.site_cfg(tmp_path / "src")
     credit_im = Image.open(io.BytesIO(credit_page()))
-    page_sig = images.junk_key(credit_im)
-    assert page_sig is not None
+    page_sig = images.sig_to_str(images.signature(credit_im))
     data = world_cbz(pages=3, seed="e2e-ch1", credit=with_credit)
     with closing(db.connect(src_cfg)) as conn:
         sid, pf_id, _ = _seed_source_series(src_cfg, conn, cbz_bytes=data, oracle=("page", page_sig))
@@ -438,8 +437,7 @@ def _synthetic_strip_cbz() -> tuple[bytes, str, list[int]]:
             zf.writestr(f"{idx:03d}.png", pbuf.getvalue())
     cbz_bytes = buf.getvalue()
 
-    banner_sig = images.junk_key(Image.fromarray(tail_arr[560:, :, :]))
-    assert banner_sig is not None
+    banner_sig = images.sig_to_str(images.signature(Image.fromarray(tail_arr[560:, :, :])))
     return cbz_bytes, banner_sig, [3260, 3500]
 
 

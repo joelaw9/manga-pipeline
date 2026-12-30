@@ -320,11 +320,8 @@ def test_measure_pages_measures_every_page_in_reading_order(tmp_path):
     assert (real["format"], real["chroma"], real["blank"]) == (images.JPEG, "420", False), (
         "format and chroma from the header"
     )
-    assert real["junk_signature"] == FILE_SIGNATURES["endpage_akuyaku_ch17_p39.jpg"], "the bulk converter's signature"
     assert real["phash"] == FILE_PHASHES["endpage_akuyaku_ch17_p39.jpg"], "the bulk converter's pHash"
-    assert (white["blank"], white["phash"], white["junk_signature"]) == (True, None, None), (
-        "a white page is blank (no pHash) and uniform (no signature)"
-    )
+    assert (white["blank"], white["phash"]) == (True, None), "a white page is blank (no pHash)"
     assert (white["colour_class"], art["colour_class"], art["format"], art["chroma"]) == (
         images.GRAY,
         images.GRAY,

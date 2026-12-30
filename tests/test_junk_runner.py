@@ -203,9 +203,9 @@ def _infill_audit_fixture(tmp_path: Path):
 
 
 @budget(load="fs")
-def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tmp_path: Path):
-    """Audit PNGs render under scratch, require audit_scratch_dir, and skip on write_nothing or removed pages."""
-    p1_arr, seg, row, raw_kv, dec, scan = _infill_audit_fixture(tmp_path)
+def test_runner_infill_audit_row_skipped_on_removed_and_requires_folder_prefix(tmp_path: Path):
+    """A surviving infill gets a row with its unit, decision and folder; write_nothing or a removed page gives none."""
+    _p1_arr, seg, row, raw_kv, dec, scan = _infill_audit_fixture(tmp_path)
 
     base_opts = _opts(write_nothing=True)._replace(series_aspects=(0.6,))
     res_wn = runner.run_chapter(seg, dec, base_opts, scan=scan)
@@ -213,28 +213,17 @@ def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tm
     assert res_wn.dossier is not None
     assert res_wn.dossier.infill_audits == ()
 
-    with pytest.raises(ValueError, match="audit_scratch_dir"):
+    with pytest.raises(ValueError, match="audit_folder_prefix"):
         runner.run_chapter(seg, dec, base_opts._replace(write_nothing=False), scan=scan)
 
-    def _fake_inpainter(patch_rgb, patch_mask):
-        out = patch_rgb.copy()
-        out[patch_mask] = np.round(patch_rgb[~patch_mask].mean(axis=0)).astype(np.uint8)
-        return out
-
-    scratch = tmp_path / "audit-scratch"
-    opts_aud = base_opts._replace(
-        write_nothing=False, audit_scratch_dir=scratch, audit_folder_prefix="1-1", inpaint_fn=_fake_inpainter
-    )
+    opts_aud = base_opts._replace(write_nothing=False, audit_folder_prefix="1-1")
     res_aud = runner.run_chapter(seg, dec, opts_aud, scan=scan)
     assert res_aud.status == "done"
     assert res_aud.dossier is not None
     assert len(res_aud.dossier.infill_audits) == 1
     audit = res_aud.dossier.infill_audits[0]
     assert res_aud.dossier.judged_units[audit.unit_no].resolution == "infilled"
-    before_arr = np.asarray(Image.open(scratch / f"1-1-{audit.unit_no}" / "before.png").convert("RGB"))
-    after_arr = np.asarray(Image.open(scratch / f"1-1-{audit.unit_no}" / "after.png").convert("RGB"))
-    assert before_arr.shape == p1_arr.shape == after_arr.shape, "audit crops include clamped surrounding context"
-    assert not np.array_equal(before_arr, after_arr), "infill audit after.png must reflect painted pixels"
+    assert (audit.decision_id, audit.images) == (30, f"infill-audit/1-1-{audit.unit_no}")
 
     leaf0 = next(u for u in seg.units if u["kind"] == "leaf" and u["page_index"] == 0)
     rm_row = row._replace(id=31, found_by=None, geometry=None)
@@ -248,54 +237,6 @@ def test_runner_infill_audit_rendered_skipped_on_removed_and_requires_scratch(tm
     assert res_rm.status == "done"
     assert res_rm.dossier is not None
     assert res_rm.dossier.infill_audits == ()
-
-
-@budget(load="pure")
-def test_render_infill_audit_pair_pads_clamps_and_matches_full_page_inpaint():
-    """Audit crop is byte-identical to full-page paint_blank on tall strips including edge-touching masks."""
-    rng = np.random.default_rng(7)
-    arr = rng.integers(30, 230, size=(900, 600, 3), dtype=np.uint8)
-    page = Image.fromarray(arr, "RGB")
-    pad = runner.INFILL_AUDIT_PAD
-
-    def _context_sensitive_inpainter(patch_rgb, patch_mask):
-        out = patch_rgb.copy()
-        # Depend on full patch mean + dimensions so any crop mismatch fails byte-equality immediately.
-        avg = np.round(patch_rgb.mean(axis=(0, 1))).astype(np.uint8)
-        out[patch_mask] = avg
-        return out
-
-    cases = [
-        # interior box: patch window (512x512) extends beyond INFILL_AUDIT_PAD (160)
-        ((260, 420, 320, 460), (60 + 2 * pad, 40 + 2 * pad)),
-        # top-left edge box: clamped at (0, 0)
-        ((0, 0, 50, 40), (50 + pad, 40 + pad)),
-        # bottom-right edge box: clamped at (600, 900)
-        ((550, 860, 600, 900), (50 + pad, 40 + pad)),
-    ]
-    for box, want_size in cases:
-        x0, y0, x1, y1 = box
-        bw, bh = x1 - x0, y1 - y0
-        m = np.ones((bh, bw), dtype=bool)
-        mask = images.mask_text(m)
-        before, after = runner.render_infill_audit_pair(page, box, mask, inpainter=_context_sensitive_inpainter)
-        assert before.size == want_size
-        assert after.size == want_size
-
-        cx0 = max(0, x0 - pad)
-        cy0 = max(0, y0 - pad)
-        cx1 = min(page.width, x1 + pad)
-        cy1 = min(page.height, y1 + pad)
-        full_painted = images.inpaint_blank(arr, list(box), mask, _context_sensitive_inpainter)
-        assert np.array_equal(np.asarray(before), arr[cy0:cy1, cx0:cx1])
-        assert np.array_equal(np.asarray(after), full_painted[cy0:cy1, cx0:cx1])
-
-        before_arr = np.asarray(before)
-        after_arr = np.asarray(after)
-        assert not np.array_equal(before_arr, after_arr)
-        outside = np.ones((before_arr.shape[0], before_arr.shape[1]), dtype=bool)
-        outside[y0 - cy0 : y1 - cy0, x0 - cx0 : x1 - cx0] = False
-        assert np.array_equal(before_arr[outside], after_arr[outside])
 
 
 @budget(load="fs")
@@ -1477,13 +1418,6 @@ def test_an_undecided_piece_between_2_removed_mid_chapter_lines_stays(tmp_path: 
     assert not _removed(res, (2030, 2035)), "nobody judged the piece between the 2 lines"
 
 
-def _fake_inpaint_rgb(patch_rgb: np.ndarray, patch_mask: np.ndarray) -> np.ndarray:
-    out = patch_rgb.copy()
-    outside = patch_rgb[~patch_mask]
-    out[patch_mask] = np.round(outside.mean(axis=0)).astype(np.uint8) if outside.size else 0
-    return out
-
-
 def _stamp_words() -> ocr.WordLists:
     return {
         "keywords": ["read at", ".com", ".net", ".org", ".gg", ".io", ".me", "*scans"],
@@ -1528,12 +1462,9 @@ def test_runner_ocr_stamps_reactive_resolves_contains_junk_and_audits(tmp_path: 
         repeating=propose_lookup.RepeatingResult((), None, frozenset()),
         skipped_ocr_ids=frozenset(),
     )
-    scratch = tmp_path / "audit-scratch"
     opts = _opts(write_nothing=False)._replace(
         words=_stamp_words(),
-        audit_scratch_dir=scratch,
         audit_folder_prefix="s1-1",
-        inpaint_fn=_fake_inpaint_rgb,
         ocr_boxes_fn=lambda _im: [((350, 200, 520, 232), "asurascans.com")],
     )
     if drop_ev:

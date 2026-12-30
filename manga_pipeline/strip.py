@@ -388,13 +388,12 @@ def classify_layout(
     paths (required). cfg: {"restitch", "slice_repair"} sections.
     """
     chapters = list(chapter_pages)
-    share = geometry_share(chapters, cfg)
     genres = list(genres or ())
     if not claims_strip(genres) and book_sample(chapters):
-        verdict, why = "pages", f"book pages (continuous joins {share:.0%})"
-    else:
-        verdict = "strip" if share >= STRIP_SHARE else "pages"
-        why = f"continuous joins {share:.0%}"
+        return "pages", "book pages", []
+    share = geometry_share(chapters, cfg)
+    verdict = "strip" if share >= STRIP_SHARE else "pages"
+    why = f"continuous joins {share:.0%}"
     flags = [
         f"layout-metadata: {source} says {claim} ({value}) but the sample says {verdict} ({why}): check the series "
         "match and the scraper's source"

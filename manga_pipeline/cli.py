@@ -734,7 +734,6 @@ def junk_offer(cfg: config.Config, args: argparse.Namespace) -> None:
                     conn,
                     rework.FileOfferTarget(args.chapter, args.page, region),
                     opts=rework.FileOfferOptions(
-                        review_limit=cfg["junk"]["review_limit"],
                         dry_run=args.dry_run,
                         withdraw=args.withdraw,
                     ),
@@ -744,9 +743,8 @@ def junk_offer(cfg: config.Config, args: argparse.Namespace) -> None:
         if args.withdraw:
             _lines(offer.withdraw(conn, args.chapter, args.page, region=region, dry_run=args.dry_run))
         else:
-            limit = cfg["junk"]["review_limit"]
             target = region if region is not None else offer.WHOLE_PAGE
-            _lines(offer.offer(conn, args.chapter, args.page, limit, offer.OfferOptions(target, dry_run=args.dry_run)))
+            _lines(offer.offer(conn, args.chapter, args.page, offer.OfferOptions(target, dry_run=args.dry_run)))
 
 
 def junk_list(cfg: config.Config, args: argparse.Namespace) -> None:

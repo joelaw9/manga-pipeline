@@ -53,7 +53,6 @@ def _measured(row: db.Row) -> images.MeasuredPage:
         "format": row["format"],
         "blank": bool(row["blank"]),
         "phash": row["phash"],
-        "junk_signature": row["junk_signature"],
         "colour_class": row["colour_class"],
         "chroma": row["chroma"],
     }

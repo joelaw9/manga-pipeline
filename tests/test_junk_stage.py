@@ -40,6 +40,7 @@ from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.junk import (
     badges,
     decision_store,
+    dossier_store,
     keys,
     marks,
     ml_scorer,
@@ -57,6 +58,7 @@ from manga_pipeline.stages import convert as convert_stage
 from manga_pipeline.stages import junk as junk_stage
 
 from tests import base_cfg
+from tests import infill_audits as audits
 from tests import pages as fx
 from tests.builders import add_series, config_file, one, present, run_part, site_cfg
 from tests.convert_pages import gray, jpeg
@@ -831,6 +833,40 @@ def test_a_badge_decision_blanks_each_match_with_a_note(site, layout, plain):
             assert y1 <= y + INK_BOX[3] + pad, b
 
 
+@budget(load="pool", seconds=60)
+def test_process_inpaints_each_infill_once_and_leaves_its_2_audit_pictures(site, monkeypatch):
+    """1 process run decides and converts a chapter with 2 infills."""
+    site.download("Alpha", 2, inked_cbz(2, {1, 2}))
+    run_part(site.cfg, intake)
+    x, y = INK_AT
+    box = (x + INK_BOX[0], y + INK_BOX[1], x + INK_BOX[2], y + INK_BOX[3])
+    tpl = badges.make(inked(21), box, 900, None)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="Alpha",
+                nature="junk",
+                determiner="human",
+                decided_at=db.now(conn),
+                keys=(decision_store.KeySpec("template", badges.search_key(tpl)),),
+                found_by="search",
+                geometry=json.dumps({"kind": "paint", "fill": None, "shape": False, "infill": True}),
+            ),
+        )
+    painted = audits.paint_with(monkeypatch, 90)
+
+    run_part(site.cfg, process)
+
+    ((stage, status),) = site.rows("SELECT stage, status FROM chapter")
+    assert (stage, status) == ("comicinfo", "ready"), "the chapter is converted"
+    folders = [images for (images,) in site.rows("SELECT images FROM infill_audit ORDER BY unit_no")]
+    assert len(folders) == 2, "an audit row per infill"
+    assert len(painted) == 2, "the inpainter runs once per infill"
+    want = sorted(f"{folder}/{name}" for folder in folders for name in ("before.png", "after.png"))
+    assert [f"infill-audit/{path}" for path in audits.written(site.cfg)] == want
+
+
 def strip_logo_cbz(seed):
     """Return 4 white strip pages of 1200 x 1800, each with a gray noisy panel of its own.
 
@@ -961,8 +997,7 @@ def test_an_edge_page_decided_junk_frees_its_chapter_though_its_band_is_unsure(s
     assert all(q.meta.unit_kind == "page_end" for q in got), got
     with zipfile.ZipFile(io.BytesIO(band_cbz("e2", on=0, on_seed="shared-edge"))) as z:
         page0 = Image.open(io.BytesIO(z.read("001.png"))).convert("RGB")
-    leaf_sig = images.junk_key(page0)
-    assert leaf_sig is not None
+    leaf_sig = images.sig_to_str(images.signature(page0))
     with closing(db.connect(site.cfg)) as conn:
         for q in got:
             review.decide(conn, [q.id], "unsure", None, db.now(conn))
@@ -1394,9 +1429,9 @@ def counted_extracts(monkeypatch):
     calls = []
     real = junk_stage.extract
 
-    def counting(cbz, known, work):
+    def counting(cbz, known, work, *, measure=True):
         calls.append(cbz)
-        return real(cbz, known, work)
+        return real(cbz, known, work, measure=measure)
 
     monkeypatch.setattr(junk_stage, "extract", counting)
     return calls
@@ -2320,17 +2355,163 @@ def test_run_options_series_has_ocr_stamp_excludes_bad_audit(tmp_path, monkeypat
         assert not junk_stage.run_options(site.cfg, conn, rcfg, with_semantic=True).series_has_ocr_stamp
 
 
+@budget(load="db")
+def test_decide_outcome_validates_mask_outside_done_record(tmp_path, monkeypatch):
+    """`junk` validates dossier edit masks before entering `Done.record`."""
+    site = Site(tmp_path, monkeypatch)
+    site.download("Alpha", 2, cbz(2, credit=True))
+    run_part(site.cfg, intake)
+    with closing(db.connect(site.cfg)) as conn:
+        ch = db.one_row(conn, "SELECT * FROM chapter")
+    blank_edit: edit_mod.Edit = {
+        "version": 1,
+        "ops": [
+            {
+                "op": "blank",
+                "page": 0,
+                "box": [0, 0, 4, 4],
+                "fill": [255, 255, 255],
+                "mask": images.mask_text(np.ones((4, 4), dtype=bool)),
+                "cause": {"kind": "unit", "unit": 0, "decision": None, "rule": "ocr_stamp:asura"},
+            }
+        ],
+    }
+    draft = dossier_store.DossierDraft(
+        series_key="Alpha",
+        chapter_id=int(ch["id"]),
+        content_digest=ch["content_digest"],
+        decided_at="2026-01-01T00:00:00+00:00",
+        rounds=1,
+        units=1,
+        proposals=0,
+        natures={"junk": 1},
+        resolutions={"blanked": 1},
+        segment_version=5,
+        ocr_version="v1",
+        document={"edit": json.loads(json.dumps(blank_edit))},
+        judged_units=(),
+        infill_audits=(),
+    )
+    calls: list[str] = []
+    real_mask_of = images.mask_of
+    real_save = dossier_store.save_dossier
+    real_tx = db.transaction
+    depth = 0
+
+    class _TxSpy:
+        def __init__(self, conn):
+            self._cm = real_tx(conn)
+
+        def __enter__(self):
+            nonlocal depth
+            depth += 1
+            return self._cm.__enter__()
+
+        def __exit__(self, *args):
+            nonlocal depth
+            try:
+                return self._cm.__exit__(*args)
+            finally:
+                depth -= 1
+
+    def spy_mask_of(text, box):
+        calls.append("mask_in_tx" if depth else "mask_out_tx")
+        return real_mask_of(text, box)
+
+    def spy_save(conn, d, *, validated_edit=False):
+        calls.append(f"save:{validated_edit}")
+        return real_save(conn, d, validated_edit=validated_edit)
+
+    def fake_run_chapter(_seg, _decisions, _opts, **_kwargs):
+        return runner.RunResult(status="done", rounds=1, edit=blank_edit, dossier=draft)
+
+    monkeypatch.setattr(images, "mask_of", spy_mask_of)
+    monkeypatch.setattr(dossier_store, "save_dossier", spy_save)
+    monkeypatch.setattr(db, "transaction", _TxSpy)
+    monkeypatch.setattr(runner, "run_chapter", fake_run_chapter)
+    run_part(site.cfg, process)
+    assert "mask_in_tx" not in calls
+    assert "mask_out_tx" in calls
+    assert "save:True" in calls, (calls, site.rows("SELECT stage, status, waiting_on, last_error FROM chapter"))
+
+
+@budget(load="fs", seconds=5)
+def test_rework_extract_skips_measure_pages_and_keeps_gray_mark_logos(tmp_path):
+    """`extract(..., measure=False)` skips `measure_pages` and `segment_pages` still finds `GRAY_MARK` logos."""
+    cbz_path = tmp_path / "gray_mark.cbz"
+    cbz_path.write_bytes(logo_cbz("rework-logo"))
+    unmeasured = junk_stage.extract(cbz_path, {}, tmp_path / "unmeasured", measure=False)
+    measured = junk_stage.extract(cbz_path, {}, tmp_path / "measured", measure=True)
+    assert unmeasured.measured == []
+    assert unmeasured.names == measured.names
+    assert unmeasured.sizes == measured.sizes
+    seg_un = junk_stage.segment_pages(unmeasured, "pages", None, ())
+    seg_me = junk_stage.segment_pages(measured, "pages", None, ())
+    assert seg_un.logos == seg_me.logos
+    assert seg_me.logos, "fixture must contain a blankable GRAY_MARK logo"
+
+
+@budget(load="db", seconds=15)
+def test_rework_junk_passes_never_call_measure_pages(tmp_path, monkeypatch):
+    """Rework `junk` Pass 1 and Pass 2 run 0 `images.measure_pages` calls and detect `GRAY_MARK` logos."""
+    site = Site(tmp_path, monkeypatch)
+    data = logo_cbz("rework-logo")
+    lib_dir = config.abs_path(site.cfg["paths"]["library"]) / "Alpha"
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    lib_path = lib_dir / "Vol.1 Ch.2.cbz"
+    lib_path.write_bytes(data)
+    with closing(db.connect(site.cfg)) as conn:
+        sid = add_series(conn, "Alpha", "kavita")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET rules_key = 'Alpha' WHERE id = %s", (sid,))
+            conn.execute(
+                "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'pages', 'computed')", (sid,)
+            )
+            pf_id = one(
+                conn,
+                """INSERT INTO published_file (series_id, library_path, identity, origin, state)
+                VALUES (%s, 'library/Alpha/Vol.1 Ch.2.cbz', '["",null,null,"2",""]', 'pipeline', 'confirmed')
+                RETURNING id""",
+                (sid,),
+            )
+            ch_id = one(
+                conn,
+                """INSERT INTO chapter (series_id, kind, identity, number, stage, status, published_file_id,
+                    content_digest, discovered_at, updated_at)
+                VALUES (%s, 'rewrite', '["",null,null,"2",""]', 2, 'junk', 'ready', %s, %s, now(), now())
+                RETURNING id""",
+                (sid, pf_id, junk_stage.archive.digest_or_none(lib_path)),
+            )
+
+    measure_calls: list[Path] = []
+    real_measure = images.measure_pages
+
+    def spy_measure(cbz_path, *args, **kwargs):
+        measure_calls.append(Path(cbz_path))
+        return real_measure(cbz_path, *args, **kwargs)
+
+    monkeypatch.setattr(images, "measure_pages", spy_measure)
+    run_part(site.cfg, process)
+    run_part(site.cfg, process)
+    assert measure_calls == []
+    assert site.rows("SELECT stage, status, waiting_on, attempts, last_error FROM chapter WHERE id = %s", ch_id) == [
+        ("junk", "waiting", "junk_decision", 0, None)
+    ]
+    assert site.rows("SELECT count(*) FROM scan WHERE chapter_id = %s", ch_id) == [(1,)]
+    ((doc,),) = site.rows("SELECT document FROM scan WHERE chapter_id = %s", ch_id)
+    assert json.loads(doc)["logos"], "Pass 1 rework scan must still record the GRAY_MARK logo"
+
+
 def claim_pictures(tmp_path):
-    """Return a claim's scratch folder with 2 audit and 2 ML picture folders, the call that moves them, and where to."""
+    """Return a claim's scratch folder with 2 ML picture folders, the call that moves them, and where to."""
     cfg = base_cfg()
     cfg["paths"]["candidates"] = str(tmp_path / "candidates")
     claim = tmp_path / "claim"
-    rels = ["infill-audit/a1", "infill-audit/a2", "decided/m1", "decided/m2"]
+    rels = ["decided/m1", "decided/m2"]
     for rel in rels:
         (claim / rel).mkdir(parents=True)
         (claim / rel / "unit.png").write_bytes(b"png")
-    audit = [(claim / rel, rel) for rel in rels[:2]]
-    return claim, (cfg, audit, ["m1", "m2"], claim), [tmp_path / "candidates" / rel for rel in rels]
+    return claim, (cfg, ["m1", "m2"], claim), [tmp_path / "candidates" / rel for rel in rels]
 
 
 @budget(load="fs")
@@ -2362,10 +2543,10 @@ def test_a_folder_reported_as_existing_right_after_its_creation_still_gets_its_p
 
 @budget(load="fs")
 def test_folders_that_cannot_be_moved_leave_the_others_moved_and_are_all_named(tmp_path, monkeypatch):
-    claim, (cfg, audit, ml_folders, _claim), dsts = claim_pictures(tmp_path)
-    denied = [f"infill-audit/denied{n}" for n in range(20)]
-    for rel in denied:
-        (claim / rel).mkdir()
+    claim, (cfg, ml_folders, _claim), dsts = claim_pictures(tmp_path)
+    denied = [f"denied{n}" for n in range(20)]
+    for folder in denied:
+        (claim / "decided" / folder).mkdir()
     real_mkdir = os.mkdir
 
     def mkdir(path, *a, **kw):
@@ -2376,8 +2557,10 @@ def test_folders_that_cannot_be_moved_leave_the_others_moved_and_are_all_named(t
     monkeypatch.setattr(os, "mkdir", mkdir)
 
     with pytest.raises(ExceptionGroup) as raised:
-        junk_stage.move_claim_outputs(cfg, [(claim / rel, rel) for rel in denied] + audit, ml_folders, claim)
+        junk_stage.move_claim_outputs(cfg, denied + ml_folders, claim)
 
-    assert raised.value.message.endswith(": " + ", ".join(denied)), "every failed folder is named, and no other"
-    assert all((dst / "unit.png").is_file() for dst in dsts), "the other audit and ML folders are moved"
+    assert raised.value.message.endswith(": " + ", ".join(f"decided/{d}" for d in denied)), (
+        "every failed folder is named, and no other"
+    )
+    assert all((dst / "unit.png").is_file() for dst in dsts), "the other folders are moved"
     assert not claim.exists(), "the scratch claim folder is removed"

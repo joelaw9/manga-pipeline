@@ -119,7 +119,7 @@ def test_an_offered_page_opens_an_offered_question_and_junk_drops_it(site, tmp_p
     chapter_id = at_junk(site)
     code, out = run_offer(site, tmp_path, capsys, chapter_id, page)
     assert code == 0, out
-    assert "opens it as a question" in out, out
+    assert "its junk scan evaluates the offered page" in out, out
     run_part(site.cfg, process)
     assert site.chapters() == [("junk", "waiting", "junk_decision")], "the chapter waits on the offered page"
     (q,) = open_questions(site)
@@ -221,11 +221,11 @@ def test_d18_offer_on_stored_content_decision_opens_unsure_question_and_preserve
     run_part(site.cfg, process)
     (q_first,) = open_questions(site)
     # Record a content decision BEFORE the new offer.
-    d_id = decide_question(site, q_first, "content", decided_at="2020-01-01T00:00:00+00:00")
+    decide_question(site, q_first, "content", decided_at="2020-01-01T00:00:00+00:00")
     assert run_offer(site, tmp_path, capsys, chapter_id, 3, "--withdraw")[0] == 0
     code, out = run_offer(site, tmp_path, capsys, chapter_id, 3)
     assert code == 0, out
-    assert f"decision {d_id} (content) currently covers it" in out, out
+    assert "its junk scan evaluates the offered page" in out, out
     run_part(site.cfg, process)
     assert site.chapters() == [("junk", "needs_human", None)], "D18 conflict holds the chapter needs_human"
     with closing(db.connect(site.cfg)) as conn:
@@ -270,7 +270,7 @@ def test_an_offer_the_scan_cannot_apply_holds_the_chapter_until_withdrawn(site, 
 @budget(load="pool", seconds=30)
 @pytest.mark.parametrize(
     "case",
-    [(pages_cbz(1, cover=True), 0, "is a cover page"), (pages_cbz(1, white=3), 3, "is uniform or unsignable")],
+    [(pages_cbz(1, cover=True), 0, "is a cover page"), (pages_cbz(1, white=3), 3, "measured as blank")],
     ids=["cover-page", "uniform-page"],
 )
 def test_a_page_that_can_be_no_unit_is_refused(site, tmp_path, capsys, case):

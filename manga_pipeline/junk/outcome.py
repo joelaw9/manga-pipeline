@@ -36,7 +36,6 @@ INFILL_MIN_PAGE_DIM = 32
 INFILL_MAX_W_FRAC = 0.60
 INFILL_MAX_H_FRAC = 0.35
 INFILL_MAX_AREA_FRAC = 0.12
-INFILL_AUDIT_RATE = 1.0  # above 0 every surviving infill gets an `infill_audit` row; at 0 none does
 CUT_BLANK_TOL = badges.MASK_TOL  # JPEG ringing tolerance outside remembered-cut search mask
 BLANK_STD = 3
 BLANK_INK = 40
@@ -63,17 +62,6 @@ class UnitResolution(NamedTuple):
     ops: tuple[edit.EditOp, ...] = ()
 
 
-class InfillCandidate(NamedTuple):
-    """1 `infilled` overlay awaiting post-cleanup survival filtering and audit PNG rendering."""
-
-    unit_id: int
-    decision_id: int | None
-    page: int
-    box: tuple[int, int, int, int]
-    mask: str
-    rows: tuple[int, int]
-
-
 class ResolveOptions(NamedTuple):
     """Inputs for `outcome.resolve`."""
 
@@ -91,7 +79,6 @@ class OutcomeResult(NamedTuple):
     taken_ranges: list[tuple[int, int]]
     non_repeating_taken: list[tuple[int, int]]
     kept_notes: list[str]
-    infill_candidates: list[InfillCandidate]
 
 
 def _luma(rgb: NDArray[np.uint8]) -> NDArray[np.float32]:
@@ -427,11 +414,11 @@ def _resolve_paint_placement(
     key: tuple[str, str],
     rgb: NDArray[np.uint8],
     tpl: decision_store.SearchTemplate,
-) -> tuple[UnitResolution, InfillCandidate | None]:
+) -> UnitResolution:
     pid = p["id"]
     why = _paint_rejection(rgb, p, tpl, j.determiner)
     if why is not None:
-        return _kept_res(pid, key, j, why), None
+        return _kept_res(pid, key, j, why)
     if p["ground"] == "plain":
         b_op: edit.BlankOp = {
             "op": "blank",
@@ -441,10 +428,9 @@ def _resolve_paint_placement(
             "mask": p["mask"],
             "cause": _cause_for(pid, j),
         }
-        res = UnitResolution(
+        return UnitResolution(
             pid, key[0], key[1], j.nature, j.determiner, j.decision_id, j.rule, "blanked", None, (b_op,)
         )
-        return res, None
     i_op: edit.InfillOp = {
         "op": "infill",
         "page": p["page"],
@@ -452,28 +438,26 @@ def _resolve_paint_placement(
         "mask": p["mask"],
         "cause": _cause_for(pid, j),
     }
-    cand = InfillCandidate(pid, p["decision_id"], p["page"], p["box"], p["mask"], p["rows"])
-    res = UnitResolution(pid, key[0], key[1], j.nature, j.determiner, j.decision_id, j.rule, "infilled", None, (i_op,))
-    return res, cand
+    return UnitResolution(pid, key[0], key[1], j.nature, j.determiner, j.decision_id, j.rule, "infilled", None, (i_op,))
 
 
 def _resolve_placement(
     ctx: _ResolveContext,
     p: propose_lookup.Placement,
     j: propose_lookup.Judgement,
-) -> tuple[UnitResolution, InfillCandidate | None]:
+) -> UnitResolution:
     pid = p["id"]
     key = _key_for_unit("template", p["template_id"], pid, j, ctx.evidence)
     tpl = ctx.search_by_id.get(p["decision_id"])
     if tpl is None:
-        return _kept_res(pid, key, j, f"missing search template for decision {p['decision_id']}"), None
+        return _kept_res(pid, key, j, f"missing search template for decision {p['decision_id']}")
     try:
         lp, rgb = _load_page_rgb(ctx.cv, p["page"], ctx.native_cache)
         if p["tpl_kind"] == "cut":
-            return _resolve_cut_placement(p, j, key, (lp, rgb), tpl), None
+            return _resolve_cut_placement(p, j, key, (lp, rgb), tpl)
         return _resolve_paint_placement(p, j, key, rgb, tpl)
     except _RESOLVABLE_ERRORS as exc:
-        return _kept_res(pid, key, j, f"placement {pid} (page {p['page']}) resolution error: {exc}"), None
+        return _kept_res(pid, key, j, f"placement {pid} (page {p['page']}) resolution error: {exc}")
 
 
 def _resolve_spot(
@@ -582,7 +566,6 @@ class _OutcomeState(NamedTuple):
     resolutions: dict[int, UnitResolution]
     taken_ranges: list[tuple[int, int]]
     non_repeating_taken: list[tuple[int, int]]
-    infill_candidates: list[InfillCandidate]
     resolved_placements: list[tuple[int, int, tuple[int, int]]]
 
 
@@ -614,11 +597,9 @@ def _resolve_overlays_into(
     for p in extras.placements:
         if (j := judgements.get(p["id"])) is None:
             continue
-        res, cand = _resolve_placement(ctx, p, j)
+        res = _resolve_placement(ctx, p, j)
         st.resolutions[p["id"]] = res
         st.ops.extend(res.ops)
-        if cand is not None:
-            st.infill_candidates.append(cand)
         if res.resolution == "removed":
             st.taken_ranges.append(p["rows"])
             st.non_repeating_taken.append(p["rows"])
@@ -644,7 +625,7 @@ def resolve(
     judgements: Mapping[int, propose_lookup.Judgement],
     opts: ResolveOptions | None = None,
 ) -> OutcomeResult:
-    """Resolve every judged unit and overlay into edit ops, kept notes, taken ranges, and infill candidates."""
+    """Resolve every judged unit and overlay into edit ops, kept notes, and taken ranges."""
     opt = ResolveOptions() if opts is None else opts
     if opt.decisions is None:
         msg = "ResolveOptions.decisions is required"
@@ -652,7 +633,7 @@ def resolve(
     work_cache = {} if opt.native_cache is None else opt.native_cache
     search_by_id = {t.decision.id: t for t in opt.decisions.search_templates().values()}
     ctx = _ResolveContext(cv, search_by_id, opt.evidence, work_cache)
-    st = _OutcomeState([], {}, [], [], [], [])
+    st = _OutcomeState([], {}, [], [], [])
     _resolve_units_into(ctx, units, judgements, opt.watermark_ids, st)
     _resolve_overlays_into(ctx, extras, judgements, st)
     _clear_resolved_contains_junk(units, st.resolutions, st.resolved_placements)
@@ -660,6 +641,4 @@ def resolve(
     p_by_id = {p["id"]: p for p in extras.placements}
     s_by_id = {s["id"]: s for s in extras.spots}
     kept_notes = format_kept_notes(st.resolutions, by_id, p_by_id, s_by_id)
-    return OutcomeResult(
-        st.ops, st.resolutions, st.taken_ranges, st.non_repeating_taken, kept_notes, st.infill_candidates
-    )
+    return OutcomeResult(st.ops, st.resolutions, st.taken_ranges, st.non_repeating_taken, kept_notes)

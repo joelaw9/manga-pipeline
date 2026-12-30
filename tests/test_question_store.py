@@ -37,9 +37,7 @@ def site(tmp_path):
 def _noise_sig(seed: int, size: tuple[int, int] = (120, 160)) -> str:
     rng = np.random.default_rng(seed)
     arr = rng.integers(0, 256, (size[1], size[0], 3), dtype=np.uint8)
-    sig = images.junk_key(Image.fromarray(arr))
-    assert sig is not None
-    return sig
+    return images.sig_to_str(images.signature(Image.fromarray(arr)))
 
 
 def _spot_key(seed: int, size: tuple[int, int] = (24, 24)) -> str:

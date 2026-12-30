@@ -34,7 +34,7 @@ from manga_pipeline import (
     workflow,
 )
 from manga_pipeline.convert import calibrate, check, covers, image, notes, pages, plan, site_marks, tools, vship
-from manga_pipeline.junk import dossier_store
+from manga_pipeline.junk import dossier_store, infill_audit
 
 log = logging.getLogger(__name__)
 # A chapter's scratch folders: its extracted download and the pages it writes (process_chapter, then the staged file).
@@ -318,7 +318,10 @@ def _convert(
     except (plan.NeedsHuman, edit.EditError) as e:
         return workflow.NeedsHuman(str(e))
     cover_file = _volume_cover(ctx, chapter, chapter_plan)
-    chapter_plan, rec, cover, calibrated, marks = _encode(ctx, chapter, chapter_plan, cover_file, scratch)
+    chapter_plan, rec, cover, calibrated, marks, painted = _encode(ctx, chapter, chapter_plan, cover_file, scratch)
+    audits = _infill_audits(ch_edit, chapter_plan, x_dir, painted)
+    workflow.holds_claim(ctx, chapter)
+    infill_audit.save(ctx.cfg, audits, infill_audit.targets(ctx.conn, chapter["id"]))
     staged = config.abs_path(ctx.cfg["paths"]["staging"]) / staged_name(ctx.conn, chapter)
     size = _write_staged(
         staged,
@@ -410,6 +413,27 @@ def _volume_cover(ctx: workflow.Context, chapter: db.Row, chapter_plan: plan.Cha
     return _CoverFile(row["volume"], covers.load(ctx.cfg, row), covers.width(chapter_plan))
 
 
+def _infill_audits(
+    ch_edit: edit.Edit, chapter_plan: plan.ChapterPlan, x_dir: Path, painted: Mapping[str, Path]
+) -> dict[int, infill_audit.Pair]:
+    """Return the audit pictures of the edit's infills (infill_audit.crop), from their pages in x_dir and painted."""
+    by_page: dict[int, list[edit.InfillOp]] = {}
+    for op in ch_edit["ops"]:
+        if op["op"] == "infill":
+            by_page.setdefault(op["page"], []).append(op)
+    names = {q["index"]: q["name"] for q in chapter_plan.pages}
+    out: dict[int, infill_audit.Pair] = {}
+    for page, ops in by_page.items():
+        name = names[page]
+        if name not in painted:
+            msg = f"page {name} has an infill and was not painted (a program error)"
+            raise ValueError(msg)
+        before, _ = images.open_image(x_dir / name)
+        after, _ = images.open_image(painted[name])
+        out |= infill_audit.crop(ops, before, after)
+    return out
+
+
 def _odd_chroma(chapter_plan: plan.ChapterPlan, x_dir: Path) -> list[str]:
     """Return the kept colour-class JPEG pages whose subsampling avifenc cannot keep (stored 444; headers read)."""
     jpegs = [
@@ -443,13 +467,18 @@ def _lift_marks(
 
 
 class _Encoded(NamedTuple):
-    """What _encode leaves: the plan with its lifts, the encode's record, the cover, calibration lines, the marks."""
+    """What _encode leaves.
+
+    The plan with its lifts, the encode's record, the cover, calibration lines, the marks, the painted pages
+    (image.paint_pages).
+    """
 
     chapter_plan: plan.ChapterPlan
     rec: image.ChapterRecord
     cover: _EncodedCover | None
     calibrated: list[str]
     marks: notes.SiteMarks
+    painted: dict[str, Path]
 
 
 def _encode(
@@ -462,7 +491,7 @@ def _encode(
     """Execute the plan with the run's encoder.
 
     Return the plan with the site marks' lifts, image.process_chapter's record, the volume cover encoded, the lines of
-    the calibration groups it fixed and the site marks.
+    the calibration groups it fixed, the site marks and the painted pages.
 
     The site marks are searched first (a lift changes the plan's render), then the volume cover's AVIF, the route, the
     calibration spread when due, the pages, the calibration samples and the encode.
@@ -485,7 +514,7 @@ def _encode(
             encoder=enc,
             chapter_plan=routed,
         )
-        return _Encoded(chapter_plan, rec, cover, calibrated, marks)
+        return _Encoded(chapter_plan, rec, cover, calibrated, marks, prepared.painted)
 
 
 def _cover(enc: image.Encoder, cover_file: _CoverFile, work_dir: Path) -> _EncodedCover:
@@ -511,14 +540,15 @@ def _route(chapter: db.Row, chapter_plan: plan.ChapterPlan, cover: plan.VolumeCo
 
 @dataclass
 class _Pages:
-    """The page step's outputs: the rendered PNGs and the calibration units.
+    """The page step's outputs: the rendered PNGs, the calibration units and the painted pages.
 
-    The rendered PNGs the encode reads ([] when the plan renders nothing) and the calibration units of the pages the
-    chapter samples ({} when it samples none).
+    The rendered PNGs the encode reads ([] when the plan renders nothing), the calibration units of the pages the
+    chapter samples ({} when it samples none) and the painted pages by name (image.paint_pages).
     """
 
     encoded: list[Path]
     units: dict[str, list[calibrate.Unit]]
+    painted: dict[str, Path]
 
 
 def _pages(chapter_plan: plan.RoutedPlan, scratch: Path, *, sampling: bool, cfg: config.Config) -> _Pages:
@@ -541,7 +571,7 @@ def _pages(chapter_plan: plan.RoutedPlan, scratch: Path, *, sampling: bool, cfg:
         if painted:
             sources = image.sources(chapter_plan, x_dir, painted, scratch / "sources")
             encoded = image.render(chapter_plan, sources, scratch / "render-painted")
-    return _Pages(encoded, calibrate.units(chapter_plan, x_dir, rendered) if sampling else {})
+    return _Pages(encoded, calibrate.units(chapter_plan, x_dir, rendered) if sampling else {}, painted)
 
 
 def _write_staged(

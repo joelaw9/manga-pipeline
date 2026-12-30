@@ -5,7 +5,7 @@ with the rename's outcome. The scan itself is `export`'s 1 library scan, after a
 """
 
 import json
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Literal, TypedDict
 
 from manga_pipeline import (
@@ -157,6 +157,21 @@ def _row_busy(conn: db.Connection, library_path: str, chapter_id: int) -> bool:
     )
 
 
+def require_staged_file(staged: Path, expected_size: int | None) -> None:
+    """Raise FileNotFoundError unless `staged` exists on disk at `expected_size`."""
+    with workflow.share_errors():
+        try:
+            actual_size = staged.stat().st_size
+        except FileNotFoundError as e:
+            if errors.dropped_share(e):
+                raise
+            msg = f"staged file {staged} is missing"
+            raise FileNotFoundError(msg) from e
+        if actual_size != expected_size:
+            msg = f"staged file {staged} size {actual_size} != expected {expected_size}"
+            raise FileNotFoundError(msg)
+
+
 def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     """Rename the staged CBZ into the series' folder as it is now, never over a library file, and record the result.
 
@@ -177,7 +192,9 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
         return workflow.NeedsHuman(f"{target} is queued for another file; a library file is never overwritten")
     if _row_busy(ctx.conn, library_path, chapter["id"]):
         return workflow.NeedsHuman(f"{target} has open work on its gone file's row; settle it first")
+    file_values = row_values(ctx.conn, chapter)
     if errors.exists(staged):
+        require_staged_file(staged, chapter["staged_size"])
         workflow.holds_claim(ctx, chapter)
         try:
             archive.place_new(staged, target)
@@ -197,7 +214,10 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
         values: dict[str, object] = {
             "library_path": library_path,
             "state": "unconfirmed",
-            **row_values(conn, chapter),
+            **file_values,
+            "cover_state": rewrite_covers.current_state(
+                conn, chapter["id"], chapter["series_id"], file_values["cover_state"]
+            ),
             # a reused row's are a gone file's: reset every non-PK column cleanly
             "junk_chapter": None,
             "original": None,
