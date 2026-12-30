@@ -39,6 +39,13 @@ def client(answers=None, path_map=None):
     ), service
 
 
+def cover(file_name, image=b"img"):
+    """Return a series-cover reply as Kavita 0.9.2 sends it: the image, its stored file's name in the header."""
+    return reply(
+        image, {"Content-Disposition": f"attachment; filename={file_name}; filename*=UTF-8''{file_name}"}, "kavita"
+    )
+
+
 def volumes(*paths, read=0):
     """Return a volumes reply: 1 volume, 1 chapter per file path."""
     chapters = [
@@ -360,7 +367,7 @@ def test_update_series_refuses_a_series_reply_missing_a_field_it_resends():
 
 @budget()
 def test_an_upload_kavita_does_not_serve_is_a_cover_error():
-    kv, _ = client({"/api/Upload/series": {}, "/api/Series/7": {"id": 7, "coverImage": "v01.png"}})
+    kv, _ = client({"/api/Upload/series": {}, "/api/Image/series-cover": cover("v70_c7.avif")})
     with pytest.raises(kavita.CoverError):
         kv.upload_cover(7, b"img")
 
@@ -377,8 +384,8 @@ def test_read_caches_hit_deepcopy_and_invalidate_before_writes():
             "/api/Series/7": Each(
                 [
                     kavita_series(7, "N"),
-                    {**kavita_series(7, "N"), "coverImage": "series7.png"},
-                    {**kavita_series(7, "N2"), "coverImage": "series7.png"},
+                    {**kavita_series(7, "N"), "coverImageLocked": True},
+                    kavita_series(7, "N2"),
                 ]
             ),
             "/api/Series/metadata": Each([first_meta, {}, second_meta]),
@@ -386,7 +393,7 @@ def test_read_caches_hit_deepcopy_and_invalidate_before_writes():
             "/api/Series/all-v2": [{"id": 7, "name": "N"}],
             "/api/Series/update": {},
             "/api/Upload/series": {},
-            "/api/Image/series-cover": b"png",
+            "/api/Image/series-cover": cover("series7.png"),
             "/api/Library/scan": {},
         }
     )
@@ -417,9 +424,9 @@ def test_read_caches_hit_deepcopy_and_invalidate_before_writes():
     assert sum(1 for _, p, _ in service.sent if p.startswith("/api/Series/volumes")) == 2
 
     kv.upload_cover(7, b"img")
-    assert sum(1 for _, p, _ in service.sent if p == "/api/Series/7") == 2, (
-        "upload_cover invalidates cached series before has_uploaded_cover reads coverImage"
-    )
+    s2 = kv.series(7)
+    assert s2 is not None
+    assert s2.get("coverImageLocked") is True, "upload_cover invalidates cached series: an upload locks the cover"
     kv.series_in_library(1)
     assert sum(1 for _, p, _ in service.sent if p.startswith("/api/Series/all-v2")) == 2, (
         "upload_cover invalidates cached library series listing"
@@ -477,30 +484,15 @@ def test_read_caches_handle_negative_lookups_and_progress_invalidations():
 
 @budget(load="pure")
 def test_series_cover_and_has_uploaded_cover_handle_empty_404_and_500():
-    kv_404, _ = client(
-        {
-            "/api/Series/7": {**kavita_series(7, "N"), "coverImage": "series7.png"},
-            "/api/Image/series-cover": http.HttpError(404, "http://k/api/Image/series-cover", b""),
-        }
-    )
+    kv_404, _ = client({"/api/Image/series-cover": http.HttpError(404, "http://k/api/Image/series-cover", b"")})
     assert kv_404.series_cover(7) is None, "404 returns None"
     assert kv_404.has_uploaded_cover(7) is False, "missing file on 404 means no uploaded cover"
 
-    kv_empty, _ = client(
-        {
-            "/api/Series/7": {**kavita_series(7, "N"), "coverImage": "series7.png"},
-            "/api/Image/series-cover": b"",
-        }
-    )
+    kv_empty, _ = client({"/api/Image/series-cover": cover("series7.png", b"")})
     assert kv_empty.series_cover(7) is None, "empty body returns None"
     assert kv_empty.has_uploaded_cover(7) is False, "empty body means no uploaded cover"
 
-    kv_500, _ = client(
-        {
-            "/api/Series/7": {**kavita_series(7, "N"), "coverImage": "series7.png"},
-            "/api/Image/series-cover": http.HttpError(500, "http://k/api/Image/series-cover", b"err"),
-        }
-    )
+    kv_500, _ = client({"/api/Image/series-cover": http.HttpError(500, "http://k/api/Image/series-cover", b"err")})
     with pytest.raises(http.HttpError, match="HTTP 500"):
         kv_500.series_cover(7)
     with pytest.raises(http.HttpError, match="HTTP 500"):
@@ -610,24 +602,23 @@ def test_series_cover_caches_and_invalidates_on_upload_refresh_and_scan():
     """series_cover caches per series_id and invalidates on upload_cover, refresh_covers, scan_library."""
     kv, svc = client(
         {
-            "/api/Series/7": {**kavita_series(7, "N"), "coverImage": "series7.png"},
-            "/api/Image/series-cover": Each([b"img1", b"img2", b"img3", b"img4"]),
+            "/api/Image/series-cover": Each([cover("series7.png", f"img{n}".encode()) for n in range(1, 5)]),
             "/api/Upload/series": {},
             "/api/Series/refresh-metadata": {},
             "/api/Library/scan": {},
         }
     )
     assert kv.has_uploaded_cover(7) is True
-    assert kv.series_cover(7) == b"img1"
+    assert kv.series_cover(7) == ("series7.png", b"img1")
     cover_gets = [p for _, p, _ in svc.sent if p.startswith("/api/Image/series-cover")]
     assert len(cover_gets) == 1, "has_uploaded_cover + series_cover should issue only 1 GET"
 
     kv.upload_cover(7, b"new")
-    assert kv.series_cover(7) == b"img2", "upload_cover invalidates _cover_cache before verifying"
+    assert kv.series_cover(7) == ("series7.png", b"img2"), "upload_cover invalidates _cover_cache before verifying"
     kv.refresh_covers(1, 7)
-    assert kv.series_cover(7) == b"img3", "refresh_covers invalidates _cover_cache"
+    assert kv.series_cover(7) == ("series7.png", b"img3"), "refresh_covers invalidates _cover_cache"
     kv.scan_library(1)
-    assert kv.series_cover(7) == b"img4", "scan_library clears _cover_cache"
+    assert kv.series_cover(7) == ("series7.png", b"img4"), "scan_library clears _cover_cache"
 
 
 @budget(load="pure")
@@ -635,13 +626,12 @@ def test_kavita_write_endpoints_send_exact_methods_paths_and_payloads():
     """Checks refresh_covers, save_progress, update_metadata, and upload_cover HTTP requests and CoverError."""
     kv, svc = client(
         {
-            "/api/Series/7": {**kavita_series(7, "Solo"), "libraryId": 4, "coverImage": "series7.png"},
-            "/api/Series/8": {**kavita_series(8, "Missing"), "libraryId": 4, "coverImage": "other.png"},
+            "/api/Series/7": {**kavita_series(7, "Solo"), "libraryId": 4},
             "/api/Series/refresh-metadata": {},
             "/api/reader/progress": {},
             "/api/Series/metadata": {},
             "/api/Upload/series": {},
-            "/api/Image/series-cover": b"img",
+            "/api/Image/series-cover": cover("series7.png"),
         }
     )
     kv.refresh_covers(4, 7)
@@ -778,16 +768,30 @@ def test_kavita_caches_return_deepcopies_and_scan_invalidates_only_target_librar
 
 
 @pytest.mark.parametrize(
-    ("cover_image", "body", "expected"),
-    [("series7.png", b"img", b"img"), ("series7.png", b"", None), ("volume_1.png", b"img", None)],
+    ("file_name", "body", "expected"),
+    [
+        ("series7.avif", b"img", b"img"),
+        ("series7.avif", b"", None),
+        ("v70_c7.avif", b"img", None),  # made by a scan: the chapter's cover file, shared
+        ("v70.avif", b"img", None),  # a volume's own cover file, shared
+        ("series70.avif", b"img", None),
+    ],
 )
 @budget(load="pure")
-def test_uploaded_cover_is_the_served_image_of_a_cover_named_series_id(cover_image, body, expected):
-    kv, _ = client(
-        {"/api/Series/7": {**kavita_series(7, "N"), "coverImage": cover_image}, "/api/Image/series-cover": body}
-    )
+def test_uploaded_cover_is_the_served_image_of_a_cover_named_series_id(file_name, body, expected):
+    kv, _ = client({"/api/Image/series-cover": cover(file_name, body)})
     assert kv.uploaded_cover(7) == expected, "uploaded: named series<id>.<ext> by Kavita and served non-empty"
     assert kv.has_uploaded_cover(7) is (expected is not None), "has_uploaded_cover is uploaded_cover's answer"
+
+
+@pytest.mark.parametrize("header_values", [{}, {"Content-Disposition": "attachment"}])
+@budget(load="pure")
+def test_a_cover_reply_that_names_no_file_is_an_error_not_a_cover_no_one_uploaded(header_values):
+    kv, _ = client({"/api/Upload/series": {}, "/api/Image/series-cover": reply(b"img", header_values)})
+    with pytest.raises(kavita.ReplyError, match="series 7 names no file"):
+        kv.has_uploaded_cover(7)
+    with pytest.raises(kavita.ReplyError, match="series 7 names no file"):
+        kv.upload_cover(7, b"img")
 
 
 @budget(load="pure")

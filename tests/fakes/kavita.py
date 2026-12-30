@@ -14,7 +14,9 @@ It models what the pipeline must cope with (local library `kavita-scanning.md`):
   is unchanged; a changed volume, like a new name, gets a new chapter with no progress; every file a scan re-reads
   (new, or modified since) gets a later chapter lastModifiedUtc (kavita-scanning.md);
 - reading progress is written for the API key's user: save_progress, mark_read;
-- refresh_covers is recorded in writes (cover images are not modelled);
+- a series DTO tells only whether the series has a cover (hasCoverImage); the cover reply names its file in its
+  Content-Disposition header: series<id>.<ext> for an upload, a chapter's or volume's file for a scan's (set_cover);
+- refresh_covers is recorded in writes (it changes no cover);
 - with `refuse_key` set, every call is refused as the real client refuses a 401 from authenticate (`refused` set), and
   recorded in `refused_calls`.
 
@@ -31,7 +33,7 @@ import zipfile
 
 from manga_pipeline.clients import http, kavita
 
-from tests.fakes.http import NoNetwork
+from tests.fakes.http import NoNetwork, reply
 
 IMAGES = (".jpg", ".jpeg", ".png", ".webp", ".avif", ".gif")
 _NORMALIZE_KEEP = frozenset("0123456789+!\uff0a\uff01\uff0b")
@@ -70,7 +72,8 @@ class FakeKavita(kavita.Kavita):
         self.library_folders = {library_id: folder.rstrip("/") for library_id, folder in libraries.items()}
         self.series_rows = {}  # series id: DTO
         self.metadata_rows = {}  # series id: series metadata (webLinks, ...)
-        self.covers = {}  # series id: the cover image uploaded
+        self.covers = {}  # series id: the cover image Kavita serves
+        self.cover_files = {}  # series id: that image's file name
         self.files = {}  # Kavita file path: {series, id, chapter, bytes, pages, pagesRead}
         self.stale_sizes = False
         self.writes = []  # every write call (scan requests, metadata, series, cover), in order
@@ -92,6 +95,11 @@ class FakeKavita(kavita.Kavita):
         for path in self._cbz_in(self.series_rows[series_id]["lowestFolderPath"]):
             self._index(series_id, path, {})
         return series_id
+
+    def set_cover(self, series_id, file_name, image):
+        """Give a series a cover: its file is series<id>.<ext> for an upload, v<volume>_c<chapter>.<ext> for a scan."""
+        self.series_rows[series_id]["hasCoverImage"] = True
+        self.covers[series_id], self.cover_files[series_id] = image, file_name
 
     # --- the client's calls
 
@@ -173,13 +181,27 @@ class FakeKavita(kavita.Kavita):
     def upload_cover(self, series_id, image):
         self._asked("upload_cover")
         self.writes.append(("cover", series_id))
-        self.series_rows[series_id]["coverImage"] = f"series{series_id}.png"
-        self.covers[series_id] = image
+        self.set_cover(series_id, f"series{series_id}.png", image)
+        super().upload_cover(series_id, image)
 
     def series_cover(self, series_id):
-        """As Kavita: an empty image is no cover. uploaded_cover and has_uploaded_cover are the client's own."""
+        """As the client, on `_call`'s reply; nothing is cached, as each run has a client of its own."""
         self._asked("series_cover")
-        return self.covers.get(series_id) or None
+        self._cover_cache.clear()
+        return super().series_cover(series_id)
+
+    def _call(self, method, path, json=None, *, mark_down_on_5xx=False):
+        """Answer the 2 cover requests as Kavita does; any other request means the fake misses an override."""
+        if (method, path) == ("POST", "/api/Upload/series"):
+            return reply({})
+        if method == "GET" and path.startswith("/api/Image/series-cover?seriesId="):
+            series_id = int(path.partition("=")[2])
+            if series_id not in self.covers:
+                raise http.HttpError(404, f"http://kavita.invalid{path}", b"")
+            name = self.cover_files[series_id]
+            disposition = f"attachment; filename={name}; filename*=UTF-8''{name}"
+            return reply(self.covers[series_id], {"Content-Disposition": disposition})
+        return super()._call(method, path, json, mark_down_on_5xx=mark_down_on_5xx)
 
     def volumes(self, series_id):
         self._asked("volumes")
@@ -332,6 +354,7 @@ class FakeKavita(kavita.Kavita):
             "originalName": original or name,
             "sortName": name,
             "sortNameLocked": False,
+            "hasCoverImage": False,
             "coverImageLocked": False,
             "aniListId": 0,
             "malId": 0,

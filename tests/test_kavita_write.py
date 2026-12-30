@@ -235,11 +235,24 @@ def test_a_cover_a_person_uploaded_is_kept(world):
     world.suwayomi.thumbnails[world.manga("Solo Leveling")] = out.getvalue()
     execute(world, "UPDATE series_check SET next_check_at = '2000-01-01T00:00:00+00:00'")
     world.run(intake)
-    world.kavita.series_rows[kavita_id]["coverImage"] = f"series{kavita_id}.jpg"  # uploaded in Kavita's UI
-    world.kavita.covers[kavita_id] = b"manual-cover"
+    world.kavita.set_cover(kavita_id, f"series{kavita_id}.jpg", b"manual-cover")  # uploaded in Kavita's UI
     world.run(export)
     world.run(export)
     assert [w for w in world.kavita.writes if w[0] == "cover"] == [], "never replaced"
+    assert world.kavita.covers[kavita_id] == b"manual-cover", "the person's image stays"
+
+
+@budget(load="db")
+def test_a_cover_replaces_a_scan_made_one_and_is_not_uploaded_again_while_it_holds(world):
+    kavita_id = checked(world)
+    world.kavita.set_cover(kavita_id, "v70_c7.avif", b"first page")  # made by a scan: the chapter's cover file
+    with_covers(world, "Solo Leveling")
+    world.run(export)
+    assert [w for w in world.kavita.writes if w[0] == "cover"] == [("cover", kavita_id)], "a scan's cover is no one's"
+    assert due(world) == [], "Kavita serves the upload: the series is settled"
+    execute(world, "UPDATE series_check SET data_version = data_version + 1")  # its fields are due, not its cover
+    world.run(export)
+    assert [w for w in world.kavita.writes if w[0] == "cover"] == [("cover", kavita_id)], "not uploaded again"
 
 
 @budget(load="db")

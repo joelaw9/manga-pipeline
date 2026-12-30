@@ -962,8 +962,7 @@ def test_a_lost_kavita_cover_clears_stored_hash_and_reuploads_without_touching_m
     assert world.kavita.has_uploaded_cover(kid), "Kavita holds the uploaded cover"
 
     # Force Kavita to lose the uploaded cover (reverted to a scan-generated volume cover).
-    world.kavita.series_rows[kid]["coverImage"] = "volume_1.png"
-    world.kavita.covers.pop(kid, None)
+    world.kavita.set_cover(kid, "v70_c7.png", png(900))
     execute(world, "UPDATE series_check SET next_check_at = '2000-01-01T00:00:00+00:00'")
     world.run(intake)
     assert world.rows("SELECT cover_sha256 FROM series_written WHERE series_id = %s", sid) == [(None,)], (
@@ -979,8 +978,7 @@ def test_a_lost_kavita_cover_clears_stored_hash_and_reuploads_without_touching_m
     kid_manual = world.kavita_series("Manual Cover Series")
     manga_manual = world.manga("Manual Cover Series")
     manual_bytes = png(1200)
-    world.kavita.series_rows[kid_manual]["coverImage"] = f"series{kid_manual}.png"
-    world.kavita.covers[kid_manual] = manual_bytes
+    world.kavita.set_cover(kid_manual, f"series{kid_manual}.png", manual_bytes)
     world.suwayomi.thumbnails[manga_manual] = png(1600)
     world.run(intake)
     world.run(export)
@@ -1015,8 +1013,7 @@ def test_mangadex_cover_wins_only_when_at_least_as_wide_as_suwayomi_thumbnail(wo
 def test_fallback_cover_is_uploaded_only_when_wider_than_kavitas_uploaded_cover(world):
     kid = world.kavita_series("Fallback Series")
     manga = world.manga("Fallback Series")
-    world.kavita.series_rows[kid]["coverImage"] = f"series{kid}.png"
-    world.kavita.covers[kid] = png(1000)
+    world.kavita.set_cover(kid, f"series{kid}.png", png(1000))
     world.kavita.metadata_rows[kid] = {"webLinks": "https://anilist.co/manga/77"}
     world.sources.anilist.records[("media", "77")] = {
         "id": 77,
@@ -1041,7 +1038,7 @@ def test_fallback_cover_is_uploaded_only_when_wider_than_kavitas_uploaded_cover(
 
     # A scan-generated Kavita cover counts as 0px, so even a 600px fallback is picked.
     kid2 = world.kavita_series("Generated Cover Series")
-    world.kavita.series_rows[kid2]["coverImage"] = "volume_1.png"
+    world.kavita.set_cover(kid2, "v70_c7.png", png(900))
     world.kavita.metadata_rows[kid2] = {"webLinks": "https://anilist.co/manga/78"}
     world.sources.anilist.records[("media", "78")] = {
         "id": 78,
@@ -1093,8 +1090,7 @@ def test_fallback_uses_pre_upscale_stored_width_only_when_pipeline_uploaded_and_
     # Kavita holds a 1200px manual cover, series_cover holds a 600px un-exported pick, fallback is 900px.
     kid_m = world.kavita_series("Manual Kept Series")
     manga_m = world.manga("Manual Kept Series")
-    world.kavita.series_rows[kid_m]["coverImage"] = f"series{kid_m}.png"
-    world.kavita.covers[kid_m] = png(1200)
+    world.kavita.set_cover(kid_m, f"series{kid_m}.png", png(1200))
     world.kavita.metadata_rows[kid_m] = {"seriesId": kid_m, "webLinks": f"https://mangadex.org/title/{MD}"}
     world.sources.mangadex.records[("manga", MD)] = {"id": MD, "attributes": {"originalLanguage": "ja"}}
     world.sources.mangadex.records[("covers", MD)] = [{"volume": "1", "locale": "en", "fileName": "small.png"}]
@@ -1182,7 +1178,7 @@ def test_set_id_deletes_only_overridden_source_fetched_and_leaves_unchecked_data
 def test_the_fallback_cover_compares_with_the_cover_the_client_calls_uploaded(world, monkeypatch):
     kid = world.kavita_series("Fallback Series")
     manga = world.manga("Fallback Series")
-    world.kavita.series_rows[kid]["coverImage"] = "volume_1.png"
+    world.kavita.set_cover(kid, "v70_c7.png", png(900))
     monkeypatch.setattr(world.kavita, "uploaded_cover", lambda series_id: png(1000) if series_id == kid else None)
     world.kavita.metadata_rows[kid] = {"webLinks": "https://anilist.co/manga/77"}
     world.sources.anilist.records[("media", "77")] = {

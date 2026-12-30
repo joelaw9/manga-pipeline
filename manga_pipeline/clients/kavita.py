@@ -2,7 +2,7 @@
 
 The token, the reads, the library scan request, path mapping and a series' folder.
 
-Endpoints as verified against Kavita v0.9.1.4. 1 object per run: it keeps the token, the library folders and whether
+Endpoints as verified against Kavita v0.9.2. 1 object per run: it keeps the token, the library folders and whether
 Kavita was found unreachable.
 """
 
@@ -12,9 +12,10 @@ import json as jsonlib
 import logging
 import urllib.parse
 from collections.abc import Iterable, Mapping
+from email.message import Message
 from http import HTTPStatus
 from pathlib import Path, PurePosixPath
-from typing import TypedDict
+from typing import NamedTuple, TypedDict
 
 from manga_pipeline import config
 from manga_pipeline.clients import http
@@ -29,7 +30,7 @@ LIBRARY_FILTER_FIELD = 19  # all-v2 filter statement field: the series' library
 SORT_BY_NAME = 1  # all-v2 sortOptions.sortField
 
 
-# Fields /api/Series/update reads (Kavita 0.9.1); see Kavita.update_series.
+# Fields /api/Series/update reads (Kavita 0.9.2); see Kavita.update_series.
 UPDATE_SERIES_FIELDS = (
     "name",
     "nameLocked",
@@ -72,12 +73,19 @@ class SeriesFile(TypedDict):
     modified: str
 
 
+class SeriesCover(NamedTuple):
+    """A series' cover as Kavita serves it: its file's name and its image."""
+
+    file_name: str
+    image: bytes
+
+
 class CoverError(Exception):
     """Kavita does not serve a cover it accepted."""
 
 
 class ReplyError(Exception):
-    """A Kavita reply lacks a field the client must resend."""
+    """A Kavita reply lacks what the client needs: a field it must resend, or a cover's file name."""
 
 
 class FolderError(Exception):
@@ -105,7 +113,7 @@ class Kavita:
         self._metadata_cache: dict[int, SeriesMetadata] = {}
         self._volumes_cache: dict[int, list[Volume]] = {}
         self._library_series_cache: dict[int, list[Series]] = {}
-        self._cover_cache: dict[int, bytes | None] = {}
+        self._cover_cache: dict[int, SeriesCover | None] = {}
         self.refused: str | None = None  # why Kavita refused the API key in this run (SPEC "Needs human")
 
     # --- reads
@@ -253,31 +261,40 @@ class Kavita:
             msg = f"Kavita accepted the cover of series {series_id} but does not serve it"
             raise CoverError(msg)
 
-    def series_cover(self, series_id: int) -> bytes | None:
-        """Return the bytes of the series' current cover in Kavita, or None when Kavita serves none (404)."""
+    def series_cover(self, series_id: int) -> SeriesCover | None:
+        """Return the series' current cover in Kavita, or None when Kavita serves none (404) or an empty one.
+
+        ReplyError when the reply's Content-Disposition header names no file: only the name tells an upload.
+        """
         sid = int(series_id)
         if sid in self._cover_cache:
             return self._cover_cache[sid]
         try:
-            body = self._call("GET", f"/api/Image/series-cover?seriesId={sid}").body
+            reply = self._call("GET", f"/api/Image/series-cover?seriesId={sid}")
         except http.HttpError as e:
             if e.status == HTTPStatus.NOT_FOUND:
                 self._cover_cache[sid] = None
                 return None
             raise
-        result = body or None
+        header = Message()
+        header["Content-Disposition"] = reply.headers.get("Content-Disposition", "")
+        file_name = header.get_filename()
+        if not file_name:
+            msg = f"Kavita's cover reply for series {sid} names no file"
+            raise ReplyError(msg)
+        result = SeriesCover(file_name, reply.body) if reply.body else None
         self._cover_cache[sid] = result
         return result
 
     def uploaded_cover(self, series_id: int) -> bytes | None:
         """Return the image of the series' cover when it is one uploaded through the API, else None.
 
-        Kavita names those series<id>.<ext> (a scan names its own after a volume), and serves its image.
+        Kavita stores those as series<id>.<ext>; a scan gives the series the cover file of a chapter or volume.
         """
-        series = self.series(series_id) or {}
-        if not (series.get("coverImage") or "").startswith(f"series{int(series_id)}."):
+        cover = self.series_cover(series_id)
+        if cover is None or not cover.file_name.startswith(f"series{int(series_id)}."):
             return None
-        return self.series_cover(series_id)
+        return cover.image
 
     def has_uploaded_cover(self, series_id: int) -> bool:
         """Return whether the series' cover is one uploaded through the API (`uploaded_cover`)."""
