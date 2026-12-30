@@ -1,4 +1,4 @@
-"""Kavita's replies (SPEC "Services"), as Kavita v0.9.1.4 sends them (local library kavita.md).
+"""Kavita's replies (SPEC "Services"), as Kavita v0.9.2 sends them (local library kavita.md).
 
 Each type holds a subset of its reply's fields. A field a reply may lack is NotRequired; one it may send as null is
 X | None. Types only.
@@ -18,9 +18,9 @@ class Library(TypedDict):
 class Series(TypedDict):
     """A series DTO (GET /api/Series/{id}, POST /api/Series/all-v2).
 
-    Its id, the names Kavita matches files on (the localized and original names can be null), its library, its cover
-    image's file name (null when it has none), the provider ids (0 when unset), and the other fields of the update DTO
-    (POST /api/Series/update) as opaque values (object).
+    Its id, the names Kavita matches files on (the localized and original names can be null), its library, the
+    provider ids (0 when unset), and the other fields of the update DTO (POST /api/Series/update) as opaque values
+    (object).
     """
 
     id: int
@@ -28,7 +28,6 @@ class Series(TypedDict):
     localizedName: NotRequired[str | None]
     originalName: NotRequired[str | None]
     libraryId: int
-    coverImage: NotRequired[str | None]
     aniListId: NotRequired[int]
     malId: NotRequired[int]
     mangaBakaId: NotRequired[int]

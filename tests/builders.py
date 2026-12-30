@@ -38,14 +38,13 @@ def one(conn, query, params=()):
 
 
 def kavita_series(series_id: int, name: str) -> kavita.Series:
-    """Return a Kavita series DTO as Kavita sends it: its own name in every name field, no ids, no cover."""
+    """Return a Kavita series DTO as Kavita sends it: its own name in every name field, no ids."""
     return {
         "id": series_id,
         "name": name,
         "localizedName": name,
         "originalName": name,
         "libraryId": 1,
-        "coverImage": None,
         "aniListId": 0,
         "malId": 0,
         "mangaBakaId": 0,
