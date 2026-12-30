@@ -312,7 +312,7 @@ def test_junk_review_on_a_missing_database_exits_4_and_creates_none(tmp_path, mi
         ["junk", "show", "1"],
         ["junk", "decide", "1", "junk"],
         ["junk", "rows"],
-        ["junk", "row", "1"],
+        ["junk", "rows", "1"],
         ["junk", "redecide", "1", "content"],
         ["junk", "undo", "1"],
         ["junk", "backup", "backups"],
@@ -449,7 +449,7 @@ def test_status_on_a_database_lacking_a_step_exits_4(tmp_path, monkeypatch, caps
         ["junk", "list"],
         ["junk", "show", "1"],
         ["junk", "rows"],
-        ["junk", "row", "1"],
+        ["junk", "rows", "1"],
     ],
 )
 def test_read_only_junk_commands_on_a_database_lacking_a_step_exit_4(tmp_path, monkeypatch, capsys, argv):

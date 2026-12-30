@@ -52,8 +52,8 @@ ARGV = {
     "series refetch-covers": ["series", "refetch-covers", "1"],
     "series edit": ["series", "edit", "edits.json"],
     "series names": ["series", "names"],
-    "series rename": ["series", "rename", "1"],
-    "naming diff": ["naming", "diff"],
+    "series rename": ["series", "rename", "1", "--yes"],
+    "series diff": ["series", "diff"],
     "rewrite drop": ["rewrite", "drop", "1"],
     "rewrite retry": ["rewrite", "retry", "1"],
     "rewrite rebuild": ["rewrite", "rebuild", "1"],
@@ -62,7 +62,6 @@ ARGV = {
     "junk show": ["junk", "show", "1"],
     "junk decide": ["junk", "decide", "1", "content"],
     "junk rows": ["junk", "rows"],
-    "junk row": ["junk", "row", "1"],
     "junk redecide": ["junk", "redecide", "1", "content"],
     "junk no-train": ["junk", "no-train", "1"],
     "junk undo": ["junk", "undo", "1"],
@@ -151,7 +150,7 @@ SPEC = {
         "rename.log",
         [*LOCKED, "share ownership", "workflow settings", "naming overrides", "service settings"],
     ),
-    "naming diff": (set(), None, ["workflow settings", "share folders", "naming overrides"]),
+    "series diff": (set(), None, ["workflow settings", "share folders", "naming overrides"]),
     "rewrite drop": (set(), None, []),
     "rewrite retry": (set(), None, []),
     "rewrite rebuild": (set(), None, ["workflow settings", "share folders", "share free space"]),
@@ -160,7 +159,6 @@ SPEC = {
     "junk show": (set(), None, []),
     "junk decide": (set(), None, []),
     "junk rows": (set(), None, []),
-    "junk row": (set(), None, []),
     "junk redecide": (set(), None, []),
     "junk no-train": (set(), None, []),
     "junk undo": (set(), None, []),
@@ -877,7 +875,7 @@ def test_state_doctor_checks_colon_paths_on_posix(tmp_path, monkeypatch, capsys)
     "argv",
     [
         ["series", "names"],
-        ["naming", "diff"],
+        ["series", "diff"],
         ["source", "survey"],
         ["source", "measure", "1"],
         ["source", "search", "1"],
@@ -1118,11 +1116,27 @@ def test_junk_offer_adds_share_folders_check_only_with_file(site, monkeypatch):
 
 
 @budget(load="db", seconds=5)
-def test_naming_diff_without_naming_overrides_exits_4(tmp_path, monkeypatch, capsys):
-    """`naming diff` runs EDIT_CHECKS and exits 4 when paths.naming_overrides is missing."""
+def test_series_diff_without_naming_overrides_exits_4(tmp_path, monkeypatch, capsys):
+    """`series diff` runs EDIT_CHECKS and exits 4 when paths.naming_overrides is missing."""
     site = Site(tmp_path, monkeypatch)
     cfg = site.cfg
     cfg["paths"]["naming_overrides"] = str(tmp_path / "missing-overrides")
     cfg_path = str(config_file(tmp_path, cfg))
-    assert cli.main(["--config", cfg_path, "naming", "diff"]) == 4
+    assert cli.main(["--config", cfg_path, "series", "diff"]) == 4
     assert "naming overrides" in capsys.readouterr().err
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["naming", "diff"],
+        ["series", "rename", "1"],
+        ["series", "rename", "--all"],
+        ["junk", "row", "1"],
+    ],
+)
+def test_retired_and_yes_gated_phase_4a_forms_exit_2(argv):
+    with pytest.raises(SystemExit) as exc:
+        cli.parser().parse_args(argv)
+    assert exc.value.code == 2

@@ -443,7 +443,7 @@ def test_series_rename_lists_what_it_left_and_exits_1(world, tmp_path, monkeypat
     world.kavita_series("Solo-Leveling")
     sid = checked(world, "Solo Leveling")
     monkeypatch.setattr(workflow, "context", lambda _cfg, conn, part: world.context(conn, part))
-    argv = ["--config", str(config_file(tmp_path, world.cfg)), "series", "rename", "--all", "--wait", "0"]
+    argv = ["--config", str(config_file(tmp_path, world.cfg)), "series", "rename", "--all", "--wait", "0", "--yes"]
     assert cli.main(argv) == 1, "a series not renamed: exit 1"
     assert f"series {sid} (Ore Dake): name taken" in capsys.readouterr().err
 
@@ -453,7 +453,7 @@ def test_series_rename_refuses_to_run_without_retention(world, tmp_path, monkeyp
     checked(world, "Solo Leveling")
     monkeypatch.setattr(workflow, "context", lambda _cfg, conn, part: world.context(conn, part))
     cfg_file = str(config_file(tmp_path, world.cfg))
-    argv = ["--config", cfg_file, "--set", "export.retention_days=0", "series", "rename", "--all"]
+    argv = ["--config", cfg_file, "--set", "export.retention_days=0", "series", "rename", "--all", "--yes"]
     assert cli.main(argv) == 2, "refused: nothing would keep the original files"
     assert "retention_days is 0" in capsys.readouterr().err
 
@@ -552,7 +552,7 @@ def test_a_renamed_series_series_only_named_by_its_old_name_is_listed(world):
 def test_series_rename_exits_1_when_kavita_has_not_followed_within_the_wait(world, tmp_path, monkeypatch, capsys):
     sid = checked(world, "Solo Leveling")
     monkeypatch.setattr(workflow, "context", lambda _cfg, conn, part: world.context(conn, part))
-    argv = ["--config", str(config_file(tmp_path, world.cfg)), "series", "rename", str(sid), "--wait", "0"]
+    argv = ["--config", str(config_file(tmp_path, world.cfg)), "series", "rename", str(sid), "--wait", "0", "--yes"]
     assert cli.main(argv) == 1, "Kavita has not followed within --wait 0: exit 1"
     captured = capsys.readouterr()
     assert f"series {sid} (Ore Dake): name -> 'Solo Leveling'" in captured.out, captured.out
@@ -572,7 +572,7 @@ def test_series_rename_exits_0_once_kavita_follows(world, tmp_path, monkeypatch,
         world.kavita.run_scans()
 
     monkeypatch.setattr(world.kavita, "scan_library", scan_runs_at_once)
-    argv = ["--config", str(config_file(tmp_path, world.cfg)), "series", "rename", "--all"]
+    argv = ["--config", str(config_file(tmp_path, world.cfg)), "series", "rename", "--all", "--yes"]
     assert cli.main(argv) == 0, "renamed and followed: exit 0"
     assert f"series {sid} (Ore Dake): name -> 'Solo Leveling'" in capsys.readouterr().out
 
@@ -753,7 +753,7 @@ def test_series_rename_frees_dead_claims_while_series_names_stays_read_only(worl
     assert world.rows("SELECT status, claimed_by FROM chapter WHERE id = %s", cid) == [
         ("claimed", "process@dead-host")
     ], "series names is read-only and leaves dead claims untouched"
-    assert cli.main(["--config", path, "series", "rename", str(sid)]) == 0
+    assert cli.main(["--config", path, "series", "rename", str(sid), "--yes"]) == 0
     assert world.rows("SELECT status, claimed_by FROM chapter WHERE id = %s", cid) == [("ready", None)], (
         "series rename frees dead claims before checking"
     )
@@ -794,7 +794,7 @@ def test_rename_rerun_after_wait_0_waits_for_kavita_before_dropping_localized_na
     cfg_path = str(config_file(tmp_path, world.cfg))
 
     # Run 1: --wait 0 moves the folder and leaves localizedName = "Ore Dake" while Kavita hasn't scanned.
-    assert cli.main(["--config", cfg_path, "series", "rename", "--wait", "0", str(sid)]) == 1
+    assert cli.main(["--config", cfg_path, "series", "rename", "--wait", "0", str(sid), "--yes"]) == 1
     assert (world.library / "Solo Leveling").is_dir()
     assert world.kavita.series_rows[kid]["localizedName"] == "Ore Dake"
     assert world.rows("SELECT folder, comicinfo_series FROM series WHERE id = %s", sid) == [
@@ -803,7 +803,7 @@ def test_rename_rerun_after_wait_0_waits_for_kavita_before_dropping_localized_na
 
     # Run 2 (still --wait 0, Kavita still sees old folder): must NOT prematurely drop localizedName.
     scans_before = len([w for w in world.kavita.writes if w[0] == "scan_library"])
-    assert cli.main(["--config", cfg_path, "series", "rename", "--wait", "0", str(sid)]) == 1
+    assert cli.main(["--config", cfg_path, "series", "rename", "--wait", "0", str(sid), "--yes"]) == 1
     assert world.kavita.series_rows[kid]["localizedName"] == "Ore Dake", (
         "localizedName must stay old name until Kavita follows the moved folder"
     )
@@ -811,7 +811,7 @@ def test_rename_rerun_after_wait_0_waits_for_kavita_before_dropping_localized_na
 
     # Now Kavita scans and follows the moved folder; Run 3 completes localizedName + comicinfo_series.
     world.kavita.run_scans()
-    assert cli.main(["--config", cfg_path, "series", "rename", "--wait", "1", str(sid)]) == 0
+    assert cli.main(["--config", cfg_path, "series", "rename", "--wait", "1", str(sid), "--yes"]) == 0
     assert world.kavita.series_rows[kid]["localizedName"] == "Ore Dake Level Up"
     assert world.rows("SELECT comicinfo_series FROM series WHERE id = %s", sid) == [("Solo Leveling",)]
 

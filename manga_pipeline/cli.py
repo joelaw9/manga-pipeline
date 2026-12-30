@@ -476,7 +476,7 @@ def series_rename(cfg: config.Config, args: argparse.Namespace, conn: db.Connect
         raise errors.CommandError(msg)
 
 
-def naming_diff(cfg: config.Config, args: argparse.Namespace) -> None:
+def series_diff(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print what the comparison would rewrite, and the differences 7e never applies (SPEC "Retroactive updates").
 
     Read-only.
@@ -850,43 +850,51 @@ def _decision_line(row: decision_store.DecisionRow, acts: dict[int, list[str]]) 
     return "\t".join(fields)
 
 
-def junk_rows(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Print the decisions of a series, or every decision, active and not (`junk rows`)."""
-    with db.read_only_snapshot(cfg) as conn:
-        if args.series is not None and decision_store.unknown_series(conn, [args.series]):
-            msg = f"no series has the key {args.series!r}"
+def _check_unknown_series(conn: db.Connection, series_keys: Sequence[str]) -> None:
+    missing = decision_store.unknown_series(conn, series_keys)
+    if missing:
+        msg = f"no series has the key(s) {missing}"
+        raise workflow.Refused(msg)
+
+
+def _print_decision_details(
+    cfg: config.Config, conn: db.Connection, ids: Sequence[int], series_keys: Sequence[str], *, show_where: bool
+) -> None:
+    rows: list[decision_store.DecisionRow] = []
+    for i in ids:
+        row = decision_store.get(conn, i)
+        if row is None:
+            msg = f"no junk decision {i}"
             raise workflow.Refused(msg)
-        rows, acts = decision_store.history(conn, args.series)
-        for row in rows:
-            print(_decision_line(row, acts))
+        rows.append(row)
+    _check_unknown_series(conn, series_keys)
+    acts = decision_store.acts_of(conn, ids)
+    idx = decision_store.index(conn) if show_where else None
+    for row in rows:
+        print(_decision_line(row, acts))
+        if show_where:
+            units = where.decided_by(conn, row, series_keys, idx=idx)
+            print("\n".join(f"  {u.series_key}\t{u.identity}\t{u.key_kind}" for u in units) or "  no sighted unit")
+        else:
+            print(f"  {question_store.kept_images(cfg, row.images)}")
 
 
-def junk_row(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Print decisions with their kept images, or (--where) the sighted units each decides now (`junk row`)."""
-    if args.series and not args.where:
-        msg = "--series goes with --where"
+def junk_rows(cfg: config.Config, args: argparse.Namespace) -> None:
+    """Print decision history, or with decision ids their kept images or (--where) sighted units (`junk rows`)."""
+    if args.where and not args.ids:
+        msg = "--where requires at least 1 decision id"
+        raise workflow.Refused(msg)
+    if args.ids and args.series and not args.where:
+        msg = "--series with decision ids goes with --where"
         raise workflow.Refused(msg)
     with db.read_only_snapshot(cfg) as conn:
-        rows: list[decision_store.DecisionRow] = []
-        for i in args.ids:
-            row = decision_store.get(conn, i)
-            if row is None:
-                msg = f"no junk decision {i}"
-                raise workflow.Refused(msg)
-            rows.append(row)
-        missing = decision_store.unknown_series(conn, args.series)
-        if missing:
-            msg = f"no series has the key(s) {missing}"
-            raise workflow.Refused(msg)
-        acts = decision_store.acts_of(conn, args.ids)
-        idx = decision_store.index(conn) if args.where else None
-        for row in rows:
-            print(_decision_line(row, acts))
-            if args.where:
-                units = where.decided_by(conn, row, args.series, idx=idx)
-                print("\n".join(f"  {u.series_key}\t{u.identity}\t{u.key_kind}" for u in units) or "  no sighted unit")
-            else:
-                print(f"  {question_store.kept_images(cfg, row.images)}")
+        if not args.ids:
+            _check_unknown_series(conn, args.series)
+            rows, acts = decision_store.history(conn, args.series)
+            for row in rows:
+                print(_decision_line(row, acts))
+            return
+        _print_decision_details(cfg, conn, args.ids, args.series, show_where=args.where)
 
 
 def _parse_redecide_tokens(tokens: Sequence[str], *, retire: bool) -> tuple[list[int], str | None]:
@@ -1151,7 +1159,7 @@ COMMANDS: dict[str, Command] = {
     "series edit": Command((), None, None, EDIT_CHECKS, _unlocked(series_edit)),
     "series names": Command((), None, None, NAMES_CHECKS, _unlocked(series_names)),
     "series rename": Command((), X, "rename", RENAME_CHECKS, series_rename),
-    "naming diff": Command((), None, None, EDIT_CHECKS, _unlocked(naming_diff)),
+    "series diff": Command((), None, None, EDIT_CHECKS, _unlocked(series_diff)),
     "rewrite drop": Command((), None, None, (), _unlocked(rewrite_drop)),
     "rewrite retry": Command((), None, None, (), _unlocked(rewrite_retry)),
     "rewrite rebuild": Command((), None, None, REBUILD_CHECKS, _unlocked(rewrite_rebuild)),
@@ -1160,7 +1168,6 @@ COMMANDS: dict[str, Command] = {
     "junk show": Command((), None, None, (), _unlocked(junk_show)),
     "junk decide": Command((), None, None, (), _unlocked(junk_decide)),
     "junk rows": Command((), None, None, (), _unlocked(junk_rows)),
-    "junk row": Command((), None, None, (), _unlocked(junk_row)),
     "junk redecide": Command((), None, None, (), _unlocked(junk_redecide)),
     "junk no-train": Command((), None, None, (), _unlocked(junk_no_train)),
     "junk undo": Command((), None, None, (), _unlocked(junk_undo)),
@@ -1258,7 +1265,6 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("watch", help="report stalled parts and downloads not taken, and send the queued reports")
     _retry_command(commands.add_parser("retry", help="make a needs_human chapter or series ready again"))
     _series_commands(commands.add_parser("series", help="series identification"))
-    _naming_commands(commands.add_parser("naming", help="chapter naming"))
     _rewrite_commands(commands.add_parser("rewrite", help="retroactive rewrites of published files"))
     _junk_commands(commands.add_parser("junk", help="junk decisions"))
     _chapter_commands(commands.add_parser("chapter", help="settle a needs_human chapter"))
@@ -1319,15 +1325,11 @@ def _series_commands(command: argparse.ArgumentParser) -> None:
     rename_.add_argument(
         "--wait", type=float, default=60, metavar="MINUTES", help="how long to wait for Kavita's scan (default 60)"
     )
+    rename_.add_argument("--yes", action="store_true", required=True, help="confirm")
     rename_.set_defaults(command="series rename")
-
-
-def _naming_commands(command: argparse.ArgumentParser) -> None:
-    """Add the naming command's actions to its parser."""
-    naming = command.add_subparsers(dest="naming_command", required=True, metavar="ACTION")
-    diff = naming.add_parser("diff", help="list what retroactive updates would rewrite, and what they never apply")
+    diff = series.add_parser("diff", help="list what retroactive updates would rewrite, and what they never apply")
     diff.add_argument("series_id", nargs="?", type=int, help="series id (default: every series in scope)")
-    diff.set_defaults(command="naming diff")
+    diff.set_defaults(command="series diff")
 
 
 def _rewrite_commands(command: argparse.ArgumentParser) -> None:
@@ -1408,14 +1410,19 @@ def _junk_commands(command: argparse.ArgumentParser) -> None:
     decide.add_argument("--subject", choices=decision_store.SUBJECTS, help="optional subject label (not with unsure)")
     decide.add_argument("--origin", choices=decision_store.ORIGINS, help="optional origin label (not with unsure)")
     decide.set_defaults(command="junk decide")
-    rows = junk.add_parser("rows", help="the decisions of a series, or every decision, with history")
-    rows.add_argument("series", nargs="?", help="a series key (its rules key); none: every decision")
+    rows = junk.add_parser(
+        "rows", help="decision history, or for ROWs their kept images or (--where) what each decides now"
+    )
+    rows.add_argument("ids", type=int, nargs="*", metavar="ROW", help="decision ids (default: every decision)")
+    rows.add_argument("--where", action="store_true", help="with ROWs: the sighted chapter units each decides now")
+    rows.add_argument(
+        "--series",
+        action="append",
+        default=[],
+        metavar="SERIES",
+        help="series key to filter history or --where (repeatable)",
+    )
     rows.set_defaults(command="junk rows")
-    row = junk.add_parser("row", help="decisions with their kept images, or (--where) what each decides now")
-    row.add_argument("ids", type=int, nargs="+", metavar="ROW", help="decision ids")
-    row.add_argument("--where", action="store_true", help="the sighted chapter units each decides now")
-    row.add_argument("--series", nargs="+", default=[], help="with --where: only these series")
-    row.set_defaults(command="junk row")
     redecide_ = junk.add_parser("redecide", help="re-decide or retire decisions in 1 act, which junk undo reverses")
     redecide_.add_argument(
         "tokens",

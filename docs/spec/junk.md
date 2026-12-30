@@ -111,7 +111,7 @@ The bulk converter's decisions and sightings were imported once and stay in the 
 - `junk list [--all | --unsure]` — lists open questions (`--all` includes offered/unsure/stuck; `--unsure` lists only open unsure questions and held chapters).
 - `junk show ID…` — prints open questions' details, OCR text, reasons, cited decisions, waiting chapters, and image paths.
 - `junk decide ID… content|junk|contains-junk|unsure [--subject S] [--origin O]` and `junk decide --batch ID:NATURE[:SUBJECT[:ORIGIN]]…` — writes multi-key decisions atomically from `question.meta` (`unsure` forbids labels and sets `question.unsure = TRUE`).
-- `junk rows [SERIES]` / `junk row ROW… [--where [--series SERIES…]]` — lists decision history, tags, images, and sighted units decided now.
+- `junk rows [ROW…] [--series SERIES]… [--where]` — lists decision history, tags, images, and (with decision ids) kept images or sighted units decided now.
 - `junk redecide ROW… [content|junk|contains-junk] [--retire]` — re-decides or retires active non-search decisions in 1 act (strips wording keys on `contains junk`; refuses `found_by = 'search'`).
 - `junk no-train ROW… [--clear]` — sets or clears `no-train` in 1 undoable act (preserving `determiner`).
 - `junk undo ACT` — reverses an act in 1 new act, clearing stale `reach` rows for undone decisions.
