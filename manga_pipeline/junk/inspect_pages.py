@@ -25,6 +25,7 @@ from manga_pipeline import archive, config, db, errors, images, retention, strip
 from manga_pipeline.junk import (
     cut,
     decision_store,
+    geometry_cmd,
     groups,
     question_store,
     resolver_store,
@@ -326,7 +327,7 @@ def _inspect(cfg: config.Config, req: _InspectReq) -> list[str]:
         review.check_series_in_scope(conn, series, label, review_id)
         resolver_store.check_series_in_scope(series["rules_key"])
         by_page = {} if is_file else _open_questions_by_page(cfg, conn, series, row)
-        pub_fallback = None if is_file else cut.published_file_for_chapter(conn, row)
+        pub_fallback = None if is_file else geometry_cmd.published_file_for_chapter(conn, row)
     if is_file:
         cbz = _usable_local(cfg, row["original"]) or _usable_local(cfg, row["library_path"])
         no_cbz = f"file {target_id}: no usable original or library file found"

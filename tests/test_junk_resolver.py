@@ -23,6 +23,7 @@ from manga_pipeline.junk import (
     cut,
     decision_store,
     dossier_store,
+    geometry_cmd,
     inspect_pages,
     locate,
     marks,
@@ -370,7 +371,7 @@ def _setup_preview_gate(site, monkeypatch, tmp_path):
     monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(resolve_dir))
     scan_calls: list[int] = []
     inp_calls: list[int] = []
-    real_scan = cut.read_cbz
+    real_scan = geometry_cmd.read_cbz
 
     def _spy_scan(cbz):
         scan_calls.append(1)
@@ -380,7 +381,7 @@ def _setup_preview_gate(site, monkeypatch, tmp_path):
         inp_calls.append(1)
         return patch_rgb.copy()
 
-    monkeypatch.setattr(cut, "read_cbz", _spy_scan)
+    monkeypatch.setattr(geometry_cmd, "read_cbz", _spy_scan)
     monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: _stub_inp)
     return pf_id, dec_claude, resolve_dir, scan_calls, inp_calls
 
@@ -475,8 +476,8 @@ def test_resolver_cut_previews_every_own_place_before_the_scan(site, monkeypatch
     page = _banner_page()
     pf_id, folder = _cut_session(site, monkeypatch, tmp_path, [page, page])
     checks = []
-    real = cut.scan_series_cbzs
-    monkeypatch.setattr(cut, "scan_series_cbzs", lambda *a: checks.append(1) or real(*a))
+    real = geometry_cmd.scan_series_cbzs
+    monkeypatch.setattr(geometry_cmd, "scan_series_cbzs", lambda *a: checks.append(1) or real(*a))
     args = cut.parse(f"{pf_id}:0", "90:190", is_file=True)
     with closing(db.connect(site.cfg)) as conn:
         act, out = cut.apply_if_clean(site.cfg, conn, args)
@@ -499,8 +500,8 @@ def test_resolver_cut_is_shown_in_the_files_where_it_differs_before_it_is_record
     other[124:156, 115:182] = 205  # the same banner with something else inside it
     pf_id, folder = _cut_session(site, monkeypatch, tmp_path, [page, page])
     seen = []
-    summary_lines = cut.summary_lines
-    monkeypatch.setattr(cut, "summary_lines", lambda s: seen.append(s) or summary_lines(s))
+    summary_lines = geometry_cmd.summary_lines
+    monkeypatch.setattr(geometry_cmd, "summary_lines", lambda s: seen.append(s) or summary_lines(s))
     args = cut.parse(f"{pf_id}:0", "90:190", is_file=True)
     path = config.abs_path(site.cfg["paths"]["library"]) / "CutPrev" / "ch002.cbz"
     path.write_bytes(_cbz_bytes([page, other]))
@@ -1049,8 +1050,8 @@ def test_resolver_refuses_fill_omits_fill_hint_sets_timeout_env_and_skips_templa
     resolver_store.write_scope(resolve_dir, "r1", ["ResGuard"], [])
     monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, "r1")
     monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(resolve_dir))
-    real_read_cbz = cut.read_cbz
-    monkeypatch.setattr(cut, "read_cbz", lambda *_a, **_kw: pytest.fail("must refuse --fill before CBZ scan"))
+    real_read_cbz = geometry_cmd.read_cbz
+    monkeypatch.setattr(geometry_cmd, "read_cbz", lambda *_a, **_kw: pytest.fail("must refuse --fill before CBZ scan"))
     with (
         closing(db.connect(site.cfg)) as conn,
         pytest.raises(workflow.Refused, match="blank --fill is refused inside junk resolve"),
@@ -1066,7 +1067,7 @@ def test_resolver_refuses_fill_omits_fill_hint_sets_timeout_env_and_skips_templa
                 blank.BlankOptions(is_file=True),
             ),
         )
-    monkeypatch.setattr(cut, "read_cbz", real_read_cbz)
+    monkeypatch.setattr(geometry_cmd, "read_cbz", real_read_cbz)
     with closing(db.connect(site.cfg)) as conn, pytest.raises(workflow.Refused) as exc:
         blank.apply_if_clean(
             site.cfg,

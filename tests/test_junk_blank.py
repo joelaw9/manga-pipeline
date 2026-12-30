@@ -10,7 +10,17 @@ import pytest
 from PIL import Image, ImageDraw
 
 from manga_pipeline import archive, config, db, images, intake, process, workflow
-from manga_pipeline.junk import badges, blank, cut, decision_store, groups, ocr, outcome, question_store, resolver_store
+from manga_pipeline.junk import (
+    badges,
+    blank,
+    decision_store,
+    geometry_cmd,
+    groups,
+    ocr,
+    outcome,
+    question_store,
+    resolver_store,
+)
 
 from tests.builders import run_part
 from tests.pages import manga_page
@@ -131,7 +141,7 @@ def test_unit_pair_and_stacked_sheets_layout_and_pagination():
     assert infill_pair.size == (bw + 96, 2 * (bh + 96) + 4)
 
     tiles = [(f"match {i}", infill_pair) for i in range(10)]
-    sheets = cut.stacked_sheets(tiles)
+    sheets = geometry_cmd.stacked_sheets(tiles)
     assert len(sheets) >= 2
     for sh in sheets:
         assert sh.height <= groups.SHEET_LONG_EDGE
@@ -139,18 +149,18 @@ def test_unit_pair_and_stacked_sheets_layout_and_pagination():
 
     # Exact-fit (+4 bottom margin) and single over-tall tiles must stay within groups image caps.
     edge_tiles = [(f"e{i}", Image.new("RGB", (492, 295), "white")) for i in range(5)]
-    edge_sheets = cut.stacked_sheets(edge_tiles)
+    edge_sheets = geometry_cmd.stacked_sheets(edge_tiles)
     assert len(edge_sheets) == 2
     assert all(sh.height <= groups.SHEET_LONG_EDGE for sh in edge_sheets)
     assert all(sh.width * sh.height <= groups.SHEET_PIXELS for sh in edge_sheets)
 
     px_tiles = [(f"p{i}", Image.new("RGB", (960, 279), "white")) for i in range(4)]
-    px_sheets = cut.stacked_sheets(px_tiles)
+    px_sheets = geometry_cmd.stacked_sheets(px_tiles)
     assert len(px_sheets) == 2
     assert all(sh.width * sh.height <= groups.SHEET_PIXELS for sh in px_sheets)
 
     for size in [(696, 1576), (960, 1296)]:
-        tall_sheets = cut.stacked_sheets([("tall", Image.new("RGB", size, "white"))])
+        tall_sheets = geometry_cmd.stacked_sheets([("tall", Image.new("RGB", size, "white"))])
         assert len(tall_sheets) == 1
         assert tall_sheets[0].height <= groups.SHEET_LONG_EDGE
         assert tall_sheets[0].width * tall_sheets[0].height <= groups.SHEET_PIXELS
@@ -461,13 +471,13 @@ def test_blank_checks_all_published_files_caches_scan_and_populates_reach(site, 
         )
 
     pub_scans = []
-    real_scan = cut.read_cbz
+    real_scan = geometry_cmd.read_cbz
 
     def spy_scan(cbz):
         pub_scans.append(Path(cbz).name)
         return real_scan(cbz)
 
-    monkeypatch.setattr(cut, "read_cbz", spy_scan)
+    monkeypatch.setattr(geometry_cmd, "read_cbz", spy_scan)
 
     args = blank.parse(f"{ch_id}:1", BOX, None, "0,0,0")
     lines = blank.propose(site.cfg, args)
@@ -484,7 +494,12 @@ def test_blank_checks_all_published_files_caches_scan_and_populates_reach(site, 
     assert [int(r[0]) for r in rows] == [pub_id]
 
     # Cache-miss fallback: delete proposal cache and verify record re-scans.
-    cache_file = config.abs_path(site.cfg["paths"]["scratch"]) / cut.SCRATCH / cut.PROPOSALS_DIR / f"{digest}.json"
+    cache_file = (
+        config.abs_path(site.cfg["paths"]["scratch"])
+        / geometry_cmd.SCRATCH
+        / geometry_cmd.PROPOSALS_DIR
+        / f"{digest}.json"
+    )
     cache_file.unlink()
     with closing(db.connect(site.cfg)) as conn:
         # Delete existing decision/act so we can re-record cleanly.
@@ -1039,8 +1054,8 @@ def test_resolve_infill_call2_flags_weak_and_edge_ink_and_reuses_cache_on_call3(
     monkeypatch.setattr(badges, "find", _fake_find)
     monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: (lama_loads.append(1), (lambda prgb, _m: prgb))[1])
     opened: list[str] = []
-    real_read = cut.read_cbz
-    monkeypatch.setattr(cut, "read_cbz", lambda cbz, **kw: (opened.append(cbz.name), real_read(cbz, **kw))[1])
+    real_read = geometry_cmd.read_cbz
+    monkeypatch.setattr(geometry_cmd, "read_cbz", lambda cbz, **kw: (opened.append(cbz.name), real_read(cbz, **kw))[1])
     args = blank.parse(f"{ch}:0", "60,60,140,120", None, None, blank.BlankOptions(infill=True))
     with closing(db.connect(site.cfg)) as conn:
         assert blank.apply_if_clean(site.cfg, conn, args)[0] is None  # Call 1
@@ -1109,8 +1124,10 @@ def test_resolve_infill_call2_clean_records_in_2_calls_and_call3_legacy_cache_fa
         conn.execute("DELETE FROM act")
         _, lines1 = blank.apply_if_clean(site.cfg, conn, args)
         dig = next(ln.split("digest: ", 1)[1] for ln in lines1 if ln.startswith("digest: "))
-        cut.marker_path(resolve_dir, dig, "others").write_text("ok\n", encoding="utf-8")
-        cut.save_proposal_cache(site.cfg, dig, "Alpha", blank.state(conn, "Alpha"), cut.ProposalCache([]))
+        geometry_cmd.marker_path(resolve_dir, dig, "others").write_text("ok\n", encoding="utf-8")
+        geometry_cmd.save_proposal_cache(
+            site.cfg, dig, "Alpha", blank.state(conn, "Alpha"), geometry_cmd.ProposalCache([])
+        )
         act3, lines3 = blank.apply_if_clean(site.cfg, conn, args)
         assert act3 is not None
         assert not any("series check reused" in ln for ln in lines3), lines3
@@ -1122,9 +1139,9 @@ def test_resolve_infill_call2_clean_records_in_2_calls_and_call3_legacy_cache_fa
         conn.execute("DELETE FROM decision_key")
         conn.execute("DELETE FROM decision WHERE found_by = 'search'")
         conn.execute("DELETE FROM act")
-        cut.marker_path(resolve_dir, dig, "preview").write_text("ok\n", encoding="utf-8")
-        cut.marker_path(resolve_dir, dig, "others").write_text("ok\n", encoding="utf-8")
-        cut.proposal_cache_path(site.cfg, dig).unlink(missing_ok=True)
+        geometry_cmd.marker_path(resolve_dir, dig, "preview").write_text("ok\n", encoding="utf-8")
+        geometry_cmd.marker_path(resolve_dir, dig, "others").write_text("ok\n", encoding="utf-8")
+        geometry_cmd.proposal_cache_path(site.cfg, dig).unlink(missing_ok=True)
         act4, lines4 = blank.apply_if_clean(site.cfg, conn, args)
         assert act4 is not None
         assert not any("series check reused" in ln for ln in lines4), lines4
@@ -1133,13 +1150,13 @@ def test_resolve_infill_call2_clean_records_in_2_calls_and_call3_legacy_cache_fa
 
 @budget(load="pure")
 def test_stacked_sheets_widens_for_edge_ink_label_within_tile_cap():
-    """Narrow tiles widen `cut.stacked_sheets` so `[edge ink!]` labels fit without clipping."""
+    """Narrow tiles widen `geometry_cmd.stacked_sheets` so `[edge ink!]` labels fit without clipping."""
     tiny = Image.new("RGB", (80, 60), "white")
     long_lbl = "[edge ink!] published file 123 page 45 infill grad=0.12 (3 flagged hits)"
-    sheet = cut.stacked_sheets([(long_lbl, tiny)])[0]
+    sheet = geometry_cmd.stacked_sheets([(long_lbl, tiny)])[0]
     need_w = int(ImageDraw.Draw(Image.new("RGB", (1, 1))).textlength(long_lbl)) + 6
     assert sheet.width >= need_w
-    assert sheet.width <= cut.TILE_W + 8
+    assert sheet.width <= geometry_cmd.TILE_W + 8
 
 
 @budget(load="db", seconds=30)
@@ -1220,7 +1237,7 @@ def test_resolve_infill_file_mode_excludes_own_label_and_refuses_unreadable_othe
     args = blank.parse(f"{pf_own}:0", "60,60,140,120", None, None, blank.BlankOptions(infill=True, is_file=True))
     with closing(db.connect(site.cfg)) as conn:
         assert blank.apply_if_clean(site.cfg, conn, args)[0] is None
-        orig_read = cut.read_cbz
+        orig_read = geometry_cmd.read_cbz
         call_n = 0
 
         def _break_on_render(cbz, **kw):
@@ -1231,13 +1248,13 @@ def test_resolve_infill_file_mode_excludes_own_label_and_refuses_unreadable_othe
                     return None
             return orig_read(cbz, **kw)
 
-        monkeypatch.setattr(cut, "read_cbz", _break_on_render)
+        monkeypatch.setattr(geometry_cmd, "read_cbz", _break_on_render)
         with pytest.raises(workflow.Refused, match="archive cannot be read"):
             blank.apply_if_clean(site.cfg, conn, args)
     assert not list(resolve_dir.glob("others-*.ok"))
 
     # Without the read failure, only `other.cbz` is flagged (own published file excluded).
-    monkeypatch.setattr(cut, "read_cbz", orig_read)
+    monkeypatch.setattr(geometry_cmd, "read_cbz", orig_read)
     with closing(db.connect(site.cfg)) as conn:
         act2, lines2 = blank.apply_if_clean(site.cfg, conn, args)
     assert act2 is None

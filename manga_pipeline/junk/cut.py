@@ -11,16 +11,10 @@ check across all open chapters and confirmed published files of the series (`ori
 `library_path`; no `reach` row is inserted) and warns/blocks `--apply-if-clean` on `staff_credits.runs_over` hits.
 """
 
-import contextlib
 import hashlib
 import json
 import math
-import shutil
-import time
-import uuid
-import zipfile
-from collections.abc import Callable, Generator, Mapping, Sequence
-from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import MappingProxyType
 from typing import NamedTuple
@@ -29,18 +23,18 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-from manga_pipeline import archive, config, db, edit, errors, images, retention, strip, workflow
+from manga_pipeline import config, db, edit, errors, images, strip, workflow
 from manga_pipeline.junk import (
     badges,
     canvas,
     cleanup,
     decision_store,
     dossier_store,
+    geometry_cmd,
     groups,
     outcome,
     propose_lookup,
     question_store,
-    reach,
     resolver_store,
     seams,
     segment,
@@ -49,14 +43,8 @@ from manga_pipeline.junk import (
 )
 from manga_pipeline.replies import Json
 
-DIGEST_HEX = 16  # hex digits of a digest
-SCRATCH = "junk-cut"  # <paths.scratch>/junk-cut/<pid>/: a call's sheets (outside a review) and its pages (x/)
-PROPOSALS_DIR = "proposals"  # <paths.scratch>/junk-cut/proposals/<digest>.json: cached matched published_file_ids
-PROPOSAL_TTL_S = 86400  # prune proposal cache files older than 24h when writing a new entry
 CONTEXT = 300  # rows shown above and below a strip window or proposal sheet
 PREVIEW_CONTEXT = 160  # rows shown above and below a cut in a `junk resolve` preview
-TILE_W = 960  # px: preview sheets keep 1:1 native scale up to this width
-LABEL_H = 18  # px above each tile for its label
 UNLIKE_W = 200  # px: the width cut rows are compared at
 UNLIKE_LEVELS = 40  # gray levels apart that make a pixel unlike
 UNLIKE_SHIFT = 6  # rows (at UNLIKE_W) 2 cuts are moved against each other to find their best fit
@@ -95,26 +83,6 @@ class CutArgs(NamedTuple):
     box: images.Box | None = None
     resolves: int | None = None
     is_file: bool = False
-
-
-def target_label(target_id: int, *, is_file: bool) -> str:
-    """Return `'file ID'` or `'chapter ID'` for logs and errors."""
-    return f"file {target_id}" if is_file else f"chapter {target_id}"
-
-
-def target_tag(target_id: int, *, is_file: bool) -> str:
-    """Return `'fID'` or `'ID'` for sheet filenames."""
-    return f"f{target_id}" if is_file else str(target_id)
-
-
-def scan_label(target_id: int, *, is_file: bool) -> str:
-    """Return `'published file ID'` or `'chapter ID'` matching `scan_series_cbzs`."""
-    return f"published file {target_id}" if is_file else f"chapter {target_id}"
-
-
-def target_info_fields(target_id: int, *, is_file: bool) -> tuple[int | None, int | None]:
-    """Return `(chapter, file)` fields for `DecidedInfo`."""
-    return (None, target_id) if is_file else (target_id, None)
 
 
 def _parse_where(where: str, *, is_file: bool = False) -> tuple[int, int | None]:
@@ -180,26 +148,6 @@ def command_text(args: CutArgs) -> str:
     return f"junk cut {flag}{where} {args.start}:{args.end}{box}{res}"
 
 
-@contextlib.contextmanager
-def workspace(cfg: config.Config) -> Generator[Path]:
-    """Yield this call's scratch folder (`groups.scratch_folder`); its extracted pages (`x/`) are removed on exit."""
-    own = groups.scratch_folder(cfg, SCRATCH)
-    try:
-        yield own
-    finally:
-        shutil.rmtree(own / "x", ignore_errors=True)
-
-
-def sheet_folder(work: Path) -> Path:
-    """Return where sheets go: `MANGA_JUNK_RESOLVE_DIR` inside `junk resolve`, else `work`."""
-    if (active := resolver_store.active_resolve()) is not None:
-        dest = active[1]
-        dest.mkdir(parents=True, exist_ok=True)
-        return dest
-    work.mkdir(parents=True, exist_ok=True)
-    return work
-
-
 def state(conn: db.Connection, key: str) -> Json:
     """Return the database part of the inputs digest: all active search template decision ids of the series."""
     return sorted(t.decision.id for t in decision_store.search_templates(conn, key).values())
@@ -207,73 +155,7 @@ def state(conn: db.Connection, key: str) -> Json:
 
 def _digest(form: Json, db_state: Json, chapters: Sequence[tuple[int, str]]) -> str:
     value: Json = [form, db_state, sorted([list(c) for c in chapters])]
-    return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()[:DIGEST_HEX]
-
-
-def _usable_local(cfg: config.Config, stored: str | None) -> Path | None:
-    if not stored or workflow.unusable_here(stored):
-        return None
-    path = config.to_local(cfg, stored)
-    return path if errors.exists(path) else None
-
-
-def _chapter_cbz(cfg: config.Config, row: db.Row) -> Path | None:
-    """Return an open chapter's local download or retention copy, else None."""
-    stored = row["download_path"]
-    if not stored or workflow.unusable_here(stored) or not row["content_digest"]:
-        return None
-    path = config.to_local(cfg, stored)
-    with workflow.share_errors():
-        if errors.exists(path):
-            return path
-        return retention.find(cfg, path, row["content_digest"])
-
-
-def published_cbz(cfg: config.Config, row: db.Row) -> Path | None:
-    """Return a confirmed published file's `original` when usable and present, else `library_path`, else None."""
-    with workflow.share_errors():
-        return _usable_local(cfg, row["original"]) or _usable_local(cfg, row["library_path"])
-
-
-class CbzPages(NamedTuple):
-    """A chapter/file's content pages read into memory (raw bytes) with archive indexes, sizes, and optional digest."""
-
-    indexes: list[int]
-    names: list[str]
-    raws: list[bytes]
-    sizes: list[strip.Size]
-    width: int
-    digest: str | None = None
-
-
-def read_cbz(cbz: Path, *, need_digest: bool = False) -> CbzPages | None:
-    """Read a CBZ's content page bytes and sizes (plus full archive digest only when `need_digest=True`)."""
-    try:
-        with zipfile.ZipFile(cbz) as z:
-            names = archive.archive_pages(z.namelist())
-            content = strip.content_indexes(names)
-            if need_digest:
-                content_set = set(content)
-                raws: list[bytes] = []
-                sha1s: list[str] = []
-                for i, name in enumerate(names):
-                    data = z.read(name)
-                    sha1s.append(archive.sha1(data))
-                    if i in content_set:
-                        raws.append(data)
-                digest = archive.sha1s_digest(sha1s)
-            else:
-                raws = [z.read(names[i]) for i in content]
-                digest = None
-            sizes = [images.dimensions(r) or images.open_flat(r)[0].size for r in raws]
-    except images.DECODE_ERRORS as e:
-        if errors.is_share_error(e):
-            raise
-        return None
-    if not content or (need_digest and digest is None):
-        return None
-    width, _, _ = strip.strip_layout(sizes)
-    return CbzPages(content, names, raws, sizes, width, digest)
+    return hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()[: geometry_cmd.DIGEST_HEX]
 
 
 def range_covered(start: int, end: int, spans: Sequence[tuple[int, int]]) -> bool:
@@ -355,46 +237,20 @@ def _check_dossier_removed(args: CutArgs, ctx: _DossierRefusalCtx | None) -> Non
     page_removed = removed_by_page.get(ctx.page, ())
     y0, y1 = ctx.span
     if range_covered(y0, y1, page_removed) or range_covered(ctx.anchor[0], ctx.anchor[1], page_removed):
-        label = target_label(args.chapter, is_file=args.is_file)
+        label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
         msg = f"{label} page {ctx.page}: rows {y0}:{y1} are already removed in this file's current dossier"
         raise workflow.Refused(msg)
-
-
-def require_written(target_id: int, res: decision_store.UpsertResult, *, is_file: bool = False) -> int:
-    """Return the written decision id, or raise `workflow.Refused` if an existing owner kept the exact template key."""
-    if res.decision_id is None:
-        kept = ", ".join(map(str, res.kept_decision_ids))
-        msg = f"{target_label(target_id, is_file=is_file)}: decision {kept} already owns this exact template key"
-        raise workflow.Refused(msg)
-    return res.decision_id
-
-
-def extract_to(work: Path, tag: str, pages: CbzPages) -> tuple[list[Path], list[str], list[strip.Size]]:
-    """Write content pages under `work/x/<tag>/` so `canvas.build_canvas` / `segment_chapter` can open them lazily."""
-    folder = work / "x" / tag
-    folder.mkdir(parents=True, exist_ok=True)
-    paths: list[Path] = []
-    names: list[str] = []
-    sizes: list[strip.Size] = []
-    for n, (raw, size) in enumerate(zip(pages.raws, pages.sizes, strict=True)):
-        ext = Path(pages.names[pages.indexes[n]]).suffix or ".png"
-        dest = folder / f"{n:04d}{ext}"
-        dest.write_bytes(raw)
-        paths.append(dest)
-        names.append(f"{n:04d}{ext}")
-        sizes.append(size)
-    return paths, names, sizes
 
 
 def _build_extracted_canvas(
     work: Path,
     tag: str,
-    pages: CbzPages,
+    pages: geometry_cmd.CbzPages,
     layout: canvas.Layout,
     *,
     page_cache: dict[str, Image.Image] | None = None,
 ) -> tuple[canvas.Canvas, list[Path], list[str], list[strip.Size]]:
-    paths, names, sizes = extract_to(work, tag, pages)
+    paths, names, sizes = geometry_cmd.extract_to(work, tag, pages)
     cv = (
         canvas.build_canvas(paths, names, sizes, layout=layout)
         if page_cache is None
@@ -416,133 +272,8 @@ def _build_extracted_canvas(
     return cv, paths, names, sizes
 
 
-def published_file_for_chapter(conn: db.Connection, chapter: db.Row) -> db.Row | None:
-    """Return the confirmed `published_file` for `chapter` (prefer `published_file_id`, else newest dossier link)."""
-    pf_id = chapter["published_file_id"]
-    if pf_id is not None:
-        row = conn.execute(
-            "SELECT id, original, library_path, junk_dossier FROM published_file WHERE id = %s AND state = 'confirmed'",
-            (pf_id,),
-        ).fetchone()
-        if row is not None:
-            return row
-    return conn.execute(
-        """SELECT pf.id, pf.original, pf.library_path, pf.junk_dossier
-           FROM published_file pf
-           JOIN dossier d ON d.id = pf.junk_dossier
-           WHERE pf.state = 'confirmed' AND d.chapter_id = %s
-           ORDER BY pf.id DESC LIMIT 1""",
-        (chapter["id"],),
-    ).fetchone()
-
-
-def load_target(
-    conn: db.Connection,
-    target_id: int,
-    *,
-    is_file: bool,
-    verb: str = "cut",
-) -> tuple[db.Row, db.Row, canvas.Layout, db.Row | None]:
-    """Load `(target_row, series_row, layout, pub_fallback)` for a chapter or confirmed published file."""
-    label = target_label(target_id, is_file=is_file)
-    if is_file:
-        pub = conn.execute(
-            "SELECT * FROM published_file WHERE id = %s AND state = 'confirmed'",
-            (target_id,),
-        ).fetchone()
-        if pub is None:
-            msg = f"no confirmed published file {target_id}"
-            raise workflow.Refused(msg)
-        series = db.one_row(
-            conn,
-            "SELECT s.*, sc.layout FROM series s LEFT JOIN series_conversion sc ON sc.series_id = s.id WHERE s.id = %s",
-            (pub["series_id"],),
-        )
-        pub_fallback: db.Row | None = pub
-        target = pub
-    else:
-        chapter = conn.execute("SELECT * FROM chapter WHERE id = %s", (target_id,)).fetchone()
-        if chapter is None:
-            msg = f"no chapter {target_id}"
-            raise workflow.Refused(msg)
-        series = db.one_row(
-            conn,
-            "SELECT s.*, sc.layout FROM series s LEFT JOIN series_conversion sc ON sc.series_id = s.id WHERE s.id = %s",
-            (chapter["series_id"],),
-        )
-        pub_fallback = published_file_for_chapter(conn, chapter)
-        target = chapter
-    if not series["rules_key"]:
-        msg = f"{label}: series {series['id']} has no folder yet: {verb} once it is admitted"
-        raise workflow.Refused(msg)
-    if series["layout"] not in ("pages", "strip"):
-        msg = f"{label}: its series' layout is not decided yet"
-        raise workflow.Refused(msg)
-    resolver_store.check_series_in_scope(decision_store.series_key(series))
-    layout: canvas.Layout = "strip" if series["layout"] == "strip" else "pages"
-    return target, series, layout, pub_fallback
-
-
-def resolve_target_cbz(
-    cfg: config.Config,
-    target: db.Row,
-    pub_fallback: db.Row | None,
-    *,
-    is_file: bool,
-) -> Path | None:
-    """Resolve local CBZ path for a chapter (download/retention, else pub fallback) or published file."""
-    if is_file:
-        return published_cbz(cfg, target)
-    cbz = _chapter_cbz(cfg, target)
-    if cbz is not None:
-        return cbz
-    return None if pub_fallback is None else published_cbz(cfg, pub_fallback)
-
-
-def check_target_state(
-    conn: db.Connection,
-    target_id: int,
-    expected: db.Row,
-    given: str,
-    *,
-    is_file: bool,
-) -> None:
-    """Verify the target row has not changed between proposal and commit."""
-    if is_file:
-        pf = conn.execute(
-            "SELECT library_path, junk_dossier, state FROM published_file WHERE id = %s",
-            (target_id,),
-        ).fetchone()
-        if (
-            pf is None
-            or pf["state"] != "confirmed"
-            or pf["library_path"] != expected["library_path"]
-            or pf["junk_dossier"] != expected["junk_dossier"]
-        ):
-            msg = f"stale: file {target_id} changed since digest {given} was proposed"
-            raise workflow.Refused(msg)
-        return
-    ch = conn.execute("SELECT content_digest FROM chapter WHERE id = %s", (target_id,)).fetchone()
-    if ch is None or ch["content_digest"] != expected["content_digest"]:
-        msg = f"stale: chapter {target_id} changed since digest {given} was proposed"
-        raise workflow.Refused(msg)
-
-
-def resolve_determiner(conn: db.Connection, resolves: int | None) -> str:
-    """Return `'human'` outside `junk resolve`; inside it inherit `--resolves`'s determiner (else `'claude'`)."""
-    if resolver_store.active_resolve() is None:
-        return "human"
-    if resolves is None:
-        return "claude"
-    target = decision_store.get(conn, resolves)
-    if target is None or not target.active:
-        msg = f"stale: --resolves {resolves} is no longer an active decision"
-        raise workflow.Refused(msg)
-    return target.determiner
-
-
 def _load_chapter_series(conn: db.Connection, chapter_id: int) -> tuple[db.Row, db.Row, canvas.Layout, db.Row | None]:
-    return load_target(conn, chapter_id, is_file=False, verb="inspect seams")
+    return geometry_cmd.load_target(conn, chapter_id, is_file=False, verb="inspect seams")
 
 
 # ---------------------------------------------------------------- junk seams
@@ -563,7 +294,7 @@ def _resolve_seams_target(
         raise workflow.Refused(msg)
     ident = int(first)
     if is_file:
-        pub, ser, layout, fb = load_target(conn, ident, is_file=True, verb="inspect seams")
+        pub, ser, layout, fb = geometry_cmd.load_target(conn, ident, is_file=True, verb="inspect seams")
         return pub, ser, layout, fb, args[1] if len(args) == SEAM_ARGS_MAX else None
     if len(args) == 1:
         q_rows = question_store.open_by_ids(conn, [ident])
@@ -671,8 +402,8 @@ def _draw_pages_seam_sheet(
     draw = ImageDraw.Draw(sheet)
     draw_ruler(draw, pg)
 
-    label = target_label(target_id, is_file=is_file)
-    tag = target_tag(target_id, is_file=is_file)
+    label = geometry_cmd.target_label(target_id, is_file=is_file)
+    tag = geometry_cmd.target_tag(target_id, is_file=is_file)
     lines = [f"{label} page {lp['page']} ({lp['w']}x{lp['h']} px, native rows):"]
     if ctx.dossier_mismatch:
         lines.append("note: opened archive differs from junk_dossier; already-removed overlay skipped")
@@ -778,7 +509,7 @@ def _draw_strip_seam_sheet(
 ) -> tuple[Path, list[str]]:
     cv = seg.cv
     a, b = max(0, window[0]), min(cv.height, window[1])
-    t_label = target_label(ctx.target_id, is_file=ctx.is_file)
+    t_label = geometry_cmd.target_label(ctx.target_id, is_file=ctx.is_file)
     if a >= b:
         msg = f"{t_label}: empty seam window {a}:{b}"
         raise workflow.Refused(msg)
@@ -818,7 +549,7 @@ def _draw_strip_seam_sheet(
         ctx.cfg["junk"]["ocr_device"],
     )
     lines.extend(f"  credit {cr.start}:{cr.end} roles={','.join(cr.roles)}" for cr in credit_runs)
-    out = ctx.dest / f"seams-{target_tag(ctx.target_id, is_file=ctx.is_file)}-{label}.png"
+    out = ctx.dest / f"seams-{geometry_cmd.target_tag(ctx.target_id, is_file=ctx.is_file)}-{label}.png"
     sheet.save(out)
     lines.append(f"sheet: {out}")
     return out, lines
@@ -841,7 +572,7 @@ def _seams_pages(
         page_idx = int(spec)
         found = next((p for p in cv.pages if p["page"] == page_idx), None)
         if found is None:
-            msg = f"{target_label(target_id, is_file=is_file)}: page {page_idx} is no content page"
+            msg = f"{geometry_cmd.target_label(target_id, is_file=is_file)}: page {page_idx} is no content page"
             raise workflow.Refused(msg)
         end_pages = [found]
     else:
@@ -886,20 +617,20 @@ def seams_sheet(cfg: config.Config, args: Sequence[str], *, is_file: bool = Fals
     with db.read_only_snapshot(cfg) as conn:
         target, _, layout, pub_fallback, spec = _resolve_seams_target(conn, args, is_file=is_file)
         dossier = load_dossier(conn, target, pub_fallback, is_file=is_file)
-    label = target_label(int(target["id"]), is_file=is_file)
-    cbz = resolve_target_cbz(cfg, target, pub_fallback, is_file=is_file)
+    label = geometry_cmd.target_label(int(target["id"]), is_file=is_file)
+    cbz = geometry_cmd.resolve_target_cbz(cfg, target, pub_fallback, is_file=is_file)
     if cbz is None:
         msg = f"{label}: no readable download, retention original, or published file on this machine"
         raise workflow.Refused(msg)
-    pages = read_cbz(cbz, need_digest=True)
+    pages = geometry_cmd.read_cbz(cbz, need_digest=True)
     if pages is None or pages.digest is None:
         msg = f"{label}: its archive cannot be read ({cbz.name})"
         raise workflow.Refused(msg)
-    with workspace(cfg) as work:
-        dest = sheet_folder(work)
+    with geometry_cmd.workspace(cfg) as work:
+        dest = geometry_cmd.sheet_folder(work)
         page_cache: dict[str, Image.Image] = {}
         cv, _paths, _names, _sizes = _build_extracted_canvas(
-            work, target_tag(int(target["id"]), is_file=is_file), pages, layout, page_cache=page_cache
+            work, geometry_cmd.target_tag(int(target["id"]), is_file=is_file), pages, layout, page_cache=page_cache
         )
         page_heights = {p["page"]: p["h"] for p in cv.pages}
         removed_by_page, mismatch = (
@@ -943,14 +674,12 @@ class _Inputs(NamedTuple):
 
 
 def _inputs(conn: db.Connection, args: CutArgs) -> _Inputs:
-    target, series, layout, pub_fallback = load_target(conn, args.chapter, is_file=args.is_file, verb="cut")
+    target, series, layout, pub_fallback = geometry_cmd.load_target(
+        conn, args.chapter, is_file=args.is_file, verb="cut"
+    )
     key = decision_store.series_key(series)
-    label = target_label(args.chapter, is_file=args.is_file)
-    if args.resolves is not None:
-        resolved = decision_store.get(conn, args.resolves)
-        if resolved is None or not resolved.active or resolved.series_key != key:
-            msg = f"{label}: --resolves {args.resolves} is not an active decision of series {key}"
-            raise workflow.Refused(msg)
+    label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
+    geometry_cmd.check_resolves_active(conn, key, args.resolves, label=label)
     all_tpls = decision_store.search_templates(conn, key)
     cuts = [t for t in all_tpls.values() if t.kind == "cut"]
     return _Inputs(target, series, key, layout, cuts, state(conn, key), pub_fallback)
@@ -1012,7 +741,7 @@ def _check_cut_overlap(
 ) -> None:
     if not inp.cuts:
         return
-    label = target_label(args.chapter, is_file=args.is_file)
+    label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
     tail = "" if resolver_store.active_resolve() is not None else ": undo its act first to cut it anew"
     old = badges.find(rgb, [t.badge for t in inp.cuts], width, cut_indices=range(len(inp.cuts)))
     for m in old.matches:
@@ -1031,266 +760,6 @@ def _check_cut_overlap(
                     f" but cuts only rows {ry0}:{ry1} (not {own.tight[1]}:{own.tight[3]}){tail}"
                 )
             raise workflow.Refused(msg)
-
-
-def _proposal_cache_dir(cfg: config.Config) -> Path:
-    return config.abs_path(cfg["paths"]["scratch"]) / SCRATCH / PROPOSALS_DIR
-
-
-def proposal_cache_path(cfg: config.Config, digest: str) -> Path:
-    """Return the scratch cache JSON path for proposal `digest`."""
-    return _proposal_cache_dir(cfg) / f"{digest}.json"
-
-
-class ProposalCache(NamedTuple):
-    """Cached series-check result for a proposal digest."""
-
-    matched_pub_ids: list[int]
-    checked_open_ids: list[int] | None = None
-    checked_pub_ids: list[int] | None = None
-
-
-def _is_positive_int_list(value: Json) -> list[int] | None:
-    if not isinstance(value, list) or not all(type(i) is int and i > 0 for i in value):
-        return None
-    return [i for i in value if type(i) is int]
-
-
-def save_proposal_cache(
-    cfg: config.Config,
-    digest: str,
-    series_key: str,
-    db_state: Json,
-    cache: ProposalCache,
-) -> None:
-    """Persist cached series-check ids for `digest` under scratch, pruning entries older than `PROPOSAL_TTL_S`."""
-    folder = _proposal_cache_dir(cfg)
-    folder.mkdir(parents=True, exist_ok=True)
-    cutoff = time.time() - PROPOSAL_TTL_S
-    for entry in folder.glob("*.json"):
-        with contextlib.suppress(OSError):
-            if entry.stat().st_mtime < cutoff:
-                entry.unlink(missing_ok=True)
-    payload: dict[str, Json] = {
-        "digest": digest,
-        "series_key": series_key,
-        "state": db_state,
-        "matched_pub_ids": sorted({int(i) for i in cache.matched_pub_ids}),
-    }
-    if cache.checked_open_ids is not None:
-        payload["checked_open_ids"] = sorted({int(i) for i in cache.checked_open_ids})
-    if cache.checked_pub_ids is not None:
-        payload["checked_pub_ids"] = sorted({int(i) for i in cache.checked_pub_ids})
-    target = proposal_cache_path(cfg, digest)
-    part = folder / f"{digest}-{uuid.uuid4().hex[:8]}.json.part"
-    part.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-    part.replace(target)
-
-
-def load_proposal_cache(
-    cfg: config.Config,
-    digest: str,
-    series_key: str,
-    db_state: Json,
-) -> ProposalCache | None:
-    """Return cached series-check ids for `digest` when valid and matching state, else None."""
-    target = proposal_cache_path(cfg, digest)
-    try:
-        raw: Json = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return None
-    if not isinstance(raw, dict):
-        return None
-    if raw.get("digest") != digest or raw.get("series_key") != series_key or raw.get("state") != db_state:
-        return None
-    ids = _is_positive_int_list(raw.get("matched_pub_ids"))
-    if ids is None:
-        return None
-    raw_open = raw.get("checked_open_ids")
-    raw_pub = raw.get("checked_pub_ids")
-    checked_open = None if raw_open is None else _is_positive_int_list(raw_open)
-    checked_pub = None if raw_pub is None else _is_positive_int_list(raw_pub)
-    if (raw_open is not None and checked_open is None) or (raw_pub is not None and checked_pub is None):
-        return None
-    return ProposalCache(ids, checked_open, checked_pub)
-
-
-def load_series_chapters(conn: db.Connection, series_id: int) -> tuple[list[db.Row], list[db.Row]]:
-    """Return `(open_chapters, confirmed_published_files)` for `series_id`, ordered by id."""
-    open_rows = conn.execute(
-        """SELECT id, content_digest, download_path FROM chapter
-        WHERE series_id = %s AND status <> 'done' ORDER BY id""",
-        (series_id,),
-    ).fetchall()
-    pub_rows = conn.execute(
-        "SELECT id, original, library_path FROM published_file WHERE series_id = %s AND state = 'confirmed'"
-        " ORDER BY id",
-        (series_id,),
-    ).fetchall()
-    return open_rows, pub_rows
-
-
-class Place(NamedTuple):
-    """1 place a cut template takes rows: archive page, its rows and the anchor's box in the page's own pixels."""
-
-    page: int
-    y0: int
-    y1: int
-    tight: images.Box
-
-
-class Look(NamedTuple):
-    """Where a file's cut differs most from the template's own: its place and the share of unlike pixels."""
-
-    label: str
-    cbz: Path
-    place: Place
-    unlike: float
-
-
-class Scan(NamedTuple):
-    """What a template does in 1 file: clean hits, matches skipped, why the file refuses it, its worst cut."""
-
-    hits: int
-    rejected: int
-    violation: str | None = None
-    look: Look | None = None
-
-
-class CheckSummary(NamedTuple):
-    """Counts and matched published file ids from a pre-store series geometry check."""
-
-    open_checked: int
-    open_hits: int
-    open_rejected: int
-    pub_checked: int
-    pub_hits: int
-    pub_rejected: int
-    matched_pub_ids: list[int]
-    stage2_failures: list[str]
-    skipped: list[str]
-    looks: tuple[Look, ...] = ()
-    checked_open_ids: tuple[int, ...] = ()
-    checked_pub_ids: tuple[int, ...] = ()
-
-
-def summary_lines(summary: CheckSummary, *, rejected_label: str = "non-blank skipped") -> list[str]:
-    """Format open-chapter and published-file pre-store check summary lines."""
-    pub_list = f" [{', '.join(map(str, summary.matched_pub_ids))}]" if summary.matched_pub_ids else ""
-    lines = [
-        (
-            f"open chapters: checked {summary.open_checked}, {summary.open_hits} clean hit(s),"
-            f" {summary.open_rejected} {rejected_label}"
-        ),
-        (
-            f"published files: checked {summary.pub_checked}, {summary.pub_hits} clean hit(s){pub_list},"
-            f" {summary.pub_rejected} {rejected_label}"
-        ),
-    ]
-    if summary.looks:
-        worst = max(summary.looks, key=lambda look: look.unlike)
-        lines.append(f"most unlike the template's own rows: {worst.label} page {worst.place.page} ({worst.unlike:.1%})")
-    lines.extend(f"stage 2 refused: {fail}" for fail in summary.stage2_failures)
-    lines.extend(f"skipped: {skip}" for skip in summary.skipped)
-    return lines
-
-
-def in_threads[T, R](cfg: config.Config, fn: Callable[[T], R], items: Sequence[T]) -> list[R]:
-    """Return `fn` of each item, in input order, run on `convert.workers` threads at once.
-
-    Once a call fails (or the wait is interrupted), the calls not started are cancelled; the first failed item's error
-    is raised. OpenCV's own threads are off meanwhile: each worker's core is its own.
-    """
-    own_threads = cv2.getNumThreads()
-    cv2.setNumThreads(1)
-    try:
-        with ThreadPoolExecutor(cfg["convert"]["workers"]) as pool:
-            futures = [pool.submit(fn, item) for item in items]
-            try:
-                wait(futures, return_when=FIRST_EXCEPTION)
-            finally:
-                for f in futures:
-                    f.cancel()  # only calls not started: a done or running one stays as it is
-        for f in futures:
-            if not f.cancelled() and (e := f.exception()) is not None:
-                raise e
-        return [f.result() for f in futures]
-    finally:
-        cv2.setNumThreads(own_threads)
-
-
-def scan_series_cbzs(
-    cfg: config.Config,
-    open_rows: Sequence[db.Row],
-    pub_rows: Sequence[db.Row],
-    scan_one: Callable[[str, Path], Scan | None],
-) -> CheckSummary:
-    """Scan all open chapters and confirmed published files of a series via `scan_one`, several at once."""
-
-    def scan(find: Callable[[config.Config, db.Row], Path | None], *, is_file: bool, row: db.Row) -> Scan | str:
-        label = scan_label(int(row["id"]), is_file=is_file)
-        cbz = find(cfg, row)
-        if cbz is None:
-            return f"{label} (unavailable)"
-        res = scan_one(label, cbz)
-        return f"{label} (unreadable)" if res is None else res
-
-    scanned = in_threads(
-        cfg,
-        lambda job: scan(job[0], is_file=job[1], row=job[2]),
-        [
-            *((_chapter_cbz, False, row) for row in open_rows),
-            *((published_cbz, True, row) for row in pub_rows),
-        ],
-    )
-    open_checked = open_hits = open_rejected = 0
-    pub_checked = pub_hits = pub_rejected = 0
-    checked_open_ids: list[int] = []
-    checked_pub_ids: list[int] = []
-    matched_pub_ids: list[int] = []
-    stage2_failures: list[str] = []
-    skipped: list[str] = []
-
-    for row, res in zip(open_rows, scanned[: len(open_rows)], strict=True):
-        if isinstance(res, str):
-            skipped.append(res)
-            continue
-        hits, rej, violation, _ = res
-        open_checked += 1
-        checked_open_ids.append(int(row["id"]))
-        open_hits += hits
-        open_rejected += rej
-        if violation is not None:
-            stage2_failures.append(violation)
-
-    for row, res in zip(pub_rows, scanned[len(open_rows) :], strict=True):
-        if isinstance(res, str):
-            skipped.append(res)
-            continue
-        hits, rej, violation, _ = res
-        pub_checked += 1
-        checked_pub_ids.append(int(row["id"]))
-        pub_hits += hits
-        pub_rejected += rej
-        if hits > 0:
-            matched_pub_ids.append(int(row["id"]))
-        if violation is not None:
-            stage2_failures.append(violation)
-
-    return CheckSummary(
-        open_checked,
-        open_hits,
-        open_rejected,
-        pub_checked,
-        pub_hits,
-        pub_rejected,
-        matched_pub_ids,
-        stage2_failures,
-        skipped,
-        tuple(res.look for res in scanned if isinstance(res, Scan) and res.look is not None),
-        tuple(checked_open_ids),
-        tuple(checked_pub_ids),
-    )
 
 
 def _kept_violation(
@@ -1343,7 +812,7 @@ class _Cutter(NamedTuple):
     bands: list[_Band]
 
 
-def band(rgb: np.ndarray, place: Place) -> _Band:
+def band(rgb: np.ndarray, place: geometry_cmd.Place) -> _Band:
     """Return a place's cut rows as `unlike` compares them."""
     w = rgb.shape[1]
     gray = cv2.cvtColor(np.ascontiguousarray(rgb[place.y0 : place.y1]), cv2.COLOR_RGB2GRAY)
@@ -1372,29 +841,18 @@ def unlike(a: _Band, b: _Band) -> float:
 
 def _page_places(
     rgb: np.ndarray, page: int, width: int, badge: badges.Badge, pads: tuple[int, int]
-) -> tuple[list[Place], int]:
+) -> tuple[list[geometry_cmd.Place], int]:
     """Return where the template cuts a page of a chapter `width` px wide, and how many matches it skips."""
     pad_top, pad_bottom = propose_lookup.scale_cut_pads(pads[0], pads[1], width, badge.width)
-    places: list[Place] = []
+    places: list[geometry_cmd.Place] = []
     rejected = 0
     for m in badges.find(rgb, [badge], width, cut_indices={0}).matches:
         y0, y1 = propose_lookup.cut_row_span(m.tight, pad_top, pad_bottom, rgb.shape[0])
         if outcome.cut_rows_blank_outside_mask(rgb, y0, y1, m.tight, badge.mask)[0]:
-            places.append(Place(page, y0, y1, m.tight))
+            places.append(geometry_cmd.Place(page, y0, y1, m.tight))
         else:
             rejected += 1
     return places, rejected
-
-
-def decode_page(label: str, raw: bytes) -> np.ndarray:
-    """Return a page decoded as the scan decodes it (RGB, composited onto white); Refused when it cannot be."""
-    try:
-        return images.open_rgb(raw)
-    except images.DECODE_ERRORS as e:
-        if errors.is_share_error(e):
-            raise
-        msg = f"{label}: cannot decode a page ({e})"
-        raise workflow.Refused(msg) from None
 
 
 def _scan_one_cbz(
@@ -1402,14 +860,14 @@ def _scan_one_cbz(
     cbz: Path,
     layout: canvas.Layout,
     cutter: _Cutter,
-) -> Scan | None:
-    pages = read_cbz(cbz)
+) -> geometry_cmd.Scan | None:
+    pages = geometry_cmd.read_cbz(cbz)
     if pages is None:
         return None
     hits = 0
     rejected = 0
     removed_by_page: dict[int, list[tuple[int, int]]] = {}
-    looks: list[Look] = []
+    looks: list[geometry_cmd.Look] = []
     for i, raw in enumerate(pages.raws):
         try:
             rgb = images.open_rgb(raw)
@@ -1424,7 +882,7 @@ def _scan_one_cbz(
             removed_by_page[i] = [(p.y0, p.y1) for p in places]
         if cutter.bands and label != cutter.own:
             looks.extend(
-                Look(label, cbz, p, min(unlike(rows, own) for own in cutter.bands))
+                geometry_cmd.Look(label, cbz, p, min(unlike(rows, own) for own in cutter.bands))
                 for p in places
                 for rows in [band(rgb, p)]
             )
@@ -1435,7 +893,7 @@ def _scan_one_cbz(
         [w for w, _ in pages.sizes],
         removed_by_page,
     )
-    return Scan(hits, rejected, violation, max(looks, key=lambda look: look.unlike, default=None))
+    return geometry_cmd.Scan(hits, rejected, violation, max(looks, key=lambda look: look.unlike, default=None))
 
 
 def _run_two_stage_check(
@@ -1444,77 +902,13 @@ def _run_two_stage_check(
     pub_rows: Sequence[db.Row],
     layout: canvas.Layout,
     cutter: _Cutter,
-) -> CheckSummary:
-    return scan_series_cbzs(
+) -> geometry_cmd.CheckSummary:
+    return geometry_cmd.scan_series_cbzs(
         cfg,
         open_rows,
         pub_rows,
         lambda label, cbz: _scan_one_cbz(label, cbz, layout, cutter),
     )
-
-
-def tile_max_h(sheet_w: int) -> int:
-    """Return the tallest tile a preview sheet `sheet_w` px wide holds within `groups` image caps."""
-    return max(1, min(groups.SHEET_LONG_EDGE, groups.SHEET_PIXELS // sheet_w) - 4 - LABEL_H)
-
-
-def stacked_sheets(tiles: Sequence[tuple[str, Image.Image]]) -> list[Image.Image]:
-    """Pack preview tiles 1 per row at 1:1 scale up to `TILE_W`, split within `groups` image caps."""
-    if not tiles:
-        return [Image.new("RGB", (TILE_W, LABEL_H + 4), "white")]
-    width_scaled = [
-        (
-            label,
-            im.resize((round(im.width * s), max(1, round(im.height * s))))
-            if (s := min(1.0, TILE_W / im.width)) < 1
-            else im,
-        )
-        for label, im in tiles
-    ]
-    measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
-    label_w = max(math.ceil(measure.textlength(lbl)) for lbl, _ in width_scaled) + 6
-    sheet_w = min(TILE_W + 8, max(200, max(im.width for _, im in width_scaled) + 8, label_w))
-    max_h = LABEL_H + tile_max_h(sheet_w)
-    max_tile_h = max_h - LABEL_H
-    scaled = [
-        (
-            label,
-            im.resize((max(1, round(im.width * (max_tile_h / im.height))), max_tile_h))
-            if im.height > max_tile_h
-            else im,
-        )
-        for label, im in width_scaled
-    ]
-    pages: list[list[tuple[str, Image.Image]]] = []
-    cur: list[tuple[str, Image.Image]] = []
-    cur_h = 0
-    for item in scaled:
-        tile_h = LABEL_H + item[1].height
-        if cur and cur_h + tile_h > max_h:
-            pages.append(cur)
-            cur = []
-            cur_h = 0
-        cur.append(item)
-        cur_h += tile_h
-    if cur:
-        pages.append(cur)
-    out: list[Image.Image] = []
-    for page in pages:
-        total_h = sum(LABEL_H + im.height for _, im in page) + 4
-        sheet = Image.new("RGB", (sheet_w, total_h), "white")
-        draw = ImageDraw.Draw(sheet)
-        y = 0
-        for label, im in page:
-            draw.text((2, y + 2), label, fill=(0, 0, 0))
-            sheet.paste(im, (4, y + LABEL_H))
-            y += LABEL_H + im.height
-        out.append(sheet)
-    return out
-
-
-def marker_path(folder: Path, digest: str, kind: str) -> Path:
-    """Return the file in a `junk resolve` session's folder that marks a proposal's `kind` of sheets as written."""
-    return folder / f"{kind}-{digest}.ok"
 
 
 def _sheet_images(
@@ -1543,13 +937,13 @@ def _context_image(rgb: np.ndarray, y0: int, y1: int, anchor: images.Box, contex
     return ctx_im
 
 
-def _place_tiles(label: str, rgb: np.ndarray, place: Place) -> list[tuple[str, Image.Image]]:
+def _place_tiles(label: str, rgb: np.ndarray, place: geometry_cmd.Place) -> list[tuple[str, Image.Image]]:
     """Return a cut place as labelled tiles at `TILE_W` px wide at most, split where 1 is taller than a sheet."""
     im = _context_image(rgb, place.y0, place.y1, place.tight, PREVIEW_CONTEXT)
-    if im.width > TILE_W:
-        im = im.resize((TILE_W, max(1, round(im.height * TILE_W / im.width))))
+    if im.width > geometry_cmd.TILE_W:
+        im = im.resize((geometry_cmd.TILE_W, max(1, round(im.height * geometry_cmd.TILE_W / im.width))))
     name = f"{label} page {place.page}: rows {place.y0}:{place.y1} go (grey)"
-    step = tile_max_h(TILE_W + 8)
+    step = geometry_cmd.tile_max_h(geometry_cmd.TILE_W + 8)
     return [
         (name if top == 0 else f"{name}, continued", im.crop((0, top, im.width, min(im.height, top + step))))
         for top in range(0, im.height, step)
@@ -1567,10 +961,10 @@ class _Plan(NamedTuple):
     own: badges.Match
     unit_im: Image.Image
     context_im: Image.Image
-    summary: CheckSummary | None
+    summary: geometry_cmd.CheckSummary | None
     credits: list[staff_credits.CreditRun]
     digest: str
-    pages: CbzPages
+    pages: geometry_cmd.CbzPages
 
     @property
     def clean(self) -> bool:
@@ -1582,7 +976,7 @@ def _credits(
 ) -> list[staff_credits.CreditRun]:
     """Return the official staff credits on the cut's canvas rows; none for a proposal already previewed as clean."""
     active = resolver_store.active_resolve()
-    if active is not None and marker_path(active[1], digest, "preview").is_file():
+    if active is not None and geometry_cmd.marker_path(active[1], digest, "preview").is_file():
         return []
     return staff_credits.runs_over(
         lambda r0, r1: canvas.render_rows(cv, r0, r1), (cv.width, cv.height), [rows], cfg["junk"]["ocr_device"]
@@ -1590,27 +984,29 @@ def _credits(
 
 
 def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan:
-    label = target_label(args.chapter, is_file=args.is_file)
+    label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
     with db.read_only_snapshot(cfg) as conn:
         inp = _inputs(conn, args)
-        open_rows, pub_rows = load_series_chapters(conn, inp.series["id"]) if run_check else ([], [])
+        open_rows, pub_rows = geometry_cmd.load_series_chapters(conn, inp.series["id"]) if run_check else ([], [])
         dossier = load_dossier(conn, inp.chapter, inp.pub_fallback, is_file=args.is_file)
         db_digest: str | None = (
             str(inp.chapter["content_digest"]) if (not args.is_file and inp.chapter["content_digest"]) else None
         )
         if args.is_file and dossier is not None:
             db_digest = dossier[0]
-    cbz = resolve_target_cbz(cfg, inp.chapter, inp.pub_fallback, is_file=args.is_file)
+    cbz = geometry_cmd.resolve_target_cbz(cfg, inp.chapter, inp.pub_fallback, is_file=args.is_file)
     if cbz is None:
         msg = f"{label}: no usable download, retention original, or published file on this machine"
         raise workflow.Refused(msg)
-    pages = read_cbz(cbz, need_digest=True)
+    pages = geometry_cmd.read_cbz(cbz, need_digest=True)
     if pages is None or pages.digest is None:
         msg = f"{label}: its archive cannot be read ({cbz.name})"
         raise workflow.Refused(msg)
     content_digest = db_digest if db_digest is not None else pages.digest
-    with workspace(cfg) as work:
-        cv, _, _, _ = _build_extracted_canvas(work, target_tag(args.chapter, is_file=args.is_file), pages, inp.layout)
+    with geometry_cmd.workspace(cfg) as work:
+        cv, _, _, _ = _build_extracted_canvas(
+            work, geometry_cmd.target_tag(args.chapter, is_file=args.is_file), pages, inp.layout
+        )
         lp, y0, y1, nbox = _map_cut(cv, args)
         rgb = np.asarray(strip.open_page(lp["path"]))
         try:
@@ -1678,7 +1074,7 @@ def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan
 
 
 def _summary_lines(plan: _Plan, args: CutArgs) -> list[str]:
-    label = target_label(args.chapter, is_file=args.is_file)
+    label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
     lines = [
         (
             f"{label} page {plan.page}: cut rows {plan.y0}:{plan.y1}"
@@ -1686,7 +1082,7 @@ def _summary_lines(plan: _Plan, args: CutArgs) -> list[str]:
         ),
     ]
     if plan.summary is not None:
-        lines.extend(summary_lines(plan.summary))
+        lines.extend(geometry_cmd.summary_lines(plan.summary))
     lines.extend(
         f"warning: official staff credit at canvas rows {cr.start}:{cr.end} ({', '.join(cr.roles)})"
         for cr in plan.credits
@@ -1695,9 +1091,12 @@ def _summary_lines(plan: _Plan, args: CutArgs) -> list[str]:
 
 
 def _save_preview(cfg: config.Config, args: CutArgs, plan: _Plan) -> Path:
-    with workspace(cfg) as work:
-        dest = sheet_folder(work)
-        out = dest / f"cut-{target_tag(args.chapter, is_file=args.is_file)}-p{plan.page}-{plan.y0}-{plan.y1}.png"
+    with geometry_cmd.workspace(cfg) as work:
+        dest = geometry_cmd.sheet_folder(work)
+        out = (
+            dest
+            / f"cut-{geometry_cmd.target_tag(args.chapter, is_file=args.is_file)}-p{plan.page}-{plan.y0}-{plan.y1}.png"
+        )
         plan.context_im.save(out)
         return out
 
@@ -1706,8 +1105,12 @@ def propose(cfg: config.Config, args: CutArgs) -> list[str]:
     """Propose a remembered cut decision, writing only its preview sheet; return lines with its digest."""
     plan = _plan(cfg, args)
     if plan.summary is not None:
-        save_proposal_cache(
-            cfg, plan.digest, plan.inputs.key, plan.inputs.state, ProposalCache(plan.summary.matched_pub_ids)
+        geometry_cmd.save_proposal_cache(
+            cfg,
+            plan.digest,
+            plan.inputs.key,
+            plan.inputs.state,
+            geometry_cmd.ProposalCache(plan.summary.matched_pub_ids),
         )
     out = _save_preview(cfg, args, plan)
     return [
@@ -1717,16 +1120,11 @@ def propose(cfg: config.Config, args: CutArgs) -> list[str]:
     ]
 
 
-def _check_state(conn: db.Connection, inp: _Inputs, args: CutArgs, given: str) -> None:
-    if state(conn, inp.key) != inp.state:
-        msg = f"stale: the inputs of digest {given} changed (a search decision of the series changed since)"
-        raise workflow.Refused(msg)
-    check_target_state(conn, args.chapter, inp.chapter, given, is_file=args.is_file)
-    if args.resolves is not None:
-        target = decision_store.get(conn, args.resolves)
-        if target is None or not target.active or target.series_key != inp.key:
-            msg = f"stale: --resolves {args.resolves} is no longer an active decision of series {inp.key}"
-            raise workflow.Refused(msg)
+def _meta(args: CutArgs, plan: _Plan) -> geometry_cmd.ProposalMeta:
+    inp = plan.inputs
+    return geometry_cmd.ProposalMeta(
+        int(inp.series["id"]), inp.key, inp.state, args.chapter, args.is_file, inp.chapter, plan.digest, args.resolves
+    )
 
 
 def _write_cut(
@@ -1736,75 +1134,34 @@ def _write_cut(
     plan: _Plan,
     matched_pub_ids: Sequence[int],
 ) -> tuple[int, list[str]]:
-    inp = plan.inputs
-    key = badges.search_key(plan.badge)
-    geom = json.dumps(
-        {"kind": "cut", "pad_top": plan.pad_top, "pad_bottom": plan.pad_bottom},
-        separators=(",", ":"),
+    geom = json.dumps({"kind": "cut", "pad_top": plan.pad_top, "pad_bottom": plan.pad_bottom}, separators=(",", ":"))
+    spec = geometry_cmd.SearchDecisionWrite(
+        _meta(args, plan),
+        "cut",
+        command_text(args),
+        badges.search_key(plan.badge),
+        geom,
+        plan.page,
+        plan.own.tight,
+        (plan.y0, plan.y1),
+        plan.unit_im,
+        plan.context_im,
+        matched_pub_ids,
+        state,
+        "search",
     )
-    ch_field, file_field = target_info_fields(args.chapter, is_file=args.is_file)
-    info: question_store.DecidedInfo = {
-        "series": inp.key,
-        "kind": "cut",
-        "command": command_text(args),
-        "chapter": ch_field,
-        "page": plan.page,
-        "box": list(plan.own.tight),
-        "rows": [plan.y0, plan.y1],
-    }
-    if file_field is not None:
-        info["file"] = file_field
-    prefix = "f" if args.is_file else "c"
-    name = question_store.decided_folder_name(inp.key, "cut", key, f"{prefix}{args.chapter}-{uuid.uuid4().hex[:8]}")
-    with workflow.share_errors():
-        written = question_store.write_decided_images(cfg, name, plan.unit_im, plan.context_im, info)
-    try:
-        with db.transaction(conn):
-            _check_state(conn, inp, args, plan.digest)
-            determiner = resolve_determiner(conn, args.resolves)
-            at = db.now(conn)
-            act = decision_store.new_act(conn, command_text(args), at)
-            res = decision_store.upsert(
-                conn,
-                decision_store.DecisionWrite(
-                    series_key=inp.key,
-                    nature="junk",
-                    determiner=determiner,
-                    decided_at=at,
-                    keys=(decision_store.KeySpec("template", key),),
-                    command=command_text(args),
-                    found_by="search",
-                    resolves=args.resolves,
-                    images=name,
-                    geometry=geom,
-                ),
-                act_id=act,
-            )
-            decision_id = require_written(args.chapter, res, is_file=args.is_file)
-            reached = reach.record_for_files(conn, matched_pub_ids, decision_id)
-            conn.execute("DELETE FROM scan WHERE series_id = %s", (inp.series["id"],))
-    except BaseException:
-        shutil.rmtree(written, ignore_errors=True)
-        raise
-    return act, [
-        *_summary_lines(plan, args),
-        f"{target_label(args.chapter, is_file=args.is_file)} page {plan.page}: cut decision {decision_id} recorded",
-        f"junk act {act}: undo it with junk undo {act}",
-        (
-            f"the series' chapters at junk are scanned again; published files: "
-            f"{reached} added to reach (junk reach --series {inp.series['id']})"
-        ),
-    ]
+    act, tail = geometry_cmd.write_search_decision(cfg, conn, spec)
+    return act, [*_summary_lines(plan, args), *tail]
 
 
-def _series_check(cfg: config.Config, args: CutArgs, plan: _Plan, bands: list[_Band]) -> CheckSummary:
+def _series_check(cfg: config.Config, args: CutArgs, plan: _Plan, bands: list[_Band]) -> geometry_cmd.CheckSummary:
     """Check a planned cut against the series' open chapters and confirmed files as they are now.
 
     `bands` are the target's own cut rows, which the other files' are compared with.
     """
     with db.read_only_snapshot(cfg) as ro:
-        open_rows, pub_rows = load_series_chapters(ro, plan.inputs.series["id"])
-    own = scan_label(args.chapter, is_file=args.is_file)
+        open_rows, pub_rows = geometry_cmd.load_series_chapters(ro, plan.inputs.series["id"])
+    own = geometry_cmd.scan_label(args.chapter, is_file=args.is_file)
     cutter = _Cutter(plan.badge, (plan.pad_top, plan.pad_bottom), own, bands)
     return _run_two_stage_check(cfg, open_rows, pub_rows, plan.inputs.layout, cutter)
 
@@ -1816,52 +1173,56 @@ def record(
     given: str,
 ) -> tuple[int, list[str]]:
     """Record a remembered cut proposal in 1 act when its digest is still `given`; return `(act_id, lines)`."""
-    if resolver_store.active_resolve() is not None:
-        msg = "manual --record override is refused inside junk resolve: use --apply-if-clean"
-        raise workflow.Refused(msg)
+    geometry_cmd.ensure_record_allowed()
     plan = _plan(cfg, args, run_check=False)
-    if plan.digest != given:
-        msg = f"stale: the inputs digest is {plan.digest} now, not {given}"
-        raise workflow.Refused(msg)
-    cached = load_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state)
-    matched = cached.matched_pub_ids if cached is not None else _series_check(cfg, args, plan, []).matched_pub_ids
+    cutter = _Cutter(
+        plan.badge, (plan.pad_top, plan.pad_bottom), geometry_cmd.scan_label(args.chapter, is_file=args.is_file), []
+    )
+    matched = geometry_cmd.matched_for_record(
+        cfg,
+        _meta(args, plan),
+        given,
+        lambda open_rows, pub_rows: _run_two_stage_check(cfg, open_rows, pub_rows, plan.inputs.layout, cutter),
+    )
     return _write_cut(cfg, conn, args, plan, matched)
 
 
-def _own_places[R](cfg: config.Config, args: CutArgs, plan: _Plan, use: Callable[[np.ndarray, Place], R]) -> list[R]:
+def _own_places[R](
+    cfg: config.Config, args: CutArgs, plan: _Plan, use: Callable[[np.ndarray, geometry_cmd.Place], R]
+) -> list[R]:
     """Return `use` of each place a planned cut's template cuts in its own target, over all its pages.
 
     Refused when the rows the cut names are not among them.
     """
-    label = target_label(args.chapter, is_file=args.is_file)
+    label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
     pads = (plan.pad_top, plan.pad_bottom)
 
     def on_page(at: tuple[int, bytes]) -> list[R]:
-        rgb = decode_page(label, at[1])
+        rgb = geometry_cmd.decode_page(label, at[1])
         places = _page_places(rgb, at[0], plan.pages.width, plan.badge, pads)[0]
         if at[0] == plan.page and not any(p.y0 < plan.y1 and plan.y0 < p.y1 for p in places):
             msg = f"{label}: the template does not cut its own rows {plan.y0}:{plan.y1}: change the rows"
             raise workflow.Refused(msg)
         return [use(rgb, p) for p in places]
 
-    found = in_threads(cfg, on_page, list(zip(plan.pages.indexes, plan.pages.raws, strict=True)))
+    found = geometry_cmd.in_threads(cfg, on_page, list(zip(plan.pages.indexes, plan.pages.raws, strict=True)))
     return [r for on in found for r in on]
 
 
 def _own_tiles(cfg: config.Config, args: CutArgs, plan: _Plan) -> list[tuple[str, Image.Image]]:
     """Return the tiles of every place the template cuts in its own target."""
-    label = target_label(args.chapter, is_file=args.is_file)
+    label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
     found = _own_places(cfg, args, plan, lambda rgb, p: _place_tiles(label, rgb, p))
     return [t for tiles in found for t in tiles]
 
 
-def _look_tiles(look: Look) -> list[tuple[str, Image.Image]]:
+def _look_tiles(look: geometry_cmd.Look) -> list[tuple[str, Image.Image]]:
     """Return the tiles of the place where another file's cut differs most, read from the file again."""
-    pages = read_cbz(look.cbz)
+    pages = geometry_cmd.read_cbz(look.cbz)
     if pages is None:
         msg = f"{look.label}: its archive cannot be read ({look.cbz.name})"
         raise workflow.Refused(msg)
-    rgb = decode_page(look.label, pages.raws[pages.indexes.index(look.place.page)])
+    rgb = geometry_cmd.decode_page(look.label, pages.raws[pages.indexes.index(look.place.page)])
     return _place_tiles(f"{look.label} ({look.unlike:.0%} different),", rgb, look.place)
 
 
@@ -1869,9 +1230,9 @@ def _save_previews(
     args: CutArgs, plan: _Plan, folder: Path, kind: str, tiles: Sequence[tuple[str, Image.Image]]
 ) -> list[str]:
     """Write a cut's preview sheets into the session's folder; return their `matches:` lines."""
-    stem = f"cut-{target_tag(args.chapter, is_file=args.is_file)}-p{plan.page}-{plan.y0}-{plan.y1}-{kind}"
+    stem = f"cut-{geometry_cmd.target_tag(args.chapter, is_file=args.is_file)}-p{plan.page}-{plan.y0}-{plan.y1}-{kind}"
     lines: list[str] = []
-    for i, sheet in enumerate(stacked_sheets(tiles), 1):
+    for i, sheet in enumerate(geometry_cmd.stacked_sheets(tiles), 1):
         path = folder / f"{stem}-{i}.png"
         sheet.save(path)
         lines.append(f"matches: {path}")
@@ -1883,22 +1244,21 @@ def _confirm_cached_cut(
     conn: db.Connection,
     args: CutArgs,
     plan: _Plan,
-    cached: ProposalCache,
+    cached: geometry_cmd.ProposalCache,
 ) -> tuple[int | None, list[str]]:
     """Confirm a previewed cut on Call 3 using cached series results, scanning only delta/skipped rows."""
-    if cached.checked_open_ids is None or cached.checked_pub_ids is None:
+    delta = geometry_cmd.delta_series_rows(cfg, int(plan.inputs.series["id"]), cached)
+    if delta is None:
         return _confirm_full_cut(cfg, conn, args, plan)
-    with db.read_only_snapshot(cfg) as ro:
-        open_rows, pub_rows = load_series_chapters(ro, plan.inputs.series["id"])
-    checked_open = set(cached.checked_open_ids)
-    checked_pub = set(cached.checked_pub_ids)
-    delta_open = [r for r in open_rows if int(r["id"]) not in checked_open]
-    delta_pub = [r for r in pub_rows if int(r["id"]) not in checked_pub]
+    delta_open, delta_pub, current_pub_ids = delta
     delta_checked = 0
     delta_matched: set[int] = set()
     if delta_open or delta_pub:
         cutter = _Cutter(
-            plan.badge, (plan.pad_top, plan.pad_bottom), scan_label(args.chapter, is_file=args.is_file), []
+            plan.badge,
+            (plan.pad_top, plan.pad_bottom),
+            geometry_cmd.scan_label(args.chapter, is_file=args.is_file),
+            [],
         )
         delta_summary = _run_two_stage_check(cfg, delta_open, delta_pub, plan.inputs.layout, cutter)
         if delta_summary.stage2_failures:
@@ -1910,7 +1270,6 @@ def _confirm_cached_cut(
         delta_checked = delta_summary.open_checked + delta_summary.pub_checked
         delta_matched = set(delta_summary.matched_pub_ids)
         plan = plan._replace(summary=delta_summary)
-    current_pub_ids = {int(r["id"]) for r in pub_rows}
     matched = sorted({i for i in cached.matched_pub_ids if i in current_pub_ids} | delta_matched)
     act, lines = _write_cut(cfg, conn, args, plan, matched)
     lines.insert(1, f"series check reused from previous call; {delta_checked} new file(s) checked")
@@ -1943,7 +1302,7 @@ def _apply_previewed(
     the 3rd call (scanning only newly added or previously skipped rows).
     """
     plan = _plan(cfg, args, run_check=False)
-    marker = marker_path(folder, plan.digest, "preview")
+    marker = geometry_cmd.marker_path(folder, plan.digest, "preview")
     if not marker.is_file():
         sheets = _save_previews(args, plan, folder, "matches", _own_tiles(cfg, args, plan))
         if plan.credits:
@@ -1955,19 +1314,17 @@ def _apply_previewed(
                 " exact same command to check the series and record, else change the rows or record no_safe_geometry"
             )
         return None, [*_summary_lines(plan, args), *sheets, tail, f"digest: {plan.digest}"]
-    shown = marker_path(folder, plan.digest, "others")
-    cache_file = proposal_cache_path(cfg, plan.digest)
+    shown = geometry_cmd.marker_path(folder, plan.digest, "others")
+    cache_file = geometry_cmd.proposal_cache_path(cfg, plan.digest)
     if shown.is_file():
-        cached = load_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state)
+        cached = geometry_cmd.load_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state)
         act, lines = (
             _confirm_cached_cut(cfg, conn, args, plan, cached)
             if cached is not None
             else _confirm_full_cut(cfg, conn, args, plan)
         )
         if act is not None:
-            marker.unlink(missing_ok=True)
-            shown.unlink(missing_ok=True)
-            cache_file.unlink(missing_ok=True)
+            geometry_cmd.clear_resolve_markers(marker, shown, cache_file)
         return act, lines
     summary = _series_check(cfg, args, plan, _own_places(cfg, args, plan, band))
     plan = plan._replace(summary=summary)
@@ -1979,19 +1336,23 @@ def _apply_previewed(
         ]
     differing = sorted((k for k in summary.looks if k.unlike > UNLIKE_MAX), key=lambda k: -k.unlike)[:LOOKS_MAX]
     if differing:
-        save_proposal_cache(
+        geometry_cmd.save_proposal_cache(
             cfg,
             plan.digest,
             plan.inputs.key,
             plan.inputs.state,
-            ProposalCache(
+            geometry_cmd.ProposalCache(
                 summary.matched_pub_ids,
                 list(summary.checked_open_ids),
                 list(summary.checked_pub_ids),
             ),
         )
         sheets = _save_previews(
-            args, plan, folder, "others", [t for tiles in in_threads(cfg, _look_tiles, differing) for t in tiles]
+            args,
+            plan,
+            folder,
+            "others",
+            [t for tiles in geometry_cmd.in_threads(cfg, _look_tiles, differing) for t in tiles],
         )
         shown.write_text("ok\n", encoding="utf-8")
         return None, [
@@ -2005,9 +1366,7 @@ def _apply_previewed(
             f"digest: {plan.digest}",
         ]
     act, lines = _write_cut(cfg, conn, args, plan, summary.matched_pub_ids)
-    marker.unlink(missing_ok=True)
-    shown.unlink(missing_ok=True)
-    cache_file.unlink(missing_ok=True)
+    geometry_cmd.clear_resolve_markers(marker, shown, cache_file)
     return act, lines
 
 
@@ -2025,7 +1384,9 @@ def apply_if_clean(
     plan = _plan(cfg, args)
     matched = plan.summary.matched_pub_ids if plan.summary is not None else []
     if not plan.clean:
-        save_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state, ProposalCache(matched))
+        geometry_cmd.save_proposal_cache(
+            cfg, plan.digest, plan.inputs.key, plan.inputs.state, geometry_cmd.ProposalCache(matched)
+        )
         out = _save_preview(cfg, args, plan)
         return None, [
             *_summary_lines(plan, args),

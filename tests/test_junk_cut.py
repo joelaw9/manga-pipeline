@@ -21,6 +21,7 @@ from manga_pipeline.junk import (
     cut,
     decision_store,
     dossier_store,
+    geometry_cmd,
     ocr,
     question_store,
     reach,
@@ -397,14 +398,14 @@ def test_series_scan_on_threads_gives_the_serial_summary_and_raises_a_share_erro
     """The files are read several at once, yet counted in their own order; an error of 1 file ends the scan."""
     cfg: Any = {"convert": {"workers": 4}}
     results = {
-        "chapter 1": cut.Scan(1, 0, None),
-        "chapter 2": cut.Scan(0, 2, "chapter 2: would drop all 1 content pages"),
-        "published file 11": cut.Scan(2, 1, None),
+        "chapter 1": geometry_cmd.Scan(1, 0, None),
+        "chapter 2": geometry_cmd.Scan(0, 2, "chapter 2: would drop all 1 content pages"),
+        "published file 11": geometry_cmd.Scan(2, 1, None),
         "published file 12": None,
-        "published file 14": cut.Scan(1, 0, "published file 14: would leave 0 px"),
+        "published file 14": geometry_cmd.Scan(1, 0, "published file 14: would leave 0 px"),
     }
-    monkeypatch.setattr(cut, "_chapter_cbz", lambda _cfg, _row: tmp_path)
-    monkeypatch.setattr(cut, "published_cbz", lambda _cfg, row: None if row["id"] == 13 else tmp_path)
+    monkeypatch.setattr(geometry_cmd, "_chapter_cbz", lambda _cfg, _row: tmp_path)
+    monkeypatch.setattr(geometry_cmd, "published_cbz", lambda _cfg, row: None if row["id"] == 13 else tmp_path)
     open_rows = [db.row(id=i) for i in (1, 2)]
     pub_rows = [db.row(id=i) for i in (11, 12, 13, 14)]
 
@@ -412,8 +413,8 @@ def test_series_scan_on_threads_gives_the_serial_summary_and_raises_a_share_erro
         time.sleep(0.02 if label == "chapter 1" else 0)  # the first file finishes last
         return results[label]
 
-    got = cut.scan_series_cbzs(cfg, open_rows, pub_rows, scan_one)
-    assert got == cut.CheckSummary(
+    got = geometry_cmd.scan_series_cbzs(cfg, open_rows, pub_rows, scan_one)
+    assert got == geometry_cmd.CheckSummary(
         open_checked=2,
         open_hits=1,
         open_rejected=2,
@@ -433,7 +434,7 @@ def test_series_scan_on_threads_gives_the_serial_summary_and_raises_a_share_erro
         return results[label]
 
     with pytest.raises(ConnectionError, match="published file 11"):
-        cut.scan_series_cbzs(cfg, open_rows, pub_rows, lost)
+        geometry_cmd.scan_series_cbzs(cfg, open_rows, pub_rows, lost)
 
 
 @budget(load="pure")
@@ -447,7 +448,7 @@ def test_in_threads_runs_calls_at_once_and_starts_none_after_an_error(request):
         both.wait()
         return cv2.getNumThreads()
 
-    assert cut.in_threads(cast("Any", {"convert": {"workers": 2}}), meet, [1, 2]) == [1, 1]
+    assert geometry_cmd.in_threads(cast("Any", {"convert": {"workers": 2}}), meet, [1, 2]) == [1, 1]
     ran = []
 
     def fail(item):
@@ -456,7 +457,7 @@ def test_in_threads_runs_calls_at_once_and_starts_none_after_an_error(request):
         raise ConnectionError(item)
 
     with pytest.raises(ConnectionError, match="0"):
-        cut.in_threads(cast("Any", {"convert": {"workers": 1}}), fail, list(range(50)))
+        geometry_cmd.in_threads(cast("Any", {"convert": {"workers": 1}}), fail, list(range(50)))
     assert len(ran) < 25
     assert cv2.getNumThreads() == 3, "OpenCV's own threads are given back, after an error too"
 
@@ -466,7 +467,7 @@ def test_unlike_lays_2_cuts_anchor_on_anchor_whatever_rows_are_clipped():
     """The same banner is alike when a page edge clips its rows, and a cut a few rows high still has a share."""
 
     def band(rgb, y0, y1, anchor):
-        return cut.band(rgb, cut.Place(0, y0, y1, (0, anchor, rgb.shape[1], y1)))
+        return cut.band(rgb, geometry_cmd.Place(0, y0, y1, (0, anchor, rgb.shape[1], y1)))
 
     rng = np.random.default_rng(3)
     page = np.repeat(rng.choice([0, 255], (1000, 1, 1)), 400, axis=1).repeat(3, axis=2).astype(np.uint8)
@@ -532,7 +533,7 @@ def test_cut_caches_published_scan_populates_reach_and_rescans_on_miss(site, run
     pub_id = _publish_cbz(site, "Long", _cbz([p0]), name="ch001.cbz")
 
     pub_scans = []
-    real_scan = cut.scan_series_cbzs
+    real_scan = geometry_cmd.scan_series_cbzs
 
     def spy_scan(cfg, open_rows, pub_rows, scan_one):
         def wrapped(label, cbz):
@@ -542,7 +543,7 @@ def test_cut_caches_published_scan_populates_reach_and_rescans_on_miss(site, run
 
         return real_scan(cfg, open_rows, pub_rows, wrapped)
 
-    monkeypatch.setattr(cut, "scan_series_cbzs", spy_scan)
+    monkeypatch.setattr(geometry_cmd, "scan_series_cbzs", spy_scan)
 
     code, out, err = run("junk", "cut", str(ch), "100:180")
     assert code == 0, err
@@ -573,7 +574,12 @@ def test_cut_caches_published_scan_populates_reach_and_rescans_on_miss(site, run
     assert code == 0, err
     digest2 = _digest(out)
     assert len(pub_scans) == 2
-    cache_file = config.abs_path(site.cfg["paths"]["scratch"]) / cut.SCRATCH / cut.PROPOSALS_DIR / f"{digest2}.json"
+    cache_file = (
+        config.abs_path(site.cfg["paths"]["scratch"])
+        / geometry_cmd.SCRATCH
+        / geometry_cmd.PROPOSALS_DIR
+        / f"{digest2}.json"
+    )
     assert cache_file.is_file()
     cache_file.unlink()
 
@@ -836,7 +842,7 @@ def test_cut_refuses_already_removed_rows_and_anchor_before_two_stage_check(site
     def _fake_stage2(*_args, **_kwargs):
         nonlocal stage2_calls
         stage2_calls += 1
-        return cut.CheckSummary(0, 0, 0, 0, 0, 0, [], [], [])
+        return geometry_cmd.CheckSummary(0, 0, 0, 0, 0, 0, [], [], [])
 
     monkeypatch.setattr(cut, "_run_two_stage_check", _fake_stage2)
 
@@ -909,7 +915,7 @@ def test_seams_strip_skips_removed_zero_height_sliver_page_and_default_read_skip
         z.writestr("001.png", img.getvalue())
     cbz = tmp_path / "with_cover.cbz"
     cbz.write_bytes(buf.getvalue())
-    pages = cut.read_cbz(cbz)
+    pages = geometry_cmd.read_cbz(cbz)
     assert pages is not None
     assert pages.digest is None
     assert pages.indexes == [0]
@@ -981,7 +987,7 @@ def _setup_cut_cache(site, tmp_path, monkeypatch):
     pf2 = _publish_cbz(site, "CutCache", _cbz([page, other]), name="ch002.cbz")
     with closing(db.connect(site.cfg)) as conn:
         sid = db.one_row(conn, "SELECT id FROM series WHERE rules_key = 'CutCache'")[0]
-        initial_open, initial_pub = cut.load_series_chapters(conn, sid)
+        initial_open, initial_pub = geometry_cmd.load_series_chapters(conn, sid)
     missing_path = config.abs_path(site.cfg["paths"]["library"]) / "CutCache" / "ch_skip.cbz"
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
         pf_skip = int(
@@ -1025,8 +1031,8 @@ def test_apply_previewed_reuses_cache_scans_only_new_or_skipped_files_and_falls_
     page, pf1, pf2, pf_skip, missing_path, initial_open, initial_pub = _setup_cut_cache(site, tmp_path, monkeypatch)
     args = cut.parse(f"{pf1}:0", "90:190", is_file=True)
     opened: list[Path] = []
-    real_read = cut.read_cbz
-    monkeypatch.setattr(cut, "read_cbz", lambda cbz, **kw: (opened.append(cbz), real_read(cbz, **kw))[1])
+    real_read = geometry_cmd.read_cbz
+    monkeypatch.setattr(geometry_cmd, "read_cbz", lambda cbz, **kw: (opened.append(cbz), real_read(cbz, **kw))[1])
     band_calls: list[int] = []
     real_band = cut.band
     monkeypatch.setattr(cut, "band", lambda rgb, p: (band_calls.append(1), real_band(rgb, p))[1])
@@ -1079,8 +1085,8 @@ def test_apply_previewed_delta_refusal_and_cache_fallbacks(site, tmp_path, monke
     _, pf1, _, _, _, initial_open, initial_pub = _setup_cut_cache(site, tmp_path, monkeypatch)
     args = cut.parse(f"{pf1}:0", "90:190", is_file=True)
     opened: list[Path] = []
-    real_read = cut.read_cbz
-    monkeypatch.setattr(cut, "read_cbz", lambda cbz, **kw: (opened.append(cbz), real_read(cbz, **kw))[1])
+    real_read = geometry_cmd.read_cbz
+    monkeypatch.setattr(geometry_cmd, "read_cbz", lambda cbz, **kw: (opened.append(cbz), real_read(cbz, **kw))[1])
     band_calls: list[int] = []
     real_band = cut.band
     monkeypatch.setattr(cut, "band", lambda rgb, p: (band_calls.append(1), real_band(rgb, p))[1])
@@ -1090,7 +1096,9 @@ def test_apply_previewed_delta_refusal_and_cache_fallbacks(site, tmp_path, monke
     with closing(db.connect(site.cfg)) as conn:
         # Case D: missing cache JSON on Call 3 -> falls back to full scan with bands=[].
         def _drop_cache() -> None:
-            cache_dir = config.abs_path(site.cfg["paths"]["scratch"]) / cut.SCRATCH / cut.PROPOSALS_DIR
+            cache_dir = (
+                config.abs_path(site.cfg["paths"]["scratch"]) / geometry_cmd.SCRATCH / geometry_cmd.PROPOSALS_DIR
+            )
             for f in cache_dir.glob("*.json"):
                 f.unlink()
             band_calls.clear()
@@ -1119,7 +1127,9 @@ def test_apply_previewed_delta_refusal_and_cache_fallbacks(site, tmp_path, monke
         conn.execute("DELETE FROM published_file WHERE id = (SELECT max(id) FROM published_file)")
 
         def _write_legacy_cache() -> None:
-            cache_dir = config.abs_path(site.cfg["paths"]["scratch"]) / cut.SCRATCH / cut.PROPOSALS_DIR
+            cache_dir = (
+                config.abs_path(site.cfg["paths"]["scratch"]) / geometry_cmd.SCRATCH / geometry_cmd.PROPOSALS_DIR
+            )
             for f in cache_dir.glob("*.json"):
                 data = json.loads(f.read_text(encoding="utf-8"))
                 data.pop("checked_open_ids", None)

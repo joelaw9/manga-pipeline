@@ -16,8 +16,8 @@ from manga_pipeline import archive, config, db, images, workflow
 from manga_pipeline.junk import (
     badges,
     canvas,
-    cut,
     decision_store,
+    geometry_cmd,
     groups,
     locate,
     ocr,
@@ -127,9 +127,9 @@ def item(
 
 def key_of_red(cbz: Path, tmp_path: Path, layout: canvas.Layout) -> str:
     """Return the signature of the first unit holding red, as the junk stage cuts the file."""
-    pages = cut.read_cbz(cbz)
+    pages = geometry_cmd.read_cbz(cbz)
     assert pages is not None
-    paths, names, sizes = cut.extract_to(tmp_path / "key", "k", pages)
+    paths, names, sizes = geometry_cmd.extract_to(tmp_path / "key", "k", pages)
     seg = segment.segment_chapter(paths, names, sizes, layout=layout)
     return next(u["signature"] for u in seg.units if ink(np.asarray(canvas.render_rows(seg.cv, *u["rows"]))))
 
@@ -271,9 +271,9 @@ def test_a_strip_place_also_gives_the_rows_seams_takes(site, tmp_path):
     assert found.is_strip
     assert place.page == 2
     assert np.abs(np.subtract(place.box, mark)).max() <= 4, "the box is in the page's own pixels"
-    read = cut.read_cbz(cbz)
+    read = geometry_cmd.read_cbz(cbz)
     assert read is not None
-    paths, names, sizes = cut.extract_to(tmp_path / "seams", "s", read)
+    paths, names, sizes = geometry_cmd.extract_to(tmp_path / "seams", "s", read)
     cv = segment.segment_chapter(paths, names, sizes, layout="strip").cv
     rows = ink(np.asarray(canvas.render_rows(cv, 0, cv.height)))
     assert rows is not None
@@ -288,8 +288,8 @@ def test_an_item_without_a_place_leaves_the_others_theirs(site, tmp_path, monkey
     broken.parent.mkdir(parents=True)
     broken.write_bytes(b"not a zip")
     opened: list[Path] = []
-    real = cut.read_cbz
-    monkeypatch.setattr(cut, "read_cbz", lambda cbz: (opened.append(cbz), real(cbz))[1])
+    real = geometry_cmd.read_cbz
+    monkeypatch.setattr(geometry_cmd, "read_cbz", lambda cbz: (opened.append(cbz), real(cbz))[1])
     dest = tmp_path / "dest"
     dest.mkdir()
     with closing(db.connect(site.cfg)) as conn:
@@ -351,7 +351,7 @@ def test_an_unreachable_share_ends_the_search(site, tmp_path, monkeypatch):
 
     cbz = config.abs_path(site.cfg["paths"]["library"]) / "Alpha" / "Alpha.cbz"
     write_cbz(cbz, [("000.png", art(14))])
-    monkeypatch.setattr(cut, "read_cbz", down)
+    monkeypatch.setattr(geometry_cmd, "read_cbz", down)
     with closing(db.connect(site.cfg)) as conn:
         fid = publish(conn, site.cfg, cbz)
         with pytest.raises(workflow.Unreachable):
