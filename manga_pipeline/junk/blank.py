@@ -7,8 +7,10 @@
 - `junk blank CHAPTER[:PAGE] --shape X,Y X,Y X,Y... [--fill R,G,B] [--infill] [--solid] [--resolves ID]`
   `[--record DIGEST | --apply-if-clean]`
 
-`--infill` is always solid and cannot be combined with `--fill`; inside `junk resolve`, `--infill --apply-if-clean`
-requires a prior preview sheet before recording. Writes `found_by='search'` decisions with
+`--infill` is always solid and cannot be combined with `--fill`; its preview sheets cap CPU LaMa rendering at
+`INFILL_PREVIEW_MAX` hits, check own-file `outcome.mask_edge_ink`, and paginate remaining/ineligible hits into
+`*-other-matches*.png`. Inside `junk resolve`, `--infill --apply-if-clean` requires a prior preview sheet before
+recording. Writes `found_by='search'` decisions with
 `geometry={"kind": "paint", "fill": ..., "shape": ..., "infill": ...}` (plus `"solid": true` when solid) via
 `decision_store.upsert` and snapshots under `<paths.candidates>/decided/` via `question_store.write_decided_images`.
 Overlap refusal is scoped strictly to active `tpl.kind == "paint"` templates of the series. Only the matches a proposal
@@ -43,7 +45,7 @@ SKIPPED = (255, 140, 0)  # a skipped match's outline
 TILE_W = 480  # a flat matches sheet's tile width at most (px)
 TILE_COLUMNS = 3  # a flat matches sheet's tiles per row
 INFILL_PREVIEW_PAD = 48  # px surrounding page context around infill previews
-RESOLVE_INFILL_PREVIEW_MAX = 6  # max CPU LaMa infill tiles rendered on Call 1 inside `junk resolve`
+INFILL_PREVIEW_MAX = 6  # max CPU LaMa infill tiles rendered on preview sheets
 RESOLVE_WEAK_GRAD = 0.32  # cross-file edge-correlation floor flagging weak solid matches inside `junk resolve`
 PAINT_LOOKS_MAX = 6  # max flagged cross-file hits rendered on Call 2 inside `junk resolve`
 SOURCE = "junk blank"
@@ -295,13 +297,6 @@ def _on_page(args: BlankArgs, pages: _Pages) -> tuple[int, images.Box, Points]:
     raise workflow.Refused(msg)
 
 
-class InfillPreview(NamedTuple):
-    """Optional LaMa preview settings for `page_tiles`."""
-
-    inpainter: images.Inpainter
-    badge: badges.Badge
-
-
 class _Proposed(NamedTuple):
     """A proposed badge among the series' paint templates, as a scan lists them once it is recorded.
 
@@ -526,7 +521,7 @@ def _scan_one_paint_cbz(
     best: tuple[tuple[bool, float, float, float, int, images.Box], PaintLook] | None = None
     for i, raw in enumerate(pages.raws):
         try:
-            rgb = cut.decode_scan_page(raw)
+            rgb = images.open_rgb(raw)
         except images.DECODE_ERRORS as e:
             if errors.is_share_error(e):
                 raise
@@ -762,56 +757,27 @@ def unit_pair(
     return pair
 
 
-def _infill_preview_ok(rgb: np.ndarray, m: badges.Found, badge: badges.Badge) -> bool:
-    box = (m["box"][0], m["box"][1], m["box"][2], m["box"][3])
-    tight = (m["tight"][0], m["tight"][1], m["tight"][2], m["tight"][3])
-    return (
-        outcome.paint_mask_covers_search(m["mask"], box, badge.mask, tight)
-        and outcome.infill_safety(rgb, box, m["mask"])[0]
-    )
-
-
 def page_tiles(
     label: str,
     rgb: np.ndarray,
     hits: Sequence[badges.Found],
     skipped: Sequence[badges.Found],
-    *,
-    preview: InfillPreview | None = None,
 ) -> list[tuple[str, Image.Image]]:
     """Return a page's matches as labelled before/after tiles (unit_pair): blanked ones, then skipped ones."""
     tiles: list[tuple[str, Image.Image]] = [
-        (f"{label} {badges.paint_text(m['fill'], shape=m['shape'])}", unit_pair(rgb, m, vertical=preview is not None))
-        for m in hits
+        (f"{label} {badges.paint_text(m['fill'], shape=m['shape'])}", unit_pair(rgb, m)) for m in hits
     ]
-    for m in skipped:
-        pct = round(100 * m["ring_frac"])
-        if preview is not None and _infill_preview_ok(rgb, m, preview.badge):
-            infill_m: badges.Found = {**m, "flat": False}
-            tiles.append(
-                (
-                    f"{label} infill preview, ring {pct}%",
-                    unit_pair(rgb, infill_m, inpainter=preview.inpainter, vertical=True),
-                )
-            )
-        else:
-            tiles.append((f"{label} skipped on art, ring {pct}%", unit_pair(rgb, m, painted=False)))
+    tiles.extend(
+        (f"{label} skipped on art, ring {round(100 * m['ring_frac'])}%", unit_pair(rgb, m, painted=False))
+        for m in skipped
+    )
     return tiles
 
 
-def matches_sheet(tiles: Sequence[tuple[str, Image.Image]]) -> Image.Image:
-    """Return a grid of labelled tiles, TILE_COLUMNS a row, each scaled to TILE_W wide at most (a matches sheet)."""
-    scaled = [
-        (
-            label,
-            im.resize((round(im.width * s), max(1, round(im.height * s))))
-            if (s := min(1.0, TILE_W / im.width)) < 1
-            else im,
-        )
-        for label, im in tiles
-    ]
-    rows = [scaled[i : i + TILE_COLUMNS] for i in range(0, len(scaled), TILE_COLUMNS)] or [[]]
-    heights = [cut.LABEL_H + max((im.height for _, im in row), default=0) for row in rows]
+def _matches_sheet(tiles: Sequence[tuple[str, Image.Image]]) -> Image.Image:
+    """Return a single grid sheet of pre-scaled non-empty labelled tiles, TILE_COLUMNS a row."""
+    rows = [tiles[i : i + TILE_COLUMNS] for i in range(0, len(tiles), TILE_COLUMNS)]
+    heights = [cut.LABEL_H + max(im.height for _, im in row) for row in rows]
     sheet = Image.new("RGB", (TILE_COLUMNS * (TILE_W + 8), sum(heights) + 4), "white")
     draw = ImageDraw.Draw(sheet)
     y = 0
@@ -824,8 +790,8 @@ def matches_sheet(tiles: Sequence[tuple[str, Image.Image]]) -> Image.Image:
     return sheet
 
 
-def _outlined_grid_sheets(tiles: Sequence[tuple[str, Image.Image]]) -> list[Image.Image]:
-    """Pack single-crop outlined tiles into 3-column `matches_sheet` pages split within `groups` image caps."""
+def matches_sheets(tiles: Sequence[tuple[str, Image.Image]]) -> list[Image.Image]:
+    """Pack labelled tiles into 3-column `_matches_sheet` pages split within `groups` image caps."""
     if not tiles:
         return []
     sheet_w = TILE_COLUMNS * (TILE_W + 8)
@@ -850,7 +816,7 @@ def _outlined_grid_sheets(tiles: Sequence[tuple[str, Image.Image]]) -> list[Imag
         cur_h += rh
     if cur:
         pages.append(cur)
-    return [matches_sheet(page) for page in pages]
+    return [_matches_sheet(page) for page in pages]
 
 
 def _infill_eligible(badge: badges.Badge, lp: strip.LaidPage, m: badges.Match) -> bool:
@@ -922,7 +888,7 @@ class _SavedSheets(NamedTuple):
     edge_ink_count: int = 0
 
 
-class _ResolveInfillPlan(NamedTuple):
+class _InfillPlan(NamedTuple):
     selected_by_page: dict[int, list[badges.Match]]
     overflow_by_page: dict[int, list[badges.Match]]
     ineligible_by_page: dict[int, list[badges.Match]]
@@ -930,12 +896,12 @@ class _ResolveInfillPlan(NamedTuple):
     total_infill: int
 
 
-def _partition_resolve_infill_hits(
+def _partition_infill_hits(
     plan: _Plan,
     pages: _Pages,
     target_idx: int,
     edge_ink_keys: Collection[tuple[int, images.Box]] = (),
-) -> _ResolveInfillPlan:
+) -> _InfillPlan:
     """Rank infill-eligible hits (target, own `edge_ink`, then worst score) and split at cap."""
     infill_hits: list[tuple[int, int, badges.Match]] = []
     ineligible_by_page: dict[int, list[badges.Match]] = {}
@@ -959,22 +925,22 @@ def _partition_resolve_infill_hits(
             item[2].tight,
         ),
     )
-    selected_keys = {(item[0], item[2].tight) for item in ranked[:RESOLVE_INFILL_PREVIEW_MAX]}
+    selected_keys = {(item[0], item[2].tight) for item in ranked[:INFILL_PREVIEW_MAX]}
     selected_by_page: dict[int, list[badges.Match]] = {}
     overflow_by_page: dict[int, list[badges.Match]] = {}
     for i, _, m in infill_hits:
         dest_map = selected_by_page if (i, m.tight) in selected_keys else overflow_by_page
         dest_map.setdefault(i, []).append(m)
-    return _ResolveInfillPlan(
+    return _InfillPlan(
         selected_by_page,
         overflow_by_page,
         ineligible_by_page,
-        min(len(infill_hits), RESOLVE_INFILL_PREVIEW_MAX),
+        min(len(infill_hits), INFILL_PREVIEW_MAX),
         len(infill_hits),
     )
 
 
-def _write_resolve_sheets(
+def _write_infill_sheets(
     cfg: config.Config,
     args: BlankArgs,
     page: int,
@@ -994,7 +960,7 @@ def _write_resolve_sheets(
                 tp = dest / f"blank-{tag}-{page}-matches{suffix}.png"
                 sheet_im.save(tp)
                 tile_paths.append(tp)
-        for idx, sheet_im in enumerate(_outlined_grid_sheets(grid_tiles), 1):
+        for idx, sheet_im in enumerate(matches_sheets(grid_tiles), 1):
             suffix = "" if idx == 1 else f"-{idx}"
             tp = dest / f"blank-{tag}-{page}-other-matches{suffix}.png"
             sheet_im.save(tp)
@@ -1029,7 +995,7 @@ def _collect_own_edge_ink(
     return hit_indices, edge_keys, tuple(sorted(edge_pages))
 
 
-def _save_resolve_infill_sheets(
+def _save_infill_sheets(
     cfg: config.Config,
     args: BlankArgs,
     plan: _Plan,
@@ -1039,8 +1005,8 @@ def _save_resolve_infill_sheets(
     label = cut.target_label(args.chapter, is_file=args.is_file)
     n = pages.indexes.index(plan.page)
     hit_indices, edge_ink_keys, edge_ink_pages = _collect_own_edge_ink(label, plan, pages, n)
-    part = _partition_resolve_infill_hits(plan, pages, n, edge_ink_keys)
-    preview = InfillPreview(inpaint.for_config(cfg), plan.new.badge) if part.selected_by_page else None
+    part = _partition_infill_hits(plan, pages, n, edge_ink_keys)
+    inpainter = inpaint.for_config(cfg) if part.selected_by_page else None
     stacked_tiles: list[tuple[str, Image.Image]] = []
     grid_tiles: list[tuple[str, Image.Image]] = []
     for i in hit_indices:
@@ -1052,9 +1018,9 @@ def _save_resolve_infill_sheets(
             tile_label = _edge_ink_label(base_lbl, edge_ink=(i, m.tight) in edge_ink_keys)
             stacked_tiles.append((tile_label, unit_pair(page_rgb, found_m, vertical=True)))
         for m in part.selected_by_page.get(i, []):
-            base_lbl, tile_im = page_tiles(
-                f"page {own_page}", page_rgb, [], [badges.as_found("", own_page, m)], preview=preview
-            )[0]
+            infill_m: badges.Found = {**badges.as_found("", own_page, m), "flat": False}
+            base_lbl = f"page {own_page} infill preview, ring {round(100 * m.ring_frac)}%"
+            tile_im = unit_pair(page_rgb, infill_m, inpainter=inpainter, vertical=True)
             stacked_tiles.append((_edge_ink_label(base_lbl, edge_ink=(i, m.tight) in edge_ink_keys), tile_im))
         grid_tiles.extend(
             (
@@ -1075,16 +1041,30 @@ def _save_resolve_infill_sheets(
         )
     eligible_on_target = {m.tight for m in [*part.selected_by_page.get(n, ()), *part.overflow_by_page.get(n, ())]}
     target_sheet = _sheet(plan.rgb, plan.box, plan.points, plan.found[n], eligible_skipped=eligible_on_target)
-    path, tile_paths = _write_resolve_sheets(cfg, args, plan.page, target_sheet, (stacked_tiles, grid_tiles))
+    path, tile_paths = _write_infill_sheets(cfg, args, plan.page, target_sheet, (stacked_tiles, grid_tiles))
     return _SavedSheets(path, tile_paths, part.rendered_infill, part.total_infill, edge_ink_pages, len(edge_ink_keys))
 
 
+def _infill_preview_notes(saved: _SavedSheets) -> list[str]:
+    notes: list[str] = []
+    if saved.rendered_infill < saved.total_infill:
+        notes.append(
+            f"preview: LaMa rendered {saved.rendered_infill} of {saved.total_infill} infill hits"
+            f" (remaining {saved.total_infill - saved.rendered_infill} shown as outlined crops)"
+        )
+    if saved.edge_ink_count > 0:
+        notes.append(
+            f"warning: {saved.edge_ink_count} hit(s) on this file have ink crossing the mask edge"
+            f" (pages: {', '.join(map(str, saved.edge_ink_pages))}); inspect [edge ink!] tiles carefully"
+        )
+    return notes
+
+
 def _save_sheets(cfg: config.Config, args: BlankArgs, plan: _Plan, pages: _Pages) -> _SavedSheets:
-    if args.infill and resolver_store.active_resolve() is not None:
-        return _save_resolve_infill_sheets(cfg, args, plan, pages)
+    if args.infill:
+        return _save_infill_sheets(cfg, args, plan, pages)
     label = cut.target_label(args.chapter, is_file=args.is_file)
     n = pages.indexes.index(plan.page)
-    preview = InfillPreview(inpaint.for_config(cfg), plan.new.badge) if args.infill else None
     tiles_list: list[tuple[str, Image.Image]] = []
     for i, r in enumerate(pages.raws):
         if not (plan.found[i].matches or plan.found[i].skipped):
@@ -1097,7 +1077,6 @@ def _save_sheets(cfg: config.Config, args: BlankArgs, plan: _Plan, pages: _Pages
                 page_rgb,
                 [badges.as_found("", own_page, m) for m in plan.found[i].matches],
                 [badges.as_found("", own_page, m) for m in plan.found[i].skipped],
-                preview=preview,
             )
         )
     tag = cut.target_tag(args.chapter, is_file=args.is_file)
@@ -1106,15 +1085,10 @@ def _save_sheets(cfg: config.Config, args: BlankArgs, plan: _Plan, pages: _Pages
         path = dest / f"blank-{tag}-{plan.page}.png"
         _sheet(plan.rgb, plan.box, plan.points, plan.found[n]).save(path)
         tile_paths: list[Path] = []
-        if args.infill:
-            for idx, sheet_im in enumerate(cut.stacked_sheets(tiles_list), 1):
-                suffix = "" if idx == 1 else f"-{idx}"
-                tp = dest / f"blank-{tag}-{plan.page}-matches{suffix}.png"
-                sheet_im.save(tp)
-                tile_paths.append(tp)
-        else:
-            tp = dest / f"blank-{tag}-{plan.page}-matches.png"
-            matches_sheet(tiles_list).save(tp)
+        for idx, sheet_im in enumerate(matches_sheets(tiles_list), 1):
+            suffix = "" if idx == 1 else f"-{idx}"
+            tp = dest / f"blank-{tag}-{plan.page}-matches{suffix}.png"
+            sheet_im.save(tp)
             tile_paths.append(tp)
     return _SavedSheets(path, tile_paths, 0, 0)
 
@@ -1129,6 +1103,7 @@ def propose(cfg: config.Config, args: BlankArgs) -> list[str]:
     saved = _save_sheets(cfg, args, plan, pages)
     return [
         *_lines(args, plan, pages),
+        *_infill_preview_notes(saved),
         f"sheet: {saved.sheet}",
         *(f"matches: {tp}" for tp in saved.tile_paths),
         f"digest: {plan.digest} (record it with --record DIGEST)",
@@ -1439,30 +1414,9 @@ def _apply_previewed(
         return act, out
     saved = _save_sheets(cfg, args, plan, pages)
     marker.write_text("ok\n", encoding="utf-8")
-    cap_lines = (
-        [
-            (
-                f"preview: LaMa rendered {saved.rendered_infill} of {saved.total_infill} infill hits"
-                f" (remaining {saved.total_infill - saved.rendered_infill} shown as outlined crops)"
-            )
-        ]
-        if saved.rendered_infill < saved.total_infill
-        else []
-    )
-    edge_lines = (
-        [
-            (
-                f"warning: {saved.edge_ink_count} hit(s) on this file have ink crossing the mask edge"
-                f" (pages: {', '.join(map(str, saved.edge_ink_pages))}); inspect [edge ink!] tiles carefully"
-            )
-        ]
-        if saved.edge_ink_count > 0
-        else []
-    )
     return None, [
         *_lines(args, plan, pages),
-        *cap_lines,
-        *edge_lines,
+        *_infill_preview_notes(saved),
         f"sheet: {saved.sheet}",
         *(f"matches: {tp}" for tp in saved.tile_paths),
         (
@@ -1490,6 +1444,7 @@ def apply_if_clean(cfg: config.Config, conn: db.Connection, args: BlankArgs) -> 
         )
         return None, [
             *_lines(args, plan, pages),
+            *_infill_preview_notes(saved),
             f"sheet: {saved.sheet}",
             *(f"matches: {tp}" for tp in saved.tile_paths),
             tail,

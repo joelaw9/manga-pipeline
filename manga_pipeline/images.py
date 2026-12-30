@@ -15,6 +15,7 @@ from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import IO, ReadOnly, TypedDict
 
+import cv2
 import imagehash
 import numpy as np
 from numpy.typing import NDArray
@@ -45,6 +46,9 @@ EXTENSION = {
 HEADER_BYTES = 256 * 1024  # enough of a file for dimensions() on every format we meet but AVIF and JXL (the whole file)
 # WebP header bytes read for the canvas size: through it (VP8X, VP8), through the VP8L size field
 VP8X_HEAD, VP8_HEAD, VP8L_HEAD = 30, 30, 25
+_WEBP_VP8X_MIN = VP8X_HEAD + 4  # RIFF + VP8X + canvas (30 bytes) + inner chunk fourcc (4 bytes)
+_VP8X_FLAGS_BYTE = 20  # VP8X feature flags (0: static, no alpha, no ICC, no EXIF/XMP, no animation)
+_WEBP_CV2_FLAGS = cv2.IMREAD_COLOR_RGB | cv2.IMREAD_IGNORE_ORIENTATION
 VP8L_SIGNATURE = 0x2F  # a lossless bitstream's first byte
 CHANNEL_MAX = 255  # an 8-bit channel's top value (opaque, for alpha)
 RGB_CHANNELS = 3  # an RGB pixel's channels (r, g, b)
@@ -167,9 +171,76 @@ def is_srgb(icc: bytes | None) -> bool:
         return b"sRGB" in icc
 
 
+def _is_simple_webp_head(head: bytes) -> bool:
+    """Return whether `head` starts a static lossy `VP8 ` WebP (or zero-flag `VP8X` wrapping `VP8 `)."""
+    if head[:4] != b"RIFF" or head[8:12] != b"WEBP":
+        return False
+    chunk = head[12:16]
+    if chunk == b"VP8 ":
+        return len(head) >= VP8_HEAD
+    return (
+        chunk == b"VP8X"
+        and len(head) >= _WEBP_VP8X_MIN
+        and head[_VP8X_FLAGS_BYTE] == 0
+        and head[VP8X_HEAD:_WEBP_VP8X_MIN] == b"VP8 "
+    )
+
+
+def _within_pixel_limit(head: bytes) -> bool:
+    """Return whether `head`'s dimensions fit within `Image.MAX_IMAGE_PIXELS` (preserving Pillow's bomb guard)."""
+    dims = dimensions(head)
+    if dims is None:
+        return False
+    limit = Image.MAX_IMAGE_PIXELS
+    return limit is None or dims[0] * dims[1] <= limit
+
+
+def _imdecode_webp(raw: bytes) -> NDArray[np.uint8] | None:
+    try:
+        rgb = cv2.imdecode(np.frombuffer(raw, np.uint8), _WEBP_CV2_FLAGS)
+    except cv2.error:
+        return None
+    if rgb is None or rgb.ndim != RGB_CHANNELS or rgb.shape[2] != RGB_CHANNELS:
+        return None
+    return np.ascontiguousarray(rgb, dtype=np.uint8)
+
+
+def _decode_simple_webp(raw: bytes) -> NDArray[np.uint8] | None:
+    """Decode static `VP8 ` or zero-flag `VP8X`->`VP8 ` WebP bytes via OpenCV; None to fall back to Pillow."""
+    if not (_is_simple_webp_head(raw) and _within_pixel_limit(raw)):
+        return None
+    return _imdecode_webp(raw)
+
+
+def _open_pillow(src: bytes | IO[bytes]) -> tuple[Image.Image, bool]:
+    with Image.open(io.BytesIO(src) if isinstance(src, bytes) else src) as im:
+        im.load()
+        return from_loaded(im)
+
+
+def _open_decoded(src: bytes | str | Path) -> NDArray[np.uint8] | tuple[Image.Image, bool]:
+    if isinstance(src, (bytes, bytearray)):
+        raw = bytes(src)
+        if (rgb := _decode_simple_webp(raw)) is not None:
+            return rgb
+        return _open_pillow(raw)
+    with Path(src).open("rb") as f:
+        head = f.read(_WEBP_VP8X_MIN)
+        if _is_simple_webp_head(head) and _within_pixel_limit(head):
+            raw = head + f.read()
+            if (rgb := _imdecode_webp(raw)) is not None:
+                return rgb
+            return _open_pillow(raw)
+        f.seek(0)
+        return _open_pillow(f)
+
+
 def open_image(src: bytes | str | Path) -> tuple[Image.Image, bool]:
     """Decode a page fully into an 8-bit image Pillow converts correctly, and close the file.
 
+    - Static lossy WebP (`VP8 `, or zero-flag `VP8X` wrapping `VP8 `) within `Image.MAX_IMAGE_PIXELS` decodes via
+      OpenCV (`IMREAD_COLOR_RGB | IMREAD_IGNORE_ORIENTATION`); oversized, flagged, or failing streams fall back to
+      Pillow.
     - 16-bit gray (I;16) / 32-bit (I) are scaled to 8 bits; Pillow's own convert("L") clips them to white.
     - Palette images keep transparency (tRNS) as RGBA.
     - Pixels in a non-sRGB ICC profile are converted to sRGB, so everything downstream can drop the profile. A profile
@@ -178,9 +249,19 @@ def open_image(src: bytes | str | Path) -> tuple[Image.Image, bool]:
       and is ignored (the pixels are taken as sRGB), as is a profile that does not parse.
     Returns (image, has_alpha).
     """
-    with Image.open(io.BytesIO(src) if isinstance(src, (bytes, bytearray)) else src) as im:
-        im.load()
-        return from_loaded(im)
+    res = _open_decoded(src)
+    if isinstance(res, tuple):
+        return res
+    return Image.fromarray(res, "RGB"), False
+
+
+def open_rgb(src: bytes | str | Path) -> NDArray[np.uint8]:
+    """Decode a page to contiguous uint8 RGB composited onto white, using the static-WebP OpenCV fast path."""
+    res = _open_decoded(src)
+    if not isinstance(res, tuple):
+        return res
+    im, alpha = res
+    return np.ascontiguousarray(flatten(im, alpha=alpha)[0].convert("RGB"), dtype=np.uint8)
 
 
 def _profile(icc: bytes) -> CmsProfile | None:
@@ -674,11 +755,17 @@ def _measure_decoded(data: bytes) -> Decoded:
     junk_signature and colour_class from the page composited onto white (as open_flat; junk_signature None for a uniform
     page).
     """
-    with Image.open(io.BytesIO(data)) as raw:
-        raw.load()
-        thumb = np.asarray(raw.convert("L").resize(THUMB))
-        loaded, alpha = from_loaded(raw)
-        rgb = flatten(loaded, alpha=alpha)[0].convert("RGB")
+    if (cv_rgb := _decode_simple_webp(data)) is not None:
+        rgb = Image.fromarray(cv_rgb, "RGB")
+        thumb = np.asarray(rgb.convert("L").resize(THUMB))
+        rgb_arr = cv_rgb
+    else:
+        with Image.open(io.BytesIO(data)) as raw:
+            raw.load()
+            thumb = np.asarray(raw.convert("L").resize(THUMB))
+            loaded, alpha = from_loaded(raw)
+            rgb = flatten(loaded, alpha=alpha)[0].convert("RGB")
+        rgb_arr = np.asarray(rgb)
     blank = bool(thumb.std() < BLANK_STD)
     return {
         "width": rgb.width,
@@ -686,7 +773,7 @@ def _measure_decoded(data: bytes) -> Decoded:
         "blank": blank,
         "phash": None if blank else f"{phash(thumb):016x}",
         "junk_signature": junk_key(rgb),
-        "colour_class": classify(np.asarray(rgb), COLOUR_BLOCK, TINT_P99, MARK_LIMITS)[0],
+        "colour_class": classify(rgb_arr, COLOUR_BLOCK, TINT_P99, MARK_LIMITS)[0],
     }
 
 
@@ -779,10 +866,14 @@ def measure_published(cbz: Path, *, skip: Callable[[str], bool] = lambda _n: Fal
                 continue
             data = z.read(name)
             try:
-                with Image.open(io.BytesIO(data)) as raw:
-                    raw.load()
-                    width, height = raw.size
-                    thumb = np.asarray(raw.convert("L").resize(THUMB))
+                if (cv_rgb := _decode_simple_webp(data)) is not None:
+                    height, width = cv_rgb.shape[:2]
+                    thumb = np.asarray(Image.fromarray(cv_rgb, "RGB").convert("L").resize(THUMB))
+                else:
+                    with Image.open(io.BytesIO(data)) as raw:
+                        raw.load()
+                        width, height = raw.size
+                        thumb = np.asarray(raw.convert("L").resize(THUMB))
             except Exception as e:  # Pillow raises many types on a page it cannot read
                 msg = f"{cbz}: page {name} cannot be measured: {e}"
                 raise ValueError(msg) from e

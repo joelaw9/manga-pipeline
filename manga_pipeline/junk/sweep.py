@@ -72,7 +72,7 @@ class SweepEntry(NamedTuple):
     problem: str | None = None
     items: tuple[str, ...] = ()
     skipped: tuple[str, ...] = ()
-    sheet: Path | None = None
+    sheets: tuple[Path, ...] = ()
     ops: tuple[edit.EditOp, ...] = ()
 
 
@@ -85,7 +85,7 @@ def format_entry(entry: SweepEntry) -> str | None:
     if entry.problem is not None:
         return _format_line(entry.file, f"problem: {entry.problem}")
     if entry.items or entry.skipped:
-        sheet = [] if entry.sheet is None else [f"matches sheet {entry.sheet}"]
+        sheet = [f"matches sheet {p}" for p in entry.sheets]
         return _format_line(entry.file, "; ".join((*entry.items, *entry.skipped, *sheet)))
     return None
 
@@ -321,8 +321,8 @@ def _sweep_file(
         items = _format_ops(ops, judged, decisions)
         surviving = _surviving_paint(extras.placements, ops)
         skipped = _format_skipped_art(surviving)
-        sheet = _matches_sheet(sheets, file, paths, surviving)
-        return SweepEntry(file, items=items, skipped=skipped, sheet=sheet, ops=ops)
+        matched_sheets = _matches_sheets(sheets, file, paths, surviving)
+        return SweepEntry(file, items=items, skipped=skipped, sheets=matched_sheets, ops=ops)
     finally:
         shutil.rmtree(file_work, ignore_errors=True)
 
@@ -416,14 +416,14 @@ def _placement_to_found(p: propose_lookup.Placement) -> badges.Found:
     }
 
 
-def _matches_sheet(
+def _matches_sheets(
     sheets: Path | None,
     file: SweepFile,
     paths: Sequence[Path],
     paint: Sequence[propose_lookup.Placement],
-) -> Path | None:
+) -> tuple[Path, ...]:
     if sheets is None or not paint:
-        return None
+        return ()
     hits = [_placement_to_found(p) for p in paint if p["ground"] != "art"]
     skipped = [_placement_to_found(p) for p in paint if p["ground"] == "art"]
     tiles: list[tuple[str, Image.Image]] = []
@@ -437,9 +437,13 @@ def _matches_sheet(
                 [s for s in skipped if s["page"] == page],
             )
         )
-    path = sheets / f"file-{file.id}-matches.png"
-    blank.matches_sheet(tiles).save(path)
-    return path
+    out: list[Path] = []
+    for idx, sheet_im in enumerate(blank.matches_sheets(tiles), 1):
+        suffix = "" if idx == 1 else f"-{idx}"
+        path = sheets / f"file-{file.id}-matches{suffix}.png"
+        sheet_im.save(path)
+        out.append(path)
+    return tuple(out)
 
 
 def _format_line(file: SweepFile, body: str, *, unusable: bool = False) -> str:
