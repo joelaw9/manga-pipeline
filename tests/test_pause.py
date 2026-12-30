@@ -12,7 +12,7 @@ import pytest
 from manga_pipeline import cli, db, export, intake, lock, pause, preflight, process, rewrite, status, workflow
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
-from manga_pipeline.junk import review
+from manga_pipeline.junk import resolve_run, review
 from manga_pipeline.metadata import kavita_write
 from manga_pipeline.metadata import step as metadata_step
 from manga_pipeline.stages import comicinfo, confirm, junk, publish
@@ -530,16 +530,22 @@ def test_state_pause_stop_runs_sleeps_instead_of_spinning_on_slow_teardown(site,
 
 @budget(load="db")
 @pytest.mark.parametrize(
-    ("part", "mod"),
-    [("intake", intake), ("process", process), ("export", export)],
+    ("argv_part", "mod"),
+    [
+        (["intake"], intake),
+        (["process"], process),
+        (["export"], export),
+        (["junk", "resolve"], resolve_run),
+    ],
+    ids=["intake", "process", "export", "junk-resolve"],
 )
 @pytest.mark.parametrize("scheduled", [True, False], ids=["scheduled", "manual"])
-def test_cli_passes_scheduled_flag_to_parts(site, monkeypatch, part, mod, scheduled):
-    """cli.main passes --scheduled through as scheduled=True/False to intake, process, and export."""
+def test_cli_passes_scheduled_flag_to_parts(site, monkeypatch, argv_part, mod, scheduled):
+    """cli.main passes --scheduled through as scheduled=True/False to intake, process, export, and junk resolve."""
     adopt(site)
     seen = []
     monkeypatch.setattr(mod, "run", lambda _cfg, _conn, *, scheduled=False: seen.append(scheduled))
-    argv = ["--scheduled", part] if scheduled else [part]
+    argv = ["--scheduled", *argv_part] if scheduled else list(argv_part)
     assert main(site, *argv) == 0
     assert seen == [scheduled]
 

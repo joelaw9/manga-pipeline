@@ -1041,7 +1041,7 @@ def junk_resolve(cfg: config.Config, args: argparse.Namespace, conn: db.Connecti
         cleared = resolver_store.clear_attempt(locked, str(series["rules_key"]), key_value=key_val)
         print(f"cleared {cleared} resolver attempt(s) for series {series_id} ({series['rules_key']})")
         return
-    resolve_run.run(cfg, locked)
+    resolve_run.run(cfg, locked, scheduled=args.scheduled)
 
 
 def junk_resolve_record(cfg: config.Config, args: argparse.Namespace) -> None:
