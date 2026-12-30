@@ -283,7 +283,7 @@ def _page_lines(
             raise workflow.Refused(msg)
         return ["its junk scan evaluates the offered rows as a block"]
     if rows[page]["blank"]:
-        msg = f"chapter {chapter['id']}: page {page} is blank: no decision can be written on it"
+        msg = f"chapter {chapter['id']}: page {page} is measured as blank (offer its rows START:END instead)"
         raise workflow.Refused(msg)
     return ["its junk scan evaluates the offered page"]
 

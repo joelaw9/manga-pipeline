@@ -18,7 +18,7 @@ from collections.abc import Callable, Collection, Generator, Iterable, Mapping, 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple, TypedDict, final
 
 from manga_pipeline import config, db, errors, lock, notify, pause, strip
@@ -901,6 +901,18 @@ _RETRY_SERIES_QUERY = (
 )
 
 
+def _staged_missing(staged: Path, row: db.Row) -> bool:
+    """Return True if `staged` is missing, or (at publish only) differs from `row['staged_size']`."""
+    try:
+        staged_size = staged.stat().st_size
+    except FileNotFoundError as e:
+        if errors.dropped_share(e):
+            raise
+        return True
+    # At comicinfo, an interrupted append_member legitimately alters staged size before recovery runs.
+    return row["stage"] == "publish" and row["staged_size"] is not None and staged_size != row["staged_size"]
+
+
 def _staged_disk_state(cfg: config.Config, row: db.Row) -> tuple[bool, bool]:
     """Return (staged_missing, target_placed) on disk; Refused when the share is unmounted or unreadable."""
     try:
@@ -911,7 +923,7 @@ def _staged_disk_state(cfg: config.Config, row: db.Row) -> tuple[bool, bool]:
             )
             raise Refused(msg)
         staged = config.to_local(cfg, row["staged_path"])
-        staged_missing = not errors.exists(staged)
+        staged_missing = _staged_missing(staged, row)
         target_placed = False
         if (
             staged_missing

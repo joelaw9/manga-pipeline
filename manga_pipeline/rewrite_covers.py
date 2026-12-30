@@ -231,10 +231,10 @@ def fill_states(ctx: workflow.Context, series: db.Row) -> bool:
 
 
 def convert_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workflow.Dropped:
-    """Copy the library file's members in order byte for byte to staging, its cover left out, a new cover put in first.
+    """Copy the library file's page members in order byte for byte to staging (without ComicInfo.xml or its cover).
 
-    The new cover is encoded as a new chapter's is. An insert that cannot be made into a file that holds no cover and
-    keeps its volume drops the chapter and records the image unfit.
+    Puts the new cover first, encoded as a new chapter's is. An insert that cannot be made into a file that holds no
+    cover and keeps its volume drops the chapter and records the image unfit.
     """
     cfg, conn = ctx.cfg, ctx.conn
     file = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (chapter["published_file_id"],))

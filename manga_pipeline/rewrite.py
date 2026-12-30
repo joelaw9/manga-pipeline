@@ -184,15 +184,12 @@ def _parse_overrides_stat(text: str) -> dict[str, tuple[int, int, int]] | None:
         return None
     parsed: dict[str, tuple[int, int, int]] = {}
     for key, val in raw.items():
-        if (
-            not isinstance(val, list)
-            or len(val) != _STAT_LEN
-            or not all(isinstance(x, int) and not isinstance(x, bool) for x in val)
-        ):
+        if not isinstance(val, list) or len(val) != _STAT_LEN:
             return None
         mtime_ns, ctime_ns, size = val
-        if isinstance(mtime_ns, int) and isinstance(ctime_ns, int) and isinstance(size, int):
-            parsed[key] = (mtime_ns, ctime_ns, size)
+        if type(mtime_ns) is not int or type(ctime_ns) is not int or type(size) is not int:
+            return None
+        parsed[key] = (mtime_ns, ctime_ns, size)
     return parsed
 
 

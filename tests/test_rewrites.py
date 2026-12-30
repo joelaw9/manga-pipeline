@@ -2365,3 +2365,57 @@ def test_place_new_crash_recovery_and_collision_in_publish_and_rewrite(world):
         with pytest.raises(FileExistsError, match="never overwritten"):
             rewrite.finish(world.context(conn, "export"), row)
     assert target_rw_col.read_bytes() == b"existing-vol3"
+
+
+@budget(load="db", seconds=15)
+def test_retry_rewinds_wrong_size_staged_at_publish_but_not_comicinfo(world):
+    """`retry_chapter` rewinds a resized `staged` file at `publish` to `convert`, leaving `comicinfo` alone."""
+    library(world)
+    ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+    ((fid1,),) = world.rows(
+        "SELECT id FROM published_file WHERE series_id = %s AND library_path LIKE %s",
+        sid,
+        "%Vol.1 Ch.1.cbz",
+    )
+    ((fid2,),) = world.rows(
+        "SELECT id FROM published_file WHERE series_id = %s AND library_path LIKE %s",
+        sid,
+        "%Vol.1 Ch.2.cbz",
+    )
+    staged_pub = config.abs_path(world.cfg["paths"]["staging"]) / "bad-pub.cbz"
+    staged_ci = config.abs_path(world.cfg["paths"]["staging"]) / "bad-ci.cbz"
+    staged_pub.write_bytes(b"truncated")
+    staged_ci.write_bytes(b"truncated")
+    ((cid_pub,),) = world.rows(
+        """INSERT INTO chapter (series_id, kind, identity, number, stage, status, published_file_id,
+            staged_path, staged_size, library_path, comicinfo_series, comicinfo_number, convert_result,
+            discovered_at, updated_at)
+        VALUES (%s, 'download', '["",null,null,1,""]', 1, 'publish', 'needs_human', %s,
+            'staging/bad-pub.cbz', 9999, %s, %s, '1', '{"cover":null,"reshape":null}', now(), now())
+        RETURNING id""",
+        sid,
+        fid1,
+        f"library/{SERIES}/Vol.1 Ch.1.cbz",
+        SERIES,
+    )
+    ((cid_ci,),) = world.rows(
+        """INSERT INTO chapter (series_id, kind, identity, number, stage, status, published_file_id,
+            staged_path, staged_size, library_path, comicinfo_series, comicinfo_number, convert_result,
+            discovered_at, updated_at)
+        VALUES (%s, 'rewrite', '["",null,null,2,""]', 2, 'comicinfo', 'needs_human', %s,
+            'staging/bad-ci.cbz', 9999, %s, %s, '2', '{"cover":null,"cover_state":"none"}', now(), now())
+        RETURNING id""",
+        sid,
+        fid2,
+        f"library/{SERIES}/Vol.1 Ch.2.cbz",
+        SERIES,
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        workflow.retry_chapter(world.cfg, conn, cid_pub)
+        workflow.retry_chapter(world.cfg, conn, cid_ci)
+    assert world.rows("SELECT stage, status, staged_path FROM chapter WHERE id = %s", cid_pub) == [
+        ("convert", "ready", None)
+    ]
+    assert world.rows("SELECT stage, status, staged_path FROM chapter WHERE id = %s", cid_ci) == [
+        ("comicinfo", "ready", "staging/bad-ci.cbz")
+    ]

@@ -270,7 +270,7 @@ def test_an_offer_the_scan_cannot_apply_holds_the_chapter_until_withdrawn(site, 
 @budget(load="pool", seconds=30)
 @pytest.mark.parametrize(
     "case",
-    [(pages_cbz(1, cover=True), 0, "is a cover page"), (pages_cbz(1, white=3), 3, "is blank")],
+    [(pages_cbz(1, cover=True), 0, "is a cover page"), (pages_cbz(1, white=3), 3, "measured as blank")],
     ids=["cover-page", "uniform-page"],
 )
 def test_a_page_that_can_be_no_unit_is_refused(site, tmp_path, capsys, case):
