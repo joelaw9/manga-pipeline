@@ -1045,26 +1045,27 @@ def test_resolver_refuses_fill_omits_fill_hint_sets_timeout_env_and_skips_templa
     assert "key_kind=signature" in seen_calls[0].manifest
     assert "key_kind=template" not in seen_calls[0].manifest
 
-    # --fill and --fill --solid refused inside junk resolve before opening CBZ; art-ground hint omits --fill.
+    # --fill refused inside junk resolve before opening CBZ; art-ground hint omits --fill.
     resolver_store.write_scope(resolve_dir, "r1", ["ResGuard"], [])
     monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, "r1")
     monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(resolve_dir))
     real_read_cbz = cut.read_cbz
     monkeypatch.setattr(cut, "read_cbz", lambda *_a, **_kw: pytest.fail("must refuse --fill before CBZ scan"))
-    with closing(db.connect(site.cfg)) as conn:
-        for solid in (False, True):
-            with pytest.raises(workflow.Refused, match="blank --fill is refused inside junk resolve"):
-                blank.apply_if_clean(
-                    site.cfg,
-                    conn,
-                    blank.parse(
-                        f"{pf_id}:0",
-                        "20,20,60,60",
-                        None,
-                        "255,255,255",
-                        blank.BlankOptions(solid=solid, is_file=True),
-                    ),
-                )
+    with (
+        closing(db.connect(site.cfg)) as conn,
+        pytest.raises(workflow.Refused, match="blank --fill is refused inside junk resolve"),
+    ):
+        blank.apply_if_clean(
+            site.cfg,
+            conn,
+            blank.parse(
+                f"{pf_id}:0",
+                "20,20,60,60",
+                None,
+                "255,255,255",
+                blank.BlankOptions(is_file=True),
+            ),
+        )
     monkeypatch.setattr(cut, "read_cbz", real_read_cbz)
     with closing(db.connect(site.cfg)) as conn, pytest.raises(workflow.Refused) as exc:
         blank.apply_if_clean(

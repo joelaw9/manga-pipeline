@@ -84,7 +84,6 @@ ARGV = {
     "junk worklist": ["junk", "worklist"],
     "source survey": ["source", "survey"],
     "source measure": ["source", "measure", "1"],
-    "source search": ["source", "search", "1"],
     "source candidates": ["source", "candidates", "1"],
     "source sample": ["source", "sample", "1", "2"],
     "source switch": ["source", "switch", "1", "2", "--yes"],
@@ -203,7 +202,6 @@ SPEC = {
     "junk worklist": (set(), None, []),
     "source survey": (set(), None, ["workflow settings", "service settings", "share folders"]),
     "source measure": (set(), None, ["workflow settings", "service settings", "share folders"]),
-    "source search": (set(), None, ["workflow settings", "service settings"]),
     "source candidates": (set(), None, ["workflow settings", "service settings"]),
     "source sample": (
         {"source", "idle"},
@@ -878,12 +876,11 @@ def test_state_doctor_checks_colon_paths_on_posix(tmp_path, monkeypatch, capsys)
         ["series", "diff"],
         ["source", "survey"],
         ["source", "measure", "1"],
-        ["source", "search", "1"],
         ["source", "candidates", "1"],
     ],
 )
 def test_unlocked_read_only_commands_exit_4_without_database(tmp_path, monkeypatch, capsys, argv):
-    """All 6 unlocked read-only commands exit 4 when no database is built."""
+    """All 5 unlocked read-only commands exit 4 when no database is built."""
     site = Site(tmp_path, monkeypatch)
     cfg = site.cfg
     cfg["database"]["name"] = f"{cfg['database']['name']}_missing"
@@ -1134,9 +1131,11 @@ def test_series_diff_without_naming_overrides_exits_4(tmp_path, monkeypatch, cap
         ["series", "rename", "1"],
         ["series", "rename", "--all"],
         ["junk", "row", "1"],
+        ["junk", "blank", "1:0", "0,0,10,10", "--solid"],
+        ["source", "search", "1"],
     ],
 )
-def test_retired_and_yes_gated_phase_4a_forms_exit_2(argv):
+def test_retired_and_yes_gated_phase_4_forms_exit_2(argv):
     with pytest.raises(SystemExit) as exc:
         cli.parser().parse_args(argv)
     assert exc.value.code == 2

@@ -158,10 +158,7 @@ def test_unit_pair_and_stacked_sheets_layout_and_pagination():
 
 @budget(load="db", seconds=20)
 def test_solid_box_and_shape_record_solid_and_preview_uses_inpaint(site, monkeypatch):
-    """--solid requires --infill/--fill, writes shape+solid geometry, and uses inpainter in unit.png."""
-    with pytest.raises(workflow.Refused, match="--solid requires --infill or --fill"):
-        blank.parse(f"{chapter_id(site)}:1", BOX, None, None, blank.BlankOptions(solid=True))
-
+    """--infill writes shape+solid geometry, omits --solid from command_text, and uses inpainter in unit.png."""
     calls: list[int] = []
 
     def _stub_inpainter(patch_rgb, patch_mask):
@@ -171,8 +168,8 @@ def test_solid_box_and_shape_record_solid_and_preview_uses_inpaint(site, monkeyp
         return out
 
     monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: _stub_inpainter)
-    args = blank.parse(f"{chapter_id(site)}:1", BOX, None, None, blank.BlankOptions(infill=True, solid=True))
-    assert "--solid" in blank.command_text(args)
+    args = blank.parse(f"{chapter_id(site)}:1", BOX, None, None, blank.BlankOptions(infill=True))
+    assert "--solid" not in blank.command_text(args)
     lines = blank.propose(site.cfg, args)
     assert calls, "propose matches sheet renders LaMa preview"
     calls.clear()
@@ -211,17 +208,10 @@ def test_apply_if_clean_with_infill_records_in_one_call_outside_resolve(site, mo
 
 
 @budget(load="db", seconds=20)
-@pytest.mark.parametrize("use_shape", [True, False], ids=["shape-solid-infill", "box-solid-fill"])
-def test_solid_variants_record_shape_and_solid_geometry(site, *, use_shape: bool):
-    """--shape --solid --infill and box --solid --fill both persist shape=true, solid=true."""
-    if use_shape:
-        args = blank.parse(
-            f"{chapter_id(site)}:1", None, corners(BOX), None, blank.BlankOptions(infill=True, solid=True)
-        )
-        want = {"kind": "paint", "fill": None, "shape": True, "infill": True, "solid": True}
-    else:
-        args = blank.parse(f"{chapter_id(site)}:1", BOX, None, "0,0,0", blank.BlankOptions(solid=True))
-        want = {"kind": "paint", "fill": [0, 0, 0], "shape": True, "infill": False, "solid": True}
+def test_solid_variants_record_shape_and_solid_geometry(site):
+    """--shape --infill persists shape=true, solid=true."""
+    args = blank.parse(f"{chapter_id(site)}:1", None, corners(BOX), None, blank.BlankOptions(infill=True))
+    want = {"kind": "paint", "fill": None, "shape": True, "infill": True, "solid": True}
     lines = blank.propose(site.cfg, args)
     with closing(db.connect(site.cfg)) as conn:
         _, _ = blank.record(site.cfg, conn, args, digest_of(lines))
@@ -616,7 +606,7 @@ def test_plain_apply_if_clean_prints_skipped_on_art_lines(site, monkeypatch):
 
 
 WHITE = "255,255,255"
-SOLID = blank.BlankOptions(solid=True)
+INFILL = blank.BlankOptions(infill=True)
 
 
 def _speckled(patch: np.ndarray) -> np.ndarray:
@@ -666,8 +656,12 @@ WHOLE_SPECKLED = "300,500,490,540"  # the whole stamp on page 1
 @budget(load="db", seconds=20)
 def test_a_solid_template_is_recorded_beside_a_solid_one_that_covers_its_mark_partly(site):
     ch = _clean_and_speckled_stamps(site)
-    old, _ = _record(site, blank.parse(f"{ch}:0", LEFT_CLEAN, None, WHITE, SOLID))
-    new, text = _record(site, blank.parse(f"{ch}:1", WHOLE_SPECKLED, None, WHITE, SOLID))
+    old, _ = _record(site, blank.parse(f"{ch}:0", LEFT_CLEAN, None, None, INFILL))
+    # Keep overlap coverage for pre-existing stored fill+solid rows (infill=False, solid=True).
+    stored_geom = json.dumps({"kind": "paint", "fill": [255, 255, 255], "shape": True, "infill": False, "solid": True})
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE decision SET geometry = %s WHERE id = %s", (stored_geom, old))
+    new, text = _record(site, blank.parse(f"{ch}:1", WHOLE_SPECKLED, None, None, INFILL))
     active = [r[0] for r in site.rows("SELECT id FROM decision WHERE found_by = 'search' AND active ORDER BY id")]
     assert active == [old, new], "both templates stand side by side"
     assert "found 1 times in the chapter: page 1 (1)" in text, "page 0, which the old template wins, is not counted"
@@ -676,7 +670,7 @@ def test_a_solid_template_is_recorded_beside_a_solid_one_that_covers_its_mark_pa
 @budget(load="db", seconds=20)
 def test_a_solid_template_over_a_partly_covering_one_is_refused_inside_junk_resolve(site, tmp_path, monkeypatch):
     ch = _clean_and_speckled_stamps(site)
-    old, _ = _record(site, blank.parse(f"{ch}:0", LEFT_CLEAN, None, WHITE, SOLID))
+    old, _ = _record(site, blank.parse(f"{ch}:0", LEFT_CLEAN, None, None, INFILL))
     resolve_dir = tmp_path / "resolve"
     resolver_store.write_scope(resolve_dir, "r1", ["Alpha"], [])
     monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, "r1")
@@ -690,10 +684,10 @@ def test_a_solid_template_over_a_partly_covering_one_is_refused_inside_junk_reso
 def test_a_solid_template_over_a_box_template_is_refused_past_a_partly_covering_solid_one(site):
     """An old solid template on the mark's left half (listed first: its exact pixels) and a box one on the right."""
     ch = _clean_and_speckled_stamps(site)
-    _record(site, blank.parse(f"{ch}:1", LEFT_SPECKLED, None, WHITE, SOLID))
+    _record(site, blank.parse(f"{ch}:1", LEFT_SPECKLED, None, None, INFILL))
     box, _ = _record(site, blank.parse(f"{ch}:0", RIGHT_CLEAN, None, WHITE))
     with pytest.raises(workflow.Refused, match=rf"decision {box} overlaps this mark only partially"):
-        blank.propose(site.cfg, blank.parse(f"{ch}:1", WHOLE_SPECKLED, None, WHITE, SOLID))
+        blank.propose(site.cfg, blank.parse(f"{ch}:1", WHOLE_SPECKLED, None, None, INFILL))
 
 
 @budget(load="db", seconds=30)
@@ -701,8 +695,8 @@ def test_a_solid_template_over_a_box_template_is_refused_past_a_partly_covering_
 def test_a_wider_solid_template_cut_from_the_old_ones_own_page_is_recorded(site, narrow):
     """Both score the same on that page: the larger one takes the mark."""
     ch = _clean_and_speckled_stamps(site)
-    old, _ = _record(site, blank.parse(f"{ch}:1", narrow, None, WHITE, SOLID))
-    new, text = _record(site, blank.parse(f"{ch}:1", WHOLE_SPECKLED, None, WHITE, SOLID))
+    old, _ = _record(site, blank.parse(f"{ch}:1", narrow, None, None, INFILL))
+    new, text = _record(site, blank.parse(f"{ch}:1", WHOLE_SPECKLED, None, None, INFILL))
     assert new > old, "a decision of its own"
     assert "page 1 (1)" in text, "it wins its own mark"
 
@@ -711,8 +705,8 @@ def test_a_wider_solid_template_cut_from_the_old_ones_own_page_is_recorded(site,
 def test_a_smaller_solid_template_crossing_one_from_its_own_page_is_refused(site):
     """Both score the same there, so the larger old one would take the mark: the new one would never paint."""
     ch = _clean_and_speckled_stamps(site)
-    old, _ = _record(site, blank.parse(f"{ch}:1", "300,500,430,540", None, WHITE, SOLID))
-    args = blank.parse(f"{ch}:1", "400,500,490,540", None, WHITE, SOLID)
+    old, _ = _record(site, blank.parse(f"{ch}:1", "300,500,430,540", None, None, INFILL))
+    args = blank.parse(f"{ch}:1", "400,500,490,540", None, None, INFILL)
     why = rf"decision {old} .*undo its act first, or cut the template from another page"
     with pytest.raises(workflow.Refused, match=why):
         blank.propose(site.cfg, args)
@@ -731,10 +725,10 @@ def test_the_refusal_names_only_the_templates_that_take_the_mark(site, left_at, 
     """2 solid templates each cover a part; the smaller new one outscores only one cut from another page's pixels."""
     ch = _clean_and_speckled_stamps(site)
     left_box = {"0": "100,100,200,140", "1": "300,500,400,540"}[left_at]
-    left, _ = _record(site, blank.parse(f"{ch}:{left_at}", left_box, None, WHITE, SOLID))
-    right, _ = _record(site, blank.parse(f"{ch}:1", "400,500,490,540", None, WHITE, SOLID))
+    left, _ = _record(site, blank.parse(f"{ch}:{left_at}", left_box, None, None, INFILL))
+    right, _ = _record(site, blank.parse(f"{ch}:1", "400,500,490,540", None, None, INFILL))
     assert (left, right) == (1, 2), "the ids the refusals name"
-    args = blank.parse(f"{ch}:1", "360,500,440,540", None, WHITE, SOLID)
+    args = blank.parse(f"{ch}:1", "360,500,440,540", None, None, INFILL)
     with pytest.raises(workflow.Refused, match=why):
         blank.propose(site.cfg, args)
 
@@ -754,8 +748,8 @@ def test_a_published_file_whose_stamp_the_old_template_wins_is_not_counted_or_re
             SELECT id, %s, %s, 'confirmed', 'pipeline' FROM series WHERE rules_key = 'Alpha'""",
             (config.to_stored(site.cfg, path), json.dumps(["", None, None, "1", ""])),
         )
-    old, _ = _record(site, blank.parse(f"{ch}:0", "100,100,290,140", None, WHITE, SOLID))
-    _, text = _record(site, blank.parse(f"{ch}:1", "300,500,454,540", None, WHITE, SOLID))
+    old, _ = _record(site, blank.parse(f"{ch}:0", "100,100,290,140", None, None, INFILL))
+    _, text = _record(site, blank.parse(f"{ch}:1", "300,500,454,540", None, None, INFILL))
     assert "published files: checked 2, 0 clean hit(s)" in text, "the old template wins the file's only stamp"
     reached = [r[0] for r in site.rows("SELECT decision_id FROM reach")]
     assert reached == [old], "only the template that paints the file puts it on the reach list"

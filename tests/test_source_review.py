@@ -103,47 +103,35 @@ def test_measure_reads_a_bulk_series_from_its_files_with_no_bits_per_pixel(world
 def test_a_series_in_flight_is_refused(world, capsys):
     with closing(db.connect(world.cfg)) as conn:
         new = add_series(conn, "Gamma")
-    for argv in (["measure", str(new)], ["search", str(new)], ["sample", str(new), "1"]):
+    for argv in (["measure", str(new)], ["candidates", str(new)], ["sample", str(new), "1"]):
         code, _, err = main(world, capsys, "source", *argv)
         assert code == 2, f"{argv}: a series Kavita does not hold yet is refused"
         assert "not in Kavita yet: run once it is published" in err, f"{argv}: {err!r}"
 
 
 @budget(load="db", seconds=3)
-def test_search_of_a_series_with_no_linked_manga_reports_coverage_and_numbering(world, capsys):
-    manga, _ = candidate(world, range(1, FILES))  # no chapter 5
-    code, lines, _ = main(world, capsys, "source", "search", "1", "--source", "Better (EN)", "--source", "Gone (EN)")
-    assert code == 0, lines
-    found = (
-        f"Better (EN): manga {manga} {SERIES}: 4 chapters, lists 4 of 5 published keys, numbering agrees on 0 of 3"
-        " sample files, not in Suwayomi's library, linked to no series"
-    )
-    assert lines == [found, "Gone (EN): not installed"], (
-        "the series is searched against its published files; with key 5 missing, no sample file's neighbours agree"
-    )
-    assert ("fetch_manga_and_chapters", manga) in world.suwayomi.writes, "a manga outside the library is fetched"
-
-
-@budget(load="db", seconds=3)
-def test_search_reads_a_library_manga_from_its_stored_chapters_and_never_fetches_it(world, capsys):
+def test_candidates_reads_a_library_manga_from_its_stored_chapters_and_never_fetches_it(world, capsys):
     manga, _ = candidate(world, in_library=True)
     world.suwayomi.add_chapter(manga, "Chapter 6", scanlator="Better", listed=False)  # new at the source
-    code, lines, _ = main(world, capsys, "source", "search", "1", "--source", "Better (EN)")
+    code, lines, _ = main(world, capsys, "source", "candidates", "1", "--source", "Better (EN)")
     assert code == 0, lines
-    assert "5 chapters, lists 5 of 5 published keys, numbering agrees on 3 of 3" in lines[0], lines
-    assert "in Suwayomi's library" in lines[0]
+    assert f"manga {manga} {SERIES}" in lines[0], lines
+    assert "5 chapter keys" in lines[0], lines
+    assert "in Suwayomi's library" in lines[0], lines
     assert not [w for w in world.suwayomi.writes if w[0] == "fetch_manga_and_chapters"], "a library manga is read"
 
 
-@budget(load="db", seconds=3)
-def test_search_reads_a_linked_manga_outside_the_library_from_its_stored_chapters(world, capsys):
+@budget(load="db", seconds=5)
+def test_candidates_reads_a_linked_manga_outside_the_library_from_its_stored_chapters(world, capsys):
+    beta = library(world, "Beta")
     manga, _ = candidate(world)  # not in Suwayomi's library
-    link(world, manga)
+    link(world, manga, series_id=beta)
     world.suwayomi.add_chapter(manga, "Chapter 6", scanlator="Better", listed=False)  # new at the source
-    code, lines, _ = main(world, capsys, "source", "search", "1", "--source", "Better (EN)")
+    code, lines, _ = main(world, capsys, "source", "candidates", "1", "--source", "Better (EN)")
     assert code == 0, lines
-    assert "5 chapters," in lines[0], lines
-    assert "not in Suwayomi's library, linked to series 1" in lines[0], lines
+    assert f"manga {manga} {SERIES}" in lines[0], lines
+    assert "5 chapter keys" in lines[0], lines
+    assert f"not in Suwayomi's library, linked to series {beta}" in lines[0], lines
     assert not [w for w in world.suwayomi.writes if w[0] == "fetch_manga_and_chapters"], "a linked manga is read"
 
 
@@ -1015,30 +1003,3 @@ def test_every_locked_source_command_holds_the_idle_lock_shared_so_state_reset_w
     }, locked
     assert all(c.idle == lock.SHARED for c in locked.values()), {n: c.idle for n, c in locked.items()}
     assert cli.COMMANDS["state reset"].idle == lock.EXCLUSIVE, "state reset waits for every holder of the idle lock"
-
-
-@budget(load="db", seconds=4)
-def test_source_search_disambiguates_exact_title_ties_by_chapter_numbering(world, capsys):
-    """Source search breaks exact-title ties using chapter numbering (wrong first), else reports ambiguous."""
-    src_id = world.suwayomi.add_source("TiedSrc")
-    both_id = world.suwayomi.add_source("TiedBoth")
-    world.cfg["sources"]["ranking"] = ["TiedSrc (EN)", "TiedBoth (EN)"]
-    # Register wrong BEFORE good so returning exact[0] without disambiguation fails.
-    wrong = world.suwayomi.add_manga(SERIES.upper(), src_id, in_library=False)
-    good = world.suwayomi.add_manga(SERIES, src_id, in_library=False)
-    for n in range(100, 110):
-        world.suwayomi.add_chapter(wrong, f"Chapter {n}")
-    for n in range(1, 10):
-        world.suwayomi.add_chapter(good, f"Chapter {n}")
-    # Unresolved tie: both exact-title hits match numbering -> reported as ambiguous.
-    a = world.suwayomi.add_manga(SERIES, both_id, in_library=False)
-    b = world.suwayomi.add_manga(SERIES.upper(), both_id, in_library=False)
-    for n in range(1, 10):
-        world.suwayomi.add_chapter(a, f"Chapter {n}")
-        world.suwayomi.add_chapter(b, f"Chapter {n}")
-    code, lines, _ = main(world, capsys, "source", "search", "1")
-    assert code == 0, lines
-    out = "\n".join(lines)
-    assert f"manga {good} {SERIES}" in out, f"expected disambiguated match for manga {good}, got:\n{out}"
-    both_line = next(line for line in lines if "TiedBoth (EN)" in line)
-    assert "ambiguous" in both_line, f"expected unresolved exact tie to say ambiguous, got: {both_line!r}"

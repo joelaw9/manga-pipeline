@@ -171,8 +171,7 @@ EDIT_CHECKS = (preflight.WORKFLOW_SETTINGS, preflight.SHARE_FOLDERS_PRESENT, pre
 # series names reads Kavita, the override files and every file of a series due a rename; series rename writes them.
 NAMES_CHECKS = (*EDIT_CHECKS, preflight.SERVICE_SETTINGS)
 RENAME_CHECKS = tuple(dict.fromkeys((*RESET_CHECKS, *NAMES_CHECKS)))
-# source survey, measure, search and candidates read the clients and scope; survey and measure read library
-# files.
+# source survey, measure and candidates read the clients and scope; survey and measure read library files.
 SOURCE_READ_CHECKS = SMOKE_CHECKS
 SOURCE_MEASURE_CHECKS = (*SMOKE_CHECKS, preflight.SHARE_FOLDERS_PRESENT)
 # rewrite rebuild reads originals in retention and queues work that keeps the replaced files there.
@@ -581,12 +580,6 @@ def source_measure(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print a series' published files' measures and its linked manga (`source measure`)."""
     with closing(db.read_only(cfg)) as conn:
         _lines(source_review.measure(workflow.context(cfg, conn, "source"), args.series_id))
-
-
-def source_search(cfg: config.Config, args: argparse.Namespace) -> None:
-    """Print what each source's search finds for a series (`source search`)."""
-    with closing(db.read_only(cfg)) as conn:
-        _lines(source_review.search(workflow.context(cfg, conn, "source"), args.series_id, args.source))
 
 
 def source_candidates(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -1003,7 +996,7 @@ def junk_blank(cfg: config.Config, args: argparse.Namespace, conn: db.Connection
     if args.record is not None and args.apply_if_clean:
         msg = "--record and --apply-if-clean go apart"
         raise workflow.Refused(msg)
-    opts = blank.BlankOptions(infill=args.infill, solid=args.solid, resolves=args.resolves, is_file=args.file)
+    opts = blank.BlankOptions(infill=args.infill, resolves=args.resolves, is_file=args.file)
     request = blank.parse(args.where, args.box, args.shape, args.fill, opts)
     if args.apply_if_clean:
         act, lines = blank.apply_if_clean(cfg, locked_connection(conn), request)
@@ -1207,7 +1200,6 @@ COMMANDS: dict[str, Command] = {
     "junk worklist": Command((), None, None, (), _unlocked(junk_worklist)),
     "source survey": Command((), None, None, SOURCE_MEASURE_CHECKS, _unlocked(source_survey)),
     "source measure": Command((), None, None, SOURCE_MEASURE_CHECKS, _unlocked(source_measure)),
-    "source search": Command((), None, None, SOURCE_READ_CHECKS, _unlocked(source_search)),
     "source candidates": Command((), None, None, SOURCE_READ_CHECKS, _unlocked(source_candidates)),
     "source sample": Command(("source",), S, "source", SAMPLE_CHECKS, source_sample_command),
     "source switch": Command(("intake", "source"), S, "source", INTAKE_CHECKS, source_switch),
@@ -1549,14 +1541,6 @@ def _junk_blank_command(blank_: argparse.ArgumentParser) -> None:
     )
     blank_.add_argument("--fill", metavar="R,G,B", help="the blank's colour (default: the ring around each match)")
     blank_.add_argument("--infill", action="store_true", help="allow infill on art ground (gated by infill_safety)")
-    blank_.add_argument(
-        "--solid",
-        action="store_true",
-        help=(
-            "paint the full grown box/polygon mask without luma-agreement holes"
-            " (--infill always implies solid; --solid is for --fill or synonym with --infill)"
-        ),
-    )
     blank_.add_argument("--resolves", type=int, metavar="ID", help="active same-series decision this paint resolves")
     blank_.add_argument("--file", action="store_true", help="target ID is a confirmed published file id")
     blank_.add_argument("--record", metavar="DIGEST", help="record the proposal its digest names")
@@ -1607,8 +1591,6 @@ def _source_commands(command: argparse.ArgumentParser) -> None:
     source = command.add_subparsers(dest="source_command", required=True, metavar="ACTION")
     source.add_parser("survey", help="every series in scope by the triggers it crosses (reaches no service)")
     measure = source.add_parser("measure", help="a series' published files' measures and its linked manga")
-    search = source.add_parser("search", help="search the ranked sources (or the named ones) for a series")
-    search.add_argument("--source", action="append", default=[], metavar="NAME", help='a source, e.g. "Src (EN)"')
     sample = source.add_parser("sample", help="judge a manga's copies of a series' latest files (stores nothing)")
     sample.add_argument("--chapters", type=int, default=source_review.SAMPLE_CHAPTERS, help="files to sample")
     switch = source.add_parser("switch", help="link a manga to a series and add it to Suwayomi's library")
@@ -1630,7 +1612,7 @@ def _source_commands(command: argparse.ArgumentParser) -> None:
     migrate.add_argument(
         "--retire", type=int, action="append", default=[], metavar="MANGA_ID", help="a linked manga to retire first"
     )
-    for sub in (measure, search, sample, switch, replace, retire, candidates, migrate):
+    for sub in (measure, sample, switch, replace, retire, candidates, migrate):
         sub.add_argument("series_id", type=int, help="series id (as status shows it)")
     for sub in (sample, switch, replace, retire, migrate):
         sub.add_argument("manga_id", type=int, help="Suwayomi manga id")
