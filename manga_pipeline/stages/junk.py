@@ -867,27 +867,40 @@ def _move_dir_under(src: Path, dst: Path, cand_root: Path, label: str) -> None:
     resolved.parent.mkdir(parents=True, exist_ok=True)
     if resolved.exists():
         shutil.rmtree(resolved)
-    shutil.move(str(src), str(resolved))
+    shutil.copytree(src, resolved, dirs_exist_ok=True)
+    shutil.rmtree(src)
 
 
-def _move_claim_outputs(
+def move_claim_outputs(
     cfg: config.Config,
     audit_files: Sequence[tuple[Path, str]],
     ml_folders: Sequence[str],
     claim_dir: Path,
 ) -> None:
-    """Move rendered `infill-audit/` and staged `decided/` ML folders into `<paths.candidates>/` after commit."""
+    """Move rendered `infill-audit/` and staged `decided/` ML folders into `<paths.candidates>/` after commit.
+
+    Every folder is tried; the ones that fail are then raised together. `claim_dir` is removed either way.
+    """
     cand_root = config.abs_path(cfg["paths"]["candidates"]).resolve()
     decided_src_root = claim_dir / question_store.DECIDED
     decided_dst_root = cand_root / question_store.DECIDED
+    moves = [(src, cand_root / rel, "infill-audit") for src, rel in audit_files]
+    moves += [
+        (decided_src_root / folder, decided_dst_root / folder, "ml decided")
+        for folder in ml_folders
+        if (decided_src_root / folder).is_dir()
+    ]
+    failed: list[OSError] = []
     try:
-        with workflow.share_errors():
-            for src, rel in audit_files:
-                _move_dir_under(src, cand_root / rel, cand_root, "infill-audit")
-            for folder in ml_folders:
-                src = decided_src_root / folder
-                if src.is_dir():
-                    _move_dir_under(src, decided_dst_root / folder, cand_root, "ml decided")
+        for src, dst, label in moves:
+            try:
+                _move_dir_under(src, dst, cand_root, label)
+            except OSError as e:
+                e.add_note(f"{label} folder: {dst}")
+                failed.append(e)
+        if failed:
+            msg = "junk: picture folders not moved under the candidates root"
+            raise ExceptionGroup(msg, failed)
     finally:
         shutil.rmtree(claim_dir, ignore_errors=True)
 
@@ -1173,7 +1186,7 @@ def _question_outcome(
             raise
 
     def after_commit() -> None:
-        _move_claim_outputs(ctx.cfg, (), list(ml_folders.values()), claim_dir)
+        move_claim_outputs(ctx.cfg, (), list(ml_folders.values()), claim_dir)
 
     after_cb = after_commit if ml_folders else None
     if held_reasons:
@@ -1236,7 +1249,7 @@ def _decide_outcome(
             raise
 
     def after_commit() -> None:
-        _move_claim_outputs(ctx.cfg, audit_files, list(ml_folders.values()), claim_dir)
+        move_claim_outputs(ctx.cfg, audit_files, list(ml_folders.values()), claim_dir)
 
     def closed(conn: db.Connection) -> None:
         scan_store.write_sightings(conn, key, chapter["identity"], res.sightings)
