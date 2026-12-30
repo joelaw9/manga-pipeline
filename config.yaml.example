@@ -49,7 +49,7 @@ tools:   # per machine; relative = project root; nothing is searched on PATH
   vship: "/opt/vship/libvship.so"   # the Vship scorer library (Windows: libvship_NVIDIA.dll)
 
 convert:
-  workers: 8                   # processes encoding and decoding one chapter's pages
+  workers: 8                   # processes encoding and decoding one chapter's pages; threads `junk cut` and `junk blank` read a series on
   min_scratch_free_mb: 2000    # process does not run with less free space (MiB) on paths.scratch's drive
 
 junk:

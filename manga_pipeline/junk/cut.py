@@ -21,11 +21,14 @@ import time
 import uuid
 import zipfile
 from collections.abc import Callable, Generator, Mapping, Sequence
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from pathlib import Path
 from types import MappingProxyType
 from typing import NamedTuple
 
+import cv2
 import numpy as np
+from numpy.typing import NDArray
 from PIL import Image, ImageDraw
 
 from manga_pipeline import archive, config, db, errors, images, retention, strip, workflow
@@ -53,6 +56,14 @@ SCRATCH = "junk-cut"  # <paths.scratch>/junk-cut/<pid>/: a call's sheets (outsid
 PROPOSALS_DIR = "proposals"  # <paths.scratch>/junk-cut/proposals/<digest>.json: cached matched published_file_ids
 PROPOSAL_TTL_S = 86400  # prune proposal cache files older than 24h when writing a new entry
 CONTEXT = 300  # rows shown above and below a strip window or proposal sheet
+PREVIEW_CONTEXT = 160  # rows shown above and below a cut in a `junk resolve` preview
+TILE_W = 960  # px: preview sheets keep 1:1 native scale up to this width
+LABEL_H = 18  # px above each tile for its label
+UNLIKE_W = 200  # px: the width cut rows are compared at
+UNLIKE_LEVELS = 40  # gray levels apart that make a pixel unlike
+UNLIKE_SHIFT = 6  # rows (at UNLIKE_W) 2 cuts are moved against each other to find their best fit
+UNLIKE_MAX = 0.05  # a cut with a larger unlike share in another file is shown there before it is recorded
+LOOKS_MAX = 6  # other files shown at most
 SHEET_W = 400  # sheet width (px)
 SEAM_WINDOW = 1200  # default head/tail window height (canvas rows)
 RULER_W = 64
@@ -66,6 +77,9 @@ FORM_PARTS = 2
 SEAM_ARGS_MAX = 2
 MIN_STRIP_KEPT = cleanup.MIN_PAGE
 SOURCE = "junk cut"
+_WEBP_MIN_LEN = 16  # RIFF + size + WEBP + chunk fourcc
+_VP8X_FLAGS_LEN = 21  # header bytes needed to read the VP8X flags byte
+_VP8X_FLAGS_BYTE = 20  # VP8X feature flags (0: static, no alpha, no ICC, no EXIF/XMP, no animation)
 
 GREEN = (0, 170, 0)
 ORANGE = (255, 140, 0)
@@ -96,6 +110,11 @@ def target_label(target_id: int, *, is_file: bool) -> str:
 def target_tag(target_id: int, *, is_file: bool) -> str:
     """Return `'fID'` or `'ID'` for sheet filenames."""
     return f"f{target_id}" if is_file else str(target_id)
+
+
+def scan_label(target_id: int, *, is_file: bool) -> str:
+    """Return `'published file ID'` or `'chapter ID'` matching `scan_series_cbzs`."""
+    return f"published file {target_id}" if is_file else f"chapter {target_id}"
 
 
 def target_info_fields(target_id: int, *, is_file: bool) -> tuple[int | None, int | None]:
@@ -1025,14 +1044,28 @@ def _proposal_cache_dir(cfg: config.Config) -> Path:
     return config.abs_path(cfg["paths"]["scratch"]) / SCRATCH / PROPOSALS_DIR
 
 
+class ProposalCache(NamedTuple):
+    """Cached series-check result for a proposal digest."""
+
+    matched_pub_ids: list[int]
+    checked_open_ids: list[int] | None = None
+    checked_pub_ids: list[int] | None = None
+
+
+def _is_positive_int_list(value: Json) -> list[int] | None:
+    if not isinstance(value, list) or not all(type(i) is int and i > 0 for i in value):
+        return None
+    return [i for i in value if type(i) is int]
+
+
 def save_proposal_cache(
     cfg: config.Config,
     digest: str,
     series_key: str,
     db_state: Json,
-    matched_pub_ids: Sequence[int],
+    cache: ProposalCache,
 ) -> None:
-    """Persist matched published file ids for `digest` under scratch, pruning entries older than `PROPOSAL_TTL_S`."""
+    """Persist cached series-check ids for `digest` under scratch, pruning entries older than `PROPOSAL_TTL_S`."""
     folder = _proposal_cache_dir(cfg)
     folder.mkdir(parents=True, exist_ok=True)
     cutoff = time.time() - PROPOSAL_TTL_S
@@ -1040,12 +1073,16 @@ def save_proposal_cache(
         with contextlib.suppress(OSError):
             if entry.stat().st_mtime < cutoff:
                 entry.unlink(missing_ok=True)
-    payload: Json = {
+    payload: dict[str, Json] = {
         "digest": digest,
         "series_key": series_key,
         "state": db_state,
-        "matched_pub_ids": sorted({int(i) for i in matched_pub_ids}),
+        "matched_pub_ids": sorted({int(i) for i in cache.matched_pub_ids}),
     }
+    if cache.checked_open_ids is not None:
+        payload["checked_open_ids"] = sorted({int(i) for i in cache.checked_open_ids})
+    if cache.checked_pub_ids is not None:
+        payload["checked_pub_ids"] = sorted({int(i) for i in cache.checked_pub_ids})
     target = folder / f"{digest}.json"
     part = folder / f"{digest}-{uuid.uuid4().hex[:8]}.json.part"
     part.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
@@ -1057,8 +1094,8 @@ def load_proposal_cache(
     digest: str,
     series_key: str,
     db_state: Json,
-) -> list[int] | None:
-    """Return cached matched published file ids for `digest` when valid and matching state, else None."""
+) -> ProposalCache | None:
+    """Return cached series-check ids for `digest` when valid and matching state, else None."""
     target = _proposal_cache_dir(cfg) / f"{digest}.json"
     try:
         raw: Json = json.loads(target.read_text(encoding="utf-8"))
@@ -1068,10 +1105,16 @@ def load_proposal_cache(
         return None
     if raw.get("digest") != digest or raw.get("series_key") != series_key or raw.get("state") != db_state:
         return None
-    ids = raw.get("matched_pub_ids")
-    if not isinstance(ids, list) or not all(type(i) is int and i > 0 for i in ids):
+    ids = _is_positive_int_list(raw.get("matched_pub_ids"))
+    if ids is None:
         return None
-    return [i for i in ids if type(i) is int]
+    raw_open = raw.get("checked_open_ids")
+    raw_pub = raw.get("checked_pub_ids")
+    checked_open = None if raw_open is None else _is_positive_int_list(raw_open)
+    checked_pub = None if raw_pub is None else _is_positive_int_list(raw_pub)
+    if (raw_open is not None and checked_open is None) or (raw_pub is not None and checked_pub is None):
+        return None
+    return ProposalCache(ids, checked_open, checked_pub)
 
 
 def load_series_chapters(conn: db.Connection, series_id: int) -> tuple[list[db.Row], list[db.Row]]:
@@ -1089,6 +1132,33 @@ def load_series_chapters(conn: db.Connection, series_id: int) -> tuple[list[db.R
     return open_rows, pub_rows
 
 
+class Place(NamedTuple):
+    """1 place a cut template takes rows: archive page, its rows and the anchor's box in the page's own pixels."""
+
+    page: int
+    y0: int
+    y1: int
+    tight: images.Box
+
+
+class Look(NamedTuple):
+    """Where a file's cut differs most from the template's own: its place and the share of unlike pixels."""
+
+    label: str
+    cbz: Path
+    place: Place
+    unlike: float
+
+
+class Scan(NamedTuple):
+    """What a template does in 1 file: clean hits, matches skipped, why the file refuses it, its worst cut."""
+
+    hits: int
+    rejected: int
+    violation: str | None = None
+    look: Look | None = None
+
+
 class CheckSummary(NamedTuple):
     """Counts and matched published file ids from a pre-store series geometry check."""
 
@@ -1101,6 +1171,9 @@ class CheckSummary(NamedTuple):
     matched_pub_ids: list[int]
     stage2_failures: list[str]
     skipped: list[str]
+    looks: tuple[Look, ...] = ()
+    checked_open_ids: tuple[int, ...] = ()
+    checked_pub_ids: tuple[int, ...] = ()
 
 
 def summary_lines(summary: CheckSummary, *, rejected_label: str = "non-blank skipped") -> list[str]:
@@ -1116,51 +1189,89 @@ def summary_lines(summary: CheckSummary, *, rejected_label: str = "non-blank ski
             f" {summary.pub_rejected} {rejected_label}"
         ),
     ]
+    if summary.looks:
+        worst = max(summary.looks, key=lambda look: look.unlike)
+        lines.append(f"most unlike the template's own rows: {worst.label} page {worst.place.page} ({worst.unlike:.1%})")
     lines.extend(f"stage 2 refused: {fail}" for fail in summary.stage2_failures)
     lines.extend(f"skipped: {skip}" for skip in summary.skipped)
     return lines
+
+
+def in_threads[T, R](cfg: config.Config, fn: Callable[[T], R], items: Sequence[T]) -> list[R]:
+    """Return `fn` of each item, in input order, run on `convert.workers` threads at once.
+
+    Once a call fails (or the wait is interrupted), the calls not started are cancelled; the first failed item's error
+    is raised. OpenCV's own threads are off meanwhile: each worker's core is its own.
+    """
+    own_threads = cv2.getNumThreads()
+    cv2.setNumThreads(1)
+    try:
+        with ThreadPoolExecutor(cfg["convert"]["workers"]) as pool:
+            futures = [pool.submit(fn, item) for item in items]
+            try:
+                wait(futures, return_when=FIRST_EXCEPTION)
+            finally:
+                for f in futures:
+                    f.cancel()  # only calls not started: a done or running one stays as it is
+        for f in futures:
+            if not f.cancelled() and (e := f.exception()) is not None:
+                raise e
+        return [f.result() for f in futures]
+    finally:
+        cv2.setNumThreads(own_threads)
 
 
 def scan_series_cbzs(
     cfg: config.Config,
     open_rows: Sequence[db.Row],
     pub_rows: Sequence[db.Row],
-    scan_one: Callable[[str, Path], tuple[int, int, str | None] | None],
+    scan_one: Callable[[str, Path], Scan | None],
 ) -> CheckSummary:
-    """Scan all open chapters and confirmed published files of a series via `scan_one`."""
+    """Scan all open chapters and confirmed published files of a series via `scan_one`, several at once."""
+
+    def scan(find: Callable[[config.Config, db.Row], Path | None], *, is_file: bool, row: db.Row) -> Scan | str:
+        label = scan_label(int(row["id"]), is_file=is_file)
+        cbz = find(cfg, row)
+        if cbz is None:
+            return f"{label} (unavailable)"
+        res = scan_one(label, cbz)
+        return f"{label} (unreadable)" if res is None else res
+
+    scanned = in_threads(
+        cfg,
+        lambda job: scan(job[0], is_file=job[1], row=job[2]),
+        [
+            *((_chapter_cbz, False, row) for row in open_rows),
+            *((published_cbz, True, row) for row in pub_rows),
+        ],
+    )
     open_checked = open_hits = open_rejected = 0
     pub_checked = pub_hits = pub_rejected = 0
+    checked_open_ids: list[int] = []
+    checked_pub_ids: list[int] = []
     matched_pub_ids: list[int] = []
     stage2_failures: list[str] = []
     skipped: list[str] = []
 
-    for row in open_rows:
-        cbz = _chapter_cbz(cfg, row)
-        if cbz is None:
-            skipped.append(f"chapter {row['id']} (unavailable)")
+    for row, res in zip(open_rows, scanned[: len(open_rows)], strict=True):
+        if isinstance(res, str):
+            skipped.append(res)
             continue
-        res = scan_one(f"chapter {row['id']}", cbz)
-        if res is None:
-            skipped.append(f"chapter {row['id']} (unreadable)")
-            continue
-        hits, rej, violation = res
+        hits, rej, violation, _ = res
         open_checked += 1
+        checked_open_ids.append(int(row["id"]))
         open_hits += hits
         open_rejected += rej
         if violation is not None:
             stage2_failures.append(violation)
 
-    for row in pub_rows:
-        cbz = published_cbz(cfg, row)
-        if cbz is None:
-            skipped.append(f"published file {row['id']} (unavailable)")
+    for row, res in zip(pub_rows, scanned[len(open_rows) :], strict=True):
+        if isinstance(res, str):
+            skipped.append(res)
             continue
-        res = scan_one(f"published file {row['id']}", cbz)
-        if res is None:
-            skipped.append(f"published file {row['id']} (unreadable)")
-            continue
-        hits, rej, violation = res
+        hits, rej, violation, _ = res
         pub_checked += 1
+        checked_pub_ids.append(int(row["id"]))
         pub_hits += hits
         pub_rejected += rej
         if hits > 0:
@@ -1178,6 +1289,9 @@ def scan_series_cbzs(
         matched_pub_ids,
         stage2_failures,
         skipped,
+        tuple(res.look for res in scanned if isinstance(res, Scan) and res.look is not None),
+        tuple(checked_open_ids),
+        tuple(checked_pub_ids),
     )
 
 
@@ -1221,36 +1335,130 @@ def _remaining_px(height: int, intervals: Sequence[tuple[int, int]]) -> int:
     return height - sum(b - a for a, b in merged)
 
 
+class _Band(NamedTuple):
+    """A place's cut rows in gray at `UNLIKE_W` px wide, and the anchor's first row among them."""
+
+    gray: np.ndarray
+    anchor: int
+
+
+class _Cutter(NamedTuple):
+    """A cut template as the series is checked with: its badge and pads, its target's label and cut rows.
+
+    Without `bands` no file's rows are compared.
+    """
+
+    badge: badges.Badge
+    pads: tuple[int, int]
+    own: str
+    bands: list[_Band]
+
+
+def band(rgb: np.ndarray, place: Place) -> _Band:
+    """Return a place's cut rows as `unlike` compares them."""
+    w = rgb.shape[1]
+    gray = cv2.cvtColor(np.ascontiguousarray(rgb[place.y0 : place.y1]), cv2.COLOR_RGB2GRAY)
+    size = (UNLIKE_W, max(1, len(gray) * UNLIKE_W // w))
+    small = cv2.resize(gray, size, interpolation=cv2.INTER_AREA).astype(np.int16)
+    return _Band(small, (place.tight[1] - place.y0) * UNLIKE_W // w)
+
+
+def unlike(a: _Band, b: _Band) -> float:
+    """Return the share of pixels over `UNLIKE_LEVELS` apart where 2 cuts' rows fit best, anchor on anchor.
+
+    Only rows both have are compared, and a shift moves a quarter of them at most: a thin cut keeps rows to compare.
+    """
+    best, level = 1.0, a.anchor - b.anchor
+    shared = min(len(a.gray), len(b.gray) + level) - max(0, level)
+    most = min(UNLIKE_SHIFT, max(0, shared) // 4)
+    for shift in range(-most, most + 1):
+        off = level + shift
+        top, bottom = max(0, off), min(len(a.gray), len(b.gray) + off)
+        if bottom <= top:
+            continue
+        apart = np.abs(a.gray[top:bottom] - b.gray[top - off : bottom - off]) > UNLIKE_LEVELS
+        best = min(best, float(apart.mean()))
+    return best
+
+
+def _page_places(
+    rgb: np.ndarray, page: int, width: int, badge: badges.Badge, pads: tuple[int, int]
+) -> tuple[list[Place], int]:
+    """Return where the template cuts a page of a chapter `width` px wide, and how many matches it skips."""
+    pad_top, pad_bottom = propose_lookup.scale_cut_pads(pads[0], pads[1], width, badge.width)
+    places: list[Place] = []
+    rejected = 0
+    for m in badges.find(rgb, [badge], width, cut_indices={0}).matches:
+        y0, y1 = propose_lookup.cut_row_span(m.tight, pad_top, pad_bottom, rgb.shape[0])
+        if outcome.cut_rows_blank_outside_mask(rgb, y0, y1, m.tight, badge.mask)[0]:
+            places.append(Place(page, y0, y1, m.tight))
+        else:
+            rejected += 1
+    return places, rejected
+
+
+def decode_scan_page(raw: bytes) -> NDArray[np.uint8]:
+    """Decode a page to contiguous uint8 RGB, using OpenCV for static VP8 or zero-flag VP8X WebP."""
+    if (
+        len(raw) >= _WEBP_MIN_LEN
+        and raw[:4] == b"RIFF"
+        and raw[8:12] == b"WEBP"
+        and (
+            raw[12:16] == b"VP8 "
+            or (raw[12:16] == b"VP8X" and len(raw) >= _VP8X_FLAGS_LEN and raw[_VP8X_FLAGS_BYTE] == 0)
+        )
+    ):
+        try:
+            rgb = cv2.imdecode(np.frombuffer(raw, np.uint8), cv2.IMREAD_COLOR_RGB)
+        except cv2.error:
+            rgb = None
+        if rgb is not None and rgb.ndim == images.RGB_CHANNELS and rgb.shape[2] == images.RGB_CHANNELS:
+            return np.ascontiguousarray(rgb, dtype=np.uint8)
+    return np.ascontiguousarray(images.open_flat(raw)[0].convert("RGB"), dtype=np.uint8)
+
+
+def decode_page(label: str, raw: bytes) -> np.ndarray:
+    """Return a page decoded as the scan decodes it (RGB, composited onto white); Refused when it cannot be."""
+    try:
+        return decode_scan_page(raw)
+    except images.DECODE_ERRORS as e:
+        if errors.is_share_error(e):
+            raise
+        msg = f"{label}: cannot decode a page ({e})"
+        raise workflow.Refused(msg) from None
+
+
 def _scan_one_cbz(
     label: str,
     cbz: Path,
     layout: canvas.Layout,
-    badge: badges.Badge,
-    pads: tuple[int, int],
-) -> tuple[int, int, str | None] | None:
+    cutter: _Cutter,
+) -> Scan | None:
     pages = read_cbz(cbz)
     if pages is None:
         return None
-    pad_top, pad_bottom = propose_lookup.scale_cut_pads(pads[0], pads[1], pages.width, badge.width)
     hits = 0
     rejected = 0
     removed_by_page: dict[int, list[tuple[int, int]]] = {}
+    looks: list[Look] = []
     for i, raw in enumerate(pages.raws):
         try:
-            rgb = np.asarray(images.open_flat(raw)[0].convert("RGB"))
+            rgb = decode_scan_page(raw)
         except images.DECODE_ERRORS as e:
             if errors.is_share_error(e):
                 raise
             return None
-        finds = badges.find(rgb, [badge], pages.width, cut_indices={0})
-        for m in finds.matches:
-            ry0, ry1 = propose_lookup.cut_row_span(m.tight, pad_top, pad_bottom, rgb.shape[0])
-            ok, _ = outcome.cut_rows_blank_outside_mask(rgb, ry0, ry1, m.tight, badge.mask)
-            if ok:
-                hits += 1
-                removed_by_page.setdefault(i, []).append((ry0, ry1))
-            else:
-                rejected += 1
+        places, skipped = _page_places(rgb, pages.indexes[i], pages.width, cutter.badge, cutter.pads)
+        hits += len(places)
+        rejected += skipped
+        if places:
+            removed_by_page[i] = [(p.y0, p.y1) for p in places]
+        if cutter.bands and label != cutter.own:
+            looks.extend(
+                Look(label, cbz, p, min(unlike(rows, own) for own in cutter.bands))
+                for p in places
+                for rows in [band(rgb, p)]
+            )
     violation = _kept_violation(
         label,
         layout,
@@ -1258,7 +1466,7 @@ def _scan_one_cbz(
         [w for w, _ in pages.sizes],
         removed_by_page,
     )
-    return hits, rejected, violation
+    return Scan(hits, rejected, violation, max(looks, key=lambda look: look.unlike, default=None))
 
 
 def _run_two_stage_check(
@@ -1266,15 +1474,76 @@ def _run_two_stage_check(
     open_rows: Sequence[db.Row],
     pub_rows: Sequence[db.Row],
     layout: canvas.Layout,
-    tpl: tuple[badges.Badge, tuple[int, int]],
+    cutter: _Cutter,
 ) -> CheckSummary:
-    badge, pads = tpl
     return scan_series_cbzs(
         cfg,
         open_rows,
         pub_rows,
-        lambda label, cbz: _scan_one_cbz(label, cbz, layout, badge, pads),
+        lambda label, cbz: _scan_one_cbz(label, cbz, layout, cutter),
     )
+
+
+def tile_max_h(sheet_w: int) -> int:
+    """Return the tallest tile a preview sheet `sheet_w` px wide holds within `groups` image caps."""
+    return max(1, min(groups.SHEET_LONG_EDGE, groups.SHEET_PIXELS // sheet_w) - 4 - LABEL_H)
+
+
+def stacked_sheets(tiles: Sequence[tuple[str, Image.Image]]) -> list[Image.Image]:
+    """Pack preview tiles 1 per row at 1:1 scale up to `TILE_W`, split within `groups` image caps."""
+    if not tiles:
+        return [Image.new("RGB", (TILE_W, LABEL_H + 4), "white")]
+    width_scaled = [
+        (
+            label,
+            im.resize((round(im.width * s), max(1, round(im.height * s))))
+            if (s := min(1.0, TILE_W / im.width)) < 1
+            else im,
+        )
+        for label, im in tiles
+    ]
+    sheet_w = max(200, max(im.width for _, im in width_scaled) + 8)
+    max_h = LABEL_H + tile_max_h(sheet_w)
+    max_tile_h = max_h - LABEL_H
+    scaled = [
+        (
+            label,
+            im.resize((max(1, round(im.width * (max_tile_h / im.height))), max_tile_h))
+            if im.height > max_tile_h
+            else im,
+        )
+        for label, im in width_scaled
+    ]
+    pages: list[list[tuple[str, Image.Image]]] = []
+    cur: list[tuple[str, Image.Image]] = []
+    cur_h = 0
+    for item in scaled:
+        tile_h = LABEL_H + item[1].height
+        if cur and cur_h + tile_h > max_h:
+            pages.append(cur)
+            cur = []
+            cur_h = 0
+        cur.append(item)
+        cur_h += tile_h
+    if cur:
+        pages.append(cur)
+    out: list[Image.Image] = []
+    for page in pages:
+        total_h = sum(LABEL_H + im.height for _, im in page) + 4
+        sheet = Image.new("RGB", (sheet_w, total_h), "white")
+        draw = ImageDraw.Draw(sheet)
+        y = 0
+        for label, im in page:
+            draw.text((2, y + 2), label, fill=(0, 0, 0))
+            sheet.paste(im, (4, y + LABEL_H))
+            y += LABEL_H + im.height
+        out.append(sheet)
+    return out
+
+
+def marker_path(folder: Path, digest: str, kind: str) -> Path:
+    """Return the file in a `junk resolve` session's folder that marks a proposal's `kind` of sheets as written."""
+    return folder / f"{kind}-{digest}.ok"
 
 
 def _sheet_images(
@@ -1284,9 +1553,13 @@ def _sheet_images(
     anchor: images.Box,
 ) -> tuple[Image.Image, Image.Image]:
     """Return `(unit_im, context_im)` for `decided/` storage and proposal preview."""
+    return Image.fromarray(rgb[y0:y1, :]), _context_image(rgb, y0, y1, anchor, CONTEXT)
+
+
+def _context_image(rgb: np.ndarray, y0: int, y1: int, anchor: images.Box, context: int) -> Image.Image:
+    """Return the cut rows washed grey, with `context` rows above and below and the anchor outlined."""
     h, w = rgb.shape[:2]
-    unit_im = Image.fromarray(rgb[y0:y1, :])
-    c0, c1 = max(0, y0 - CONTEXT), min(h, y1 + CONTEXT)
+    c0, c1 = max(0, y0 - context), min(h, y1 + context)
     ctx_arr = rgb[c0:c1, :].copy()
     ctx_im = Image.fromarray(ctx_arr)
     pg = sheet_draw.SheetPage(c0, c1, 1.0, c1 - c0)
@@ -1296,7 +1569,20 @@ def _sheet_images(
     draw.rectangle((ax0, ay0 - c0, ax1 - 1, ay1 - c0 - 1), outline=ORANGE, width=2)
     draw.line((0, y0 - c0, w - 1, y0 - c0), fill=GREEN, width=2)
     draw.line((0, y1 - c0 - 1, w - 1, y1 - c0 - 1), fill=GREEN, width=2)
-    return unit_im, ctx_im
+    return ctx_im
+
+
+def _place_tiles(label: str, rgb: np.ndarray, place: Place) -> list[tuple[str, Image.Image]]:
+    """Return a cut place as labelled tiles at `TILE_W` px wide at most, split where 1 is taller than a sheet."""
+    im = _context_image(rgb, place.y0, place.y1, place.tight, PREVIEW_CONTEXT)
+    if im.width > TILE_W:
+        im = im.resize((TILE_W, max(1, round(im.height * TILE_W / im.width))))
+    name = f"{label} page {place.page}: rows {place.y0}:{place.y1} go (grey)"
+    step = tile_max_h(TILE_W + 8)
+    return [
+        (name if top == 0 else f"{name}, continued", im.crop((0, top, im.width, min(im.height, top + step))))
+        for top in range(0, im.height, step)
+    ]
 
 
 class _Plan(NamedTuple):
@@ -1313,10 +1599,23 @@ class _Plan(NamedTuple):
     summary: CheckSummary | None
     credits: list[staff_credits.CreditRun]
     digest: str
+    pages: CbzPages
 
     @property
     def clean(self) -> bool:
         return self.summary is not None and not self.summary.stage2_failures and not self.credits
+
+
+def _credits(
+    cfg: config.Config, cv: canvas.Canvas, rows: tuple[int, int], digest: str
+) -> list[staff_credits.CreditRun]:
+    """Return the official staff credits on the cut's canvas rows; none for a proposal already previewed as clean."""
+    active = resolver_store.active_resolve()
+    if active is not None and marker_path(active[1], digest, "preview").is_file():
+        return []
+    return staff_credits.runs_over(
+        lambda r0, r1: canvas.render_rows(cv, r0, r1), (cv.width, cv.height), [rows], cfg["junk"]["ocr_device"]
+    )
 
 
 def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan:
@@ -1367,36 +1666,43 @@ def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan
         )
         _check_dossier_removed(args, refusal_ctx)
         summary = (
-            _run_two_stage_check(cfg, open_rows, pub_rows, inp.layout, (badge, (pad_top, pad_bottom)))
+            _run_two_stage_check(cfg, open_rows, pub_rows, inp.layout, _Cutter(badge, (pad_top, pad_bottom), label, []))
             if run_check
             else None
         )
-        c0, c1 = canvas.from_page_span(cv, lp["page"], y0, y1)
-        credit_runs = staff_credits.runs_over(
-            lambda r0, r1: canvas.render_rows(cv, r0, r1),
-            (cv.width, cv.height),
-            [(c0, c1)],
-            cfg["junk"]["ocr_device"],
-        )
+        form: list[Json] = [
+            "cut",
+            "file" if args.is_file else "chapter",
+            args.chapter,
+            lp["page"],
+            y0,
+            y1,
+            pad_top,
+            pad_bottom,
+            badges.search_key(badge),
+        ]
+        if args.box is not None:
+            form.append(list(args.box))
+        if args.resolves is not None:
+            form.append(["resolves", args.resolves])
+        digest = _digest(form, inp.state, [(args.chapter, content_digest)])
+        credit_runs = _credits(cfg, cv, canvas.from_page_span(cv, lp["page"], y0, y1), digest)
         unit_im, context_im = _sheet_images(rgb, y0, y1, own.tight)
-    form: list[Json] = [
-        "cut",
-        "file" if args.is_file else "chapter",
-        args.chapter,
-        lp["page"],
-        y0,
-        y1,
-        pad_top,
-        pad_bottom,
-        badges.search_key(badge),
-    ]
-    if args.box is not None:
-        form.append(list(args.box))
-    if args.resolves is not None:
-        form.append(["resolves", args.resolves])
-    digest = _digest(form, inp.state, [(args.chapter, content_digest)])
     return _Plan(
-        inp, badge, pad_top, pad_bottom, lp["page"], y0, y1, own, unit_im, context_im, summary, credit_runs, digest
+        inputs=inp,
+        badge=badge,
+        pad_top=pad_top,
+        pad_bottom=pad_bottom,
+        page=lp["page"],
+        y0=y0,
+        y1=y1,
+        own=own,
+        unit_im=unit_im,
+        context_im=context_im,
+        summary=summary,
+        credits=credit_runs,
+        digest=digest,
+        pages=pages,
     )
 
 
@@ -1429,7 +1735,9 @@ def propose(cfg: config.Config, args: CutArgs) -> list[str]:
     """Propose a remembered cut decision, writing only its preview sheet; return lines with its digest."""
     plan = _plan(cfg, args)
     if plan.summary is not None:
-        save_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state, plan.summary.matched_pub_ids)
+        save_proposal_cache(
+            cfg, plan.digest, plan.inputs.key, plan.inputs.state, ProposalCache(plan.summary.matched_pub_ids)
+        )
     out = _save_preview(cfg, args, plan)
     return [
         *_summary_lines(plan, args),
@@ -1518,6 +1826,18 @@ def _write_cut(
     ]
 
 
+def _series_check(cfg: config.Config, args: CutArgs, plan: _Plan, bands: list[_Band]) -> CheckSummary:
+    """Check a planned cut against the series' open chapters and confirmed files as they are now.
+
+    `bands` are the target's own cut rows, which the other files' are compared with.
+    """
+    with db.read_only_snapshot(cfg) as ro:
+        open_rows, pub_rows = load_series_chapters(ro, plan.inputs.series["id"])
+    own = scan_label(args.chapter, is_file=args.is_file)
+    cutter = _Cutter(plan.badge, (plan.pad_top, plan.pad_bottom), own, bands)
+    return _run_two_stage_check(cfg, open_rows, pub_rows, plan.inputs.layout, cutter)
+
+
 def record(
     cfg: config.Config,
     conn: db.Connection,
@@ -1532,15 +1852,192 @@ def record(
     if plan.digest != given:
         msg = f"stale: the inputs digest is {plan.digest} now, not {given}"
         raise workflow.Refused(msg)
-    matched = load_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state)
-    if matched is None:
-        with db.read_only_snapshot(cfg) as ro:
-            open_rows, pub_rows = load_series_chapters(ro, plan.inputs.series["id"])
-        summary = _run_two_stage_check(
-            cfg, open_rows, pub_rows, plan.inputs.layout, (plan.badge, (plan.pad_top, plan.pad_bottom))
-        )
-        matched = summary.matched_pub_ids
+    cached = load_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state)
+    matched = cached.matched_pub_ids if cached is not None else _series_check(cfg, args, plan, []).matched_pub_ids
     return _write_cut(cfg, conn, args, plan, matched)
+
+
+def _own_places[R](cfg: config.Config, args: CutArgs, plan: _Plan, use: Callable[[np.ndarray, Place], R]) -> list[R]:
+    """Return `use` of each place a planned cut's template cuts in its own target, over all its pages.
+
+    Refused when the rows the cut names are not among them.
+    """
+    label = target_label(args.chapter, is_file=args.is_file)
+    pads = (plan.pad_top, plan.pad_bottom)
+
+    def on_page(at: tuple[int, bytes]) -> list[R]:
+        rgb = decode_page(label, at[1])
+        places = _page_places(rgb, at[0], plan.pages.width, plan.badge, pads)[0]
+        if at[0] == plan.page and not any(p.y0 < plan.y1 and plan.y0 < p.y1 for p in places):
+            msg = f"{label}: the template does not cut its own rows {plan.y0}:{plan.y1}: change the rows"
+            raise workflow.Refused(msg)
+        return [use(rgb, p) for p in places]
+
+    found = in_threads(cfg, on_page, list(zip(plan.pages.indexes, plan.pages.raws, strict=True)))
+    return [r for on in found for r in on]
+
+
+def _own_tiles(cfg: config.Config, args: CutArgs, plan: _Plan) -> list[tuple[str, Image.Image]]:
+    """Return the tiles of every place the template cuts in its own target."""
+    label = target_label(args.chapter, is_file=args.is_file)
+    found = _own_places(cfg, args, plan, lambda rgb, p: _place_tiles(label, rgb, p))
+    return [t for tiles in found for t in tiles]
+
+
+def _look_tiles(look: Look) -> list[tuple[str, Image.Image]]:
+    """Return the tiles of the place where another file's cut differs most, read from the file again."""
+    pages = read_cbz(look.cbz)
+    if pages is None:
+        msg = f"{look.label}: its archive cannot be read ({look.cbz.name})"
+        raise workflow.Refused(msg)
+    rgb = decode_page(look.label, pages.raws[pages.indexes.index(look.place.page)])
+    return _place_tiles(f"{look.label} ({look.unlike:.0%} different),", rgb, look.place)
+
+
+def _save_previews(
+    args: CutArgs, plan: _Plan, folder: Path, kind: str, tiles: Sequence[tuple[str, Image.Image]]
+) -> list[str]:
+    """Write a cut's preview sheets into the session's folder; return their `matches:` lines."""
+    stem = f"cut-{target_tag(args.chapter, is_file=args.is_file)}-p{plan.page}-{plan.y0}-{plan.y1}-{kind}"
+    lines: list[str] = []
+    for i, sheet in enumerate(stacked_sheets(tiles), 1):
+        path = folder / f"{stem}-{i}.png"
+        sheet.save(path)
+        lines.append(f"matches: {path}")
+    return lines
+
+
+def _confirm_cached_cut(
+    cfg: config.Config,
+    conn: db.Connection,
+    args: CutArgs,
+    plan: _Plan,
+    cached: ProposalCache,
+) -> tuple[int | None, list[str]]:
+    """Confirm a previewed cut on Call 3 using cached series results, scanning only delta/skipped rows."""
+    if cached.checked_open_ids is None or cached.checked_pub_ids is None:
+        return _confirm_full_cut(cfg, conn, args, plan)
+    with db.read_only_snapshot(cfg) as ro:
+        open_rows, pub_rows = load_series_chapters(ro, plan.inputs.series["id"])
+    checked_open = set(cached.checked_open_ids)
+    checked_pub = set(cached.checked_pub_ids)
+    delta_open = [r for r in open_rows if int(r["id"]) not in checked_open]
+    delta_pub = [r for r in pub_rows if int(r["id"]) not in checked_pub]
+    delta_checked = 0
+    delta_matched: set[int] = set()
+    if delta_open or delta_pub:
+        cutter = _Cutter(
+            plan.badge, (plan.pad_top, plan.pad_bottom), scan_label(args.chapter, is_file=args.is_file), []
+        )
+        delta_summary = _run_two_stage_check(cfg, delta_open, delta_pub, plan.inputs.layout, cutter)
+        if delta_summary.stage2_failures:
+            return None, [
+                *_summary_lines(plan._replace(summary=delta_summary), args),
+                "nothing recorded: the series check refused this cut: change the rows or record no_safe_geometry",
+                f"digest: {plan.digest}",
+            ]
+        delta_checked = delta_summary.open_checked + delta_summary.pub_checked
+        delta_matched = set(delta_summary.matched_pub_ids)
+        plan = plan._replace(summary=delta_summary)
+    current_pub_ids = {int(r["id"]) for r in pub_rows}
+    matched = sorted({i for i in cached.matched_pub_ids if i in current_pub_ids} | delta_matched)
+    act, lines = _write_cut(cfg, conn, args, plan, matched)
+    lines.insert(1, f"series check reused from previous call; {delta_checked} new file(s) checked")
+    return act, lines
+
+
+def _confirm_full_cut(
+    cfg: config.Config,
+    conn: db.Connection,
+    args: CutArgs,
+    plan: _Plan,
+) -> tuple[int | None, list[str]]:
+    summary = _series_check(cfg, args, plan, [])
+    plan = plan._replace(summary=summary)
+    if not plan.clean:
+        return None, [
+            *_summary_lines(plan, args),
+            "nothing recorded: the series check refused this cut: change the rows or record no_safe_geometry",
+            f"digest: {plan.digest}",
+        ]
+    return _write_cut(cfg, conn, args, plan, summary.matched_pub_ids)
+
+
+def _apply_previewed(
+    cfg: config.Config, conn: db.Connection, args: CutArgs, folder: Path
+) -> tuple[int | None, list[str]]:
+    """Preview a cut's own target first; given again, check the series and record when clean.
+
+    A cut that differs in other files is shown there once more before it is recorded, reusing the series check on
+    the 3rd call (scanning only newly added or previously skipped rows).
+    """
+    plan = _plan(cfg, args, run_check=False)
+    marker = marker_path(folder, plan.digest, "preview")
+    if not marker.is_file():
+        sheets = _save_previews(args, plan, folder, "matches", _own_tiles(cfg, args, plan))
+        if plan.credits:
+            tail = "nothing recorded: the rows hold official staff credits: change them or record no_safe_geometry"
+        else:
+            marker.write_text("ok\n", encoding="utf-8")
+            tail = (
+                "preview written (nothing recorded): Read every matches sheet above; if only junk is grey, re-run the"
+                " exact same command to check the series and record, else change the rows or record no_safe_geometry"
+            )
+        return None, [*_summary_lines(plan, args), *sheets, tail, f"digest: {plan.digest}"]
+    shown = marker_path(folder, plan.digest, "others")
+    cache_file = _proposal_cache_dir(cfg) / f"{plan.digest}.json"
+    if shown.is_file():
+        cached = load_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state)
+        act, lines = (
+            _confirm_cached_cut(cfg, conn, args, plan, cached)
+            if cached is not None
+            else _confirm_full_cut(cfg, conn, args, plan)
+        )
+        if act is not None:
+            marker.unlink(missing_ok=True)
+            shown.unlink(missing_ok=True)
+            cache_file.unlink(missing_ok=True)
+        return act, lines
+    summary = _series_check(cfg, args, plan, _own_places(cfg, args, plan, band))
+    plan = plan._replace(summary=summary)
+    if not plan.clean:
+        return None, [
+            *_summary_lines(plan, args),
+            "nothing recorded: the series check refused this cut: change the rows or record no_safe_geometry",
+            f"digest: {plan.digest}",
+        ]
+    differing = sorted((k for k in summary.looks if k.unlike > UNLIKE_MAX), key=lambda k: -k.unlike)[:LOOKS_MAX]
+    if differing:
+        save_proposal_cache(
+            cfg,
+            plan.digest,
+            plan.inputs.key,
+            plan.inputs.state,
+            ProposalCache(
+                summary.matched_pub_ids,
+                list(summary.checked_open_ids),
+                list(summary.checked_pub_ids),
+            ),
+        )
+        sheets = _save_previews(
+            args, plan, folder, "others", [t for tiles in in_threads(cfg, _look_tiles, differing) for t in tiles]
+        )
+        shown.write_text("ok\n", encoding="utf-8")
+        return None, [
+            *_summary_lines(plan, args),
+            *sheets,
+            (
+                "nothing recorded: this cut looks different in the files above: Read every matches sheet; if only junk"
+                " is grey in each, re-run the exact same command to record, else change the rows or record"
+                " no_safe_geometry"
+            ),
+            f"digest: {plan.digest}",
+        ]
+    act, lines = _write_cut(cfg, conn, args, plan, summary.matched_pub_ids)
+    marker.unlink(missing_ok=True)
+    shown.unlink(missing_ok=True)
+    cache_file.unlink(missing_ok=True)
+    return act, lines
 
 
 def apply_if_clean(
@@ -1548,11 +2045,16 @@ def apply_if_clean(
     conn: db.Connection,
     args: CutArgs,
 ) -> tuple[int | None, list[str]]:
-    """Check and record immediately when clean (0 stage-2 failures, 0 staff-credit warnings); else print proposal."""
+    """Check and record immediately when clean (0 stage-2 failures, 0 staff-credit warnings); else print proposal.
+
+    Inside `junk resolve`, the first call only previews the cut in its own target.
+    """
+    if (active := resolver_store.active_resolve()) is not None:
+        return _apply_previewed(cfg, conn, args, active[1])
     plan = _plan(cfg, args)
     matched = plan.summary.matched_pub_ids if plan.summary is not None else []
     if not plan.clean:
-        save_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state, matched)
+        save_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state, ProposalCache(matched))
         out = _save_preview(cfg, args, plan)
         return None, [
             *_summary_lines(plan, args),

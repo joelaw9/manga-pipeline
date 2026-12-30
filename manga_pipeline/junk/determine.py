@@ -5,7 +5,7 @@ Determiner 2 ML gate (`ml_eligible`, `is_unsafe_junk`, `match_acted_ml_sig`, `ap
 - Rule 1 (`auto_rules.RULE_DOMAIN_JUNK`, junk QR codes included): undecided proposed `block`, either in a `strip`
   chapter's end zone OR a `page_end` block, `unit_height <= ocr.MAX_WEAK_PX` (800 px at 1000 px width), no interior
   `gutter`/`break` seam (checking pixel breaks on demand via `seams.interior_seams`), no member inside it, with
-  `domain_hit or qr_junk` (suppression already applied by `propose`).
+  `domain_hit or qr_junk` (suppression already applied by `propose`), and no split-off piece of a `strip` block.
 - Rule 2 (`RULE_BAND_OCR_JUNK`): undecided proposed `page_end` `block` in a `pages` chapter in `zone != 'body'`, with
   a strong keyword hit (not `weak` or `paired`, already suppression-filtered by `propose`),
   `band_metrics['plain_frac'] >= auto_rules.BAND_JUNK_PLAIN_MIN` (0.75), and no recursive `block` descendant judged

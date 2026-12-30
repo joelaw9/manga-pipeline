@@ -239,8 +239,9 @@ class _LoopState:
     carve_attempted: set[tuple[int, int]] = field(default_factory=set)
     carved: list[tuple[int, int]] = field(default_factory=list)
     subsplit_banners: list[tuple[int, int]] = field(default_factory=list)
-    # The rows of each carved `strip` block, each `contains junk` `strip` sub-split, and each `lone_junction` or
-    # `paired_url` `pages` sub-split. Whatever unit lies inside is removed only by a stored decision or an answer.
+    # Each carved `strip` block, each `contains junk` `strip` sub-split, each banner a `strip` sub-split cut off,
+    # and each `lone_junction` or `paired_url` `pages` sub-split. Whatever unit lies inside is removed only by a
+    # decision stored for its picture or by an answer.
     split_off: list[tuple[int, int]] = field(default_factory=list)
     # Split-off junk pieces plus hard-seam `pages` sub-split banners (proposed and guarded from `ocr_stamps` /
     # `_filter_art_page_end`; hard-seam `pages` banners are not in `split_off`).
@@ -248,6 +249,7 @@ class _LoopState:
     # Non-clean remainders of `pages` sub-splits and undecided non-CJ stamped `carve`s: proposed and split-protected.
     split_protected: dict[tuple[int, int], Literal["stamped", "dirty"]] = field(default_factory=dict)
     stamp_rows: dict[int, tuple[int, int]] = field(default_factory=dict)
+    unpainted_stamps: list[Json] = field(default_factory=list)  # {page, rows, reason} of each, native page rows
     ml_kept_ids: set[int] = field(default_factory=set)
 
 
@@ -1016,6 +1018,8 @@ def _build_dossier(
     )
     opts = state.opts
     doc: dict[str, Json] = {"edit": _edit_to_json(ed), "rounds": rounds_run}
+    if state.unpainted_stamps:
+        doc["unpainted_stamps"] = state.unpainted_stamps
     dossier = dossier_store.DossierDraft(
         series_key=opts.series_key,
         chapter_id=opts.chapter_id,
@@ -1653,6 +1657,10 @@ def _existing_overlay_boxes(state: _LoopState) -> dict[int, list[images.Box]]:
     return out
 
 
+ML_STOP = "the ML gate did not clear the unit"
+OPEN_QUESTION = "a question on the unit is open"
+
+
 @dataclass
 class _StampPassState:
     boxes_fn: Callable[[Image.Image], list[ocr.TextBox]]
@@ -1665,6 +1673,17 @@ class _StampPassState:
     cleared_reactive: set[int] = field(default_factory=set)
     evaluated_proactive: set[int] = field(default_factory=set)
     chapter_triggered: bool = False
+    boxes: dict[tuple[int, int], list[ocr.TextBox]] = field(default_factory=dict)
+    stopped: dict[int, str] = field(default_factory=dict)
+    unpainted: list[tuple[str, tuple[tuple[int, int], ...]]] = field(default_factory=list)
+
+
+def _unit_boxes(state: _LoopState, pstate: _StampPassState, u: segment.Unit) -> list[ocr.TextBox]:
+    """Return the text boxes of `u`'s rows, read once per run."""
+    if u["rows"] not in pstate.boxes:
+        im = canvas.render_rows(state.seg.cv, u["rows"][0], u["rows"][1], state.render_cache)
+        pstate.boxes[u["rows"]] = pstate.boxes_fn(im)
+    return pstate.boxes[u["rows"]]
 
 
 def _chapter_stamp_triggered(state: _LoopState) -> bool:
@@ -1864,8 +1883,7 @@ def _check_cleared_margined_leaf(
         or (ev is not None and ev.qr_junk)
     ):
         return False, None
-    im = canvas.render_rows(state.seg.cv, u["rows"][0], u["rows"][1], state.render_cache)
-    boxes = pstate.boxes_fn(im)
+    boxes = _unit_boxes(state, pstate, u)
     res = ocr_stamps.find_stamps(state.seg.cv, u, boxes, pstate.stamp_ctx)
     if not res.matches and res.refused is None and ocr_stamps.residual_clean(state.seg.cv, u, boxes, pstate.stamp_ctx):
         state.final_proposals.pop(uid, None)
@@ -1902,15 +1920,64 @@ def _run_proactive_cached_stamp_pass(state: _LoopState, pstate: _StampPassState)
             continue
         pstate.evaluated_proactive.add(uid)
         if _leaf_or_sole_open_question(state, pstate, u, live_margined.get(uid)):
+            pstate.stopped[uid] = OPEN_QUESTION
             continue
         if not _proactive_ml_passes(pstate, state, u, ev):
+            pstate.stopped[uid] = ML_STOP
             continue
         if cached_res is None:
-            im = canvas.render_rows(state.seg.cv, u["rows"][0], u["rows"][1], state.render_cache)
-            cached_res = ocr_stamps.find_stamps(state.seg.cv, u, pstate.boxes_fn(im), pstate.stamp_ctx)
+            cached_res = ocr_stamps.find_stamps(state.seg.cv, u, _unit_boxes(state, pstate, u), pstate.stamp_ctx)
         if cached_res.matches:
             _record_stamp_matches(state, u, cached_res.matches, pstate.existing_boxes)
             state.final_proposals.pop(uid, None)
+
+
+def _unpainted_reason(
+    state: _LoopState,
+    pstate: _StampPassState,
+    u: segment.Unit,
+    res: ocr_stamps.StampResult,
+    ocr_text: str,
+) -> str | None:
+    """Return why the stamps found in a unit the body scan read stay unpainted, None when they may be painted."""
+    if res.refused is not None:
+        return res.refused
+    has_q = state.opts.has_open_question_fn
+    if has_q is not None and has_q(u["signature"]):
+        return OPEN_QUESTION
+    if res.matches and not _proactive_ml_passes(pstate, state, u, None, ocr_text=ocr_text):
+        return ML_STOP
+    return None
+
+
+def _rows_held(page: canvas.CanvasPage, rows: tuple[int, int]) -> int:
+    return min(rows[1], page["top"] + page["th"]) - max(rows[0], page["top"])
+
+
+def _note_unpainted_stamps(state: _LoopState, pstate: _StampPassState) -> None:
+    """List each address no pass painted on `state.unpainted_stamps`, once, unless it lies on a decided unit."""
+    cv = state.seg.cv
+    for u in sorted(state.active_units, key=lambda item: (item["id"] not in pstate.evaluated_proactive, item["id"])):
+        ev = state.evidence_cache.get(u["id"])
+        if (
+            ev is None
+            or not ocr_stamps.might_contain_stamp(ev.ocr_text)
+            or u["id"] in state.all_resolutions
+            or _is_covered(u["rows"], pstate.merged_taken)
+        ):
+            continue
+        res = ocr_stamps.find_stamps(cv, u, _unit_boxes(state, pstate, u), pstate.stamp_ctx)
+        reason = res.refused or pstate.stopped.get(u["id"], "no stamp pass may paint in this unit")
+        pstate.unpainted.append((reason, res.lines))
+    known = [au["rows"] for au in state.active_units if au["id"] in state.all_resolutions]
+    for reason, lines in pstate.unpainted:
+        for rows in lines:
+            if any(_ranges_overlap(rows, k) for k in known):
+                continue
+            known.append(rows)
+            spans = canvas.box_to_pages(cv, (0, rows[0], cv.width, rows[1]), min_share=0.0)
+            at = max(spans, key=lambda sp: _rows_held(cv.pages[sp.pos], rows))
+            state.unpainted_stamps.append({"page": at.page, "rows": [at.box[1], at.box[3]], "reason": reason})
 
 
 def _run_body_pages_branch(state: _LoopState, pstate: _StampPassState) -> None:
@@ -1935,7 +2002,7 @@ def _run_body_pages_branch(state: _LoopState, pstate: _StampPassState) -> None:
         ):
             continue
         im = canvas.render_rows(cv, page_rows[0], page_rows[1], state.render_cache)
-        boxes = pstate.boxes_fn(im)
+        boxes = pstate.boxes[page_rows] = pstate.boxes_fn(im)
         if not any(ocr_stamps.might_contain_stamp(t) for _, t in boxes):
             continue
         page_unit: segment.Unit = {
@@ -1953,18 +2020,17 @@ def _run_body_pages_branch(state: _LoopState, pstate: _StampPassState) -> None:
             "page_end": None,
             "seams": [],
         }
-        if has_q is not None and has_q(page_unit["signature"]):
-            continue
         res = ocr_stamps.find_stamps(cv, page_unit, boxes, pstate.stamp_ctx)
-        if not res.matches:
-            continue
         if any(
             au["id"] in state.all_resolutions and _ranges_overlap(m.rows, au["rows"]) for m in res.matches for au in ov
         ):
-            continue
-        ocr_text = "\n".join(t for _, t in boxes)
-        if _proactive_ml_passes(pstate, state, page_unit, None, ocr_text=ocr_text):
+            reason = "a stamp of the page lies on a decided unit"
+        else:
+            reason = _unpainted_reason(state, pstate, page_unit, res, "\n".join(t for _, t in boxes))
+        if reason is None:
             _record_stamp_matches(state, page_unit, res.matches, pstate.existing_boxes)
+        else:
+            pstate.unpainted.append((reason, res.lines))
 
 
 def _run_body_blocks_branch(state: _LoopState, pstate: _StampPassState) -> None:
@@ -1983,16 +2049,15 @@ def _run_body_blocks_branch(state: _LoopState, pstate: _StampPassState) -> None:
             or (has_q is not None and has_q(u["signature"]))
         ):
             continue
-        im = canvas.render_rows(cv, u["rows"][0], u["rows"][1], state.render_cache)
-        boxes = pstate.boxes_fn(im)
+        boxes = _unit_boxes(state, pstate, u)
         if not any(ocr_stamps.might_contain_stamp(t) for _, t in boxes):
             continue
         res = ocr_stamps.find_stamps(cv, u, boxes, pstate.stamp_ctx)
-        if not res.matches:
-            continue
-        ocr_text = "\n".join(t for _, t in boxes)
-        if _proactive_ml_passes(pstate, state, u, None, ocr_text=ocr_text):
+        reason = _unpainted_reason(state, pstate, u, res, "\n".join(t for _, t in boxes))
+        if reason is None:
             _record_stamp_matches(state, u, res.matches, pstate.existing_boxes)
+        else:
+            pstate.unpainted.append((reason, res.lines))
 
 
 def _maybe_resolve_ocr_stamps(state: _LoopState) -> None:
@@ -2021,15 +2086,14 @@ def _maybe_resolve_ocr_stamps(state: _LoopState) -> None:
     )
     _run_reactive_stamp_pass(state, pstate)
     _run_proactive_cached_stamp_pass(state, pstate)
-    if (
-        (pstate.chapter_triggered or state.opts.series_has_ocr_stamp)
-        and not state.refused_offers
-        and not state.final_proposals
-    ):
+    if state.refused_offers or state.final_proposals:
+        return
+    if pstate.chapter_triggered or state.opts.series_has_ocr_stamp:
         if state.seg.cv.layout == "pages" and state.seg.cv.split is None:
             _run_body_pages_branch(state, pstate)
         else:
             _run_body_blocks_branch(state, pstate)
+    _note_unpainted_stamps(state, pstate)
 
 
 def _is_unresolved_cj(state: _LoopState, uid: int) -> bool:
@@ -2216,7 +2280,8 @@ def _replace_with_children(
         _retire_subsplit_unit(state, work, target, target.retire_id)
     state.subsplit_clean_remainders.discard(target.scan_rows)
     state.split_protected.pop(target.scan_rows, None)
-    state.split_junk = [r for r in state.split_junk if not propose.within_any(r, [target.scan_rows])]
+    if state.seg.cv.layout == "pages":
+        state.split_junk = [r for r in state.split_junk if not propose.within_any(r, [target.scan_rows])]
     for child in children:
         work.next_id = max(work.next_id, child["id"] + 1)
         work.out_units.append(child)
@@ -2251,7 +2316,7 @@ def _from_cj(
 
 
 def _makes_split_off(state: _LoopState, target: _SubsplitTarget) -> bool:
-    """Tell whether the pieces of a split target are split-off pieces."""
+    """Tell whether every piece of a split target is a split-off piece, and not its banner alone."""
     return _from_cj(state, target.uid, target.retire_id, target.scan_rows) or propose.within_any(
         target.scan_rows, state.split_off
     )
@@ -2266,7 +2331,7 @@ class _SubsplitCommit(NamedTuple):
     cand: subsplit.SubsplitCandidate
     new_children: Sequence[segment.Unit]
     banner_children: list[tuple[int, int]]
-    will_record_split_off: bool
+    split_off_rows: tuple[int, int] | None
     clean_remainders: list[tuple[int, int]]
     protected_remainders: dict[tuple[int, int], Literal["stamped", "dirty"]]
 
@@ -2274,11 +2339,10 @@ class _SubsplitCommit(NamedTuple):
 def _record_split_off(
     state: _LoopState, rows: tuple[int, int], children: Sequence[segment.Unit], junk: Sequence[tuple[int, int]]
 ) -> None:
-    """Record that the block at `rows` was split into `children`, of which those inside `junk` are junk."""
+    """Record the split-off pieces at `rows`, and which of the split's `children` are junk: those inside `junk`."""
     state.split_off.append(rows)
-    # A junk piece that is split again is junk only where its own junk pieces are.
-    kept = [r for r in state.split_junk if not propose.within_any(r, [rows])]
-    state.split_junk = [*kept, *(c["rows"] for c in children if propose.within_any(c["rows"], junk))]
+    # The rows of a junk piece that is split again stay listed: each of its parts may be the rest of the ad.
+    state.split_junk.extend(c["rows"] for c in children if propose.within_any(c["rows"], junk))
 
 
 def _plan_subsplit_commit(
@@ -2293,7 +2357,8 @@ def _plan_subsplit_commit(
         clean: list[tuple[int, int]] = []
         if will_split_off and subsplit.classify_remainder(sub_ctx, cand.remainder_rows) == "clean":
             clean = [c["rows"] for c in new_children if propose.within_any(c["rows"], [cand.remainder_rows])]
-        return _SubsplitCommit(cand, new_children, [], will_split_off, clean, {})
+        split_off_rows = target.scan_rows if will_split_off else cand.banner_rows
+        return _SubsplitCommit(cand, new_children, [], split_off_rows, clean, {})
 
     banner_children = [c["rows"] for c in new_children if propose.within_any(c["rows"], [cand.banner_rows])]
     rem_children = [c["rows"] for c in new_children if propose.within_any(c["rows"], [cand.remainder_rows])]
@@ -2314,7 +2379,8 @@ def _plan_subsplit_commit(
             if skip_protect
             else {r: ("dirty" if cls == "dirty" else "stamped") for r, cls in classed if cls != "clean"}
         )
-    return _SubsplitCommit(cand, new_children, banner_children, will_split_off, clean, protected)
+    split_off_rows = target.scan_rows if will_split_off else None
+    return _SubsplitCommit(cand, new_children, banner_children, split_off_rows, clean, protected)
 
 
 def _commit_subsplit(
@@ -2328,8 +2394,8 @@ def _commit_subsplit(
     if state.seg.cv.layout == "strip":
         state.subsplit_banners.append(commit.cand.banner_rows)
     _replace_with_children(state, work, target, commit.new_children)
-    if commit.will_record_split_off:
-        _record_split_off(state, target.scan_rows, commit.new_children, [commit.cand.banner_rows])
+    if commit.split_off_rows is not None:
+        _record_split_off(state, commit.split_off_rows, commit.new_children, [commit.cand.banner_rows])
     for span in commit.banner_children:
         if span not in state.split_junk:
             state.split_junk.append(span)

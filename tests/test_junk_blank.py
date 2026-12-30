@@ -101,7 +101,7 @@ def test_fill_and_infill_together_are_refused():
 
 
 @budget(load="pure")
-def test_unit_pair_and_infill_matches_sheets_layout_and_pagination():
+def test_unit_pair_and_stacked_sheets_layout_and_pagination():
     """Infill previews stack vertically with 48 px pad and paginate within groups image caps."""
     rgb = np.full((300, 500, 3), 240, dtype=np.uint8)
     box = [100, 80, 260, 140]
@@ -131,7 +131,7 @@ def test_unit_pair_and_infill_matches_sheets_layout_and_pagination():
     assert infill_pair.size == (bw + 96, 2 * (bh + 96) + 4)
 
     tiles = [(f"match {i}", infill_pair) for i in range(10)]
-    sheets = blank.infill_matches_sheets(tiles)
+    sheets = cut.stacked_sheets(tiles)
     assert len(sheets) >= 2
     for sh in sheets:
         assert sh.height <= groups.SHEET_LONG_EDGE
@@ -139,18 +139,18 @@ def test_unit_pair_and_infill_matches_sheets_layout_and_pagination():
 
     # Exact-fit (+4 bottom margin) and single over-tall tiles must stay within groups image caps.
     edge_tiles = [(f"e{i}", Image.new("RGB", (492, 295), "white")) for i in range(5)]
-    edge_sheets = blank.infill_matches_sheets(edge_tiles)
+    edge_sheets = cut.stacked_sheets(edge_tiles)
     assert len(edge_sheets) == 2
     assert all(sh.height <= groups.SHEET_LONG_EDGE for sh in edge_sheets)
     assert all(sh.width * sh.height <= groups.SHEET_PIXELS for sh in edge_sheets)
 
     px_tiles = [(f"p{i}", Image.new("RGB", (960, 279), "white")) for i in range(4)]
-    px_sheets = blank.infill_matches_sheets(px_tiles)
+    px_sheets = cut.stacked_sheets(px_tiles)
     assert len(px_sheets) == 2
     assert all(sh.width * sh.height <= groups.SHEET_PIXELS for sh in px_sheets)
 
     for size in [(696, 1576), (960, 1296)]:
-        tall_sheets = blank.infill_matches_sheets([("tall", Image.new("RGB", size, "white"))])
+        tall_sheets = cut.stacked_sheets([("tall", Image.new("RGB", size, "white"))])
         assert len(tall_sheets) == 1
         assert tall_sheets[0].height <= groups.SHEET_LONG_EDGE
         assert tall_sheets[0].width * tall_sheets[0].height <= groups.SHEET_PIXELS
@@ -773,3 +773,146 @@ def _png_bytes(arr: np.ndarray) -> bytes:
     buf = io.BytesIO()
     Image.fromarray(arr).save(buf, format="PNG")
     return buf.getvalue()
+
+
+@budget(load="db", seconds=30)
+def test_resolve_infill_preview_caps_lama_keeps_flat_and_target_1to1_and_paginates_outlined_grid(
+    site, tmp_path, monkeypatch
+):
+    """Call 1 caps CPU LaMa at 6 infill hits, keeps flat/target 1:1, and paginates remaining outlined crops."""
+    mark_box = (60, 60, 140, 120)
+    plain_target = np.full((300, 300, 3), 255, np.uint8)
+    _draw_mark(plain_target, mark_box)
+    art_pages = []
+    for _ in range(10):
+        pg = np.full((300, 300, 3), 200, np.uint8)
+        pg[::4, :] = 60  # textured art -> ring < 98% -> infill hit
+        _draw_mark(pg, mark_box)
+        art_pages.append(pg)
+
+    ch = _write_pages(site, plain_target, *art_pages)
+    resolve_dir = tmp_path / "resolve"
+    resolver_store.write_scope(resolve_dir, "r1", ["Alpha"], [])
+    monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, "r1")
+    monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(resolve_dir))
+
+    inpaint_calls: list[int] = []
+
+    def _stub_inpainter(patch_rgb, _mask):
+        inpaint_calls.append(1)
+        return patch_rgb.copy()
+
+    monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: _stub_inpainter)
+    args = blank.parse(f"{ch}:0", "60,60,140,120", None, None, blank.BlankOptions(infill=True))
+    with closing(db.connect(site.cfg)) as conn:
+        act, lines = blank.apply_if_clean(site.cfg, conn, args)
+    assert act is None
+    assert len(inpaint_calls) == blank.RESOLVE_INFILL_PREVIEW_MAX
+    assert any("LaMa rendered 6 of 10 infill hits (remaining 4 shown as outlined crops)" in ln for ln in lines), lines
+    match_paths = [Path(ln.split("matches: ", 1)[1]) for ln in lines if ln.startswith("matches: ")]
+    other_paths = [p for p in match_paths if "other-matches" in p.name]
+    stacked_paths = [p for p in match_paths if "other-matches" not in p.name]
+    assert stacked_paths, match_paths
+    assert other_paths, match_paths
+    for op in other_paths:
+        with Image.open(op) as im:
+            assert max(im.size) <= groups.SHEET_LONG_EDGE
+            assert im.width * im.height <= groups.SHEET_PIXELS
+
+    # Flat-only chapter with 0 infill hits writes matches.png and omits other-matches, never loading LaMa.
+    for ok_marker in resolve_dir.glob("*.ok"):
+        ok_marker.unlink()
+    inpaint_calls.clear()
+    flat_ch = _write_pages(site, plain_target, plain_target)
+    flat_args = blank.parse(f"{flat_ch}:0", "60,60,140,120", None, None, blank.BlankOptions(infill=True))
+    with closing(db.connect(site.cfg)) as conn:
+        act, flat_lines = blank.apply_if_clean(site.cfg, conn, flat_args)
+    assert act is None
+    assert inpaint_calls == []
+    flat_match_paths = [Path(ln.split("matches: ", 1)[1]) for ln in flat_lines if ln.startswith("matches: ")]
+    assert flat_match_paths
+    assert not any("other-matches" in p.name for p in flat_match_paths)
+    with Image.open(flat_match_paths[0]) as im:
+        assert im.height > im.width, "flat hits remain stacked vertically at 1:1"
+
+
+@budget(load="db", seconds=30)
+def test_resolve_infill_ranking_ineligible_orange_and_other_matches_pagination(site, tmp_path, monkeypatch):
+    """Named infill target wins slot 0; lowest grad fills next 5; overflow=red, ineligible=orange, paginated >= 2."""
+    mask_ok = images.mask_text(np.ones((60, 80), bool))
+    mask_big = images.mask_text(np.ones((680, 280), bool))
+    grads = [0.95, 0.90, 0.30, 0.85, 0.40, 0.80, 0.50, 0.99, 0.60]
+    pages_arr: list[np.ndarray] = []
+    for i in range(9):
+        pg = np.full((300, 300, 3), (100 + i, 120, 140), np.uint8)
+        if i == 7:
+            _draw_mark(pg, (60, 60, 140, 120))
+        pages_arr.append(pg)
+    pages_arr.extend(np.full((700, 300, 3), (100 + i, 120, 140), np.uint8) for i in (9, 10))
+
+    ch = _write_pages(site, *pages_arr)
+    resolve_dir = tmp_path / "resolve"
+    resolver_store.write_scope(resolve_dir, "r1", ["Alpha"], [])
+    monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, "r1")
+    monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(resolve_dir))
+
+    def _fake_find(rgb, _badges, _width):
+        idx = int(rgb[0, 0, 0]) - 100
+        if idx in (9, 10):
+            m = badges.Match(
+                badge=0,
+                tight=(10, 10, 290, 690),
+                box=(10, 10, 290, 690),
+                fill=(100, 120, 140),
+                ring_frac=0.5,
+                delta=5.0,
+                corr=0.9,
+                mask=mask_big,
+                flat=False,
+                shape=False,
+                grad=0.10,
+            )
+            return badges.Finds([], [m])
+        m = badges.Match(
+            badge=0,
+            tight=(60, 60, 140, 120),
+            box=(60, 60, 140, 120),
+            fill=(100, 120, 140),
+            ring_frac=0.5,
+            delta=5.0,
+            corr=0.9,
+            mask=mask_ok,
+            flat=False,
+            shape=False,
+            grad=grads[idx],
+        )
+        return badges.Finds([], [m])
+
+    rendered_pages: list[int] = []
+
+    def _stub_inpainter(patch_rgb, _mask):
+        rendered_pages.append(int(patch_rgb[0, 0, 0]) - 100)
+        return patch_rgb.copy()
+
+    monkeypatch.setattr(badges, "find", _fake_find)
+    monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: _stub_inpainter)
+    args = blank.parse(f"{ch}:7", "60,60,140,120", None, None, blank.BlankOptions(infill=True))
+    with closing(db.connect(site.cfg)) as conn:
+        act, lines = blank.apply_if_clean(site.cfg, conn, args)
+    assert act is None
+    # Target page 7 (grad 0.99) + 5 lowest grads: 2 (0.30), 4 (0.40), 6 (0.50), 8 (0.60), 5 (0.80).
+    assert sorted(rendered_pages) == [2, 4, 5, 6, 7, 8]
+    assert any("LaMa rendered 6 of 9 infill hits (remaining 3 shown as outlined crops)" in ln for ln in lines), lines
+    other_paths = [Path(ln.split("matches: ", 1)[1]) for ln in lines if "other-matches" in ln]
+    assert len(other_paths) >= 2, other_paths
+    has_red = False
+    has_orange = False
+    for op in other_paths:
+        with Image.open(op) as im:
+            assert max(im.size) <= groups.SHEET_LONG_EDGE
+            assert im.width * im.height <= groups.SHEET_PIXELS
+            arr = np.asarray(im)
+            has_red = has_red or bool(np.all(arr == blank.FOUND, axis=2).any())
+            has_orange = has_orange or bool(np.all(arr == blank.SKIPPED, axis=2).any())
+    assert has_red, "overflow eligible hits must be outlined in FOUND red"
+    assert has_orange, "ineligible hits must be outlined in SKIPPED orange"

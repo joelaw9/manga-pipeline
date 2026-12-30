@@ -144,6 +144,7 @@ class Match:
     shape: bool
     # a shape match's scaled polygon at its tight box: the pixels no other match may share (find, footprint_overlaps)
     polygon: NDArray[np.bool_] | None = field(default=None, compare=False, repr=False)
+    grad: float = 0.0  # Sobel gradient correlation for solid shape matches; 0 otherwise
 
 
 def luma(rgb: NDArray[np.uint8]) -> NDArray[np.uint8]:
@@ -607,7 +608,20 @@ def _claim(state: _Search, s: _Sighting) -> None:
         return
     fill, frac = ring
     box, mask = paint
-    m = Match(s.badge, s.tight, box, b.fill or fill, frac, s.delta, s.corr, mask, flat=True, shape=True, polygon=b.mask)
+    m = Match(
+        s.badge,
+        s.tight,
+        box,
+        b.fill or fill,
+        frac,
+        s.delta,
+        s.corr,
+        mask,
+        flat=True,
+        shape=True,
+        polygon=b.mask,
+        grad=s.grad,
+    )
     (state.skipped if _on_art(b, frac) else state.found).append(m)
     state.taken[y0:y1, x0:x1] |= b.mask
 

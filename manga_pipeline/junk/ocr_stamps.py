@@ -5,9 +5,10 @@ building either filled-pill or sparse per-line dilated masks ready for LaMa ONNX
 
 Pill profiles scale padding from anchor character width (`cw = (ax1 - ax0) / max(1, len(norm))`) with an 8 px
 minimum LaMa clearance floor; `asura` selects icon side from left/right Sobel gradient density
-on the native page. All-or-nothing refusal per unit: refuses the entire unit if any anchor splits across pages
-(including <20% slivers via `canvas.box_to_pages(..., min_share=0.0)`), any padded stamp crosses onto a neighboring
-page (the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
+on the native page. An anchor touching an existing overlay is painted already and skipped. All-or-nothing refusal per
+unit: refuses the entire unit if any other anchor splits across pages (including <20% slivers via
+`canvas.box_to_pages(..., min_share=0.0)`), any padded stamp crosses onto a neighboring page
+(the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
 (`ocr.text_hits(residual, 0, words)`), pure-junk domain, or unsuppressed promo phrase, any stamp overlaps a non-stamp
 OCR box within `STORY_OCR_MARGIN` px, exceeds its profile's size/area cap, fails `outcome.infill_safety_for_size`, or
 has drawn ink crossing its mask's edge on plain ground (`_ink_crosses_edge`).
@@ -106,7 +107,8 @@ PROFILES: tuple[StampProfile, ...] = (
     StampProfile(
         name="violet",
         anchor=re.compile(r"^[\W_]*(?:https?://)?(?:w{3,4}\.)?violetscans[.,:]?(?:org|com)[\W_]*$", re.IGNORECASE),
-        companions=(re.compile(r"^read\s+(?:this\s+series\s+)?(?:only\s+)?at:?$", re.IGNORECASE),),
+        # OCR reads the colon as a letter.
+        companions=(re.compile(r"^read\s+(?:this\s+series\s+)?(?:only\s+)?at[:!.il1]?$", re.IGNORECASE),),
         mode="pill",
         pad_l=8.5,
         pad_r=4.0,
@@ -194,7 +196,10 @@ PROFILES: tuple[StampProfile, ...] = (
     StampProfile(
         name="acloudmerge",
         anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?acloudmerge[.,:]?com[\W_]*$", re.IGNORECASE),
-        companions=(),
+        companions=(
+            re.compile(r"^colamanga(?:\s*[.,]?\s*com?)?$", re.IGNORECASE),
+            re.compile(r"^[.,]?\s?com$", re.IGNORECASE),
+        ),
         mode="lines",
     ),
     StampProfile(
@@ -282,10 +287,11 @@ class StampMatch(NamedTuple):
 
 
 class StampResult(NamedTuple):
-    """Outcome of `find_stamps` for 1 unit."""
+    """Outcome of `find_stamps` for 1 unit; `lines`: the canvas rows of each address not painted before."""
 
     matches: tuple[StampMatch, ...]
     refused: str | None = None
+    lines: tuple[tuple[int, int], ...] = ()
 
 
 class _NativeBox(NamedTuple):
@@ -350,8 +356,10 @@ def _project_unit_boxes(
     ocr_boxes: Sequence[ocr.TextBox],
     taken_ranges: Sequence[tuple[int, int]],
     existing_overlays: Mapping[int, Sequence[images.Box]],
-) -> tuple[list[_NativeBox], str | None]:
+) -> tuple[list[_NativeBox], tuple[tuple[int, int], ...], str | None]:
     items: list[_NativeBox] = []
+    lines: list[tuple[int, int]] = []
+    split = False
     for idx, (local_box, raw_text, norm) in enumerate(_dedup_boxes(ocr_boxes)):
         lx0, ly0, lx1, ly1 = local_box
         cbox: images.Box = (lx0, ly0 + top, lx1, ly1 + top)
@@ -360,13 +368,15 @@ def _project_unit_boxes(
         spans = canvas.box_to_pages(cv, cbox, min_share=0.0)
         if not spans:
             continue
-        if any(p.anchor.match(norm) for p in PROFILES) and len(spans) > 1:
-            return [], "stamp anchor spans multiple pages"
-        for sp in spans:
-            if any(_boxes_overlap(sp.box, ob) for ob in existing_overlays.get(sp.page, ())):
-                continue
-            items.append(_NativeBox(idx, sp.pos, sp.page, sp.box, raw_text, norm))
-    return items, None
+        bare = [sp for sp in spans if not any(_boxes_overlap(sp.box, ob) for ob in existing_overlays.get(sp.page, ()))]
+        if _match_profile(norm) is not None:
+            if len(bare) < len(spans):
+                continue  # painted already; OCR may read its line a few rows over a page seam
+            lines.append((cbox[1], cbox[3]))
+            if len(spans) > 1:
+                split = True
+        items.extend(_NativeBox(idx, sp.pos, sp.page, sp.box, raw_text, norm) for sp in bare)
+    return items, tuple(lines), "stamp anchor spans multiple pages" if split else None
 
 
 def _match_profile(norm: str) -> StampProfile | None:
@@ -645,7 +655,7 @@ def residual_clean(
     ctx: StampContext,
 ) -> bool:
     """Return whether `unit`'s non-taken, non-overlaid OCR boxes hold no junk keyword, domain, or promo phrase."""
-    items, proj_err = _project_unit_boxes(
+    items, _, proj_err = _project_unit_boxes(
         cv,
         unit["rows"][0],
         ocr_boxes,
@@ -662,7 +672,7 @@ def find_stamps(
     ctx: StampContext,
 ) -> StampResult:
     """Detect and validate all OCR-anchored stamps inside `unit`; refuses all-or-nothing on any hazard."""
-    items, proj_err = _project_unit_boxes(
+    items, lines, proj_err = _project_unit_boxes(
         cv,
         unit["rows"][0],
         ocr_boxes,
@@ -670,19 +680,19 @@ def find_stamps(
         ctx.existing_overlays or {},
     )
     if proj_err is not None:
-        return StampResult((), proj_err)
+        return StampResult((), proj_err, lines)
     clusters, used_indices = _cluster_anchors(items)
     if not clusters:
         return StampResult(())
     residual_err = _check_residual(items, used_indices, ctx.words, ctx.domains)
     if residual_err is not None:
-        return StampResult((), residual_err)
+        return StampResult((), residual_err, lines)
 
     build_ctx = _StampBuildCtx(cv, items, ctx.native_cache)
     matches: list[StampMatch] = []
     for anchor, prof, comps in clusters:
         built = _build_one_stamp(anchor, comps, prof, used_indices, build_ctx)
         if isinstance(built, str):
-            return StampResult((), built)
+            return StampResult((), built, lines)
         matches.append(built)
-    return StampResult(tuple(matches))
+    return StampResult(tuple(matches), None, lines)

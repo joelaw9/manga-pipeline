@@ -2,13 +2,18 @@
 
 import io
 import json
+import threading
+import time
 import zipfile
 from contextlib import closing
+from functools import partial
 from pathlib import Path
+from typing import Any, cast
 
+import cv2
 import numpy as np
 import pytest
-from PIL import Image
+from PIL import Image, ImageCms
 
 from manga_pipeline import archive, cli, config, db, edit, images, workflow
 from manga_pipeline.junk import (
@@ -383,6 +388,102 @@ def test_pre_store_check_scales_padding_to_target_file_width(site, run):
     code, out, err = run("junk", "cut", str(ch), "100:270")
     assert code == 0, err
     assert "published files: checked 2, 0 clean hit(s), 1 non-blank skipped" in out, out
+
+
+@budget(load="pure")
+def test_series_scan_on_threads_gives_the_serial_summary_and_raises_a_share_error(monkeypatch, tmp_path):
+    """The files are read several at once, yet counted in their own order; an error of 1 file ends the scan."""
+    cfg: Any = {"convert": {"workers": 4}}
+    results = {
+        "chapter 1": cut.Scan(1, 0, None),
+        "chapter 2": cut.Scan(0, 2, "chapter 2: would drop all 1 content pages"),
+        "published file 11": cut.Scan(2, 1, None),
+        "published file 12": None,
+        "published file 14": cut.Scan(1, 0, "published file 14: would leave 0 px"),
+    }
+    monkeypatch.setattr(cut, "_chapter_cbz", lambda _cfg, _row: tmp_path)
+    monkeypatch.setattr(cut, "published_cbz", lambda _cfg, row: None if row["id"] == 13 else tmp_path)
+    open_rows = [db.row(id=i) for i in (1, 2)]
+    pub_rows = [db.row(id=i) for i in (11, 12, 13, 14)]
+
+    def scan_one(label, _cbz):
+        time.sleep(0.02 if label == "chapter 1" else 0)  # the first file finishes last
+        return results[label]
+
+    got = cut.scan_series_cbzs(cfg, open_rows, pub_rows, scan_one)
+    assert got == cut.CheckSummary(
+        open_checked=2,
+        open_hits=1,
+        open_rejected=2,
+        pub_checked=2,
+        pub_hits=3,
+        pub_rejected=1,
+        matched_pub_ids=[11, 14],
+        stage2_failures=["chapter 2: would drop all 1 content pages", "published file 14: would leave 0 px"],
+        skipped=["published file 12 (unreadable)", "published file 13 (unavailable)"],
+        checked_open_ids=(1, 2),
+        checked_pub_ids=(11, 14),
+    )
+
+    def lost(label, _cbz):
+        if label == "published file 11":
+            raise ConnectionError(label)
+        return results[label]
+
+    with pytest.raises(ConnectionError, match="published file 11"):
+        cut.scan_series_cbzs(cfg, open_rows, pub_rows, lost)
+
+
+@budget(load="pure")
+def test_in_threads_runs_calls_at_once_and_starts_none_after_an_error(request):
+    """`convert.workers` calls overlap, OpenCV's own threads off; after an error the waiting calls never run."""
+    request.addfinalizer(partial(cv2.setNumThreads, cv2.getNumThreads()))
+    cv2.setNumThreads(3)
+    both = threading.Barrier(2, timeout=10)
+
+    def meet(_item):
+        both.wait()
+        return cv2.getNumThreads()
+
+    assert cut.in_threads(cast("Any", {"convert": {"workers": 2}}), meet, [1, 2]) == [1, 1]
+    ran = []
+
+    def fail(item):
+        ran.append(item)
+        time.sleep(0.01)
+        raise ConnectionError(item)
+
+    with pytest.raises(ConnectionError, match="0"):
+        cut.in_threads(cast("Any", {"convert": {"workers": 1}}), fail, list(range(50)))
+    assert len(ran) < 25
+    assert cv2.getNumThreads() == 3, "OpenCV's own threads are given back, after an error too"
+
+
+@budget(load="pure")
+def test_unlike_lays_2_cuts_anchor_on_anchor_whatever_rows_are_clipped():
+    """The same banner is alike when a page edge clips its rows, and a cut a few rows high still has a share."""
+
+    def band(rgb, y0, y1, anchor):
+        return cut.band(rgb, cut.Place(0, y0, y1, (0, anchor, rgb.shape[1], y1)))
+
+    rng = np.random.default_rng(3)
+    page = np.repeat(rng.choice([0, 255], (1000, 1, 1)), 400, axis=1).repeat(3, axis=2).astype(np.uint8)
+    page = page.repeat(8, axis=0)[:1000]
+    whole = band(page, 200, 400, 300)
+    assert cut.unlike(whole, whole) == 0
+    assert cut.unlike(whole, band(page[260:], 0, 140, 40)) == 0, "60 rows above the anchor are cut off"
+    other = page.copy()
+    other[320:360, 200:] = 255 - other[320:360, 200:]
+    assert cut.unlike(whole, band(other, 200, 400, 300)) == pytest.approx(0.1, abs=0.02)
+    thin = band(page, 300, 308, 302)
+    assert len(thin.gray) == 4
+    assert cut.unlike(thin, thin) == 0
+    assert cut.unlike(thin, band(255 - page, 300, 308, 302)) > cut.UNLIKE_MAX
+    line = np.full((28, 800, 3), 255, np.uint8)  # 7 rows once small: blank, 5 of text, blank
+    line[4:24, 100:500] = 0
+    more = line.copy()
+    more[4:24, 600:700] = 0
+    assert cut.unlike(band(line, 0, 28, 0), band(more, 0, 28, 0)) > cut.UNLIKE_MAX, "a blank row must not stand for all"
 
 
 @budget(load="db", seconds=30)
@@ -865,3 +966,268 @@ def test_seams_strip_cover_page_reports_archive_junction_indexes(site):
     lines = cut.seams_sheet(site.cfg, [str(pf_id), "500:700"], is_file=True)
     assert any("(p1->p2)" in ln for ln in lines), lines
     assert not any("(p2->p3)" in ln for ln in lines), lines
+
+
+def _encode_vp8_and_zero_flag_vp8x() -> tuple[np.ndarray, bytes, bytes]:
+    rng = np.random.default_rng(7)
+    arr = rng.integers(0, 256, (65, 83, 3), dtype=np.uint8)
+    vp8_buf = io.BytesIO()
+    Image.fromarray(arr, mode="RGB").save(vp8_buf, format="WEBP", quality=85)
+    vp8_raw = vp8_buf.getvalue()
+    vp8x_chunk = (
+        b"VP8X" + (10).to_bytes(4, "little") + b"\x00" * 4 + (82).to_bytes(3, "little") + (64).to_bytes(3, "little")
+    )
+    vp8x_body = b"WEBP" + vp8x_chunk + vp8_raw[12:]
+    vp8x_zero = b"RIFF" + len(vp8x_body).to_bytes(4, "little") + vp8x_body
+    return arr, vp8_raw, vp8x_zero
+
+
+def _spy_decoders(monkeypatch) -> tuple[list[int], list[int]]:
+    cv_calls: list[int] = []
+    pil_calls: list[int] = []
+    real_imdecode = cut.cv2.imdecode
+    real_open_flat = cut.images.open_flat
+    monkeypatch.setattr(cut.cv2, "imdecode", lambda buf, flags: (cv_calls.append(flags), real_imdecode(buf, flags))[1])
+    monkeypatch.setattr(cut.images, "open_flat", lambda raw: (pil_calls.append(1), real_open_flat(raw))[1])
+    return cv_calls, pil_calls
+
+
+@budget(load="pure")
+def test_decode_scan_page_uses_cv2_fast_path_for_static_vp8_and_zero_flag_vp8x(monkeypatch):
+    """Static VP8 (odd dims) and zero-flag VP8X use OpenCV matching open_flat without calling Pillow."""
+    _, vp8_raw, vp8x_zero = _encode_vp8_and_zero_flag_vp8x()
+    real_open_flat = cut.images.open_flat
+    expected_vp8 = np.asarray(real_open_flat(vp8_raw)[0].convert("RGB"))
+    expected_vp8x = np.asarray(real_open_flat(vp8x_zero)[0].convert("RGB"))
+    cv_calls, pil_calls = _spy_decoders(monkeypatch)
+
+    assert vp8_raw[12:16] == b"VP8 "
+    np.testing.assert_array_equal(cut.decode_scan_page(vp8_raw), expected_vp8)
+    assert cv_calls == [cv2.IMREAD_COLOR_RGB]
+    assert pil_calls == []
+
+    cv_calls.clear()
+    assert vp8x_zero[12:16] == b"VP8X"
+    assert vp8x_zero[20] == 0
+    np.testing.assert_array_equal(cut.decode_scan_page(vp8x_zero), expected_vp8x)
+    assert cv_calls == [cv2.IMREAD_COLOR_RGB]
+    assert pil_calls == []
+
+
+@budget(load="pure")
+def test_decode_scan_page_falls_back_to_open_flat_on_flagged_vp8x_png_errors_and_corrupt(monkeypatch):
+    """Flagged VP8X (alpha/ICC), PNG, and cv2.error fall back to open_flat; corrupt WebP raises DECODE_ERRORS."""
+    arr, vp8_raw, _ = _encode_vp8_and_zero_flag_vp8x()
+    im = Image.fromarray(arr, mode="RGB")
+    real_imdecode = cut.cv2.imdecode
+    real_open_flat = cut.images.open_flat
+    expected_vp8 = np.asarray(real_open_flat(vp8_raw)[0].convert("RGB"))
+
+    alpha_buf = io.BytesIO()
+    Image.fromarray(np.full((64, 80, 4), (0, 0, 255, 128), dtype=np.uint8), mode="RGBA").save(
+        alpha_buf, format="WEBP", quality=85
+    )
+    alpha_raw = alpha_buf.getvalue()
+    expected_alpha = np.asarray(real_open_flat(alpha_raw)[0].convert("RGB"))
+
+    icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
+    icc_buf = io.BytesIO()
+    im.save(icc_buf, format="WEBP", quality=85, icc_profile=icc)
+    icc_raw = icc_buf.getvalue()
+    expected_icc = np.asarray(real_open_flat(icc_raw)[0].convert("RGB"))
+
+    png_buf = io.BytesIO()
+    im.save(png_buf, format="PNG")
+    cv_calls, pil_calls = _spy_decoders(monkeypatch)
+
+    for raw, expected in [(alpha_raw, expected_alpha), (icc_raw, expected_icc)]:
+        assert raw[12:16] == b"VP8X"
+        assert raw[20] != 0
+        cv_calls.clear()
+        pil_calls.clear()
+        np.testing.assert_array_equal(cut.decode_scan_page(raw), expected)
+        assert cv_calls == []
+        assert pil_calls == [1]
+
+    cv_calls.clear()
+    pil_calls.clear()
+    np.testing.assert_array_equal(cut.decode_scan_page(png_buf.getvalue()), arr)
+    assert cv_calls == []
+    assert pil_calls == [1]
+
+    def _boom(_buf, _flags):
+        msg = "boom"
+        raise cv2.error(msg)
+
+    monkeypatch.setattr(cut.cv2, "imdecode", _boom)
+    pil_calls.clear()
+    np.testing.assert_array_equal(cut.decode_scan_page(vp8_raw), expected_vp8)
+    assert pil_calls == [1]
+
+    monkeypatch.setattr(cut.cv2, "imdecode", real_imdecode)
+    corrupt = b"RIFF" + (12).to_bytes(4, "little") + b"WEBP" + b"VP8 " + b"\x00" * 4
+    with pytest.raises(images.DECODE_ERRORS):
+        cut.decode_scan_page(corrupt)
+
+
+def _setup_cut_cache(site, tmp_path, monkeypatch):
+    page = _banner_page(height=1200, y=100, banner_h=80, seed=77)
+    other = page.copy()
+    other[124:156, 115:182] = 205  # inside the banner mask so cut_rows_blank_outside_mask passes and unlike > 5%
+    site.world.kavita_series("CutCache", layout="pages")
+    site.mangas["CutCache"] = site.world.manga("CutCache")
+    _download_chapter(site, _cbz([page, page]), series="CutCache", layout="pages")
+    pf1 = _publish_cbz(site, "CutCache", _cbz([page, page]), name="ch001.cbz")
+    pf2 = _publish_cbz(site, "CutCache", _cbz([page, other]), name="ch002.cbz")
+    with closing(db.connect(site.cfg)) as conn:
+        sid = db.one_row(conn, "SELECT id FROM series WHERE rules_key = 'CutCache'")[0]
+        initial_open, initial_pub = cut.load_series_chapters(conn, sid)
+    missing_path = config.abs_path(site.cfg["paths"]["library"]) / "CutCache" / "ch_skip.cbz"
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        pf_skip = int(
+            db.one_row(
+                conn,
+                """INSERT INTO published_file (series_id, library_path, identity, state, origin)
+                VALUES (%s, %s, %s, 'confirmed', 'pipeline') RETURNING id""",
+                (sid, config.to_stored(site.cfg, missing_path), json.dumps(["", None, None, "skip", ""])),
+            )[0]
+        )
+    resolve_dir = tmp_path / "resolve"
+    resolver_store.write_scope(resolve_dir, "r1", ["CutCache"], [])
+    monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, "r1")
+    monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(resolve_dir))
+    return page, pf1, pf2, pf_skip, missing_path, initial_open, initial_pub
+
+
+def _reset_cut_rows(conn) -> None:
+    conn.execute("DELETE FROM reach")
+    conn.execute("DELETE FROM act_row")
+    conn.execute("DELETE FROM decision_key")
+    conn.execute("DELETE FROM decision WHERE found_by = 'search'")
+    conn.execute("DELETE FROM act")
+
+
+def _record_three_calls(cfg, conn, args, opened: list[Path], *, mutate=None) -> tuple[int | None, list[str]]:
+    assert cut.apply_if_clean(cfg, conn, args)[0] is None
+    opened.clear()
+    assert cut.apply_if_clean(cfg, conn, args)[0] is None
+    if mutate is not None:
+        mutate()
+    opened.clear()
+    return cut.apply_if_clean(cfg, conn, args)
+
+
+@budget(load="db", seconds=30)
+def test_apply_previewed_reuses_cache_scans_only_new_or_skipped_files_and_falls_back_when_missing(
+    site, tmp_path, monkeypatch
+):
+    """Call 3 reuses ProposalCache, rescans only newly added or previously skipped files, and falls back if deleted."""
+    page, pf1, pf2, pf_skip, missing_path, initial_open, initial_pub = _setup_cut_cache(site, tmp_path, monkeypatch)
+    args = cut.parse(f"{pf1}:0", "90:190", is_file=True)
+    opened: list[Path] = []
+    real_read = cut.read_cbz
+    monkeypatch.setattr(cut, "read_cbz", lambda cbz, **kw: (opened.append(cbz), real_read(cbz, **kw))[1])
+    band_calls: list[int] = []
+    real_band = cut.band
+    monkeypatch.setattr(cut, "band", lambda rgb, p: (band_calls.append(1), real_band(rgb, p))[1])
+    assert len(initial_open) == 1
+    assert len(initial_pub) >= 2
+
+    with closing(db.connect(site.cfg)) as conn:
+        # Case A: unchanged series with pf_skip still unavailable -> Call 3 checks 0 CBZs and prints skipped line.
+        act, lines = _record_three_calls(site.cfg, conn, args, opened)
+        assert act is not None
+        assert {p.name for p in opened} == {"ch001.cbz"}
+        assert any("series check reused from previous call; 0 new file(s) checked" in ln for ln in lines), lines
+        assert any(f"skipped: published file {pf_skip} (unavailable)" in ln for ln in lines), lines
+        assert {r[0] for r in conn.execute("SELECT published_file_id FROM reach").fetchall()} == {pf1, pf2}
+        _reset_cut_rows(conn)
+
+        # Case B: previously skipped pf_skip becomes readable + new pf3 confirmed -> Call 3 scans both only.
+        pf3_ids: list[int] = []
+
+        def _add_files() -> None:
+            missing_path.write_bytes(_cbz([page, page]))
+            pf3_ids.append(_publish_cbz(site, "CutCache", _cbz([page, page]), name="ch003.cbz"))
+
+        act, lines = _record_three_calls(site.cfg, conn, args, opened, mutate=_add_files)
+        assert act is not None
+        assert {p.name for p in opened} == {"ch001.cbz", "ch_skip.cbz", "ch003.cbz"}
+        assert any("series check reused from previous call; 2 new file(s) checked" in ln for ln in lines), lines
+        assert {r[0] for r in conn.execute("SELECT published_file_id FROM reach").fetchall()} == {
+            pf1,
+            pf2,
+            pf_skip,
+            pf3_ids[0],
+        }
+        _reset_cut_rows(conn)
+
+        # Case C: unchanged series with no skipped files -> Call 3 checks 0 new files and drops unconfirmed cached IDs.
+        def _drop_pf3() -> None:
+            conn.execute("UPDATE published_file SET state = 'unconfirmed' WHERE id = %s", (pf3_ids[0],))
+
+        act, lines = _record_three_calls(site.cfg, conn, args, opened, mutate=_drop_pf3)
+        assert act is not None
+        assert {p.name for p in opened} == {"ch001.cbz"}
+        assert any("series check reused from previous call; 0 new file(s) checked" in ln for ln in lines), lines
+        assert {r[0] for r in conn.execute("SELECT published_file_id FROM reach").fetchall()} == {pf1, pf2, pf_skip}
+
+
+@budget(load="db", seconds=30)
+def test_apply_previewed_delta_refusal_and_cache_fallbacks(site, tmp_path, monkeypatch):
+    """Missing or legacy cache falls back to full scan; a delta file failing Stage 2 refuses without recording."""
+    _, pf1, _, _, _, initial_open, initial_pub = _setup_cut_cache(site, tmp_path, monkeypatch)
+    args = cut.parse(f"{pf1}:0", "90:190", is_file=True)
+    opened: list[Path] = []
+    real_read = cut.read_cbz
+    monkeypatch.setattr(cut, "read_cbz", lambda cbz, **kw: (opened.append(cbz), real_read(cbz, **kw))[1])
+    band_calls: list[int] = []
+    real_band = cut.band
+    monkeypatch.setattr(cut, "band", lambda rgb, p: (band_calls.append(1), real_band(rgb, p))[1])
+    assert len(initial_open) == 1
+    assert len(initial_pub) >= 2
+
+    with closing(db.connect(site.cfg)) as conn:
+        # Case D: missing cache JSON on Call 3 -> falls back to full scan with bands=[].
+        def _drop_cache() -> None:
+            cache_dir = config.abs_path(site.cfg["paths"]["scratch"]) / cut.SCRATCH / cut.PROPOSALS_DIR
+            for f in cache_dir.glob("*.json"):
+                f.unlink()
+            band_calls.clear()
+
+        act, lines = _record_three_calls(site.cfg, conn, args, opened, mutate=_drop_cache)
+        assert act is not None
+        assert band_calls == [], "fallback full scan skips unlike band computation"
+        assert any("published files: checked" in ln for ln in lines), lines
+        _reset_cut_rows(conn)
+
+        # Case E: delta file failing Stage 2 on Call 3 refuses without recording.
+        def _add_bad_delta() -> None:
+            tiny = _banner_page(height=100, y=10, banner_h=80, seed=77)
+            _publish_cbz(site, "CutCache", _cbz([tiny]), name="ch_bad.cbz")
+
+        act, lines = _record_three_calls(site.cfg, conn, args, opened, mutate=_add_bad_delta)
+        assert act is None
+        assert any("would drop all 1 content pages" in ln for ln in lines), lines
+        count_row = conn.execute("SELECT count(*) FROM decision WHERE found_by = 'search'").fetchone()
+        assert count_row is not None
+        assert count_row[0] == 0
+        for ok_marker in (tmp_path / "resolve").glob("*.ok"):
+            ok_marker.unlink()
+
+        # Case F: legacy cache lacking checked_*_ids falls back to full scan with bands=[].
+        conn.execute("DELETE FROM published_file WHERE id = (SELECT max(id) FROM published_file)")
+
+        def _write_legacy_cache() -> None:
+            cache_dir = config.abs_path(site.cfg["paths"]["scratch"]) / cut.SCRATCH / cut.PROPOSALS_DIR
+            for f in cache_dir.glob("*.json"):
+                data = json.loads(f.read_text(encoding="utf-8"))
+                data.pop("checked_open_ids", None)
+                data.pop("checked_pub_ids", None)
+                f.write_text(json.dumps(data), encoding="utf-8")
+            band_calls.clear()
+
+        act, lines = _record_three_calls(site.cfg, conn, args, opened, mutate=_write_legacy_cache)
+        assert act is not None
+        assert band_calls == []
+        assert any("published files: checked" in ln for ln in lines), lines
