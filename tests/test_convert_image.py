@@ -358,12 +358,29 @@ def test_a_calibration_probe_has_no_sharp_chroma(tmp_path, q):
 
 
 @budget(load="fs")
-def test_a_420_covers_retry_uses_sharp_chroma(tmp_path):
+def test_colour_cover_encodes_at_444_without_sharp_chroma(tmp_path):
+    """Colour 4:2:0 JPEG volume cover encodes at 4:4:4 with no --sharpyuv on retry."""
+    src = jpeg(colour())
+    assert images.chroma(src, images.JPEG) == "420"
     fake.SCORE[0] = score_by_q({80: 70.0, 90: 85.0})
     with ThreadPoolExecutor(1) as pool:
-        got = image.Encoder(pool, scorer(), tool_paths()).cover(jpeg(colour()), 96, tmp_path / "cover")
-    assert (got["ok"], got["yuv"]) == (True, "420")
-    assert ["--sharpyuv" in a for a in calls("avifenc")] == [False, True]
+        got = image.Encoder(pool, scorer(), tool_paths()).cover(src, 96, tmp_path / "cover")
+    assert (got["ok"], got["yuv"]) == (True, "444")
+    enc = calls("avifenc")
+    assert [a[a.index("--yuv") + 1] for a in enc] == ["444", "444"]
+    assert ["--sharpyuv" in a for a in enc] == [False, False]
+
+
+@budget(load="fs")
+def test_gray_cover_encodes_at_400_without_sharp_chroma(tmp_path):
+    """Gray volume cover stays 4:0:0 with no --sharpyuv on retry."""
+    fake.SCORE[0] = score_by_q({80: 70.0, 90: 85.0})
+    with ThreadPoolExecutor(1) as pool:
+        got = image.Encoder(pool, scorer(), tool_paths()).cover(png(gray()), 96, tmp_path / "cover")
+    assert (got["ok"], got["yuv"]) == (True, "400")
+    enc = calls("avifenc")
+    assert [a[a.index("--yuv") + 1] for a in enc] == ["400", "400"]
+    assert ["--sharpyuv" in a for a in enc] == [False, False]
 
 
 @budget(load="pool")
@@ -1122,6 +1139,18 @@ def test_every_cover_format_but_avif_has_its_encoder():
     assert set(covers.SAVERS) == set(plan.COVER_FORMATS) - {images.AVIF}, (
         "a volume cover matches its pages in AVIF (copied) or in a format encoded here: the 2 lists are 1"
     )
+
+
+@budget(load="fs")
+def test_jpeg_cover_is_saved_at_444(tmp_path):
+    """covers.insert writes JPEG volume covers at 4:4:4 chroma subsampling."""
+    src = jpeg(colour())
+    assert images.chroma(src, images.JPEG) == "420"
+    out_dir = tmp_path / "out"
+    out_dir.mkdir()
+    info = covers.insert(out_dir, {"format": images.JPEG, "data": src, "width": 96})
+    written = (out_dir / info["name"]).read_bytes()
+    assert images.chroma(written, images.JPEG) == "444"
 
 
 @budget(load="pure")
