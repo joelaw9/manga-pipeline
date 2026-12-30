@@ -7,6 +7,7 @@ publish, its other pages copied byte for byte, its Page entries shifted and the 
 import hashlib
 import io
 import json
+import struct
 import zipfile
 from contextlib import closing
 from pathlib import PurePosixPath
@@ -14,8 +15,8 @@ from pathlib import PurePosixPath
 import pytest
 from PIL import Image
 
-from manga_pipeline import comicinfo as comicinfo_xml
 from manga_pipeline import (
+    archive,
     config,
     db,
     export,
@@ -28,6 +29,7 @@ from manga_pipeline import (
     status,
     workflow,
 )
+from manga_pipeline import comicinfo as comicinfo_xml
 from manga_pipeline.clients import http
 from manga_pipeline.metadata import covers as cover_images
 from manga_pipeline.metadata import human, naming, rewrite_plan
@@ -797,3 +799,117 @@ def test_refetch_covers_resets_series_naming_hash_and_marks_dirty(world):
     with closing(db.connect(world.cfg)) as conn:
         human.refetch_covers(conn, sid)
     assert world.rows("SELECT naming_hash, dirty FROM series_naming WHERE series_id = %s", sid) == [("", True)]
+
+
+def _seed_two_cover_rewrite_chapter(world) -> tuple[int, int]:
+    library(world)
+    series_dir = config.abs_path(world.cfg["paths"]["library"]) / SERIES
+    lib_file = series_dir / "Vol.1 Ch.1.cbz"
+    xml = comicinfo_xml.build({"Series": SERIES, "Number": "1", "Volume": "1", "PageCount": 4})
+    archive.write(
+        lib_file,
+        [
+            ("a/000_cover.png", png(900)),
+            ("b/000_cover.png", png(900)),
+            ("001.png", png(900)),
+            ("002.png", png(900)),
+            (archive.COMICINFO, xml),
+        ],
+    )
+    ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+    ((fid,),) = world.rows(
+        "SELECT id FROM published_file WHERE series_id = %s AND library_path LIKE %s",
+        sid,
+        "%Vol.1 Ch.1.cbz",
+    )
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        conn.execute(
+            "UPDATE published_file SET cover_state = 'volume:1', size = %s WHERE id = %s",
+            (lib_file.stat().st_size, fid),
+        )
+    store_image(world, 1, png(900, colour=(20, 40, 60)))
+    ((cid,),) = world.rows(
+        """INSERT INTO chapter (series_id, kind, identity, number, stage, status, published_file_id, library_path,
+            comicinfo_series, comicinfo_volume, comicinfo_number, naming_kind, naming_volume_source, discovered_at,
+            updated_at)
+        VALUES (%s, 'rewrite', '["",null,null,1,""]', 1, 'convert', 'ready', %s, %s, %s, '1', '1', 'main', 'override',
+            now(), now())
+        RETURNING id""",
+        sid,
+        fid,
+        f"library/{SERIES}/Vol.1 Ch.1.cbz",
+        SERIES,
+    )
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        conn.execute(
+            "INSERT INTO volume_cover (chapter_id, path, sha256, volume)"
+            " SELECT %s, path, sha256, '1' FROM series_volume_cover WHERE series_id = %s AND volume = 1",
+            (cid, sid),
+        )
+    return fid, cid
+
+
+@budget(load="db", seconds=30)
+def test_cover_rewrite_omits_comicinfo_appends_recovers_crash_and_handles_two_covers(world, monkeypatch):
+    """Cover rewrite omits ComicInfo in staging, appends safely, recovers `.cd.bak`, and counts 2 covers accurately."""
+    fid, cid = _seed_two_cover_rewrite_chapter(world)
+    with closing(db.connect(world.cfg)) as conn:
+        p_ctx = world.context(conn, "process")
+        e_ctx = world.context(conn, "export")
+        with db.transaction(conn):
+            conn.execute("UPDATE chapter SET status = 'claimed', claimed_by = %s WHERE id = %s", (p_ctx.owner, cid))
+        out = rewrite_covers.convert_run(p_ctx, db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,)))
+        assert isinstance(out, workflow.Done)
+        with db.transaction(conn):
+            assert out.record is not None
+            out.record(conn)
+        staged = config.to_local(
+            world.cfg, db.one_row(conn, "SELECT staged_path FROM chapter WHERE id = %s", (cid,))["staged_path"]
+        )
+        with zipfile.ZipFile(staged) as z:
+            assert not any(archive.is_comicinfo(n) for n in z.namelist())
+            assert len(archive.archive_pages(z.namelist())) == 3
+
+        # Simulate an interrupted append_member: save .cbz.cd.bak and truncate central directory.
+        with staged.open("rb") as f:
+            with zipfile.ZipFile(f, "r") as z:
+                old_cd = z.start_dir
+            f.seek(old_cd)
+            tail = f.read()
+        bak = staged.with_name(staged.name + ".cd.bak")
+        bak.write_bytes(struct.pack("<Q", old_cd) + tail)
+        with staged.open("r+b") as f:
+            f.truncate(old_cd)
+            f.write(b"junk")
+
+        def fail_replace(*_a, **_kw):
+            msg = "replace_member must not run on staged CBZ without ComicInfo.xml"
+            raise AssertionError(msg)
+
+        monkeypatch.setattr(archive, "replace_member", fail_replace)
+        with db.transaction(conn):
+            conn.execute(
+                "UPDATE chapter SET stage = 'comicinfo', status = 'claimed', claimed_by = %s WHERE id = %s",
+                (e_ctx.owner, cid),
+            )
+        ci_out = rewrite.comicinfo_run(e_ctx, db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,)))
+        assert isinstance(ci_out, workflow.Done)
+        assert not bak.exists()
+        with db.transaction(conn):
+            assert ci_out.record is not None
+            ci_out.record(conn)
+        raw_ci = archive.read_comicinfo(staged)
+        assert raw_ci is not None
+        assert comicinfo_xml.valid_fields(raw_ci)["PageCount"] == "3"
+
+        with db.transaction(conn):
+            conn.execute(
+                "UPDATE chapter SET stage = 'publish', status = 'claimed', claimed_by = %s WHERE id = %s",
+                (e_ctx.owner, cid),
+            )
+        pub_out = rewrite.publish_run(e_ctx, db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,)))
+        assert isinstance(pub_out, workflow.Done)
+        with db.transaction(conn):
+            assert pub_out.record is not None
+            pub_out.record(conn)
+        assert world.rows("SELECT carry_new_pages FROM published_file WHERE id = %s", fid) == [(3,)]

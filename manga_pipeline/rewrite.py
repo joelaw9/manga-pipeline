@@ -17,7 +17,7 @@ from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from manga_pipeline import (
     archive,
@@ -42,6 +42,9 @@ from manga_pipeline.metadata import covers as cover_images
 from manga_pipeline.metadata import naming, platforms, rewrite_plan
 from manga_pipeline.stages import comicinfo as comicinfo_stage
 from manga_pipeline.stages import convert, publish
+
+if TYPE_CHECKING:
+    from manga_pipeline.replies import Json
 
 log = logging.getLogger(__name__)
 
@@ -168,19 +171,51 @@ def _overrides_stat(cfg: config.Config) -> str:
     return json.dumps(stats, sort_keys=True)
 
 
+_STAT_LEN = 3
+
+
+def _parse_overrides_stat(text: str) -> dict[str, tuple[int, int, int]] | None:
+    """Parse stored `naming_overrides_stat` JSON into `{rules_key: (mtime_ns, ctime_ns, size)}`, or None if invalid."""
+    try:
+        raw: Json = json.loads(text)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(raw, dict):
+        return None
+    parsed: dict[str, tuple[int, int, int]] = {}
+    for key, val in raw.items():
+        if not isinstance(val, list) or len(val) != _STAT_LEN:
+            return None
+        mtime_ns, ctime_ns, size = val
+        if type(mtime_ns) is not int or type(ctime_ns) is not int or type(size) is not int:
+            return None
+        parsed[key] = (mtime_ns, ctime_ns, size)
+    return parsed
+
+
 def _mark_global_dirty(ctx: workflow.Context) -> None:
-    """Mark all series_naming rows dirty in 1 transaction when naming code or any override file changed."""
+    """Mark affected `series_naming` rows dirty in 1 transaction when naming code or override files changed."""
     conn = ctx.conn
     overrides_stat = _overrides_stat(ctx.cfg)
-    if (
-        workflow.get_meta(conn, "naming_code") == CODE
-        and workflow.get_meta(conn, "naming_overrides_stat") == overrides_stat
-    ):
+    old_code = workflow.get_meta(conn, "naming_code")
+    old_raw = workflow.get_meta(conn, "naming_overrides_stat")
+    if old_code == CODE and old_raw == overrides_stat:
         return
     with db.transaction(conn):
         workflow.set_meta(conn, "naming_code", CODE)
         workflow.set_meta(conn, "naming_overrides_stat", overrides_stat)
-        conn.execute("UPDATE series_naming SET dirty = true, dirty_seq = dirty_seq + 1")
+        old_map = None if old_raw is None else _parse_overrides_stat(old_raw)
+        new_map = _parse_overrides_stat(overrides_stat)
+        if old_code != CODE or old_map is None or new_map is None:
+            conn.execute("UPDATE series_naming SET dirty = true, dirty_seq = dirty_seq + 1")
+            return
+        changed_keys = sorted(k for k in old_map.keys() | new_map.keys() if old_map.get(k) != new_map.get(k))
+        if changed_keys:
+            conn.execute(
+                """UPDATE series_naming sn SET dirty = true, dirty_seq = sn.dirty_seq + 1
+                FROM series s WHERE sn.series_id = s.id AND s.rules_key = ANY(%s)""",
+                (changed_keys,),
+            )
 
 
 def compare(ctx: workflow.Context) -> None:
@@ -596,9 +631,13 @@ def comicinfo_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | wor
         None if chapter["convert_result"] is None else rewrite_covers.read_result(chapter["convert_result"])
     )
     source = config.to_local(ctx.cfg, file["library_path"])  # unchanged until finish: a rerun reads the same
-    old = archive.read_comicinfo(source)
-    if old is None:
-        return workflow.NeedsHuman(f"{source} holds no ComicInfo.xml")
+    with zipfile.ZipFile(source) as z:
+        old = archive.read_comicinfo_zip(z)
+        if old is None:
+            return workflow.NeedsHuman(f"{source} holds no ComicInfo.xml")
+        non_cover = (
+            sum(1 for n in archive.archive_pages(z.namelist()) if not rewrite_covers.is_cover(n)) if converted else 0
+        )
     try:
         fields = file_fields(ctx, series, old, chapter["comicinfo_volume"])
     except volumes.VolumeError as e:
@@ -608,12 +647,12 @@ def comicinfo_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | wor
     pages = comicinfo.read_pages(old)
     if converted:
         pages = rewrite_covers.shift_pages(pages, converted)
-        fields["PageCount"] = page_count(config.to_local(ctx.cfg, chapter["staged_path"]))
+        fields["PageCount"] = non_cover + (1 if converted["inserted_index"] is not None else 0)
     xml = comicinfo.build(fields, pages)
     workflow.holds_claim(ctx, chapter)
-    if converted:  # convert's staged file, its ComicInfo.xml replaced in place
+    if converted:  # convert's staged file: append ComicInfo.xml (or replace if one is already present)
         staged = config.to_local(ctx.cfg, chapter["staged_path"])
-        size = archive.replace_member(staged, archive.COMICINFO, xml)
+        size = archive.append_member(staged, archive.COMICINFO, xml)
     else:
         staged = config.abs_path(ctx.cfg["paths"]["staging"]) / convert.staged_name(conn, chapter)
         size = copy_replacing(source, staged, xml)
@@ -658,20 +697,21 @@ def page_count(cbz: Path) -> int:
     return _archive_pages_info(cbz, hash_cover=False)[0]
 
 
-def _archive_pages_info(cbz: Path, *, hash_cover: bool, allow_unreadable: bool = False) -> tuple[int, str | None]:
-    """Return (page count, Kavita cover member sha1 or None) in 1 ZipFile open."""
+def _archive_pages_info(cbz: Path, *, hash_cover: bool, allow_unreadable: bool = False) -> tuple[int, int, str | None]:
+    """Return (page count, non-cover page count, Kavita cover member sha1 or None) in 1 ZipFile open."""
     with zipfile.ZipFile(cbz) as z:
         pages = archive.archive_pages(z.namelist())
+        non_cover = sum(1 for n in pages if not rewrite_covers.is_cover(n))
         if not hash_cover or not pages:
-            return len(pages), None
+            return len(pages), non_cover, None
         target = next((n for n in pages if archive.is_cover_name(n)), pages[0])
         try:
             digest = archive.sha1(z.read(target))
         except archive.UNREADABLE:
             if allow_unreadable:
-                return len(pages), None
+                return len(pages), non_cover, None
             raise
-        return len(pages), digest
+        return len(pages), non_cover, digest
 
 
 def _keep_copy_download(cfg: config.Config, file: db.Row, chapter: db.Row) -> str | None:
@@ -698,12 +738,12 @@ def _keep_copy_download(cfg: config.Config, file: db.Row, chapter: db.Row) -> st
 def copy_replacing(
     source: Path,
     dest: Path,
-    xml: bytes,
+    xml: bytes | None,
     *,
     omit: Collection[str] = (),
     replace: Mapping[str, bytes] | None = None,
 ) -> int:
-    """Write dest: source's members in order, with ComicInfo.xml replaced by `xml` (stored last).
+    """Write dest: source's members in order, with ComicInfo.xml replaced by `xml` (or omitted when None).
 
     Strips any non-junk ComicInfo.xml at any depth. The members named in `omit` are left out (a page removal's or strip
     cut's omitted members); the members named in `replace` are written in place under their own names with the given
@@ -733,7 +773,10 @@ def copy_replacing(
     if missing:
         msg = f"{source}: replace member(s) not found: {sorted(missing)}"
         raise ValueError(msg)
-    size = archive.write(dest, [*((n, d) for n, d, _ in members), (archive.COMICINFO, xml)])
+    out = [(n, d) for n, d, _ in members]
+    if xml is not None:
+        out.append((archive.COMICINFO, xml))
+    size = archive.write(dest, out)
     try:
         archive.verify_crcs(
             dest,
@@ -754,6 +797,38 @@ def _assert_target_free(conn: db.Connection, series_id: int, library_path: str, 
     if clash == "queued":
         msg = f"{target} is queued for another file"
         raise RuntimeError(msg)
+
+
+class _PublishPages(NamedTuple):
+    read: int
+    old_pages: int
+    new_pages: int
+    old_cover: str | None
+    new_cover: str | None
+
+
+def _publish_pages(
+    paths: tuple[Path, Path],
+    files: Sequence[kavita_client.SeriesFile],
+    converted: rewrite_covers.RewriteResult | None,
+    *,
+    joined: bool,
+    copy: bool,
+) -> _PublishPages:
+    old, staged = paths
+    if joined:
+        read, old_pages = _read_pages(files)
+        new_pages, _, _ = _archive_pages_info(staged, hash_cover=False)
+        return _PublishPages(read, old_pages, new_pages, None, None)
+    read = files[0]["pages_read"]
+    old_pages, old_non_cover, old_cover = _archive_pages_info(old, hash_cover=copy, allow_unreadable=True)
+    if copy:
+        new_pages, _, new_cover = _archive_pages_info(staged, hash_cover=True)
+        return _PublishPages(read, old_pages, new_pages, old_cover, new_cover)
+    new_pages = (
+        old_non_cover + (1 if converted["inserted_index"] is not None else 0) if converted is not None else old_pages
+    )
+    return _PublishPages(read, old_pages, new_pages, old_cover, None)
 
 
 def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workflow.NeedsHuman:
@@ -784,8 +859,8 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
     files = [s for s in seen if s is not None]
     staged = config.to_local(ctx.cfg, chapter["staged_path"])
     target = config.to_local(ctx.cfg, chapter["library_path"])
+    publish.require_staged_file(staged, chapter["staged_size"])
     copy = chapter["kind"] == "download"  # a better copy (SPEC "Library copies")
-    new_pages, new_cover = _archive_pages_info(staged, hash_cover=copy)
     converted: rewrite_covers.RewriteResult | None = (
         None if copy or chapter["convert_result"] is None else rewrite_covers.read_result(chapter["convert_result"])
     )
@@ -794,12 +869,8 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
         return workflow.NeedsHuman(f"{target} is already in the library; a library file is never overwritten")
     if clash == "queued":
         return workflow.NeedsHuman(f"{target} is queued for another file; a library file is never overwritten")
-    old_cover: str | None = None
-    if joined:
-        read, old_pages = _read_pages(files)
-    else:
-        read = files[0]["pages_read"]
-        old_pages, old_cover = _archive_pages_info(old, hash_cover=copy, allow_unreadable=True)
+    pg = _publish_pages((old, staged), files, converted, joined=bool(joined), copy=copy)
+    read, old_pages, new_pages, old_cover, new_cover = pg
     if joined:
         cover, shift, pending_copy = None, 0, None
     elif copy:

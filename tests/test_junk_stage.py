@@ -40,6 +40,7 @@ from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.junk import (
     badges,
     decision_store,
+    dossier_store,
     keys,
     marks,
     ml_scorer,
@@ -996,8 +997,7 @@ def test_an_edge_page_decided_junk_frees_its_chapter_though_its_band_is_unsure(s
     assert all(q.meta.unit_kind == "page_end" for q in got), got
     with zipfile.ZipFile(io.BytesIO(band_cbz("e2", on=0, on_seed="shared-edge"))) as z:
         page0 = Image.open(io.BytesIO(z.read("001.png"))).convert("RGB")
-    leaf_sig = images.junk_key(page0)
-    assert leaf_sig is not None
+    leaf_sig = images.sig_to_str(images.signature(page0))
     with closing(db.connect(site.cfg)) as conn:
         for q in got:
             review.decide(conn, [q.id], "unsure", None, db.now(conn))
@@ -1429,9 +1429,9 @@ def counted_extracts(monkeypatch):
     calls = []
     real = junk_stage.extract
 
-    def counting(cbz, known, work):
+    def counting(cbz, known, work, *, measure=True):
         calls.append(cbz)
-        return real(cbz, known, work)
+        return real(cbz, known, work, measure=measure)
 
     monkeypatch.setattr(junk_stage, "extract", counting)
     return calls
@@ -2353,6 +2353,153 @@ def test_run_options_series_has_ocr_stamp_excludes_bad_audit(tmp_path, monkeypat
                 (did,),
             )
         assert not junk_stage.run_options(site.cfg, conn, rcfg, with_semantic=True).series_has_ocr_stamp
+
+
+@budget(load="db")
+def test_decide_outcome_validates_mask_outside_done_record(tmp_path, monkeypatch):
+    """`junk` validates dossier edit masks before entering `Done.record`."""
+    site = Site(tmp_path, monkeypatch)
+    site.download("Alpha", 2, cbz(2, credit=True))
+    run_part(site.cfg, intake)
+    with closing(db.connect(site.cfg)) as conn:
+        ch = db.one_row(conn, "SELECT * FROM chapter")
+    blank_edit: edit_mod.Edit = {
+        "version": 1,
+        "ops": [
+            {
+                "op": "blank",
+                "page": 0,
+                "box": [0, 0, 4, 4],
+                "fill": [255, 255, 255],
+                "mask": images.mask_text(np.ones((4, 4), dtype=bool)),
+                "cause": {"kind": "unit", "unit": 0, "decision": None, "rule": "ocr_stamp:asura"},
+            }
+        ],
+    }
+    draft = dossier_store.DossierDraft(
+        series_key="Alpha",
+        chapter_id=int(ch["id"]),
+        content_digest=ch["content_digest"],
+        decided_at="2026-01-01T00:00:00+00:00",
+        rounds=1,
+        units=1,
+        proposals=0,
+        natures={"junk": 1},
+        resolutions={"blanked": 1},
+        segment_version=5,
+        ocr_version="v1",
+        document={"edit": json.loads(json.dumps(blank_edit))},
+        judged_units=(),
+        infill_audits=(),
+    )
+    calls: list[str] = []
+    real_mask_of = images.mask_of
+    real_save = dossier_store.save_dossier
+    real_tx = db.transaction
+    depth = 0
+
+    class _TxSpy:
+        def __init__(self, conn):
+            self._cm = real_tx(conn)
+
+        def __enter__(self):
+            nonlocal depth
+            depth += 1
+            return self._cm.__enter__()
+
+        def __exit__(self, *args):
+            nonlocal depth
+            try:
+                return self._cm.__exit__(*args)
+            finally:
+                depth -= 1
+
+    def spy_mask_of(text, box):
+        calls.append("mask_in_tx" if depth else "mask_out_tx")
+        return real_mask_of(text, box)
+
+    def spy_save(conn, d, *, validated_edit=False):
+        calls.append(f"save:{validated_edit}")
+        return real_save(conn, d, validated_edit=validated_edit)
+
+    def fake_run_chapter(_seg, _decisions, _opts, **_kwargs):
+        return runner.RunResult(status="done", rounds=1, edit=blank_edit, dossier=draft)
+
+    monkeypatch.setattr(images, "mask_of", spy_mask_of)
+    monkeypatch.setattr(dossier_store, "save_dossier", spy_save)
+    monkeypatch.setattr(db, "transaction", _TxSpy)
+    monkeypatch.setattr(runner, "run_chapter", fake_run_chapter)
+    run_part(site.cfg, process)
+    assert "mask_in_tx" not in calls
+    assert "mask_out_tx" in calls
+    assert "save:True" in calls, (calls, site.rows("SELECT stage, status, waiting_on, last_error FROM chapter"))
+
+
+@budget(load="fs", seconds=5)
+def test_rework_extract_skips_measure_pages_and_keeps_gray_mark_logos(tmp_path):
+    """`extract(..., measure=False)` skips `measure_pages` and `segment_pages` still finds `GRAY_MARK` logos."""
+    cbz_path = tmp_path / "gray_mark.cbz"
+    cbz_path.write_bytes(logo_cbz("rework-logo"))
+    unmeasured = junk_stage.extract(cbz_path, {}, tmp_path / "unmeasured", measure=False)
+    measured = junk_stage.extract(cbz_path, {}, tmp_path / "measured", measure=True)
+    assert unmeasured.measured == []
+    assert unmeasured.names == measured.names
+    assert unmeasured.sizes == measured.sizes
+    seg_un = junk_stage.segment_pages(unmeasured, "pages", None, ())
+    seg_me = junk_stage.segment_pages(measured, "pages", None, ())
+    assert seg_un.logos == seg_me.logos
+    assert seg_me.logos, "fixture must contain a blankable GRAY_MARK logo"
+
+
+@budget(load="db", seconds=15)
+def test_rework_junk_passes_never_call_measure_pages(tmp_path, monkeypatch):
+    """Rework `junk` Pass 1 and Pass 2 run 0 `images.measure_pages` calls and detect `GRAY_MARK` logos."""
+    site = Site(tmp_path, monkeypatch)
+    data = logo_cbz("rework-logo")
+    lib_dir = config.abs_path(site.cfg["paths"]["library"]) / "Alpha"
+    lib_dir.mkdir(parents=True, exist_ok=True)
+    lib_path = lib_dir / "Vol.1 Ch.2.cbz"
+    lib_path.write_bytes(data)
+    with closing(db.connect(site.cfg)) as conn:
+        sid = add_series(conn, "Alpha", "kavita")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET rules_key = 'Alpha' WHERE id = %s", (sid,))
+            conn.execute(
+                "INSERT INTO series_conversion (series_id, layout, origin) VALUES (%s, 'pages', 'computed')", (sid,)
+            )
+            pf_id = one(
+                conn,
+                """INSERT INTO published_file (series_id, library_path, identity, origin, state)
+                VALUES (%s, 'library/Alpha/Vol.1 Ch.2.cbz', '["",null,null,"2",""]', 'pipeline', 'confirmed')
+                RETURNING id""",
+                (sid,),
+            )
+            ch_id = one(
+                conn,
+                """INSERT INTO chapter (series_id, kind, identity, number, stage, status, published_file_id,
+                    content_digest, discovered_at, updated_at)
+                VALUES (%s, 'rewrite', '["",null,null,"2",""]', 2, 'junk', 'ready', %s, %s, now(), now())
+                RETURNING id""",
+                (sid, pf_id, junk_stage.archive.digest_or_none(lib_path)),
+            )
+
+    measure_calls: list[Path] = []
+    real_measure = images.measure_pages
+
+    def spy_measure(cbz_path, *args, **kwargs):
+        measure_calls.append(Path(cbz_path))
+        return real_measure(cbz_path, *args, **kwargs)
+
+    monkeypatch.setattr(images, "measure_pages", spy_measure)
+    run_part(site.cfg, process)
+    run_part(site.cfg, process)
+    assert measure_calls == []
+    assert site.rows("SELECT stage, status, waiting_on, attempts, last_error FROM chapter WHERE id = %s", ch_id) == [
+        ("junk", "waiting", "junk_decision", 0, None)
+    ]
+    assert site.rows("SELECT count(*) FROM scan WHERE chapter_id = %s", ch_id) == [(1,)]
+    ((doc,),) = site.rows("SELECT document FROM scan WHERE chapter_id = %s", ch_id)
+    assert json.loads(doc)["logos"], "Pass 1 rework scan must still record the GRAY_MARK logo"
 
 
 def claim_pictures(tmp_path):

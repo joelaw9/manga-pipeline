@@ -853,3 +853,50 @@ def test_a_confirmed_file_is_listed_for_the_decisions_changed_since_its_junk_run
             reach.record_since_dossier(conn, pf)
             assert reach.record_since_dossier(conn, other) == 0, "no dossier: skipped"
         assert {e.published_file_id for e in reach.list_open(conn)} == ({pf} if listed else set())
+
+
+@budget(load="db")
+def test_collect_decision_keys_batches_queries_for_many_decisions(tmp_path, monkeypatch):
+    """`reach.record_for_decision` uses batched `get_many`/`keys_of_many` instead of per-decision queries."""
+    cfg = adopted(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        _series(conn, "Alpha")
+        dids: list[int] = []
+        for i in range(12):
+            key = f"{0x0F0F0F0F0F0F0F0F ^ (0x101 << i):016x}|0.7"
+            write = decision_store.DecisionWrite(
+                "Alpha", "junk", "human", AFTER, (decision_store.KeySpec("signature", key),)
+            )
+            with db.transaction(conn):
+                did = decision_store.upsert(conn, write).decision_id
+            assert did is not None
+            dids.append(did)
+        calls: list[str] = []
+        real_get_many = decision_store.get_many
+        real_keys_of_many = decision_store.keys_of_many
+
+        def fail_get(_conn, _did):
+            calls.append("get")
+            msg = "must use get_many"
+            raise AssertionError(msg)
+
+        def fail_keys_of(_conn, _did):
+            calls.append("keys_of")
+            msg = "must use keys_of_many"
+            raise AssertionError(msg)
+
+        def spy_get_many(c, ids):
+            calls.append(f"get_many:{len(ids)}")
+            return real_get_many(c, ids)
+
+        def spy_keys_of_many(c, ids):
+            calls.append(f"keys_of_many:{len(ids)}")
+            return real_keys_of_many(c, ids)
+
+        monkeypatch.setattr(decision_store, "get", fail_get)
+        monkeypatch.setattr(decision_store, "keys_of", fail_keys_of)
+        monkeypatch.setattr(decision_store, "get_many", spy_get_many)
+        monkeypatch.setattr(decision_store, "keys_of_many", spy_keys_of_many)
+        with db.transaction(conn):
+            reach.record_for_decision(conn, [*dids, dids[0]])
+        assert calls == ["get_many:12", "keys_of_many:12"]

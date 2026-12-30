@@ -1249,6 +1249,163 @@ def test_read_live_cbz_opens_archive_once_and_handles_missing_and_corrupt(tmp_pa
         assert digest != archive.digest_or_none(lib_path)
 
 
+@budget(load="pool", seconds=30)
+def test_rework_staging_omits_comicinfo_and_comicinfo_appends_with_fallback(tmp_path: Path, monkeypatch):
+    """In-place rework omits `ComicInfo.xml`; `comicinfo_run` appends, and falls back when one is already present."""
+    site = Site(tmp_path, monkeypatch)
+    pages = [
+        ("001.jpg", _img_bytes(_noise_page(1, 80, 100), "JPEG")),
+        ("002.jpg", _img_bytes(_noise_page(2, 80, 100), "JPEG")),
+    ]
+    _sid, pf_id, _lib_path, digest = _seed_series_and_file(site, pages, layout="strip")
+    with closing(db.connect(site.cfg)) as conn:
+        (ch_id,) = rework.queue(site.cfg, conn, [pf_id])
+        cause: edit.UnitCause = {"kind": "unit", "unit": 1, "decision": 1, "rule": None}
+        ed: edit.Edit = {"version": 1, "ops": [{"op": "remove_rows", "page": 1, "rows": [0, 100], "cause": cause}]}
+        with db.transaction(conn):
+            _save_rework_dossier(conn, ch_id, digest, ed)
+        ch = _claim_ch(conn, ch_id, "convert")
+        out = rework.convert_run(_test_ctx(site.cfg, conn, "process"), ch)
+        assert isinstance(out, workflow.Done)
+        with db.transaction(conn):
+            assert out.record is not None
+            out.record(conn)
+        ch = _claim_ch(conn, ch_id, "comicinfo")
+        staged = config.to_local(site.cfg, ch["staged_path"])
+        with zipfile.ZipFile(staged) as z:
+            assert not any(archive.is_comicinfo(n) for n in z.namelist())
+        orig_bytes = staged.read_bytes()
+
+        def fail_replace(*_a, **_kw):
+            msg = "replace_member must not run when ComicInfo.xml is absent"
+            raise AssertionError(msg)
+
+        real_replace = archive.replace_member
+        with monkeypatch.context() as mp:
+            mp.setattr(archive, "replace_member", fail_replace)
+            ci_out = rework.comicinfo_run(_test_ctx(site.cfg, conn, "export"), ch)
+        assert isinstance(ci_out, workflow.Done)
+        assert archive.read_comicinfo(staged) is not None
+
+        # Pre-existing staged CBZ containing ComicInfo.xml still succeeds via append_member's fallback.
+        staged.write_bytes(orig_bytes)
+        archive.append_member(staged, archive.COMICINFO, b"<ComicInfo><Series>Old</Series></ComicInfo>")
+        with monkeypatch.context() as mp:
+            calls: list[str] = []
+
+            def spy_replace(cbz, name, data):
+                calls.append(name)
+                return real_replace(cbz, name, data)
+
+            mp.setattr(archive, "replace_member", spy_replace)
+            ci_out2 = rework.comicinfo_run(_test_ctx(site.cfg, conn, "export"), ch)
+        assert isinstance(ci_out2, workflow.Done)
+        assert calls == [archive.COMICINFO]
+
+
+@budget(load="pool", seconds=30)
+def test_rework_publish_skips_pages_digest_and_rejects_lost_or_resized_staged(tmp_path: Path, monkeypatch):
+    """`rework.publish_run` never hashes `staged` and raises `FileNotFoundError` if `staged` is missing or resized."""
+    site = Site(tmp_path, monkeypatch)
+    pages = [
+        ("001.jpg", _img_bytes(_noise_page(1, 80, 100), "JPEG")),
+        ("002.jpg", _img_bytes(_noise_page(2, 80, 100), "JPEG")),
+    ]
+    _sid, pf_id, _lib_path, digest = _seed_series_and_file(site, pages, layout="strip")
+    with closing(db.connect(site.cfg)) as conn:
+        (ch_id,) = rework.queue(site.cfg, conn, [pf_id])
+        cause: edit.UnitCause = {"kind": "unit", "unit": 1, "decision": 1, "rule": None}
+        ed: edit.Edit = {"version": 1, "ops": [{"op": "remove_rows", "page": 1, "rows": [0, 100], "cause": cause}]}
+        with db.transaction(conn):
+            _save_rework_dossier(conn, ch_id, digest, ed)
+        ch = _claim_ch(conn, ch_id, "convert")
+        out = rework.convert_run(_test_ctx(site.cfg, conn, "process"), ch)
+        assert isinstance(out, workflow.Done)
+        with db.transaction(conn):
+            assert out.record is not None
+            out.record(conn)
+        ch = _claim_ch(conn, ch_id, "comicinfo")
+        ci_out = rework.comicinfo_run(_test_ctx(site.cfg, conn, "export"), ch)
+        assert isinstance(ci_out, workflow.Done)
+        with db.transaction(conn):
+            assert ci_out.record is not None
+            ci_out.record(conn)
+        ch = _claim_ch(conn, ch_id, "publish")
+        staged = config.to_local(site.cfg, ch["staged_path"])
+        saved = staged.read_bytes()
+
+        def fail_digest(*_a, **_kw):
+            msg = "rework.publish_run must not call archive.pages_digest"
+            raise AssertionError(msg)
+
+        monkeypatch.setattr(archive, "pages_digest", fail_digest)
+        ctx = _test_ctx(site.cfg, conn, "export")
+        monkeypatch.setattr(
+            ctx.kavita,
+            "series_files",
+            lambda _kid: [
+                {
+                    "path": _lib_path,
+                    "pages": 2,
+                    "pages_read": 0,
+                    "modified": "2026-01-01T00:00:00",
+                    "size": _lib_path.stat().st_size,
+                    "format": 1,
+                }
+            ],
+        )
+        staged.unlink()
+        with pytest.raises(FileNotFoundError, match="missing"):
+            rework.publish_run(ctx, ch)
+        staged.write_bytes(saved + b"extra")
+        with pytest.raises(FileNotFoundError, match="size"):
+            rework.publish_run(ctx, ch)
+        staged.write_bytes(saved)
+        pub_out = rework.publish_run(ctx, ch)
+        assert isinstance(pub_out, workflow.Done)
+        with db.transaction(conn):
+            assert pub_out.record is not None
+            pub_out.record(conn)
+        ((pending_copy,),) = site.rows("SELECT pending_copy FROM published_file WHERE id = %s", pf_id)
+        assert "digest" not in pending_copy
+
+
+@budget(load="pool", seconds=30)
+def test_rework_restitch_staging_omits_comicinfo(tmp_path: Path, monkeypatch):
+    """Restitched rework staging omits `ComicInfo.xml`."""
+    site = Site(tmp_path, monkeypatch)
+    pages = [
+        ("001.png", _img_bytes(_noise_page(1, 120, 171), "PNG")),
+        ("002.png", _img_bytes(_noise_page(2, 120, 171), "PNG")),
+        ("003.png", _img_bytes(_noise_page(3, 120, 171), "PNG")),
+    ]
+    _sid, pf_id, _lib_path, digest = _seed_series_and_file(site, pages, layout="pages")
+    with closing(db.connect(site.cfg)) as conn:
+        (ch_id,) = rework.queue(site.cfg, conn, [pf_id])
+        ed: edit.Edit = {
+            "version": 1,
+            "ops": [
+                {
+                    "op": "divide",
+                    "pages": 3,
+                    "cuts": [0, 171, 342, 513],
+                    "cause": {"kind": "cleanup", "reason": "restitched"},
+                }
+            ],
+        }
+        with db.transaction(conn):
+            _save_rework_dossier(conn, ch_id, digest, ed)
+        ch = _claim_ch(conn, ch_id, "convert")
+        out = rework.convert_run(_test_ctx(site.cfg, conn, "process"), ch)
+        assert isinstance(out, workflow.Done)
+        with db.transaction(conn):
+            assert out.record is not None
+            out.record(conn)
+        ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (ch_id,))
+        with zipfile.ZipFile(config.to_local(site.cfg, ch["staged_path"])) as z:
+            assert not any(archive.is_comicinfo(n) for n in z.namelist())
+
+
 # ---------------------------------------------------------------- an infill's audit pictures
 
 

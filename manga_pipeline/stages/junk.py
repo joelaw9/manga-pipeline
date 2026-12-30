@@ -153,29 +153,44 @@ class PageFiles(NamedTuple):
     measured: list[images.MeasuredPage]
 
 
-def extract(cbz: Path, known: Mapping[int, images.KnownPage], work: Path) -> PageFiles:
+def _write_raw_pages(pages: Sequence[tuple[str, bytes]], work: Path) -> tuple[list[Path], list[str]]:
+    if work.exists():
+        shutil.rmtree(work)
+    work.mkdir(parents=True)
+    paths: list[Path] = []
+    names: list[str] = []
+    for i, (name, data) in enumerate(pages):
+        path = work / f"{i:04d}{Path(name).suffix.lower()}"
+        path.write_bytes(data)
+        paths.append(path)
+        names.append(name)
+    return paths, names
+
+
+def extract(
+    cbz: Path,
+    known: Mapping[int, images.KnownPage],
+    work: Path,
+    *,
+    measure: bool = True,
+) -> PageFiles:
     """Write a CBZ's pages to `work` in archive order.
 
-    known: its page rows (page_store.load), so a page is measured only for what they lack.
+    known: its page rows (page_store.load), so a page is measured only for what they lack. When `measure=False`
+    (rework chapters with no `page` rows), read page sizes from headers without calling `images.measure_pages`.
     """
     members = archive.pages(cbz)
+    if not measure:
+        paths, names = _write_raw_pages(members, work)
+        sizes = [images.page_size(p) for p in paths]
+        return PageFiles(paths, names, sizes, [])
     measured = images.measure_pages(cbz, known, members=members)
     return write_pages(members, measured, work)
 
 
 def write_pages(pages: Sequence[tuple[str, bytes]], measured: list[images.MeasuredPage], work: Path) -> PageFiles:
     """Write pages read from a CBZ (archive.pages) to `work`, emptied first."""
-    if work.exists():
-        shutil.rmtree(work)
-    work.mkdir(parents=True)
-    paths: list[Path]
-    names: list[str]
-    paths, names = [], []
-    for i, (name, data) in enumerate(pages):
-        path = work / f"{i:04d}{Path(name).suffix.lower()}"
-        path.write_bytes(data)
-        paths.append(path)
-        names.append(name)
+    paths, names = _write_raw_pages(pages, work)
     sizes = [(m["width"], m["height"]) for m in measured]
     return PageFiles(paths, names, sizes, measured)
 
@@ -755,7 +770,11 @@ def segment_pages(
     collector = propose_lookup.PageExtrasCollector(
         templates,
         modal_width=modal_width,
-        gray_mark_pages=frozenset(i for i, m in enumerate(pages.measured) if m["colour_class"] == images.GRAY_MARK),
+        gray_mark_pages=(
+            frozenset(i for i, m in enumerate(pages.measured) if m["colour_class"] == images.GRAY_MARK)
+            if pages.measured
+            else None
+        ),
     )
     page_cache: dict[str, Image.Image] = {}
     cv = canvas.build_canvas_spec(
@@ -814,7 +833,7 @@ def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _Sca
     pages_dir = work / "pages"
     try:
         cbz, known = _chapter_source(ctx.cfg, ctx.conn, chapter)
-        pages = extract(cbz, known, pages_dir)
+        pages = extract(cbz, known, pages_dir, measure=not workflow.is_rework(chapter))
         content = strip.content_indexes(pages.names)
         try:
             layout = _layout(ctx, chapter, series, [pages.paths[i] for i in content], override_layout=override_layout)
@@ -1211,8 +1230,9 @@ def _decide_outcome(
         raise RuntimeError(msg)
     chapter_id = int(chapter["id"])
     model_id = ctx.cfg["junk"]["ml_model"].strip()
-    ml_folders = _stage_ml_decision_images(claim_dir, chapter, seg, key, res.ml_decisions)
     dossier, kept_notes = res.dossier, res.kept_notes
+    dossier_store.validate_draft(dossier)
+    ml_folders = _stage_ml_decision_images(claim_dir, chapter, seg, key, res.ml_decisions)
     empty_rework = workflow.is_rework(chapter) and not res.edit["ops"]
 
     def done_record(conn: db.Connection) -> None:
@@ -1221,7 +1241,7 @@ def _decide_outcome(
             spec = MlCommitSpec(key, chapter_id, model_id, at, ml_folders)
             id_map = commit_ml_decisions(conn, spec, res.ml_decisions)
             patched = patch_dossier_ml_ids(dossier, id_map) if id_map else dossier
-            dossier_id = dossier_store.save_dossier(conn, patched)
+            dossier_id = dossier_store.save_dossier(conn, patched, validated_edit=True)
             if empty_rework:
                 conn.execute(
                     "UPDATE published_file SET junk_dossier = %s, junk_chapter = NULL WHERE id = %s",
@@ -1336,7 +1356,7 @@ def _decide_pass(
     keep_claim_dir = False
     try:
         cbz, known = _chapter_source(ctx.cfg, ctx.conn, chapter)
-        pages = extract(cbz, known, pages_dir)
+        pages = extract(cbz, known, pages_dir, measure=not workflow.is_rework(chapter))
         rcfg = RunConfig(chapter, key, aspects, emb_ver)
         opts = run_options(ctx.cfg, ctx.conn, rcfg, with_semantic=True)
         # After `opts`, whose `decided_at` the dossier keeps: `reach` looks back for the decisions stored since then.
@@ -1461,7 +1481,7 @@ def predict_scan(cfg: config.Config, conn: db.Connection, target: PredictTarget)
     pages_dir = work / "pages"
     try:
         cbz, use_known = _chapter_source(cfg, conn, chapter, known)
-        paths, names, sizes, _ = extract(cbz, use_known, pages_dir)
+        paths, names, sizes, _ = extract(cbz, use_known, pages_dir, measure=not workflow.is_rework(chapter))
         decisions = decision_store.Decisions(conn, key)
         seg, scan_obj = _load_cached_scan(_CachedScanInput(scan_row, paths, names, sizes, aspects, decisions))
         semantic_fn = _semantic_fn(cfg, conn, key) if scan_row.embedding_version else None

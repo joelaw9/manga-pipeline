@@ -103,7 +103,6 @@ def counting_decode(measured):
             "height": page["height"],
             "blank": page["blank"],
             "phash": page["phash"],
-            "junk_signature": page["junk_signature"],
             "colour_class": page["colour_class"],
         }
 
