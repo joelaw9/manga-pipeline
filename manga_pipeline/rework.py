@@ -219,6 +219,7 @@ class QueueOptions(NamedTuple):
     cap: int | None = None
     after_insert: Callable[[db.Connection, int], object] | None = None
     precomputed_digests: Mapping[int, str] | None = None
+    quiet: bool = False
 
 
 def _queue_one(
@@ -296,7 +297,7 @@ def queue(
             break
         if ch_id is not None:
             queued.append(ch_id)
-    if queued:
+    if queued and not opt.quiet:
         log.info("rework: %d chapter(s) queued", len(queued))
     return queued
 

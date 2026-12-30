@@ -403,3 +403,18 @@ def test(cbz: Path, size: int) -> None:
     if bad is not None:
         msg = f"{cbz}: member {bad} fails its CRC"
         raise zipfile.BadZipFile(msg)
+
+
+def place_new(staged: Path, target: Path) -> None:
+    """Place staged at new library path target without overwriting an existing file; crash-safe on retry."""
+    if staged.resolve() == target.resolve():
+        msg = f"place_new source and target are the same path: {target}"
+        raise ValueError(msg)
+    try:
+        os.link(staged, target)
+    except FileExistsError as e:
+        if not os.path.samestat(os.lstat(staged), os.lstat(target)):
+            raise FileExistsError(e.errno, e.strerror, str(target)) from None
+    fsync_dir(target.parent)
+    staged.unlink()
+    fsync_dir(staged.parent)

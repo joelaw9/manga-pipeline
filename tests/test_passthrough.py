@@ -116,6 +116,7 @@ def test_a_retained_original_past_its_period_is_deleted_by_the_next_export(world
     kept = retained(world, path)
     old = time.time() - 8 * 86400
     os.utime(kept, (old, old))
+    world.rows("DELETE FROM meta WHERE key = %s RETURNING key", export.RETENTION_PURGED_AT)
     world.run(export)
     assert not kept.exists(), "7 days are up"
 

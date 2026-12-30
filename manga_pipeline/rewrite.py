@@ -15,7 +15,7 @@ import os
 import zipfile
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
@@ -687,25 +687,68 @@ def file_fields(ctx: workflow.Context, series: db.Row, old: bytes, volume: str |
     return fields
 
 
+COVER_REFRESH_MAX_WAIT = timedelta(hours=1)
+COVER_REFRESH_PREFIX = "rewrite.cover_refresh_deferred."
+
+
 def page_count(cbz: Path) -> int:
     """How many pages a CBZ holds (its member list only)."""
+    return _archive_pages_info(cbz, hash_cover=False)[0]
+
+
+def _archive_pages_info(cbz: Path, *, hash_cover: bool, allow_unreadable: bool = False) -> tuple[int, int, str | None]:
+    """Return (page count, non-cover page count, Kavita cover member sha1 or None) in 1 ZipFile open."""
     with zipfile.ZipFile(cbz) as z:
-        return len(archive.archive_pages(z.namelist()))
+        pages = archive.archive_pages(z.namelist())
+        non_cover = sum(1 for n in pages if not rewrite_covers.is_cover(n))
+        if not hash_cover or not pages:
+            return len(pages), non_cover, None
+        target = next((n for n in pages if archive.is_cover_name(n)), pages[0])
+        try:
+            digest = archive.sha1(z.read(target))
+        except archive.UNREADABLE:
+            if allow_unreadable:
+                return len(pages), non_cover, None
+            raise
+        return len(pages), non_cover, digest
+
+
+def _keep_copy_download(cfg: config.Config, file: db.Row, chapter: db.Row) -> str | None:
+    """Keep a copy's download in retention; touch and unlink in place when a rebuild link shares the original inode."""
+    dl_stored = chapter["download_path"]
+    dl = config.to_local(cfg, dl_stored)
+    orig_stored = file["original"]
+    if (
+        cfg["export"]["retention_days"] > 0
+        and file["origin"] != "library"
+        and orig_stored is not None
+        and not workflow.unusable_here(orig_stored)
+        and dl_stored.startswith(f"staging/{config.LINK_FOLDER}/")
+    ):
+        orig = config.to_local(cfg, orig_stored)
+        if errors.exists(orig) and (not errors.exists(dl) or dl.samefile(orig)):
+            os.utime(orig)
+            dl.unlink(missing_ok=True)
+            return str(orig_stored)
+    kept = retention.kept(cfg, dl, chapter["content_digest"])
+    return None if kept is None else config.to_stored(cfg, kept)
 
 
 def _non_cover_page_count(cbz: Path) -> int:
     """How many non-cover pages a CBZ holds (its member list only)."""
-    with zipfile.ZipFile(cbz) as z:
-        return sum(1 for n in archive.archive_pages(z.namelist()) if not rewrite_covers.is_cover(n))
+    return _archive_pages_info(cbz, hash_cover=False)[1]
 
 
 def require_staged_file(staged: Path, expected_size: int | None) -> None:
     """Raise FileNotFoundError unless `staged` exists on disk at `expected_size`."""
     with workflow.share_errors():
-        if not errors.exists(staged):
+        try:
+            actual_size = staged.stat().st_size
+        except FileNotFoundError as e:
+            if errors.dropped_share(e):
+                raise
             msg = f"staged file {staged} is missing"
-            raise FileNotFoundError(msg)
-        actual_size = staged.stat().st_size
+            raise FileNotFoundError(msg) from e
         if actual_size != expected_size:
             msg = f"staged file {staged} size {actual_size} != expected {expected_size}"
             raise FileNotFoundError(msg)
@@ -775,6 +818,38 @@ def _assert_target_free(conn: db.Connection, series_id: int, library_path: str, 
         raise RuntimeError(msg)
 
 
+class _PublishPages(NamedTuple):
+    read: int
+    old_pages: int
+    new_pages: int
+    old_cover: str | None
+    new_cover: str | None
+
+
+def _publish_pages(
+    paths: tuple[Path, Path],
+    files: Sequence[kavita_client.SeriesFile],
+    converted: rewrite_covers.RewriteResult | None,
+    *,
+    joined: bool,
+    copy: bool,
+) -> _PublishPages:
+    old, staged = paths
+    if joined:
+        read, old_pages = _read_pages(files)
+        new_pages, _, _ = _archive_pages_info(staged, hash_cover=False)
+        return _PublishPages(read, old_pages, new_pages, None, None)
+    read = files[0]["pages_read"]
+    old_pages, old_non_cover, old_cover = _archive_pages_info(old, hash_cover=copy, allow_unreadable=True)
+    if copy:
+        new_pages, _, new_cover = _archive_pages_info(staged, hash_cover=True)
+        return _PublishPages(read, old_pages, new_pages, old_cover, new_cover)
+    new_pages = (
+        old_non_cover + (1 if converted["inserted_index"] is not None else 0) if converted is not None else old_pages
+    )
+    return _PublishPages(read, old_pages, new_pages, old_cover, None)
+
+
 def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workflow.NeedsHuman:
     """Queue the rewrite, or a better copy's replacement, on its file's row with the API key's user's progress.
 
@@ -804,37 +879,38 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
     staged = config.to_local(ctx.cfg, chapter["staged_path"])
     target = config.to_local(ctx.cfg, chapter["library_path"])
     require_staged_file(staged, chapter["staged_size"])
+    copy = chapter["kind"] == "download"  # a better copy (SPEC "Library copies")
+    converted: rewrite_covers.RewriteResult | None = (
+        None if copy or chapter["convert_result"] is None else rewrite_covers.read_result(chapter["convert_result"])
+    )
     clash = publish.path_clash(conn, file["series_id"], chapter["library_path"], file["id"])
     if clash == "library" or (target != old and errors.exists(target)):
         return workflow.NeedsHuman(f"{target} is already in the library; a library file is never overwritten")
     if clash == "queued":
         return workflow.NeedsHuman(f"{target} is queued for another file; a library file is never overwritten")
-    copy = chapter["kind"] == "download"  # a better copy (SPEC "Library copies")
-    read, old_pages = _read_pages(files) if joined else (files[0]["pages_read"], page_count(old))
-    converted: rewrite_covers.RewriteResult | None = None
+    pg = _publish_pages((old, staged), files, converted, joined=bool(joined), copy=copy)
+    read, old_pages, new_pages, old_cover, new_cover = pg
     if joined:
-        new_pages = page_count(staged)
         cover, shift, pending_copy = None, 0, None
     elif copy:
-        new_pages = convert.read_result(chapter["convert_result"])["pages_out"]
         values = publish.row_values(conn, chapter)
         cover, shift = values["cover_state"], copy_shift(read, old_pages, new_pages)
         workflow.holds_claim(ctx, chapter)
-        kept = retention.kept(ctx.cfg, config.to_local(ctx.cfg, chapter["download_path"]), chapter["content_digest"])
-        original = None if kept is None else config.to_stored(ctx.cfg, kept)
+        original = _keep_copy_download(ctx.cfg, file, chapter)
         pending_copy = json.dumps({"values": values, "digest": chapter["content_digest"], "original": original})
     else:
-        converted = None if chapter["convert_result"] is None else rewrite_covers.read_result(chapter["convert_result"])
-        if converted is not None:
-            new_pages = _non_cover_page_count(old) + (1 if converted["inserted_index"] is not None else 0)
-            cover, shift = converted["cover_state"], new_pages - old_pages
-        else:
-            new_pages, cover, shift = old_pages, None, 0
+        cover, shift = converted["cover_state"] if converted else None, new_pages - old_pages
         pending_copy = None
 
     def record(c: db.Connection) -> None:
         _assert_target_free(c, file["series_id"], chapter["library_path"], file["id"], target)
         now = cover and rewrite_covers.current_state(c, chapter["id"], chapter["series_id"], cover)
+        cover_changed = old_cover is None or new_cover is None or old_cover != new_cover
+        carry_cover = (
+            (cover_changed or now != file["cover_state"])
+            if copy
+            else (bool(converted) and converted["cover_state"] != file["cover_state"])
+        )
         queue_pending(
             c,
             file["id"],
@@ -850,7 +926,7 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
                 new_pages=new_pages,
                 page_shift=shift,
                 kavita_modified=max((f["modified"] for f in files), key=datetime.fromisoformat),
-                carry_cover=copy or (bool(converted) and converted["cover_state"] != file["cover_state"]),
+                carry_cover=carry_cover,
                 copy=pending_copy,
                 title=chapter["comicinfo_title"],
                 unedited=_json(_unedited(chapter, file)),
@@ -1000,11 +1076,24 @@ def finish_all(ctx: workflow.Context) -> set[int]:
     return finished
 
 
+def _place_staged(staged: Path, target: Path, old: Path) -> None:
+    if target == old:
+        staged.replace(target)
+        archive.fsync_dir(target.parent)
+        return
+    try:
+        archive.place_new(staged, target)
+    except FileExistsError as e:
+        msg = f"{target} is already in the library; a library file is never overwritten"
+        raise FileExistsError(msg) from e
+
+
 def finish(ctx: workflow.Context, row: db.Row) -> None:
     """Do the file acts of 1 queued rewrite, each recorded on the row once done (pending_step).
 
     So a retry starts at the next: 1 the staged file's time set to now; 2 the old file hard-linked into retention
-    (pending_previous names the link); 3 the staged file renamed over the target; 4 a renamed file's old name removed;
+    (pending_previous names the link); 3 the staged file placed at the target (hard-linked for a rename, replaced for
+    a same-name rewrite); 4 a renamed file's old name removed;
     5 the row takes the new path, size and volume (a better copy's original and previous too).
 
     A restore's staged file is a hard link to the previous version, made here while it is missing before the rename
@@ -1032,15 +1121,12 @@ def finish(ctx: workflow.Context, row: db.Row) -> None:
             )
         step = record_step(conn, row["id"], STEP_RETAINED)
     if step < STEP_RENAMED:
-        if target != old and errors.exists(target):
-            msg = f"{target} is already in the library; a library file is never overwritten"
-            raise FileExistsError(msg)
-        staged.replace(target)
-        archive.fsync_dir(target.parent)
+        _place_staged(staged, target, old)
         step = record_step(conn, row["id"], STEP_RENAMED)
     if step < STEP_OLD_REMOVED:
         if target != old and errors.exists(old):
             old.unlink()
+            archive.fsync_dir(old.parent)
         step = record_step(conn, row["id"], STEP_OLD_REMOVED)
     if row["pending_parts"] and step < STEP_PARTS_REMOVED:
         _remove_parts(cfg, conn, row["pending_parts"])
@@ -1056,6 +1142,7 @@ def _remove_parts(cfg: config.Config, conn: db.Connection, members: Sequence[int
         if errors.exists(path):
             retention.put_library(cfg, path)
             path.unlink()
+            archive.fsync_dir(path.parent)
 
 
 def _staged_gone(ctx: workflow.Context, row: db.Row, step: int) -> int | None:
@@ -1438,17 +1525,47 @@ def refresh_covers(ctx: workflow.Context) -> None:
     """Ask Kavita to regenerate the cover images of each series holding a re-read file whose cover a rewrite changed.
 
     A library scan keeps a re-read chapter's old one. 1 request per series per run; a request that fails is logged and
-    asked again by the next run.
+    asked again by the next run. Defers per series while `s.status = 'ok'` and active replacement chapters or non-stuck
+    rewrites remain in flight, up to COVER_REFRESH_MAX_WAIT.
     """
     rows = ctx.conn.execute(
-        sql.SQL("""SELECT s.kavita_series_id AS kid, array_agg(p.id) AS ids FROM published_file p
+        sql.SQL("""SELECT s.id AS series_id, s.kavita_series_id AS kid, array_agg(p.id) AS ids,
+            (s.status = 'ok' AND (
+                EXISTS (
+                    SELECT 1 FROM chapter c
+                    WHERE c.series_id = s.id AND c.published_file_id IS NOT NULL
+                        AND c.status IN ('ready', 'claimed')
+                )
+                OR EXISTS (
+                    SELECT 1 FROM published_file q
+                    WHERE q.series_id = s.id AND (
+                        (q.pending_path IS NOT NULL AND q.pending_attempts < %(limit)s)
+                        OR (q.indexed_since IS NOT NULL AND q.pending_error IS NULL)
+                    )
+                )
+            )) AS active_work
+        FROM published_file p
         JOIN series s ON s.id = p.series_id
-        WHERE p.carry_cover AND p.indexed_since IS NULL AND p.pending_path IS NULL AND s.kavita_series_id IS NOT NULL
-            AND {scope}
-        GROUP BY s.kavita_series_id ORDER BY s.kavita_series_id""").format(scope=workflow.SCOPE),
-        workflow.scope_params(ctx.cfg),
+        WHERE p.carry_cover AND p.indexed_since IS NULL AND p.pending_path IS NULL
+            AND s.kavita_series_id IS NOT NULL AND {scope}
+        GROUP BY s.id, s.kavita_series_id
+        ORDER BY s.kavita_series_id""").format(scope=workflow.SCOPE),
+        {**workflow.scope_params(ctx.cfg), "limit": ctx.cfg["workflow"]["attempt_limit"]},
     ).fetchall()
+    if not rows:
+        return
+    now = db.now(ctx.conn)
+    cutoff = workflow.after(now, -COVER_REFRESH_MAX_WAIT)
     for row in rows:
+        key = f"{COVER_REFRESH_PREFIX}{row['series_id']}"
+        if row["active_work"]:
+            since = workflow.get_meta(ctx.conn, key)
+            if since is None:
+                with db.transaction(ctx.conn):
+                    workflow.set_meta(ctx.conn, key, now)
+                continue
+            if since > cutoff:
+                continue
         try:
             ctx.kavita.refresh_covers(ctx.cfg["kavita"]["library_id"], row["kid"])
         except workflow.Unreachable:
@@ -1458,6 +1575,7 @@ def refresh_covers(ctx: workflow.Context) -> None:
             continue
         with db.transaction(ctx.conn):
             ctx.conn.execute("UPDATE published_file SET carry_cover = NULL WHERE id = ANY(%s)", (list(row["ids"]),))
+            ctx.conn.execute("DELETE FROM meta WHERE key = %s", (key,))
         log.info("%s: Kavita series %s: cover images refreshed (%d file(s))", ctx.part, row["kid"], len(row["ids"]))
 
 

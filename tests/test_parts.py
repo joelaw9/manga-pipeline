@@ -548,3 +548,119 @@ def test_idle_wait_pass_logs_debug_and_nonzero_logs_info(site, caplog):
     active = [r for r in caplog.records if "process: wait pass:" in r.getMessage()]
     assert len(active) == 1
     assert active[0].levelno == logging.INFO
+
+
+@budget(load="db", seconds=3)
+def test_export_retention_purge_daily_gate_and_zero_days(site, monkeypatch):
+    """Export runs retention.purge at most once per 24 h when retention_days > 0 and every run when 0."""
+    calls: list[int] = []
+    monkeypatch.setattr(export.retention, "purge", lambda cfg, **_kw: calls.append(cfg["export"]["retention_days"]))
+    run_part(site.cfg, export)
+    assert calls == [7]
+    run_part(site.cfg, export)
+    assert calls == [7], "skipped within 24 h"
+    with closing(db.connect(site.cfg)) as conn:
+        old = workflow.after(db.now(conn), -export.PURGE_INTERVAL)
+        with db.transaction(conn):
+            workflow.set_meta(conn, export.RETENTION_PURGED_AT, old)
+    run_part(site.cfg, export)
+    assert calls == [7, 7], "runs again at >= 24 h"
+    site.cfg["export"]["retention_days"] = 0
+    run_part(site.cfg, export)
+    run_part(site.cfg, export)
+    assert calls == [7, 7, 0, 0], "runs every time at retention_days 0"
+
+
+@budget(load="db", seconds=3)
+def test_export_still_awaited_logs_at_debug(site, caplog):
+    """request_scan logs 'still awaited' at DEBUG, not INFO."""
+    site.download("Alpha", 2)
+    run_part(site.cfg, intake)
+    run_part(site.cfg, process)
+    run_part(site.cfg, export)
+    caplog.clear()
+    with closing(db.connect(site.cfg)) as conn:
+        ctx = workflow.context(site.cfg, conn, "export")
+        with caplog.at_level(logging.DEBUG, logger="manga_pipeline.export"):
+            export.request_scan(ctx)
+    awaited = [r for r in caplog.records if "still awaited" in r.getMessage()]
+    assert len(awaited) == 1
+    assert awaited[0].levelno == logging.DEBUG
+
+
+@budget(load="db", seconds=5)
+def test_folder_moved_http_error_skips_only_failing_series(site, monkeypatch):
+    """HttpError during folder_moved leaves the series ok and skips only that series for the run."""
+    site.download("Alpha", 2)
+    site.download("Beta", 2)
+    for part in (intake, process):
+        run_part(site.cfg, part)
+    ((alpha_kid,),) = rows(site.cfg, "SELECT kavita_series_id FROM series WHERE name = 'Alpha'")
+    real_folder = site.world.kavita.series_folder
+
+    def flaky_folder(kid):
+        if kid == alpha_kid:
+            raise http.HttpError(500, "http://kavita/folder", b"boom")
+        return real_folder(kid)
+
+    # HttpError from series_folder skips only Alpha for this run
+    monkeypatch.setattr(site.world.kavita, "series_folder", flaky_folder)
+    run_part(site.cfg, export)
+    assert rows(site.cfg, "SELECT name, status FROM series ORDER BY name") == [("Alpha", "ok"), ("Beta", "ok")]
+    assert rows(
+        site.cfg,
+        "SELECT s.name, c.stage, c.status FROM chapter c JOIN series s ON s.id = c.series_id ORDER BY s.name",
+    ) == [("Alpha", "publish", "ready"), ("Beta", "confirm", "waiting")]
+
+    # HttpError from kavita.series() also skips only Alpha for this run
+    real_series = site.world.kavita.series
+
+    def flaky_series(kid):
+        if kid == alpha_kid:
+            raise http.HttpError(500, "http://kavita/series", b"boom")
+        return real_series(kid)
+
+    monkeypatch.setattr(site.world.kavita, "series_folder", real_folder)
+    monkeypatch.setattr(site.world.kavita, "series", flaky_series)
+    run_part(site.cfg, export)
+    assert rows(site.cfg, "SELECT name, status FROM series WHERE name = 'Alpha'") == [("Alpha", "ok")]
+    monkeypatch.setattr(site.world.kavita, "series", real_series)
+
+    # FolderError from series_folder still marks the series needs_human rather than aborting export
+    def bad_folder(kid):
+        if kid == alpha_kid:
+            msg = "no single folder"
+            raise kavita_client.FolderError(msg)
+        return real_folder(kid)
+
+    monkeypatch.setattr(site.world.kavita, "series_folder", bad_folder)
+    run_part(site.cfg, export)
+    assert rows(site.cfg, "SELECT name, status FROM series WHERE name = 'Alpha'") == [("Alpha", "needs_human")]
+
+
+@budget(load="db", seconds=5)
+def test_export_kavita_write_incident_wiring(site, monkeypatch):
+    """Export queues KAVITA_WRITE_FAILING at threshold, ignores None, and clears sent row below threshold."""
+    queued: list[str] = []
+    cleared: list[str] = []
+    mode: list[int | None] = [5]
+
+    def fake_run(_ctx, *, on_threshold=None, threshold=5):
+        if mode[0] is not None and mode[0] >= threshold and on_threshold is not None:
+            on_threshold()
+        return mode[0]
+
+    monkeypatch.setattr(export.kavita_write, "run", fake_run)
+    monkeypatch.setattr(export.incidents, "queue_kavita_write_failing", lambda _c: queued.append("q"))
+    monkeypatch.setattr(export.incidents, "clear_kavita_write_failing", lambda _c: cleared.append("c"))
+
+    run_part(site.cfg, export)
+    assert (queued, cleared) == (["q"], [])
+
+    mode[0] = None
+    run_part(site.cfg, export)
+    assert (queued, cleared) == (["q"], []), "duplicate_series HttpError neither queues nor clears"
+
+    mode[0] = 4
+    run_part(site.cfg, export)
+    assert (queued, cleared) == (["q"], ["c"]), "pass below threshold clears sent incident"

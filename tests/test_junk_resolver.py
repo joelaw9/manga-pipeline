@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import cli, config, db, edit, images, workflow
+from manga_pipeline import cli, config, db, edit, images, pause, workflow
 from manga_pipeline.junk import (
     badges,
     blank,
@@ -560,8 +560,15 @@ def test_resolver_cut_that_is_not_clean_is_recorded_at_no_call(site, monkeypatch
 
 @budget(load="db")
 def test_resolve_run_idle_writes_last_success(site):
+    stale = config.abs_path(site.cfg["paths"]["scratch"]) / resolve_run.SCRATCH
+    stale.mkdir(parents=True, exist_ok=True)
+    (stale / "leftover.tmp").write_bytes(b"old")
     with closing(db.connect(site.cfg)) as conn:
         resolve_run.run(site.cfg, conn)
+        assert not stale.exists(), "idle run clears leftover scratch from a hard-killed run"
+        assert workflow.get_meta(conn, "junk-resolve.last_start") is not None
+        assert workflow.get_meta(conn, "junk-resolve.last_end") is not None
+        assert workflow.get_meta(conn, "junk-resolve.first_start") is None
         assert workflow.get_meta(conn, "junk-resolve.last_result") == "ok: nothing to resolve"
         assert workflow.get_meta(conn, "junk-resolve.last_success") is not None
 
@@ -765,13 +772,19 @@ def test_resolve_run_timeout_batch_slice_outside_decided_and_unreachable(site, m
     run_cfg["junk"]["review_batch"] = 3
     with closing(db.connect(run_cfg)) as conn:
         resolve_run.run(run_cfg, conn)
-        assert len(seen_calls) == 1
-        assert seen_calls[0].timeout_s == resolve_run.RESOLVE_TIMEOUT_S
+        assert (
+            len(seen_calls),
+            seen_calls[0].timeout_s,
+            "q-outside" in seen_calls[0].manifest,
+            seen_calls[0].manifest.count("series=Alpha"),
+            seen_calls[0].manifest.count("series=Gamma"),
+            seen_calls[0].manifest.count("  place: not found (its file is not on this machine)"),
+            seen_calls[1].manifest.count("series=Gamma"),
+            seen_calls[1].manifest.count("series=Alpha"),
+            seen_calls[1].manifest.count("  place: not found (its file is not on this machine)"),
+            resolver_store.worklist(conn, include_attempted=False),
+        ) == (2, resolve_run.RESOLVE_TIMEOUT_S, False, 1, 2, 3, 1, 0, 1, [])
         assert resolve_run.RESOLVE_TIMEOUT_S > review_run.TIMEOUT_S
-        assert "q-outside" not in seen_calls[0].manifest
-        assert seen_calls[0].manifest.count("series=Alpha") == 1
-        assert seen_calls[0].manifest.count("series=Gamma") == 2
-        assert seen_calls[0].manifest.count("  place: not found (its file is not on this machine)") == 3
 
     with closing(db.connect(run_cfg)) as conn, db.transaction(conn):
         conn.execute("DELETE FROM resolver_attempt")
@@ -828,15 +841,16 @@ def test_resolve_run_caps_batch_at_resolve_batch_below_review_batch(site, monkey
     assert resolve_run.RESOLVE_BATCH == 5
     with closing(db.connect(run_cfg)) as conn:
         resolve_run.run(run_cfg, conn)
-        assert len(seen_calls) == 1
+        assert len(seen_calls) == 2
         assert seen_calls[0].manifest.count("series=Alpha") == resolve_run.RESOLVE_BATCH
+        assert seen_calls[1].manifest.count("series=Alpha") == 2
         attempts = conn.execute(
             "SELECT result FROM resolver_attempt WHERE series_key = 'Alpha' AND method_version = %s",
             (resolver_store.METHOD_VERSION,),
         ).fetchall()
-        assert [str(r[0]) for r in attempts] == ["failed"] * resolve_run.RESOLVE_BATCH
+        assert [str(r[0]) for r in attempts] == ["failed"] * 7
         remaining = resolver_store.worklist(conn, include_attempted=False)
-        assert len(remaining) == 2
+        assert remaining == []
 
 
 @budget(load="subprocess", seconds=10)
@@ -1190,7 +1204,12 @@ def test_resolve_run_skips_covered_item_when_decision_retired_meanwhile(site, mo
         dec = _seed_decision(conn, "StaleRace", sig, nature="junk")
         _seed_dossier_with_kept(conn, "StaleRace", pf1, "signature", sig, decision_id=dec)
 
+    locate_calls = 0
+
     def _retire_then_return(_cfg, conn, *_a):
+        nonlocal locate_calls
+        locate_calls += 1
+        assert locate_calls == 1, "stale-skipped item must stop the drain after 1 session"
         with db.transaction(conn):
             act = decision_store.new_act(conn, "retire", db.now(conn))
             decision_store.retire(conn, [dec], act)
@@ -1202,6 +1221,7 @@ def test_resolve_run_skips_covered_item_when_decision_retired_meanwhile(site, mo
     run_cfg["junk"]["claude_path"] = sys.executable
     with closing(db.connect(run_cfg)) as conn:
         resolve_run.run(run_cfg, conn)
+        assert locate_calls == 1
         assert db.one_row(conn, "SELECT count(*) FROM resolver_attempt")[0] == 0
         assert db.one_row(conn, "SELECT count(*) FROM reach")[0] == 0
         assert "stale skipped" in (workflow.get_meta(conn, "junk-resolve.last_result") or "")
@@ -1306,7 +1326,12 @@ def test_resolve_run_mixed_stale_and_active_does_not_fail_stale(site, monkeypatc
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
         (_, _, dec1, sig1), (_, _, _, sig2) = _seed_two_kept(conn, site.cfg, series_key="StaleMix")
 
+    locate_calls = 0
+
     def _retire_and_locate(_cfg, conn, items, *_a):
+        nonlocal locate_calls
+        locate_calls += 1
+        assert locate_calls == 1, "stale-skipped item must stop the drain after 1 session"
         with db.transaction(conn):
             act = decision_store.new_act(conn, "retire", db.now(conn))
             decision_store.retire(conn, [dec1], act)
@@ -1323,6 +1348,7 @@ def test_resolve_run_mixed_stale_and_active_does_not_fail_stale(site, monkeypatc
     run_cfg["junk"]["claude_path"] = sys.executable
     with closing(db.connect(run_cfg)) as conn:
         resolve_run.run(run_cfg, conn)
+        assert locate_calls == 1
         got = {str(r[0]): str(r[1]) for r in conn.execute("SELECT key_value, result FROM resolver_attempt").fetchall()}
         assert got == {sig2: "failed"}
 
@@ -1420,3 +1446,207 @@ def test_resolve_run_multifile_cluster_real_locate_reaches_unapplied_sibling(sit
         assert reached == {(pf_sib, dec)}
         attempts = conn.execute("SELECT result FROM resolver_attempt").fetchall()
         assert [str(r[0]) for r in attempts] == ["resolved"]
+
+
+def _seed_distinct_alpha(conn, cfg, count: int) -> None:
+    """Seed `count` distinct Alpha signature kept units across confirmed published files."""
+    tiles, aspect = images.signature(Image.fromarray(_banner_page()))
+    sid, pf_first, _ = _seed_series_and_file(conn, cfg, series_key="Alpha")
+    _seed_dossier_with_kept(
+        conn, "Alpha", pf_first, "signature", images.sig_to_str(((tiles[0] ^ 0xFF, *tiles[1:]), aspect))
+    )
+    for k in range(2, count + 1):
+        esig = images.sig_to_str(((tiles[0] ^ (0xFF << (4 * (k - 1))), *tiles[1:]), aspect))
+        pf_cur = int(
+            db.one_row(
+                conn,
+                """INSERT INTO published_file (series_id, identity, library_path, state, origin)
+                   VALUES (%s, %s, %s, 'confirmed', 'pipeline') RETURNING id""",
+                (sid, json.dumps(["", None, None, str(k), ""]), f"library/Alpha/ch{k}.cbz"),
+            )[0]
+        )
+        _seed_dossier_with_kept(conn, "Alpha", pf_cur, "signature", esig)
+
+
+@budget(load="db")
+def test_resolve_run_scheduled_stops_between_sessions_on_pause(site, monkeypatch, caplog):
+    """A scheduled drain stops before session 2 when paused during session 1, keeping session 1 meta."""
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        _seed_distinct_alpha(conn, site.cfg, 6)
+    seen_calls: list[review_run.Call] = []
+    run_cfg = copy.deepcopy(site.cfg)
+    run_cfg["junk"]["claude_path"] = sys.executable
+    with closing(db.connect(run_cfg)) as conn:
+
+        def _launch_and_pause(call: review_run.Call) -> review_run.Outcome:
+            seen_calls.append(call)
+            pause.set_pause(conn)
+            return review_run.Outcome("ok: 1 turn(s)", ran=True, text="ok")
+
+        monkeypatch.setattr(review_run, "launch", _launch_and_pause)
+        with caplog.at_level("INFO", logger="manga_pipeline.junk.resolve_run"):
+            resolve_run.run(run_cfg, conn, scheduled=True)
+        assert len(seen_calls) == 1
+        assert len(resolver_store.worklist(conn, include_attempted=False)) == 1
+        assert workflow.get_meta(conn, "junk-resolve.last_result") == "ok: 1 turn(s)"
+        assert workflow.get_meta(conn, "junk-resolve.last_success") is not None
+        assert "automation paused since" in caplog.text
+
+
+@budget(load="db")
+def test_resolve_run_scheduled_already_paused_runs_nothing(site, monkeypatch):
+    """A scheduled run started while paused touches neither meta nor scratch and launches 0 sessions."""
+    stale = config.abs_path(site.cfg["paths"]["scratch"]) / resolve_run.SCRATCH
+    stale.mkdir(parents=True, exist_ok=True)
+    leftover = stale / "leftover.tmp"
+    leftover.write_bytes(b"keep")
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        _seed_distinct_alpha(conn, site.cfg, 1)
+    monkeypatch.setattr(review_run, "launch", lambda *_a, **_kw: pytest.fail("must not launch while paused"))
+    run_cfg = copy.deepcopy(site.cfg)
+    run_cfg["junk"]["claude_path"] = sys.executable
+    with closing(db.connect(run_cfg)) as conn:
+        pause.set_pause(conn)
+        resolve_run.run(run_cfg, conn, scheduled=True)
+        assert workflow.get_meta(conn, "junk-resolve.last_start") is None
+        assert workflow.get_meta(conn, "junk-resolve.last_result") is None
+        assert workflow.get_meta(conn, "junk-resolve.last_success") is None
+        assert leftover.exists(), "already-paused run leaves scratch untouched"
+
+
+@budget(load="db")
+def test_resolve_run_unscheduled_ignores_pause(site, monkeypatch):
+    """A manual (unscheduled) run drains every batch even while automation is paused."""
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        _seed_distinct_alpha(conn, site.cfg, 6)
+    seen_calls: list[review_run.Call] = []
+    monkeypatch.setattr(
+        review_run,
+        "launch",
+        lambda call: (seen_calls.append(call), review_run.Outcome("ok: 1 turn(s)", ran=True, text="ok"))[1],
+    )
+    run_cfg = copy.deepcopy(site.cfg)
+    run_cfg["junk"]["claude_path"] = sys.executable
+    with closing(db.connect(run_cfg)) as conn:
+        pause.set_pause(conn)
+        resolve_run.run(run_cfg, conn, scheduled=False)
+        assert len(seen_calls) == 2
+        assert resolver_store.worklist(conn, include_attempted=False) == []
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    ("spent", "want_calls"),
+    [(resolve_run.RUN_BUDGET_S, 1), (resolve_run.RUN_BUDGET_S - 1, 2)],
+    ids=["budget-spent", "under-budget"],
+)
+def test_resolve_run_stops_after_run_budget_and_ends_ok(site, monkeypatch, caplog, spent, want_calls):
+    """Drain stops before starting another session once RUN_BUDGET_S elapses, leaving last_result ok."""
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        _seed_distinct_alpha(conn, site.cfg, 6)
+    clock = [0.0]
+    seen_calls: list[review_run.Call] = []
+
+    def _launch(call: review_run.Call) -> review_run.Outcome:
+        seen_calls.append(call)
+        clock[0] = float(spent)
+        return review_run.Outcome("ok: 1 turn(s)", ran=True, text="ok")
+
+    monkeypatch.setattr(resolve_run, "_clock", lambda: clock[0])
+    monkeypatch.setattr(review_run, "launch", _launch)
+    run_cfg = copy.deepcopy(site.cfg)
+    run_cfg["junk"]["claude_path"] = sys.executable
+    with caplog.at_level("INFO", logger="manga_pipeline.junk.resolve_run"), closing(db.connect(run_cfg)) as conn:
+        resolve_run.run(run_cfg, conn)
+        assert len(seen_calls) == want_calls
+        assert workflow.get_meta(conn, "junk-resolve.last_result") == "ok: 1 turn(s)"
+        assert workflow.get_meta(conn, "junk-resolve.last_success") is not None
+    if want_calls == 1:
+        assert "run budget" in caplog.text
+    else:
+        assert "run budget" not in caplog.text
+
+
+@budget(load="db")
+def test_resolve_run_all_covered_batch_continues_to_next_batch(site, monkeypatch):
+    """An all-covered session with 0 stale items records resolved and drains into batch 2."""
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        _seed_distinct_alpha(conn, site.cfg, 6)
+        cov_sig = images.sig_to_str(images.signature(Image.fromarray(_banner_page())))
+        cov_dec = _seed_decision(conn, "Alpha", cov_sig, nature="junk")
+    locate_calls = 0
+
+    def _locate(_cfg, _conn, items, *_a):
+        nonlocal locate_calls
+        locate_calls += 1
+        if locate_calls == 1:
+            return [
+                locate.Found((), 0, is_strip=False, reason=None, covered_by=(cov_dec,), from_original=True)
+                for _ in items
+            ]
+        return [NOWHERE for _ in items]
+
+    launched: list[review_run.Call] = []
+    monkeypatch.setattr(locate, "locate", _locate)
+    monkeypatch.setattr(
+        review_run,
+        "launch",
+        lambda call: (launched.append(call), review_run.Outcome("ok: 1 turn(s)", ran=True, text="ok"))[1],
+    )
+    run_cfg = copy.deepcopy(site.cfg)
+    run_cfg["junk"]["claude_path"] = sys.executable
+    with closing(db.connect(run_cfg)) as conn:
+        resolve_run.run(run_cfg, conn)
+        assert locate_calls == 2
+        assert len(launched) == 1
+        assert workflow.get_meta(conn, "junk-resolve.last_result") == "ok: 1 turn(s)"
+        assert resolver_store.worklist(conn, include_attempted=False) == []
+
+
+@budget(load="db")
+@pytest.mark.parametrize("kind", ["error", "unreachable"])
+def test_resolve_run_stops_drain_immediately_on_error_or_unreachable(site, monkeypatch, kind):
+    """A failing or unreachable session 2 stops the drain while keeping session 1's last_success."""
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        _seed_distinct_alpha(conn, site.cfg, 7)
+    calls = 0
+    run_cfg = copy.deepcopy(site.cfg)
+    run_cfg["junk"]["claude_path"] = sys.executable
+    if kind == "error":
+
+        def _launch_ok_then_fail(_call: review_run.Call) -> review_run.Outcome:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return review_run.Outcome("ok: 1 turn(s)", ran=True, text="ok")
+            return review_run.Outcome("error: rate limit", ran=True, text="limit")
+
+        monkeypatch.setattr(review_run, "launch", _launch_ok_then_fail)
+        with closing(db.connect(run_cfg)) as conn:
+            with pytest.raises(review_run.ReviewError, match="rate limit"):
+                resolve_run.run(run_cfg, conn)
+            assert calls == 2
+            assert workflow.get_meta(conn, "junk-resolve.last_result") == "error: rate limit"
+            assert workflow.get_meta(conn, "junk-resolve.last_success") is not None
+            assert len(resolver_store.worklist(conn, include_attempted=False)) == 2
+    else:
+        real_locate = locate.locate
+
+        def _ok_then_down(*args):
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                return real_locate(*args)
+            svc = "share"
+            raise workflow.Unreachable(svc, "down")
+
+        monkeypatch.setattr(locate, "locate", _ok_then_down)
+        monkeypatch.setattr(
+            review_run, "launch", lambda _call: review_run.Outcome("ok: 1 turn(s)", ran=True, text="ok")
+        )
+        with closing(db.connect(run_cfg)) as conn:
+            resolve_run.run(run_cfg, conn)
+            assert calls == 2
+            assert workflow.get_meta(conn, "junk-resolve.last_result") == "unreachable: share"
+            assert workflow.get_meta(conn, "junk-resolve.last_success") is not None
+            assert len(resolver_store.worklist(conn, include_attempted=False)) == 2

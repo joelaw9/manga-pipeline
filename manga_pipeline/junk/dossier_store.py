@@ -28,17 +28,19 @@ _DOSSIER_COLS = sql.SQL(
 # Materialized single-pass set of dossier ids that must be retained (no O(N^2) correlated JSONB scan).
 # Note: `previous_values` and `pending_copy` are JSONB columns on `published_file`.
 _REFERENCED_CTE = sql.SQL("""WITH referenced AS MATERIALIZED (
-    SELECT junk_dossier AS id FROM published_file WHERE junk_dossier IS NOT NULL
-    UNION
-    SELECT (previous_values->'before'->>'junk_dossier')::bigint
-        FROM published_file
-        WHERE previous IS NOT NULL AND previous_values IS NOT NULL
-            AND previous_values->'before'->>'junk_dossier' IS NOT NULL
-    UNION
-    SELECT (pending_copy->'values'->>'junk_dossier')::bigint
-        FROM published_file
-        WHERE pending_copy IS NOT NULL
-            AND pending_copy->'values'->>'junk_dossier' IS NOT NULL
+    SELECT v.id
+    FROM published_file pf
+    CROSS JOIN LATERAL (
+        VALUES
+            (pf.junk_dossier),
+            (CASE WHEN pf.previous IS NOT NULL AND pf.previous_values IS NOT NULL
+                    AND pf.previous_values->'before'->>'junk_dossier' IS NOT NULL
+                THEN (pf.previous_values->'before'->>'junk_dossier')::bigint END),
+            (CASE WHEN pf.pending_copy IS NOT NULL
+                    AND pf.pending_copy->'values'->>'junk_dossier' IS NOT NULL
+                THEN (pf.pending_copy->'values'->>'junk_dossier')::bigint END)
+    ) AS v(id)
+    WHERE v.id IS NOT NULL
     UNION
     SELECT d.id FROM dossier d JOIN chapter c ON c.id = d.chapter_id WHERE c.status <> 'done'
 )""")
@@ -487,29 +489,33 @@ def phase_summary(conn: db.Connection) -> DossierSummary:
     )
 
 
+def unnamed_ids(conn: db.Connection) -> list[int]:
+    """Return ids of dossiers referenced by no published file, previous version, pending copy, or open chapter."""
+    return [
+        int(r[0])
+        for r in conn.execute(
+            sql.SQL(
+                """{cte}
+                SELECT d.id FROM dossier d
+                WHERE NOT EXISTS (SELECT 1 FROM referenced r WHERE r.id = d.id)"""
+            ).format(cte=_REFERENCED_CTE)
+        ).fetchall()
+    ]
+
+
 def delete_unnamed(conn: db.Connection) -> list[str]:
     """Delete dossiers referenced by no published file, previous version, pending copy, or open chapter.
 
-    Runs 2 statements inside the caller's transaction: first collects `infill_audit.images` for unnamed dossiers,
+    Checks `unnamed_ids` inside the caller's transaction first; when non-empty, collects `infill_audit.images`
     then deletes those dossiers (cascading `judged_unit` and `infill_audit`). Returns the audit image folders so the
     caller removes them from disk after commit.
     """
     db.require_transaction(conn, "delete_unnamed")
+    ids = unnamed_ids(conn)
+    if not ids:
+        return []
     images = [
-        str(r[0])
-        for r in conn.execute(
-            sql.SQL(
-                """{cte}
-                SELECT a.images FROM infill_audit a
-                WHERE NOT EXISTS (SELECT 1 FROM referenced r WHERE r.id = a.dossier_id)"""
-            ).format(cte=_REFERENCED_CTE)
-        ).fetchall()
+        str(r[0]) for r in conn.execute("SELECT images FROM infill_audit WHERE dossier_id = ANY(%s)", (ids,)).fetchall()
     ]
-    conn.execute(
-        sql.SQL(
-            """{cte}
-            DELETE FROM dossier d
-            WHERE NOT EXISTS (SELECT 1 FROM referenced r WHERE r.id = d.id)"""
-        ).format(cte=_REFERENCED_CTE)
-    )
+    conn.execute("DELETE FROM dossier WHERE id = ANY(%s)", (ids,))
     return images

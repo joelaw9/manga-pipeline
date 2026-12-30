@@ -584,8 +584,14 @@ def test_restore_touches_previous_and_export_purge_protects_it_while_queued(worl
     assert restore(world, file_id) == (1, [])
     assert previous.stat().st_mtime > time.time() - 60, "queuing a restore refreshes its previous version's mtime"
     os.utime(previous, (old, old))
+    unprotected = config.abs_path(world.cfg["paths"]["retention"]) / "unprotected" / "expired.cbz"
+    unprotected.parent.mkdir(parents=True, exist_ok=True)
+    unprotected.write_bytes(b"expired")
+    os.utime(unprotected, (old, old))
+    world.rows("DELETE FROM meta WHERE key = %s RETURNING key", export.RETENTION_PURGED_AT)
     monkeypatch.setattr(export.rewrite, "finish_all", lambda _ctx: set())
     world.run(export)
+    assert not unprotected.exists(), "confirm retention.purge actually ran"
     assert previous.exists(), (
         "export's retention purge protects a queued restore's previous version past retention_days"
     )
