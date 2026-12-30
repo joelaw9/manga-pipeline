@@ -621,7 +621,7 @@ def test_export_scheduled_paused_during_comicinfo_skips_later_work(tmp_path, mon
     monkeypatch.setattr(export, "folder_moved", lambda *_a: called.append(("folder_moved",)) or False)
     monkeypatch.setattr(confirm, "run", lambda *_a: called.append(("confirm",)) or workflow.Done())
     monkeypatch.setattr(rewrite, "restore_all", lambda *_a, **_kw: called.append(("restore_all",)))
-    monkeypatch.setattr(kavita_write, "run", lambda *_a: called.append(("kavita_write",)))
+    monkeypatch.setattr(kavita_write, "run", lambda *_a, **_kw: called.append(("kavita_write",)))
     _run_export(world, monkeypatch, scheduled=True)
     assert called == [("comicinfo", c1)], "pause during comicinfo stops before chapter 2 and all post-comicinfo steps"
     with closing(db.connect(world.cfg)) as check:
@@ -657,7 +657,7 @@ def test_export_scheduled_paused_during_publish_stops_and_requests_scan(tmp_path
     monkeypatch.setattr(export, "folder_moved", lambda *_a: False)
     monkeypatch.setattr(confirm, "run", lambda *_a: called.append(("confirm",)) or workflow.Done())
     monkeypatch.setattr(rewrite, "restore_all", lambda *_a, **_kw: called.append(("restore_all",)))
-    monkeypatch.setattr(kavita_write, "run", lambda *_a: called.append(("kavita_write",)))
+    monkeypatch.setattr(kavita_write, "run", lambda *_a, **_kw: called.append(("kavita_write",)))
     _run_export(world, monkeypatch, scheduled=True)
     assert called == [("publish", c1)], "pause during publish stops before chapter 2, confirm, restore, and writes"
     with closing(db.connect(world.cfg)) as check:
@@ -690,7 +690,7 @@ def test_export_scheduled_paused_during_new_series_finishes_series_whole_and_ski
 
     monkeypatch.setattr(publish, "run", fake_publish)
     monkeypatch.setattr(rewrite, "restore_all", lambda *_a, **_kw: pytest.fail("restore_all must not run while paused"))
-    monkeypatch.setattr(kavita_write, "run", lambda *_a: pytest.fail("kavita_write must not run while paused"))
+    monkeypatch.setattr(kavita_write, "run", lambda *_a, **_kw: pytest.fail("kavita_write must not run while paused"))
     _run_export(world, monkeypatch, scheduled=True)
     assert published == [a1, a2], "New A started landing before pause so both its chapters land whole"
     assert (world.library / "New A").is_dir()
@@ -777,7 +777,7 @@ def test_export_scheduled_paused_finishes_previously_started_new_series(tmp_path
     monkeypatch.setattr(comicinfo, "run", fake_comicinfo)
     monkeypatch.setattr(publish, "run", fake_publish)
     monkeypatch.setattr(rewrite, "restore_all", lambda *_a, **_kw: pytest.fail("restore_all must not run while paused"))
-    monkeypatch.setattr(kavita_write, "run", lambda *_a: pytest.fail("kavita_write must not run while paused"))
+    monkeypatch.setattr(kavita_write, "run", lambda *_a, **_kw: pytest.fail("kavita_write must not run while paused"))
     _run_export(world, monkeypatch, scheduled=True)
     assert published == [a2], "previously started New A finishes landing before scan_due is cleared"
     assert not (world.library / "New B").exists(), "unstarted New B is skipped while paused"
@@ -811,7 +811,7 @@ def test_export_unscheduled_ignores_pause_across_all_phases(tmp_path, monkeypatc
     monkeypatch.setattr(publish, "run", lambda *_a: called.append("publish") or workflow.Done())
     monkeypatch.setattr(confirm, "run", lambda *_a: called.append("confirm") or workflow.Done())
     monkeypatch.setattr(rewrite, "restore_all", lambda *_a, **_kw: called.append("restore_all"))
-    monkeypatch.setattr(kavita_write, "run", lambda *_a: called.append("kavita_write"))
+    monkeypatch.setattr(kavita_write, "run", lambda *_a, **_kw: called.append("kavita_write"))
     _run_export(world, monkeypatch, scheduled=False)
     assert called == [
         "comicinfo",

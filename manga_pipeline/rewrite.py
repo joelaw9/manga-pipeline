@@ -1027,6 +1027,7 @@ def finish(ctx: workflow.Context, row: db.Row) -> None:
     if step < STEP_OLD_REMOVED:
         if target != old and errors.exists(old):
             old.unlink()
+            archive.fsync_dir(old.parent)
         step = record_step(conn, row["id"], STEP_OLD_REMOVED)
     if row["pending_parts"] and step < STEP_PARTS_REMOVED:
         _remove_parts(cfg, conn, row["pending_parts"])
@@ -1042,6 +1043,7 @@ def _remove_parts(cfg: config.Config, conn: db.Connection, members: Sequence[int
         if errors.exists(path):
             retention.put_library(cfg, path)
             path.unlink()
+            archive.fsync_dir(path.parent)
 
 
 def _staged_gone(ctx: workflow.Context, row: db.Row, step: int) -> int | None:

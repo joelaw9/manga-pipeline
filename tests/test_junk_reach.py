@@ -626,15 +626,54 @@ def test_drain_reach_dual_caps_fallbacks_library_skip_and_atomicity(tmp_path, mo
         remaining = {e.published_file_id for e in reach.list_open(conn)}
         assert remaining == {pf_lib, pf_cap}
 
-        # Once both caps are full, drain_reach stops before touching originals on disk
+        # Once both caps are full, drain_reach stops before touching originals or querying reach
         cfg["export"]["rewrites_open"] = 1
         called: list[int] = []
         orig_exists = export.rework.has_on_disk_original
         monkeypatch.setattr(
             export.rework, "has_on_disk_original", lambda c, r: (called.append(r["id"]), orig_exists(c, r))[1]
         )
+        queries: list[str] = []
+        real_execute = conn.execute
+
+        def spy_execute(query, *args, **kwargs):
+            queries.append(str(query))
+            return real_execute(query, *args, **kwargs)
+
+        monkeypatch.setattr(conn, "execute", spy_execute)
         export.drain_reach(ctx)
         assert called == []
+        assert not [q for q in queries if "FROM reach" in q]
+
+
+@budget(load="db", seconds=10)
+def test_drain_reach_batch_skips_scope_needs_human_and_busy(tmp_path, monkeypatch):
+    """drain_reach's batch query skips out-of-scope, needs_human-series, and busy files."""
+    site = Site(tmp_path, monkeypatch)
+    cfg = site.cfg
+    cfg["export"]["rewrites_open"] = 10
+    with closing(db.connect(cfg)) as conn:
+        sid = _series(conn, "Alpha")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET comicinfo_series = 'Alpha' WHERE id = %s", (sid,))
+            _, _, _, _, pf_cap = _seed_drain_reach_files(conn, cfg, sid)
+            conn.execute("DELETE FROM reach WHERE published_file_id <> %s", (pf_cap,))
+        ctx = workflow.context(cfg, conn, "export")
+        cfg["series"]["only"] = ["Other Series"]
+        export.drain_reach(ctx)
+        assert {e.published_file_id for e in reach.list_open(conn)} == {pf_cap}
+
+        cfg["series"]["only"] = []
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET status = 'needs_human' WHERE id = %s", (sid,))
+        export.drain_reach(ctx)
+        assert {e.published_file_id for e in reach.list_open(conn)} == {pf_cap}
+
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET status = 'ok' WHERE id = %s", (sid,))
+            conn.execute("UPDATE published_file SET pending_error = 'stuck' WHERE id = %s", (pf_cap,))
+        export.drain_reach(ctx)
+        assert {e.published_file_id for e in reach.list_open(conn)} == {pf_cap}
 
 
 @budget(load="db")

@@ -693,3 +693,31 @@ def test_queue_unreadable_published_queues_sorted_deterministic_incidents_once(c
             "inspect or replace the file on the share, or file remove 20 --yes",
         ),
     ]
+
+
+@budget(load="db")
+def test_kavita_write_failing_incident_lifecycle_and_watch(cfg, discord, monkeypatch):
+    """KAVITA_WRITE_FAILING queues once, shows in watch, clears only when open, and re-alerts after recovery."""
+    tx_calls = 0
+    real_tx = db.transaction
+
+    def track_tx(conn):
+        nonlocal tx_calls
+        tx_calls += 1
+        return real_tx(conn)
+
+    with closing(db.connect(cfg)) as conn:
+        monkeypatch.setattr(incidents.db, "transaction", track_tx)
+        incidents.clear_kavita_write_failing(conn)
+        assert tx_calls == 0, "no write transaction when no incident is open"
+        monkeypatch.setattr(incidents.db, "transaction", real_tx)
+        incidents.queue_kavita_write_failing(conn)
+        incidents.queue_kavita_write_failing(conn)
+    assert rows(cfg, "SELECT count(*) FROM notification WHERE kind = 'incident'") == [(1,)]
+    watch(cfg)
+    assert discord.posts == [f"{incidents.KAVITA_WRITE_FAILING} -> {incidents.KAVITA_WRITE_FIX}"]
+    with closing(db.connect(cfg)) as conn:
+        incidents.clear_kavita_write_failing(conn)
+        incidents.queue_kavita_write_failing(conn)
+    watch(cfg)
+    assert len(discord.posts) == 2, "re-alerts on a second outage after clear_sent"

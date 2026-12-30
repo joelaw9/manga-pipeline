@@ -1713,6 +1713,31 @@ def test_publish_and_rewrite_finish_fsync_parent_folder_after_replace(world, mon
         "rewrite.finish must fsync the series folder after replacing the library file"
     )
 
+    # 3. rewrite.finish rename fsyncs parent folder after old.unlink()
+    events.clear()
+    staged_rn = config.abs_path(world.cfg["paths"]["staging"]) / "rw-ch3-rn.cbz"
+    staged_rn.write_bytes(cbz(pages=4, seed="rw3rn", comicinfo=comicinfo(Series=SERIES, Number=3, Volume=2)))
+    target_rn = series_dir / "Vol.2 Ch.3.cbz"
+    old_rn = series_dir / "Ch.3.cbz"
+    with closing(db.connect(world.cfg)) as conn:
+        with db.transaction(conn):
+            conn.execute(
+                """UPDATE published_file
+                SET pending_path = %s, pending_staged = %s, pending_size = %s,
+                    pending_volume = '2', pending_step = %s
+                WHERE id = %s""",
+                (
+                    config.to_stored(world.cfg, target_rn),
+                    config.to_stored(world.cfg, staged_rn),
+                    staged_rn.stat().st_size,
+                    rewrite.STEP_RETAINED,
+                    fid,
+                ),
+            )
+        row = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (fid,))
+        rewrite.finish(world.context(conn, "export"), row)
+    assert events == [("replace", target_rn), ("dir_fsync", series_dir), ("dir_fsync", old_rn.parent)]
+
 
 @budget(load="db", seconds=15)
 def test_export_compare_turns_share_error_into_unreachable(world, monkeypatch):

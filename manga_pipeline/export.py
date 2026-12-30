@@ -134,8 +134,23 @@ def _work(ctx: workflow.Context) -> None:
         checked_restores = True
         # Kavita holds series writes while its scan runs: written by a run when no scan is awaited
         if scan_awaited(ctx) is None:
+
+            def _kavita_write_failing() -> None:
+                log.error(
+                    "%s: %d Kavita series field writes failed; queuing incident",
+                    ctx.part,
+                    incidents.KAVITA_WRITE_FAIL_THRESHOLD,
+                )
+                incidents.queue_kavita_write_failing(ctx.conn)
+
             with workflow.share_errors():
-                kavita_write.run(ctx)
+                failed = kavita_write.run(
+                    ctx,
+                    on_threshold=_kavita_write_failing,
+                    threshold=incidents.KAVITA_WRITE_FAIL_THRESHOLD,
+                )
+            if failed is not None and failed < incidents.KAVITA_WRITE_FAIL_THRESHOLD:
+                incidents.clear_kavita_write_failing(ctx.conn)
     else:
         log.info("%s: automation paused: skipping restore_all and kavita_write", ctx.owner)
     request_scan(ctx, check_scans=checked_scans, check_restores=checked_restores)
@@ -143,6 +158,8 @@ def _work(ctx: workflow.Context) -> None:
 
 def clean_dossiers(ctx: workflow.Context) -> None:
     """Delete unnamed dossiers and remove their returned infill-audit image folders after commit."""
+    if not dossier_store.unnamed_ids(ctx.conn):
+        return
     with db.transaction(ctx.conn):
         removed = dossier_store.delete_unnamed(ctx.conn)
     if not removed:
@@ -284,27 +301,8 @@ def _try_rebuild_reach(
     return False
 
 
-def _drain_one_reach(ctx: workflow.Context, file_id: int, state: _DrainState) -> None:
-    conn, cfg = ctx.conn, ctx.cfg
-    row = conn.execute(
-        sql.SQL("""SELECT p.id, p.state, p.origin, p.original, p.source_name, p.joined_parts, p.library_path,
-            s.status AS series_status, {scope} AS in_scope, {busy} AS busy
-        FROM published_file p JOIN series s ON s.id = p.series_id
-        WHERE p.id = %(file)s""").format(
-            scope=workflow.SCOPE,
-            busy=rewrite.BUSY.format(p=sql.Identifier("p")),
-        ),
-        {**workflow.scope_params(cfg), "file": file_id},
-    ).fetchone()
-    if (
-        row is None
-        or row["state"] != "confirmed"
-        or row["series_status"] != "ok"
-        or not row["in_scope"]
-        or row["busy"]
-        or row["origin"] == "library"
-    ):
-        return
+def _drain_one_reach(ctx: workflow.Context, row: db.Row, state: _DrainState) -> None:
+    conn, cfg, file_id = ctx.conn, ctx.cfg, int(row["id"])
 
     def _clear(c: db.Connection, fid: int) -> None:
         reach.clear_files(c, [fid])
@@ -325,10 +323,28 @@ def drain_reach(ctx: workflow.Context) -> None:
     if cap <= 0:
         return
     state = _DrainState(cap, ctx.conn)
-    for entry in reach.list_open(ctx.conn):
+    if state.rebuild_full and state.rework_full:
+        return
+    rows = ctx.conn.execute(
+        sql.SQL("""SELECT p.id, p.origin, p.original, p.source_name, p.joined_parts
+        FROM (
+            SELECT published_file_id, min(listed_at) AS first_listed
+            FROM reach
+            GROUP BY published_file_id
+        ) r
+        JOIN published_file p ON p.id = r.published_file_id
+        JOIN series s ON s.id = p.series_id
+        WHERE p.state = 'confirmed' AND s.status = 'ok' AND {scope} AND NOT {busy} AND p.origin <> 'library'
+        ORDER BY r.first_listed, p.id""").format(
+            scope=workflow.SCOPE,
+            busy=rewrite.BUSY.format(p=sql.Identifier("p")),
+        ),
+        workflow.scope_params(ctx.cfg),
+    ).fetchall()
+    for row in rows:
         if state.rebuild_full and state.rework_full:
             break
-        _drain_one_reach(ctx, entry.published_file_id, state)
+        _drain_one_reach(ctx, row, state)
     if state.rebuilt or state.reworked:
         log.info("%s: drained reach: %d rebuild(s), %d rework(s) queued", ctx.part, state.rebuilt, state.reworked)
 
@@ -358,16 +374,28 @@ def folder_moved(ctx: workflow.Context, series_id: int) -> bool:
 
     Then the series is needs_human, naming both, and nothing is published into it. When Kavita's folder is the series'
     `series rename` target (override-file share read wrapped in `workflow.share_errors`), ready chapters at publish are
-    rewound to comicinfo so `retry --series` then `series rename` can finish it. A new series (no Kavita id) is not
-    checked, nor one Kavita no longer holds (confirm reports that, with its fix).
+    rewound to comicinfo so `retry --series` then `series rename` can finish it. An `http.HttpError` from Kavita's
+    series or folder lookup logs a warning and skips publishing that series for the run while leaving it `ok`. A new
+    series (no Kavita id) is not checked, nor one Kavita no longer holds (confirm reports that, with its fix).
     """
     series = db.one_row(ctx.conn, "SELECT * FROM series WHERE id = %s", (series_id,))
     kid = series["kavita_series_id"]
-    if kid is None or (kavita := ctx.kavita.series(kid)) is None:
+    if kid is None:
         return False
     is_target = False
     try:
+        if (kavita := ctx.kavita.series(kid)) is None:
+            return False
         found = kavita_link.library_folder(ctx.cfg, ctx.kavita.series_folder(kid))
+    except http.HttpError as e:
+        log.warning(
+            "%s: series %s (%s): folder check failed (%s); skipping publish this run",
+            ctx.part,
+            series_id,
+            series["name"],
+            e,
+        )
+        return True
     except (kavita_client.FolderError, config.PathError, ValueError) as e:  # ValueError: a path under no map prefix
         reason = f"its folder is {series['folder']}, but {e}"
     else:
