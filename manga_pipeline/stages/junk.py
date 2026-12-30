@@ -859,35 +859,46 @@ class MlDecisionsChanged(errors.RecordRetryError):
     reason = "its ML decisions changed"
 
 
-def _move_dir_under(src: Path, dst: Path, cand_root: Path, label: str) -> None:
+def _copy_dir_under(src: Path, dst: Path, cand_root: Path, label: str) -> None:
     resolved = dst.resolve()
     if not resolved.is_relative_to(cand_root) or resolved == cand_root:
-        log.warning("junk: refusing to move %s path outside candidates root: %r", label, str(dst))
+        log.warning("junk: refusing to copy %s path outside candidates root: %r", label, str(dst))
         return
     resolved.parent.mkdir(parents=True, exist_ok=True)
     if resolved.exists():
         shutil.rmtree(resolved)
-    shutil.move(str(src), str(resolved))
+    shutil.copytree(src, resolved, dirs_exist_ok=True)
 
 
-def _move_claim_outputs(
+def move_claim_outputs(
     cfg: config.Config,
     audit_files: Sequence[tuple[Path, str]],
     ml_folders: Sequence[str],
     claim_dir: Path,
 ) -> None:
-    """Move rendered `infill-audit/` and staged `decided/` ML folders into `<paths.candidates>/` after commit."""
-    cand_root = config.abs_path(cfg["paths"]["candidates"]).resolve()
-    decided_src_root = claim_dir / question_store.DECIDED
-    decided_dst_root = cand_root / question_store.DECIDED
+    """Move rendered `infill-audit/` and staged `decided/` ML folders into `<paths.candidates>/` after commit.
+
+    Every folder is tried; the ones that fail are then raised together, all named in the message (a printed traceback
+    shows only the first 15 errors of a group). `claim_dir` is removed either way.
+    """
     try:
-        with workflow.share_errors():
-            for src, rel in audit_files:
-                _move_dir_under(src, cand_root / rel, cand_root, "infill-audit")
-            for folder in ml_folders:
-                src = decided_src_root / folder
-                if src.is_dir():
-                    _move_dir_under(src, decided_dst_root / folder, cand_root, "ml decided")
+        cand_root = config.abs_path(cfg["paths"]["candidates"]).resolve()
+        decided_src_root = claim_dir / question_store.DECIDED
+        moves = [(src, rel, "infill-audit") for src, rel in audit_files]
+        moves += [
+            (decided_src_root / folder, f"{question_store.DECIDED}/{folder}", "ml decided")
+            for folder in ml_folders
+            if (decided_src_root / folder).is_dir()
+        ]
+        failed: dict[str, OSError] = {}
+        for src, rel, label in moves:
+            try:
+                _copy_dir_under(src, cand_root / rel, cand_root, label)
+            except OSError as e:
+                failed[rel] = e
+        if failed:
+            msg = f"junk: picture folders not moved to {cand_root}: {', '.join(failed)}"
+            raise ExceptionGroup(msg, list(failed.values()))
     finally:
         shutil.rmtree(claim_dir, ignore_errors=True)
 
@@ -1173,7 +1184,7 @@ def _question_outcome(
             raise
 
     def after_commit() -> None:
-        _move_claim_outputs(ctx.cfg, (), list(ml_folders.values()), claim_dir)
+        move_claim_outputs(ctx.cfg, (), list(ml_folders.values()), claim_dir)
 
     after_cb = after_commit if ml_folders else None
     if held_reasons:
@@ -1236,7 +1247,7 @@ def _decide_outcome(
             raise
 
     def after_commit() -> None:
-        _move_claim_outputs(ctx.cfg, audit_files, list(ml_folders.values()), claim_dir)
+        move_claim_outputs(ctx.cfg, audit_files, list(ml_folders.values()), claim_dir)
 
     def closed(conn: db.Connection) -> None:
         scan_store.write_sightings(conn, key, chapter["identity"], res.sightings)

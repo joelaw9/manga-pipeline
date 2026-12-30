@@ -3,6 +3,7 @@
 Candidates, the junk_decision wait, the junk commands, cleanup and state reset.
 """
 
+import errno
 import io
 import json
 import os
@@ -55,6 +56,7 @@ from manga_pipeline.metadata import sources
 from manga_pipeline.stages import convert as convert_stage
 from manga_pipeline.stages import junk as junk_stage
 
+from tests import base_cfg
 from tests import pages as fx
 from tests.builders import add_series, config_file, one, present, run_part, site_cfg
 from tests.convert_pages import gray, jpeg
@@ -2316,3 +2318,66 @@ def test_run_options_series_has_ocr_stamp_excludes_bad_audit(tmp_path, monkeypat
                 (did,),
             )
         assert not junk_stage.run_options(site.cfg, conn, rcfg, with_semantic=True).series_has_ocr_stamp
+
+
+def claim_pictures(tmp_path):
+    """Return a claim's scratch folder with 2 audit and 2 ML picture folders, the call that moves them, and where to."""
+    cfg = base_cfg()
+    cfg["paths"]["candidates"] = str(tmp_path / "candidates")
+    claim = tmp_path / "claim"
+    rels = ["infill-audit/a1", "infill-audit/a2", "decided/m1", "decided/m2"]
+    for rel in rels:
+        (claim / rel).mkdir(parents=True)
+        (claim / rel / "unit.png").write_bytes(b"png")
+    audit = [(claim / rel, rel) for rel in rels[:2]]
+    return claim, (cfg, audit, ["m1", "m2"], claim), [tmp_path / "candidates" / rel for rel in rels]
+
+
+@budget(load="fs")
+def test_a_folder_reported_as_existing_right_after_its_creation_still_gets_its_pictures(tmp_path, monkeypatch):
+    claim, args, dsts = claim_pictures(tmp_path)
+    real_mkdir, real_rename = os.mkdir, os.rename
+    faults = [dsts[0].resolve()]
+
+    def mkdir(path, *a, **kw):
+        real_mkdir(path, *a, **kw)
+        if Path(path) in faults:
+            faults.remove(Path(path))
+            raise FileExistsError(errno.EEXIST, "exists", str(path))
+
+    def rename(src, dst, *a, **kw):
+        if Path(dst).is_relative_to(tmp_path / "candidates"):
+            raise OSError(errno.EXDEV, "scratch and the share are separate volumes")
+        real_rename(src, dst, *a, **kw)
+
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    monkeypatch.setattr(os, "rename", rename)
+
+    junk_stage.move_claim_outputs(*args)
+
+    assert not faults, "the fault was injected"
+    assert all((dst / "unit.png").read_bytes() == b"png" for dst in dsts), "every folder's pictures arrive"
+    assert not claim.exists(), "the scratch claim folder is removed"
+
+
+@budget(load="fs")
+def test_folders_that_cannot_be_moved_leave_the_others_moved_and_are_all_named(tmp_path, monkeypatch):
+    claim, (cfg, audit, ml_folders, _claim), dsts = claim_pictures(tmp_path)
+    denied = [f"infill-audit/denied{n}" for n in range(20)]
+    for rel in denied:
+        (claim / rel).mkdir()
+    real_mkdir = os.mkdir
+
+    def mkdir(path, *a, **kw):
+        if Path(path).name.startswith("denied"):
+            raise PermissionError(errno.EACCES, "denied", str(path))
+        real_mkdir(path, *a, **kw)
+
+    monkeypatch.setattr(os, "mkdir", mkdir)
+
+    with pytest.raises(ExceptionGroup) as raised:
+        junk_stage.move_claim_outputs(cfg, [(claim / rel, rel) for rel in denied] + audit, ml_folders, claim)
+
+    assert raised.value.message.endswith(": " + ", ".join(denied)), "every failed folder is named, and no other"
+    assert all((dst / "unit.png").is_file() for dst in dsts), "the other audit and ML folders are moved"
+    assert not claim.exists(), "the scratch claim folder is removed"
