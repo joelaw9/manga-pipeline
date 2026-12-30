@@ -1,7 +1,10 @@
 """`junk resolve` (SPEC "Junk decisions", The resolver): Claude's geometry resolver runner.
 
-Runs `claude -p` over unattempted worklist items (`resolver_store.worklist`), reusing `review_run`'s Claude command,
-child config, transcript logging, token scrubbing, and process-group kill.
+Runs `claude -p` in back-to-back sessions over unattempted worklist items (`resolver_store.worklist`), reusing
+`review_run`'s Claude command, child config, transcript logging, token scrubbing, and process-group kill. Stops before
+starting another session when the worklist is empty, when a `--scheduled` run sees an automation pause, when
+`RUN_BUDGET_S` have elapsed since the run started, or immediately after a session with stale-skipped covered items,
+`unreachable`, or an error.
 
 Environment sets `MANGA_JUNK_RESOLVE_ID` and `MANGA_JUNK_RESOLVE_DIR` (never `MANGA_JUNK_REVIEW_ID`).
 Allowed tools are strictly:
@@ -28,7 +31,7 @@ from typing import NamedTuple
 
 import yaml
 
-from manga_pipeline import config, db, errors, workflow
+from manga_pipeline import config, db, errors, pause, workflow
 from manga_pipeline.junk import badges, locate, question_store, reach, resolver_store, review_run
 
 log = logging.getLogger(__name__)
@@ -38,6 +41,8 @@ SCRATCH = "junk-resolve"
 OWNER = "junk-resolve"
 RESOLVE_TIMEOUT_S = 3 * 3600  # under systemd TimeoutStartSec=4h; covers large-series pre-store checks (OP26)
 RESOLVE_BATCH = 5  # max worklist items per resolver session (each item takes multi-turn inspect/cut/blank calls)
+RUN_BUDGET_S = 50 * 60  # stop starting new sessions after 50 min: leaves 3h session + locate under TimeoutStartSec=4h
+_clock = time.monotonic  # drain budget clock (a test patches it)
 BASH_TIMEOUT_MS = "1800000"  # 30 min foreground Bash limit; prevents 120s auto-backgrounding
 
 
@@ -261,13 +266,14 @@ class _SessionResult(NamedTuple):
     status: str
     unreachable: bool
     scope_items: tuple[resolver_store.ScopeItem, ...]
+    had_stale: bool = False
 
 
 def _record_covered(
     conn: db.Connection,
     resolve_id: str,
     covered: Sequence[tuple[resolver_store.WorklistItem, locate.Found]],
-) -> int:
+) -> tuple[int, int]:
     """Record `resolved` (and `reach` safeguard) for covered items whose covering decisions remain active."""
     all_cov_ids = sorted({dec_id for _, f in covered for dec_id in f.covered_by})
     all_file_ids = sorted({fid for it, _ in covered for fid in it.file_ids})
@@ -339,7 +345,7 @@ def _record_covered(
         skipped_stale,
         reach_added,
     )
-    return recorded
+    return recorded, skipped_stale
 
 
 def _run_session(cfg: config.Config, conn: db.Connection, session: _SessionCtx) -> _SessionResult:
@@ -371,11 +377,11 @@ def _run_session(cfg: config.Config, conn: db.Connection, session: _SessionCtx) 
         len(covered),
         time.perf_counter() - t0,
     )
-    recorded = _record_covered(conn, resolve_id, covered) if covered else 0
+    recorded, skipped_stale = _record_covered(conn, resolve_id, covered) if covered else (0, 0)
+    had_stale = skipped_stale > 0
     if not remaining:
-        stale = len(covered) - recorded
-        status = f"ok: {recorded} already covered" + (f" ({stale} stale skipped)" if stale else "")
-        return _SessionResult(status, unreachable=False, scope_items=())
+        status = f"ok: {recorded} already covered" + (f" ({skipped_stale} stale skipped)" if skipped_stale else "")
+        return _SessionResult(status, unreachable=False, scope_items=(), had_stale=had_stale)
     scope_items = tuple(
         resolver_store.ScopeItem(idx, it.series_key, it.key_kind, it.key_value, it.decision_id)
         for idx, (it, _) in enumerate(remaining, 1)
@@ -385,36 +391,31 @@ def _run_session(cfg: config.Config, conn: db.Connection, session: _SessionCtx) 
         manifest = build_manifest(cfg, [it for it, _ in remaining], [f for _, f in remaining])
     except workflow.Unreachable as e:
         log.warning("junk resolve: unreachable (%s), session ended", e)
-        return _SessionResult(f"unreachable: {e.service}", unreachable=True, scope_items=())
+        return _SessionResult(f"unreachable: {e.service}", unreachable=True, scope_items=(), had_stale=had_stale)
     call = review_run.Call(
         cmd, env, PROMPT, prefix, resolve_id, manifest, folder, resolve_dir, timeout_s=RESOLVE_TIMEOUT_S
     )
     outcome = review_run.launch(call)
-    return _SessionResult(outcome.status, unreachable=False, scope_items=scope_items)
+    return _SessionResult(outcome.status, unreachable=False, scope_items=scope_items, had_stale=had_stale)
 
 
-def run(cfg: config.Config, conn: db.Connection) -> None:
-    """Run 1 resolver session over unattempted worklist items; raises `ReviewError` when Claude fails."""
+def _run_one_batch(
+    cfg: config.Config,
+    conn: db.Connection,
+    folder: Path,
+    items: Sequence[resolver_store.WorklistItem],
+) -> bool:
+    """Run 1 session over `items`, updating meta and cleaning scratch; return whether the drain may continue."""
     start = db.now(conn)
     _meta(conn, [("last_start", start)], first_start=start)
-    folder = config.abs_path(cfg["paths"]["scratch"]) / SCRATCH
-    shutil.rmtree(folder, ignore_errors=True)
-    items = _select_batch(conn, cfg)
-    if not items:
-        log.info("junk resolve: nothing on worklist")
-        end = db.now(conn)
-        _meta(
-            conn,
-            [("last_end", end), ("last_result", "ok: nothing to resolve"), ("last_success", end)],
-            clear_first_start=True,
-        )
-        return
     resolve_id = uuid.uuid4().hex
     resolve_dir = folder / resolve_id
     scope_items: tuple[resolver_store.ScopeItem, ...] = ()
-    result, unreachable, terminated, ok = "error: not run", False, False, False
+    result, unreachable, had_stale, terminated, ok = "error: not run", False, False, False, False
     try:
-        result, unreachable, scope_items = _run_session(cfg, conn, _SessionCtx(items, folder, resolve_id, resolve_dir))
+        result, unreachable, scope_items, had_stale = _run_session(
+            cfg, conn, _SessionCtx(items, folder, resolve_id, resolve_dir)
+        )
     except SystemExit:
         terminated = True
         raise
@@ -436,3 +437,47 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
         log.info("junk resolve %s: %s; %d item(s)", resolve_id, "terminated" if terminated else result, len(items))
     if not unreachable and not ok:
         raise review_run.ReviewError(result)
+    return not unreachable and not had_stale
+
+
+def run(cfg: config.Config, conn: db.Connection, *, scheduled: bool = False) -> None:
+    """Drain unattempted worklist items in back-to-back sessions; raises `ReviewError` when Claude fails."""
+    if scheduled and (since := pause.paused(conn)) is not None:
+        log.info("junk resolve: automation paused since %s: stopping before starting", since)
+        return
+    run_start = _clock()
+    folder = config.abs_path(cfg["paths"]["scratch"]) / SCRATCH
+    shutil.rmtree(folder, ignore_errors=True)
+    start = db.now(conn)
+    _meta(conn, [("last_start", start)], first_start=start)
+    sessions = 0
+    while True:
+        if sessions > 0:
+            if scheduled and (since := pause.paused(conn)) is not None:
+                log.info("junk resolve: automation paused since %s: stopping after %d session(s)", since, sessions)
+                return
+            if _clock() - run_start >= RUN_BUDGET_S:
+                log.info(
+                    "junk resolve: run budget of %d min spent: stopping after %d session(s)",
+                    RUN_BUDGET_S // 60,
+                    sessions,
+                )
+                return
+        items = _select_batch(conn, cfg)
+        if not items:
+            if sessions == 0:
+                log.info("junk resolve: nothing on worklist")
+                end = db.now(conn)
+                _meta(
+                    conn,
+                    [("last_end", end), ("last_result", "ok: nothing to resolve"), ("last_success", end)],
+                    clear_first_start=True,
+                )
+            else:
+                log.info("junk resolve: worklist drained after %d session(s)", sessions)
+            return
+        keep_going = _run_one_batch(cfg, conn, folder, items)
+        sessions += 1
+        if not keep_going:
+            log.info("junk resolve: stopping drain after %d session(s)", sessions)
+            return
