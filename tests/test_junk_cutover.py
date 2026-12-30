@@ -500,30 +500,45 @@ def test_source_sample_waiting_preserves_decided_partial_edit(tmp_path, monkeypa
 
 
 @budget(load="db", seconds=15)
-def test_junk_after_commit_moves_audit_files_and_cleans_claim_dir(tmp_path, monkeypatch):
+def test_junk_after_commit_moves_ml_pictures_and_cleans_claim_dir(tmp_path, monkeypatch):
     world = World(tmp_path)
     world.kavita_series("Alpha")
     mid = world.manga("Alpha")
     world.download(mid, "Chapter 2", data=cbz(seed="aud2"))
     world.run(intake)
     monkeypatch.setattr(ocr, "texts", lambda ims, *_args: [""] * len(ims))
-    rel = "infill-audit/ch-1-2/u0"
+    ml_decision = runner.MlDecisionDraft(
+        placeholder_id=-1,
+        unit_id=1,
+        unit_kind="block",
+        keys=(decision_store.KeySpec("signature", images.sig_to_str(((0x1234_5678_9ABC_DEF0,), 1.7))),),
+        ground="art",
+        zone="start",
+        page_end=None,
+        ocr_text="",
+        wording=None,
+        unit_height=None,
+        chapters=1,
+        page=0,
+        rows=(0, 10),
+        reasons=(),
+        semantic_reasons=(),
+        semantic_own_series=False,
+        cited=(),
+        removed_ranges=(),
+    )
     real_run = runner.run_chapter
 
     def fake_run(seg, decisions, opts, *, scan=None):
         res = real_run(seg, decisions, opts, scan=scan)
-        if scan is not None and res.status == "done" and opts.audit_scratch_dir is not None:
-            src_dir = opts.audit_scratch_dir / "u0"
-            src_dir.mkdir(parents=True, exist_ok=True)
-            (src_dir / "before.png").write_bytes(b"img")
-            return res._replace(audit_files=((src_dir, rel),))
-        return res
+        return res._replace(ml_decisions=(ml_decision,)) if res.status == "done" else res
 
     monkeypatch.setattr(runner, "run_chapter", fake_run)
     world.run(process)
 
-    dst = config.abs_path(world.cfg["paths"]["candidates"]) / rel / "before.png"
-    assert dst.read_bytes() == b"img"
+    ((folder,),) = world.rows("SELECT images FROM decision WHERE determiner = 'ml'")
+    dst = config.abs_path(world.cfg["paths"]["candidates"]) / "decided" / folder
+    assert sorted(p.name for p in dst.iterdir()) == ["context.png", "info.json", "unit.png"]
     scratch = config.abs_path(world.cfg["paths"]["scratch"])
     assert not any(scratch.iterdir()) if scratch.exists() else True
 

@@ -951,7 +951,7 @@ type Inpainter = Callable[[NDArray[np.uint8], NDArray[np.bool_]], NDArray[np.uin
 def inpaint_patch_bounds(w: int, h: int, box: Sequence[int]) -> Box:
     """Return the clamped `(x0, y0, x1, y1)` context patch window centered on `box` for LaMa ONNX.
 
-    Shared by `inpaint_blank` and `runner.render_infill_audit_pair` so audit previews match published pixels exactly.
+    `inpaint_blank` hands the inpainter this window of the page.
     """
     x0, y0, x1, y1 = (int(v) for v in box)
     bw, bh = x1 - x0, y1 - y0
