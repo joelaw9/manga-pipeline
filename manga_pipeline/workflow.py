@@ -991,7 +991,7 @@ def _same_staged_row(row: db.Row, checked: _StagedCheck) -> bool:
 
 
 def _publish_already_happened(conn: db.Connection, row: db.Row) -> str | None:
-    """Return why a lost-staged chapter at publish was already published or queued (by its file row), else None."""
+    """Return why a chapter at publish whose staged file is missing or not its recorded size was already published."""
     if row["published_file_id"] is not None:
         pf = conn.execute(
             """SELECT p.pending_path, p.pending_staged, d.chapter_id AS dossier_chapter
@@ -1002,13 +1002,13 @@ def _publish_already_happened(conn: db.Connection, row: db.Row) -> str | None:
         if pf is not None:
             if pf["pending_staged"] == row["staged_path"] and pf["pending_path"] == row["library_path"]:
                 return (
-                    f"chapter {row['id']}: staged file is gone, but published file {row['published_file_id']}"
-                    " already has it queued"
+                    f"chapter {row['id']}: staged file is missing or not its recorded size, but published file"
+                    f" {row['published_file_id']} already has it queued"
                 )
             if pf["dossier_chapter"] == row["id"]:
                 return (
-                    f"chapter {row['id']}: staged file is gone, but published file {row['published_file_id']}"
-                    " was already replaced"
+                    f"chapter {row['id']}: staged file is missing or not its recorded size, but published file"
+                    f" {row['published_file_id']} was already replaced"
                 )
         return None
     pf = conn.execute(
@@ -1017,12 +1017,15 @@ def _publish_already_happened(conn: db.Connection, row: db.Row) -> str | None:
         (row["id"],),
     ).fetchone()
     if pf is not None:
-        return f"chapter {row['id']}: staged file is gone, but published file {pf['id']} was already published"
+        return (
+            f"chapter {row['id']}: staged file is missing or not its recorded size, but published file {pf['id']}"
+            " was already published"
+        )
     return None
 
 
 def _rewind_lost_staged(conn: db.Connection, row: db.Row) -> None:
-    """Send a chapter whose staged file is missing back to convert (or comicinfo for a non-converted rewrite)."""
+    """Send a chapter whose staged file is missing or not its recorded size back to convert (or comicinfo)."""
     if row["kind"] == "rewrite" and row["convert_result"] is None:
         target_stage = "comicinfo"
         clear_cols: tuple[str, ...] = ("staged_path", "staged_size")
@@ -1036,7 +1039,12 @@ def _rewind_lost_staged(conn: db.Connection, row: db.Row) -> None:
         WHERE id = %s""").format(clears=clears),
         (target_stage, db.now(conn), row["id"]),
     )
-    log.info("chapter %s: staged file %s is missing; returning to %s", row["id"], row["staged_path"], target_stage)
+    log.info(
+        "chapter %s: staged file %s is missing or not its recorded size; returning to %s",
+        row["id"],
+        row["staged_path"],
+        target_stage,
+    )
 
 
 def _needs_staged_check(row: db.Row) -> bool:
@@ -1044,7 +1052,7 @@ def _needs_staged_check(row: db.Row) -> bool:
 
 
 def _retry_one(conn: db.Connection, row: db.Row, checked: _StagedCheck | None) -> None:
-    """Make 1 needs_human chapter ready (or rewind it when its staged file is missing); inside a transaction."""
+    """Make 1 needs_human chapter ready (or rewind if staged is missing or not its recorded size); in a tx."""
     if _needs_staged_check(row):
         if checked is None or not _same_staged_row(row, checked):
             msg = f"chapter {row['id']} changed during retry; run retry again"
@@ -1064,9 +1072,10 @@ def _retry_one(conn: db.Connection, row: db.Row, checked: _StagedCheck | None) -
 def retry_chapter(cfg: config.Config, conn: db.Connection, chapter_id: int) -> None:
     """Make a needs_human chapter ready again at the stage where it stopped, with its attempts at 0.
 
-    A chapter at comicinfo or publish whose staged file is missing on disk goes back to convert (or comicinfo for a
-    non-converted rewrite) with its staged columns cleared, unless its published file row shows the publish already
-    happened (Refused) or its library file is already in place at the staged size (stays ready at publish).
+    A chapter at comicinfo or publish whose staged file is missing or not its recorded size on disk goes back to convert
+    (or comicinfo for a non-converted rewrite) with its staged columns cleared, unless its published file row shows the
+    publish already happened (Refused) or its library file is already in place at the staged size (stays ready at
+    publish).
     """
     pre = conn.execute(_RETRY_CHAPTER_QUERY, (chapter_id,)).fetchone()
     if pre is None:
@@ -1123,8 +1132,9 @@ def _check_series_retryable(row: db.Row | None, series_id: int) -> db.Row:
 def retry_series(cfg: config.Config, conn: db.Connection, series_id: int) -> None:
     """Make a series ok (reason cleared), and its needs_human chapters ready again at their stages, attempts 0.
 
-    Each needs_human chapter at comicinfo or publish is checked for a lost staged file as retry_chapter checks it:
-    rewound when missing, or refusing the whole command atomically when already published or the share is unmounted.
+    Each needs_human chapter at comicinfo or publish is checked for a staged file missing or not its recorded size as
+    retry_chapter checks it: rewound when missing or resized, or refusing the whole command atomically when already
+    published or the share is unmounted.
     Refused when neither the series nor any of its chapters is needs_human, and for a new series not yet admitted
     (SPEC "Series identification": `series link` or `series new` settles it).
     """

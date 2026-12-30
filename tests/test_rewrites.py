@@ -2274,7 +2274,7 @@ def test_place_new_crash_recovery_and_collision_in_publish_and_rewrite(world):
             content_digest, staged_path, staged_size, library_path, comicinfo_series, comicinfo_number, naming_kind,
             naming_volume_source, convert_result, discovered_at, updated_at)
         VALUES (%s, 'download', '["",null,null,4,""]', 4, 'publish', 'claimed', 'export', 'downloads/Src/S/Ch.4.cbz',
-            'digest4c', 'staging/pub-crash.cbz', %s, %s, %s, '4', 'main', 'none', '{"cover":null}',
+            'digest4c', 'staging/pub-crash.cbz', %s, %s, %s, '4', 'main', 'none', '{"cover":null,"reshape":null}',
             '2026-01-01', '2026-01-01')
         RETURNING id""",
         sid,
@@ -2300,7 +2300,7 @@ def test_place_new_crash_recovery_and_collision_in_publish_and_rewrite(world):
             content_digest, staged_path, staged_size, library_path, comicinfo_series, comicinfo_number, naming_kind,
             naming_volume_source, convert_result, discovered_at, updated_at)
         VALUES (%s, 'download', '["",null,null,5,""]', 5, 'publish', 'claimed', 'export', 'downloads/Src/S/Ch.5.cbz',
-            'digest5c', 'staging/pub-col.cbz', %s, %s, %s, '5', 'main', 'none', '{"cover":null}',
+            'digest5c', 'staging/pub-col.cbz', %s, %s, %s, '5', 'main', 'none', '{"cover":null,"reshape":null}',
             '2026-01-01', '2026-01-01')
         RETURNING id""",
         sid,
@@ -2419,3 +2419,31 @@ def test_retry_rewinds_wrong_size_staged_at_publish_but_not_comicinfo(world):
     assert world.rows("SELECT stage, status, staged_path FROM chapter WHERE id = %s", cid_ci) == [
         ("comicinfo", "ready", "staging/bad-ci.cbz")
     ]
+
+
+@budget(load="db", seconds=15)
+def test_publish_refuses_staged_file_with_wrong_size(world):
+    """`publish.run` raises FileNotFoundError and leaves `target` absent when `staged` size != `staged_size`."""
+    library(world)
+    ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+    staged = config.abs_path(world.cfg["paths"]["staging"]) / "bad-size-pub.cbz"
+    staged.write_bytes(b"truncated")
+    target = world.library / SERIES / "Ch.9.cbz"
+    ((cid,),) = world.rows(
+        """INSERT INTO chapter (series_id, kind, identity, number, stage, status, claimed_by, download_path,
+            content_digest, staged_path, staged_size, library_path, comicinfo_series, comicinfo_number, naming_kind,
+            naming_volume_source, convert_result, discovered_at, updated_at)
+        VALUES (%s, 'download', '["",null,null,9,""]', 9, 'publish', 'claimed', 'export', 'downloads/Src/S/Ch.9.cbz',
+            'digest9s', 'staging/bad-size-pub.cbz', 9999, %s, %s, '9', 'main', 'none', '{"cover":null,"reshape":null}',
+            '2026-01-01', '2026-01-01')
+        RETURNING id""",
+        sid,
+        f"library/{SERIES}/Ch.9.cbz",
+        SERIES,
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        chapter = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        with pytest.raises(FileNotFoundError, match="size 9 != expected 9999"):
+            publish.run(world.context(conn, "export"), chapter)
+    assert not target.exists()
+    assert staged.read_bytes() == b"truncated"

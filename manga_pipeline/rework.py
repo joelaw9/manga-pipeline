@@ -51,7 +51,7 @@ from manga_pipeline.convert import calibrate, plan
 from manga_pipeline.db import sql
 from manga_pipeline.junk import dossier_store, offer
 from manga_pipeline.stages import comicinfo as comicinfo_stage
-from manga_pipeline.stages import convert
+from manga_pipeline.stages import convert, publish
 
 if TYPE_CHECKING:
     from manga_pipeline.replies import Json
@@ -933,7 +933,7 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
         return workflow.NeedsHuman(f"rework chapter {chapter['id']} has no dossier")
     result = read_result(chapter["convert_result"])
     staged = config.to_local(ctx.cfg, chapter["staged_path"])
-    rewrite.require_staged_file(staged, chapter["staged_size"])
+    publish.require_staged_file(staged, chapter["staged_size"])
     new_pages = result["pages_out"]
     read = int(seen["pages_read"])
     reshaped = bool(result.get("reshaped", False))

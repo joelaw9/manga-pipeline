@@ -631,9 +631,13 @@ def comicinfo_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | wor
         None if chapter["convert_result"] is None else rewrite_covers.read_result(chapter["convert_result"])
     )
     source = config.to_local(ctx.cfg, file["library_path"])  # unchanged until finish: a rerun reads the same
-    old = archive.read_comicinfo(source)
-    if old is None:
-        return workflow.NeedsHuman(f"{source} holds no ComicInfo.xml")
+    with zipfile.ZipFile(source) as z:
+        old = archive.read_comicinfo_zip(z)
+        if old is None:
+            return workflow.NeedsHuman(f"{source} holds no ComicInfo.xml")
+        non_cover = (
+            sum(1 for n in archive.archive_pages(z.namelist()) if not rewrite_covers.is_cover(n)) if converted else 0
+        )
     try:
         fields = file_fields(ctx, series, old, chapter["comicinfo_volume"])
     except volumes.VolumeError as e:
@@ -643,7 +647,7 @@ def comicinfo_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | wor
     pages = comicinfo.read_pages(old)
     if converted:
         pages = rewrite_covers.shift_pages(pages, converted)
-        fields["PageCount"] = _non_cover_page_count(source) + (1 if converted["inserted_index"] is not None else 0)
+        fields["PageCount"] = non_cover + (1 if converted["inserted_index"] is not None else 0)
     xml = comicinfo.build(fields, pages)
     workflow.holds_claim(ctx, chapter)
     if converted:  # convert's staged file: append ComicInfo.xml (or replace if one is already present)
@@ -729,26 +733,6 @@ def _keep_copy_download(cfg: config.Config, file: db.Row, chapter: db.Row) -> st
             return str(orig_stored)
     kept = retention.kept(cfg, dl, chapter["content_digest"])
     return None if kept is None else config.to_stored(cfg, kept)
-
-
-def _non_cover_page_count(cbz: Path) -> int:
-    """How many non-cover pages a CBZ holds (its member list only)."""
-    return _archive_pages_info(cbz, hash_cover=False)[1]
-
-
-def require_staged_file(staged: Path, expected_size: int | None) -> None:
-    """Raise FileNotFoundError unless `staged` exists on disk at `expected_size`."""
-    with workflow.share_errors():
-        try:
-            actual_size = staged.stat().st_size
-        except FileNotFoundError as e:
-            if errors.dropped_share(e):
-                raise
-            msg = f"staged file {staged} is missing"
-            raise FileNotFoundError(msg) from e
-        if actual_size != expected_size:
-            msg = f"staged file {staged} size {actual_size} != expected {expected_size}"
-            raise FileNotFoundError(msg)
 
 
 def copy_replacing(
@@ -875,7 +859,7 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
     files = [s for s in seen if s is not None]
     staged = config.to_local(ctx.cfg, chapter["staged_path"])
     target = config.to_local(ctx.cfg, chapter["library_path"])
-    require_staged_file(staged, chapter["staged_size"])
+    publish.require_staged_file(staged, chapter["staged_size"])
     copy = chapter["kind"] == "download"  # a better copy (SPEC "Library copies")
     converted: rewrite_covers.RewriteResult | None = (
         None if copy or chapter["convert_result"] is None else rewrite_covers.read_result(chapter["convert_result"])
