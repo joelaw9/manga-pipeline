@@ -31,6 +31,7 @@ from manga_pipeline.junk import dossier_store, reach, runner
 from manga_pipeline.junk import offer as offer_mod
 from manga_pipeline.stages import junk
 
+from tests import infill_audits as audits
 from tests.builders import WinFileNotFoundError, add_series
 from tests.test_junk_stage import Site
 from tests.timing import budget
@@ -936,28 +937,27 @@ def test_restitched_rework_volume_cover_frontcover_and_infill(tmp_path: Path, mo
         with db.transaction(conn):
             conn.execute("UPDATE published_file SET cover_state = 'volume:1' WHERE id = %s", (pf_id,))
         (ch_id,) = rework.queue(site.cfg, conn, [pf_id])
-        mask = images.mask_text(np.ones((10, 10), dtype=np.bool_))
-        cause: edit.UnitCause = {"kind": "unit", "unit": 1, "decision": 1, "rule": None}
-        ed: edit.Edit = {
-            "version": 1,
-            "ops": [
-                {"op": "infill", "page": 1, "box": [0, 0, 10, 10], "mask": mask, "cause": cause},
-                {
-                    "op": "divide",
-                    "pages": 2,
-                    "cuts": [0, 80, 160],
-                    "cause": {"kind": "cleanup", "reason": "restitched"},
-                },
-            ],
-        }
-        with db.transaction(conn):
-            _save_rework_dossier(conn, ch_id, digest, ed)
+        ops = [
+            audits.infill(1, 1, (0, 0, 10, 10)),
+            {
+                "op": "divide",
+                "pages": 2,
+                "cuts": [0, 80, 160],
+                "cause": {"kind": "cleanup", "reason": "restitched"},
+            },
+        ]
+        audits.save_dossier(conn, ch_id, ops, digest=digest)
         ch = _run_convert_and_comicinfo(_test_ctx(site.cfg, conn, "process"), conn, ch_id)
         assert infill_calls
         staged = config.to_local(site.cfg, ch["staged_path"])
         with zipfile.ZipFile(staged) as z:
             by_img = {int(e["Image"]): e for e in comicinfo.read_pages(z.read(archive.COMICINFO))}
         assert by_img[0].get("Type") == "FrontCover"
+    folder = audits.folder(site.cfg, ch_id)
+    expected = np.asarray(Image.open(io.BytesIO(pages[1][1])).convert("RGB")).copy()
+    assert np.array_equal(audits.picture(folder / "before.png")[1], expected)
+    expected[:10, :10] = 240
+    assert np.array_equal(audits.picture(folder / "after.png")[1], expected)
 
 
 @budget(load="pool", seconds=30)
@@ -1404,3 +1404,150 @@ def test_rework_restitch_staging_omits_comicinfo(tmp_path: Path, monkeypatch):
         ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (ch_id,))
         with zipfile.ZipFile(config.to_local(site.cfg, ch["staged_path"])) as z:
             assert not any(archive.is_comicinfo(n) for n in z.namelist())
+
+
+# ---------------------------------------------------------------- an infill's audit pictures
+
+
+INFILL_BOX = (10, 40, 30, 60)
+
+
+def _infill_rework(site: Site, conn: db.Connection, pages: list[tuple[str, bytes]], ops):
+    """Queue a rework of a file of `pages`, its dossier the ops with an audit row per infill; claim it at convert."""
+    _sid, pf_id, _lib_path, digest = _seed_series_and_file(site, pages)
+    (ch_id,) = rework.queue(site.cfg, conn, [pf_id])
+    dossier_id = audits.save_dossier(conn, ch_id, ops, digest=digest)
+    return _test_ctx(site.cfg, conn, "process"), _claim_ch(conn, ch_id, "convert"), dossier_id
+
+
+def _restitched(cuts: list[int]) -> edit.DivideOp:
+    return {"op": "divide", "pages": 2, "cuts": cuts, "cause": {"kind": "cleanup", "reason": "restitched"}}
+
+
+_RESTITCH = _restitched([0, 120, 240])
+
+
+@budget(load="pool", seconds=30)
+@pytest.mark.parametrize("mode", ["RGBA", "L"])
+@pytest.mark.parametrize("extra", [[], [_RESTITCH]], ids=["in place", "restitched"])
+def test_a_reworks_audit_pictures_are_rgb_on_white(tmp_path: Path, monkeypatch, mode, extra):
+    """Reworks a page with real alpha, and a gray one, holding an infill; checks both pictures' mode and pixels."""
+    site = Site(tmp_path, monkeypatch)
+    audits.paint_with(monkeypatch, 90)
+    page = _noise_page(5)
+    if mode == "RGBA":
+        page = np.dstack([page, np.full((120, 80), 255, np.uint8)])
+        page[:, 40:, 3] = 0
+        expected = page[..., :3].copy()
+        expected[:, 40:] = 255
+    else:
+        page = page[..., 0]
+        expected = np.dstack([page] * 3)
+    pages = [("001.png", _img_bytes(page)), ("002.png", _img_bytes(_noise_page(6)))]
+    with closing(db.connect(site.cfg)) as conn:
+        ctx, ch, _ = _infill_rework(site, conn, pages, [audits.infill(1, 0, INFILL_BOX), *extra])
+        assert isinstance(rework.convert_run(ctx, ch), workflow.Done)
+    folder = audits.folder(site.cfg, ch["id"])
+    before_mode, before = audits.picture(folder / "before.png")
+    after_mode, after = audits.picture(folder / "after.png")
+    assert (before_mode, after_mode) == ("RGB", "RGB")
+    assert np.array_equal(before, expected)
+    expected[40:60, 10:30] = 90
+    assert np.array_equal(after, expected)
+
+
+@budget(load="pool", seconds=30)
+@pytest.mark.parametrize("extra", [[], [_restitched([0, 100, 220])]], ids=["in place", "restitched"])
+def test_a_reworks_audit_pictures_show_the_page_before_its_rows_go(tmp_path: Path, monkeypatch, extra):
+    """Removes 20 rows above an infill; the pictures hold them, the staged pages do not."""
+    site = Site(tmp_path, monkeypatch)
+    audits.paint_with(monkeypatch, 90)
+    pages = [("001.png", _img_bytes(_noise_page(5))), ("002.png", _img_bytes(_noise_page(6)))]
+    cause = {"kind": "unit", "unit": 2, "decision": 1, "rule": None}
+    ops = [
+        {"op": "remove_rows", "page": 0, "rows": [0, 20], "cause": cause},
+        audits.infill(1, 0, INFILL_BOX),
+        *extra,
+    ]
+    with closing(db.connect(site.cfg)) as conn:
+        ctx, ch, _ = _infill_rework(site, conn, pages, ops)
+        out = rework.convert_run(ctx, ch)
+        assert isinstance(out, workflow.Done)
+        assert out.record is not None
+        with db.transaction(conn):
+            out.record(conn)
+        heights = [p["height"] for p in json.loads(_claim_ch(conn, ch["id"], "comicinfo")["output_pages"])]
+    assert sum(heights) == 220, "the staged pages lost the 20 rows"
+    expected = _noise_page(5)
+    folder = audits.folder(site.cfg, ch["id"])
+    assert np.array_equal(audits.picture(folder / "before.png")[1], expected)
+    expected[40:60, 10:30] = 90
+    assert np.array_equal(audits.picture(folder / "after.png")[1], expected)
+
+
+@budget(load="pool", seconds=30)
+def test_a_rework_with_a_bad_page_after_the_stamp_writes_no_picture(tmp_path: Path, monkeypatch):
+    """Blanks a GIF page after an infilled one: the format is refused once the infill is painted."""
+    site = Site(tmp_path, monkeypatch)
+    used = audits.paint_with(monkeypatch, 90)
+    pages = [("001.png", _img_bytes(_noise_page(5))), ("002.gif", _img_bytes(_noise_page(6), "GIF"))]
+    cause = {"kind": "unit", "unit": 2, "decision": 1, "rule": None}
+    blank = {"op": "blank", "page": 1, "box": [0, 0, 20, 20], "fill": [255, 255, 255], "cause": cause}
+    with closing(db.connect(site.cfg)) as conn:
+        ctx, ch, _ = _infill_rework(site, conn, pages, [audits.infill(1, 0, INFILL_BOX), blank])
+        out = rework.convert_run(ctx, ch)
+    assert isinstance(out, workflow.NeedsHuman)
+    assert "GIF" in out.reason
+    assert used == [90], "the infill was painted first"
+    assert audits.written(site.cfg) == []
+
+
+@budget(load="pool", seconds=30)
+@pytest.mark.parametrize("extra", [[], [_RESTITCH]], ids=["in place", "restitched"])
+def test_a_rework_whose_encode_fails_writes_no_picture(tmp_path: Path, monkeypatch, extra):
+    """Fails the encode after the infill is painted."""
+    site = Site(tmp_path, monkeypatch)
+    pages = [("001.png", _img_bytes(_noise_page(5))), ("002.png", _img_bytes(_noise_page(6)))]
+
+    def boom(*_a, **_kw):
+        msg = "forced encode failure"
+        raise errors.CommandError(msg)
+
+    monkeypatch.setattr(rework.rebuild_encode, "encode_rebuilt", boom)
+    with closing(db.connect(site.cfg)) as conn:
+        ctx, ch, _ = _infill_rework(site, conn, pages, [audits.infill(1, 0, INFILL_BOX), *extra])
+        out = rework.convert_run(ctx, ch)
+    assert isinstance(out, workflow.NeedsHuman)
+    assert out.reason == "forced encode failure"
+    assert audits.written(site.cfg) == []
+
+
+@budget(load="pool", seconds=30)
+@pytest.mark.parametrize("extra", [[], [_RESTITCH]], ids=["in place", "restitched"])
+def test_a_rework_whose_claim_is_lost_while_it_paints_writes_no_picture(tmp_path: Path, monkeypatch, extra):
+    """Another run takes the chapter during the inpainting."""
+    site = Site(tmp_path, monkeypatch)
+    pages = [("001.png", _img_bytes(_noise_page(5))), ("002.png", _img_bytes(_noise_page(6)))]
+    with closing(db.connect(site.cfg)) as conn:
+        ctx, ch, _ = _infill_rework(site, conn, pages, [audits.infill(1, 0, INFILL_BOX), *extra])
+
+        def taken():
+            with db.transaction(conn):
+                conn.execute("UPDATE chapter SET claim_count = claim_count + 1 WHERE id = %s", (ch["id"],))
+
+        audits.paint_with(monkeypatch, 90, during=taken)
+        with pytest.raises(workflow.ClaimLost):
+            rework.convert_run(ctx, ch)
+    assert audits.written(site.cfg) == []
+
+
+@budget(load="pool", seconds=30)
+def test_a_row_answered_while_a_rework_paints_gets_no_pictures(tmp_path: Path, monkeypatch):
+    """Answers the only row during the inpainting."""
+    site = Site(tmp_path, monkeypatch)
+    pages = [("001.png", _img_bytes(_noise_page(5)))]
+    with closing(db.connect(site.cfg)) as conn:
+        ctx, ch, dossier_id = _infill_rework(site, conn, pages, [audits.infill(1, 0, INFILL_BOX)])
+        audits.paint_with(monkeypatch, 90, during=lambda: audits.answer(conn, dossier_id, 0))
+        assert isinstance(rework.convert_run(ctx, ch), workflow.Done)
+    assert audits.written(site.cfg) == []

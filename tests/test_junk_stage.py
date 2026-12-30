@@ -58,6 +58,7 @@ from manga_pipeline.stages import convert as convert_stage
 from manga_pipeline.stages import junk as junk_stage
 
 from tests import base_cfg
+from tests import infill_audits as audits
 from tests import pages as fx
 from tests.builders import add_series, config_file, one, present, run_part, site_cfg
 from tests.convert_pages import gray, jpeg
@@ -830,6 +831,40 @@ def test_a_badge_decision_blanks_each_match_with_a_note(site, layout, plain):
             assert x1 <= x + INK_BOX[2] + pad, b
             assert y + INK_BOX[1] - pad <= y0, b
             assert y1 <= y + INK_BOX[3] + pad, b
+
+
+@budget(load="pool", seconds=60)
+def test_process_inpaints_each_infill_once_and_leaves_its_2_audit_pictures(site, monkeypatch):
+    """1 process run decides and converts a chapter with 2 infills."""
+    site.download("Alpha", 2, inked_cbz(2, {1, 2}))
+    run_part(site.cfg, intake)
+    x, y = INK_AT
+    box = (x + INK_BOX[0], y + INK_BOX[1], x + INK_BOX[2], y + INK_BOX[3])
+    tpl = badges.make(inked(21), box, 900, None)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="Alpha",
+                nature="junk",
+                determiner="human",
+                decided_at=db.now(conn),
+                keys=(decision_store.KeySpec("template", badges.search_key(tpl)),),
+                found_by="search",
+                geometry=json.dumps({"kind": "paint", "fill": None, "shape": False, "infill": True}),
+            ),
+        )
+    painted = audits.paint_with(monkeypatch, 90)
+
+    run_part(site.cfg, process)
+
+    ((stage, status),) = site.rows("SELECT stage, status FROM chapter")
+    assert (stage, status) == ("comicinfo", "ready"), "the chapter is converted"
+    folders = [images for (images,) in site.rows("SELECT images FROM infill_audit ORDER BY unit_no")]
+    assert len(folders) == 2, "an audit row per infill"
+    assert len(painted) == 2, "the inpainter runs once per infill"
+    want = sorted(f"{folder}/{name}" for folder in folders for name in ("before.png", "after.png"))
+    assert [f"infill-audit/{path}" for path in audits.written(site.cfg)] == want
 
 
 def strip_logo_cbz(seed):
@@ -2468,16 +2503,15 @@ def test_rework_junk_passes_never_call_measure_pages(tmp_path, monkeypatch):
 
 
 def claim_pictures(tmp_path):
-    """Return a claim's scratch folder with 2 audit and 2 ML picture folders, the call that moves them, and where to."""
+    """Return a claim's scratch folder with 2 ML picture folders, the call that moves them, and where to."""
     cfg = base_cfg()
     cfg["paths"]["candidates"] = str(tmp_path / "candidates")
     claim = tmp_path / "claim"
-    rels = ["infill-audit/a1", "infill-audit/a2", "decided/m1", "decided/m2"]
+    rels = ["decided/m1", "decided/m2"]
     for rel in rels:
         (claim / rel).mkdir(parents=True)
         (claim / rel / "unit.png").write_bytes(b"png")
-    audit = [(claim / rel, rel) for rel in rels[:2]]
-    return claim, (cfg, audit, ["m1", "m2"], claim), [tmp_path / "candidates" / rel for rel in rels]
+    return claim, (cfg, ["m1", "m2"], claim), [tmp_path / "candidates" / rel for rel in rels]
 
 
 @budget(load="fs")
@@ -2509,10 +2543,10 @@ def test_a_folder_reported_as_existing_right_after_its_creation_still_gets_its_p
 
 @budget(load="fs")
 def test_folders_that_cannot_be_moved_leave_the_others_moved_and_are_all_named(tmp_path, monkeypatch):
-    claim, (cfg, audit, ml_folders, _claim), dsts = claim_pictures(tmp_path)
-    denied = [f"infill-audit/denied{n}" for n in range(20)]
-    for rel in denied:
-        (claim / rel).mkdir()
+    claim, (cfg, ml_folders, _claim), dsts = claim_pictures(tmp_path)
+    denied = [f"denied{n}" for n in range(20)]
+    for folder in denied:
+        (claim / "decided" / folder).mkdir()
     real_mkdir = os.mkdir
 
     def mkdir(path, *a, **kw):
@@ -2523,8 +2557,10 @@ def test_folders_that_cannot_be_moved_leave_the_others_moved_and_are_all_named(t
     monkeypatch.setattr(os, "mkdir", mkdir)
 
     with pytest.raises(ExceptionGroup) as raised:
-        junk_stage.move_claim_outputs(cfg, [(claim / rel, rel) for rel in denied] + audit, ml_folders, claim)
+        junk_stage.move_claim_outputs(cfg, denied + ml_folders, claim)
 
-    assert raised.value.message.endswith(": " + ", ".join(denied)), "every failed folder is named, and no other"
-    assert all((dst / "unit.png").is_file() for dst in dsts), "the other audit and ML folders are moved"
+    assert raised.value.message.endswith(": " + ", ".join(f"decided/{d}" for d in denied)), (
+        "every failed folder is named, and no other"
+    )
+    assert all((dst / "unit.png").is_file() for dst in dsts), "the other folders are moved"
     assert not claim.exists(), "the scratch claim folder is removed"

@@ -39,6 +39,7 @@ from manga_pipeline.convert import pages as convert_pages
 from manga_pipeline.stages import convert
 
 from tests import base_cfg
+from tests import infill_audits as audits
 from tests import pages as fx
 from tests import site_marks_pages as sp
 from tests.builders import (
@@ -1872,3 +1873,185 @@ def test_a_scorer_error_costs_1_chapter_1_attempt_and_skips_convert_for_the_run(
     assert claims == [first] * 3
     assert (chapter(site.conn, first)["status"], chapter(site.conn, first)["attempts"]) == ("needs_human", 3)
     assert chapter(site.conn, second)["attempts"] == 0, "the other chapter is never charged"
+
+
+# ---------------------------------------------------------------- an infill's audit pictures
+
+
+def infill_chapter(site, members, ops):
+    """Add a convert-stage chapter whose dossier holds the ops and an audit row per infill; return (id, dossier id)."""
+    chapter_id = site.chapter(site.series(), members, edit=None)
+    return chapter_id, audits.save_dossier(site.conn, chapter_id, ops)
+
+
+def pictures(site, chapter_id, k=0):
+    """Return ((before's mode, pixels), (after's mode, pixels)) of the chapter's k-th audit row."""
+    folder = audits.folder(site.cfg, chapter_id, k)
+    return audits.picture(folder / "before.png"), audits.picture(folder / "after.png")
+
+
+@budget(load="pool")
+def test_a_transparent_pages_audit_pictures_are_rgb_on_white(site, monkeypatch):
+    """Converts a page with real alpha and an infill; checks both pictures where it is transparent."""
+    audits.paint_with(monkeypatch, 90)
+    rgba = np.dstack([np.asarray(colour()), np.full((128, 96), 255, np.uint8)])
+    rgba[:, 48:, 3] = 0
+    chapter_id, _ = infill_chapter(
+        site, [("001.png", png(Image.fromarray(rgba)))], [audits.infill(1, 0, (10, 10, 60, 40))]
+    )
+    staged_result(site, chapter_id)
+    (before_mode, before), (after_mode, after) = pictures(site, chapter_id)
+    assert (before_mode, after_mode) == ("RGB", "RGB")
+    expected = rgba[..., :3].copy()
+    expected[:, 48:] = 255
+    assert np.array_equal(before, expected), "before is the page on white"
+    expected[10:40, 10:48] = 90
+    assert np.array_equal(after, expected), "after is the painted page on white"
+
+
+@budget(load="pool")
+def test_a_gray_pages_audit_pictures_are_both_rgb(site, monkeypatch):
+    """Converts an L page with an infill; checks the mode and pixels of both pictures."""
+    audits.paint_with(monkeypatch, 90)
+    chapter_id, _ = infill_chapter(site, [("001.png", png(gray()))], [audits.infill(1, 0, (10, 10, 60, 40))])
+    staged_result(site, chapter_id)
+    (before_mode, before), (after_mode, after) = pictures(site, chapter_id)
+    assert (before_mode, after_mode) == ("RGB", "RGB")
+    expected = np.asarray(gray().convert("RGB")).copy()
+    assert np.array_equal(before, expected)
+    expected[10:40, 10:60] = 90
+    assert np.array_equal(after, expected)
+
+
+@budget(load="pool")
+def test_overlapping_infills_audit_pictures_show_the_page_with_both_painted(site, monkeypatch):
+    """Paints 2 overlapping boxes in 2 grays; both after pictures are the whole painted page's crop."""
+    used = audits.paint_with(monkeypatch, 90, 170)
+    ops = [audits.infill(1, 0, (10, 10, 50, 50)), audits.infill(2, 0, (30, 30, 70, 70))]
+    chapter_id, _ = infill_chapter(site, [("001.png", png(colour()))], ops)
+    staged_result(site, chapter_id)
+    expected = np.asarray(colour()).copy()
+    expected[10:50, 10:50] = 90
+    expected[30:70, 30:70] = 170
+    assert used == [90, 170], "each infill is painted once"
+    assert np.array_equal(pictures(site, chapter_id, 0)[1][1], expected)
+    assert np.array_equal(pictures(site, chapter_id, 1)[1][1], expected)
+
+
+@budget(20.0, load="pool")
+def test_an_infill_covered_by_a_lift_gets_pictures_of_the_lifted_page(site, monkeypatch):
+    """Converts 8 stamped pages with an infill over the 1st stamp; after shows the art given back, not an infill."""
+    used = audits.paint_with(monkeypatch, 90)
+    pages_in = sp.stamped(8)
+    x, y = sp.AT
+    chapter_id, _ = infill_chapter(
+        site,
+        [(f"{i:03d}.png", png(Image.fromarray(one.page))) for i, one in enumerate(pages_in, 1)],
+        [audits.infill(1, 0, (x + 20, y, x + 60, y + 20))],
+    )
+    result, _ = staged_result(site, chapter_id)
+    assert result["lifted"]["001.png"] == 1
+    assert used == [], "the lift took the infill's place"
+    (_, before), (_, after) = pictures(site, chapter_id)
+    cut = np.s_[y - 160 : y + 180, 10 : x + 220]
+    stamp = pages_in[0].covered[cut]
+    art = pages_in[0].art[cut].astype(int)
+    assert np.array_equal(before, pages_in[0].page[cut])
+    was, now = (np.abs(p.astype(int) - art)[stamp].mean() for p in (before, after))
+    assert now < was / 5, "the art under the stamp is back"
+
+
+@budget(load="pool")
+def test_a_chapter_whose_avif_fails_still_gets_its_audit_pictures(site, monkeypatch):
+    """Rejects every AVIF; the lossless chapter's infill has both pictures."""
+    audits.paint_with(monkeypatch, 90)
+    fake.SCORE[0] = lambda _ref, _dec: 50.0
+    chapter_id, _ = infill_chapter(site, pages(1), [audits.infill(1, 0, (10, 10, 60, 40))])
+    result, _ = staged_result(site, chapter_id)
+    assert result["outcome"] == "lossless"
+    assert audits.written(site.cfg) == [f"ch-{chapter_id}-10/after.png", f"ch-{chapter_id}-10/before.png"]
+
+
+@budget(load="pool")
+def test_an_audit_folder_reported_as_existing_right_after_its_creation_gets_its_pictures(site, monkeypatch):
+    """Injects the share's mkdir fault on the audit folder."""
+    chapter_id, _ = infill_chapter(site, pages(1), [audits.infill(1, 0, (10, 10, 60, 40))])
+    real_mkdir = os.mkdir
+    faults = [audits.folder(site.cfg, chapter_id).resolve()]
+
+    def mkdir(path, *a, **kw):
+        real_mkdir(path, *a, **kw)
+        if Path(path) in faults:
+            faults.remove(Path(path))
+            raise FileExistsError(errno.EEXIST, "exists", str(path))
+
+    monkeypatch.setattr(os, "mkdir", mkdir)
+    staged_result(site, chapter_id)
+    assert faults == [], "the fault was injected"
+    assert audits.written(site.cfg) == [f"ch-{chapter_id}-10/after.png", f"ch-{chapter_id}-10/before.png"]
+
+
+@budget(load="pool")
+def test_a_picture_that_cannot_be_written_fails_the_attempt_and_the_retry_completes_both(site, monkeypatch):
+    """Refuses the 1st after.png through the part's drain, then runs the chapter again."""
+    chapter_id, _ = infill_chapter(site, pages(1), [audits.infill(1, 0, (10, 10, 60, 40))])
+    real_save, refused = Image.Image.save, []
+
+    def save(self, fp, *a, **kw):
+        if not refused and Path(fp).name == "after.png":
+            refused.append(fp)
+            raise PermissionError(errno.EACCES, "denied", str(fp))
+        return real_save(self, fp, *a, **kw)
+
+    monkeypatch.setattr(Image.Image, "save", save)
+
+    def run():
+        ctx = workflow.context(site.cfg, site.conn, "process")
+        workflow.run_part(ctx, lambda c: workflow.drain(c, {"convert": convert.run}))
+        return chapter(site.conn, chapter_id)
+
+    row = run()
+    assert (row["stage"], row["status"], row["attempts"], row["staged_path"]) == ("convert", "ready", 1, None)
+    assert "denied" in row["last_error"]
+    assert list(config.abs_path(site.cfg["paths"]["staging"]).glob("*.cbz")) == [], "nothing is staged"
+    with db.transaction(site.conn):
+        site.conn.execute("UPDATE chapter SET retry_after = NULL WHERE id = %s", (chapter_id,))
+    row = run()
+    assert (row["stage"], row["status"]) == ("comicinfo", "ready")
+    (_, before), (_, after) = pictures(site, chapter_id)
+    assert before.shape == after.shape == (128, 96, 3), "both pictures are whole"
+
+
+@budget(load="pool")
+def test_a_claim_lost_during_the_encode_writes_no_picture(site, monkeypatch):
+    """Another run takes the chapter during the encode, after the calibration's own claim check."""
+    chapter_id, _ = infill_chapter(site, pages(1), [audits.infill(1, 0, (10, 10, 60, 40))])
+
+    real = image.process_chapter
+
+    def taken(*args, **kw):
+        with db.transaction(site.conn):
+            site.conn.execute("UPDATE chapter SET claim_count = claim_count + 1 WHERE id = %s", (chapter_id,))
+        return real(*args, **kw)
+
+    monkeypatch.setattr(image, "process_chapter", taken)
+    with pytest.raises(workflow.ClaimLost):
+        site.run(chapter_id)
+    assert audits.written(site.cfg) == []
+    assert list(config.abs_path(site.cfg["paths"]["staging"]).glob("*.cbz")) == []
+
+
+@budget(load="pool")
+def test_a_row_answered_while_the_pages_are_painted_gets_no_pictures(site, monkeypatch):
+    """Answers the 1st of 2 rows during the inpainting; only the 2nd gets pictures."""
+    ops = [audits.infill(1, 0, (10, 10, 30, 30)), audits.infill(2, 1, (10, 10, 30, 30))]
+    chapter_id, dossier_id = infill_chapter(site, pages(2), ops)
+    answers = [0]
+
+    def answered():
+        while answers:
+            audits.answer(site.conn, dossier_id, answers.pop())
+
+    audits.paint_with(monkeypatch, 90, during=answered)
+    staged_result(site, chapter_id)
+    assert audits.written(site.cfg) == [f"ch-{chapter_id}-11/after.png", f"ch-{chapter_id}-11/before.png"]

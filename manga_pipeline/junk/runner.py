@@ -3,8 +3,8 @@
 Single owner of the junk loop:
 - `scan_chapter(...)`: Pass 1 (scan-only: Segment + `scan_page_extras` + initial evidence/OCR pass, no deciding).
 - `run_chapter(...)`: Pass 2 (multi-round `propose -> determine -> outcome -> resegment`, capped at `MAX_ROUNDS = 10`,
-  followed by `cleanup.clean`, surviving `infill_audit` PNG rendering to scratch, and `DossierDraft` assembly).
-- `write_nothing=True` skips all audit PNG writes (a run that only predicts or samples).
+  followed by `cleanup.clean` and `DossierDraft` assembly with an `infill_audit` row per surviving infill).
+- `write_nothing=True` leaves out the `infill_audit` rows (a run that only predicts or samples).
 """
 
 from collections import Counter
@@ -18,7 +18,7 @@ from numpy.typing import NDArray
 from PIL import Image
 
 from manga_pipeline import edit as edit_mod
-from manga_pipeline import images, strip
+from manga_pipeline import images
 from manga_pipeline.junk import (
     auto_rules,
     canvas,
@@ -45,7 +45,6 @@ from manga_pipeline.replies import Json
 MAX_ROUNDS = 10  # at most 3 were seen across 428 chapters
 MAX_SUBSPLITS = 12  # caps proposal-time edge sub-splits per chapter so cascading splits stay bounded
 _MIN_SPLIT_CHILDREN = 2  # a sub-split must yield at least 2 signable child blocks
-INFILL_AUDIT_PAD = 160  # px surrounding page context around infill box (matches images.INPAINT_PATCH_PAD)
 PROACTIVE_MIN_NORM_HEIGHT = 800  # matches ocr.MAX_WEAK_PX; shorter strips stay on normal decisioning
 PROACTIVE_MAX_ML_PROB = 0.20  # rejects >98% of pure junk cards while passing 86% of contains-junk panels
 _OVERLAY_ID_GAP = 1_000_000  # keeps resegment_range unit IDs strictly disjoint from overlay IDs.
@@ -81,7 +80,6 @@ class RunOptions(NamedTuple):
     embed_fn: Callable[[Image.Image], NDArray[np.float32]] | None = None
     semantic_fn: Callable[[NDArray[np.float32], str], ml_scorer.SemanticHit | None] | None = None
     ocr_version: str | None = ocr.OCR_VERSION
-    audit_scratch_dir: Path | None = None
     audit_folder_prefix: str | None = None
     write_nothing: bool = False
     max_rounds: int = MAX_ROUNDS
@@ -93,7 +91,6 @@ class RunOptions(NamedTuple):
     rework: bool = False
     ocr_lines_fn: subsplit.OcrLinesFn | None = None
     staff_credits_fn: subsplit.StaffCreditsFn | None = None
-    inpaint_fn: images.Inpainter | None = None
     ocr_boxes_fn: Callable[[Image.Image], list[ocr.TextBox]] | None = None
     series_has_ocr_stamp: bool = False
 
@@ -184,7 +181,6 @@ class RunResult(NamedTuple):
     sightings: tuple[scan_store.Sighting, ...] = ()
     repeating_keys: tuple[scan_store.Sighting, ...] = ()
     reason: str | None = None
-    audit_files: tuple[tuple[Path, str], ...] = ()
     questions: tuple[WaitingQuestion, ...] = ()
     refused_offers: tuple[RefusedOffer, ...] = ()
     ml_decisions: tuple[MlDecisionDraft, ...] = ()
@@ -207,7 +203,6 @@ class _LoopState:
     all_ops: list[edit_mod.EditOp] = field(default_factory=list)
     all_taken: list[tuple[int, int]] = field(default_factory=list)
     non_repeating_taken: list[tuple[int, int]] = field(default_factory=list)
-    infill_candidates: dict[int, outcome.InfillCandidate] = field(default_factory=dict)
     seen_proposals: set[int] = field(default_factory=set)
     render_cache: dict[str, Image.Image] = field(default_factory=dict)
     native_cache: dict[str, Image.Image] = field(default_factory=dict)
@@ -900,89 +895,32 @@ def _clean_state(state: _LoopState) -> cleanup.CleanupResult:
     )
 
 
-def render_infill_audit_pair(
-    im: Image.Image,
-    box: images.Box,
-    mask: str,
-    *,
-    inpainter: images.Inpainter,
-) -> tuple[Image.Image, Image.Image]:
-    """Return `(before, after)` RGB crops padded by `INFILL_AUDIT_PAD` px (clamped to page bounds).
-
-    Crops the per-axis union of `images.inpaint_patch_bounds` and the audit crop, then invokes `images.inpaint_blank`
-    on the exact `inpaint_patch_bounds` slice so `after` is byte-identical to full-page inpainting without copying a
-    full tall strip.
-    """
-    x0, y0, x1, y1 = box
-    ax0 = max(0, x0 - INFILL_AUDIT_PAD)
-    ay0 = max(0, y0 - INFILL_AUDIT_PAD)
-    ax1 = min(im.width, x1 + INFILL_AUDIT_PAD)
-    ay1 = min(im.height, y1 + INFILL_AUDIT_PAD)
-    px0, py0, px1, py1 = images.inpaint_patch_bounds(im.width, im.height, box)
-    ux0, uy0 = min(px0, ax0), min(py0, ay0)
-    ux1, uy1 = max(px1, ax1), max(py1, ay1)
-    union_im = im.crop((ux0, uy0, ux1, uy1)).convert("RGB")
-    union_arr = np.asarray(union_im).copy()
-    local_box = [x0 - px0, y0 - py0, x1 - px0, y1 - py0]
-    patch = union_arr[py0 - uy0 : py1 - uy0, px0 - ux0 : px1 - ux0]
-    painted_patch = images.inpaint_blank(patch, local_box, mask, inpainter)
-    union_arr[py0 - uy0 : py1 - uy0, px0 - ux0 : px1 - ux0] = painted_patch
-    before = union_im.crop((ax0 - ux0, ay0 - uy0, ax1 - ux0, ay1 - uy0))
-    after = Image.fromarray(union_arr[ay0 - uy0 : ay1 - uy0, ax0 - ux0 : ax1 - ux0], "RGB")
-    return before, after
-
-
-def _render_infill_audits(
-    state: _LoopState,
+def _infill_audits(
+    opts: RunOptions,
     surviving_ops: Sequence[edit_mod.EditOp],
     unit_no_by_id: Mapping[int, int],
-) -> tuple[list[dossier_store.InfillAuditDraft], list[tuple[Path, str]]]:
-    opts = state.opts
-    if opts.write_nothing or outcome.INFILL_AUDIT_RATE <= 0:
-        return [], []
-    surviving_keys = {
-        (op["page"], tuple(op["box"]), op["cause"]["unit"])
-        for op in surviving_ops
-        if op["op"] == "infill" and op["cause"]["kind"] == "unit"
-    }
-    if not surviving_keys:
-        return [], []
-    if opts.audit_scratch_dir is None or opts.audit_folder_prefix is None:
-        msg = "audit_scratch_dir and audit_folder_prefix are required when infill ops survive and write_nothing=False"
+) -> tuple[dossier_store.InfillAuditDraft, ...]:
+    """Return an audit row per surviving infill op, in unit order: its unit's number, its decision, its folder."""
+    causes = [op["cause"] for op in surviving_ops if op["op"] == "infill"]
+    units = sorted((cause["unit"], cause["decision"]) for cause in causes if cause["kind"] == "unit")
+    if opts.write_nothing or not units:
+        return ()
+    if opts.audit_folder_prefix is None:
+        msg = "audit_folder_prefix is required when infill ops survive and write_nothing=False"
         raise ValueError(msg)
-    if opts.inpaint_fn is None:
-        msg = "RunOptions.inpaint_fn is required when infill ops survive and write_nothing=False"
-        raise ValueError(msg)
-    drafts: list[dossier_store.InfillAuditDraft] = []
-    files: list[tuple[Path, str]] = []
-    for uid, cand in sorted(state.infill_candidates.items()):
-        if (cand.page, tuple(cand.box), uid) not in surviving_keys:
-            continue
-        unit_no = unit_no_by_id.get(uid)
-        lp = next((p for p in state.seg.cv.pages if p["page"] == cand.page), None)
-        if unit_no is None or lp is None:
-            msg = f"surviving infill candidate {uid} missing unit_no ({unit_no}) or page {cand.page}"
-            raise ValueError(msg)
-        im = state.native_cache.get(lp["path"])
-        if im is None:
-            im = strip.open_page(lp["path"])
-            state.native_cache[lp["path"]] = im
-        before, after = render_infill_audit_pair(im, cand.box, cand.mask, inpainter=opts.inpaint_fn)
-        rel = f"infill-audit/{opts.audit_folder_prefix}-{unit_no}"
-        folder = opts.audit_scratch_dir / f"{opts.audit_folder_prefix}-{unit_no}"
-        folder.mkdir(parents=True, exist_ok=True)
-        before.save(folder / "before.png", "PNG")
-        after.save(folder / "after.png", "PNG")
-        drafts.append(dossier_store.InfillAuditDraft(unit_no, cand.decision_id, rel))
-        files.append((folder, rel))
-    return drafts, files
+    return tuple(
+        dossier_store.InfillAuditDraft(
+            unit_no_by_id[uid], decision_id, f"infill-audit/{opts.audit_folder_prefix}-{unit_no_by_id[uid]}"
+        )
+        for uid, decision_id in units
+    )
 
 
 def _build_dossier(
     state: _LoopState,
     ed: edit_mod.Edit,
     rounds_run: int,
-) -> tuple[dossier_store.DossierDraft, tuple[tuple[Path, str], ...]]:
+) -> dossier_store.DossierDraft:
     judged_drafts: list[dossier_store.JudgedUnitDraft] = []
     unit_no_by_id: dict[int, int] = {}
     nature_counts: Counter[str] = Counter()
@@ -1008,7 +946,6 @@ def _build_dossier(
             )
         )
 
-    audit_drafts, audit_files = _render_infill_audits(state, ed["ops"], unit_no_by_id)
     units_count = (
         len(state.active_units)
         + len(state.retired_ids)
@@ -1020,7 +957,7 @@ def _build_dossier(
     doc: dict[str, Json] = {"edit": _edit_to_json(ed), "rounds": rounds_run}
     if state.unpainted_stamps:
         doc["unpainted_stamps"] = state.unpainted_stamps
-    dossier = dossier_store.DossierDraft(
+    return dossier_store.DossierDraft(
         series_key=opts.series_key,
         chapter_id=opts.chapter_id,
         content_digest=opts.content_digest,
@@ -1034,9 +971,8 @@ def _build_dossier(
         ocr_version=opts.ocr_version,
         document=doc,
         judged_units=tuple(judged_drafts),
-        infill_audits=tuple(audit_drafts),
+        infill_audits=_infill_audits(state.opts, ed["ops"], unit_no_by_id),
     )
-    return dossier, tuple(audit_files)
 
 
 def _protected_ranges(state: _LoopState) -> list[tuple[int, int]]:
@@ -1112,8 +1048,6 @@ def _record_round_outcomes(
                     new_non_rep.append(rng)
         elif state.all_resolutions[uid].nature == "contains junk" and res.resolution is None:
             state.all_resolutions[uid] = res
-    for cand in out.infill_candidates:
-        state.infill_candidates.setdefault(cand.unit_id, cand)
     return new_taken, new_non_rep, added_judgement
 
 
@@ -1765,7 +1699,6 @@ def _record_stamp_matches(
         state.all_resolutions[oid] = outcome.UnitResolution(
             oid, "signature", u["signature"], "junk", "rule", None, rule, "infilled", None, (op,)
         )
-        state.infill_candidates[oid] = outcome.InfillCandidate(oid, None, m.page, m.box, m.mask, m.rows)
         state.stamp_rows[oid] = u["rows"]
         existing_boxes.setdefault(m.page, []).append(m.box)
 
@@ -2170,7 +2103,7 @@ def _run_to_result(state: _LoopState, rounds_run: int) -> RunResult:
             state.all_spots_by_id,
         )
     )
-    dossier, audit_files = _build_dossier(state, clean_res.edit, rounds_run)
+    dossier = _build_dossier(state, clean_res.edit, rounds_run)
     return RunResult(
         status="done",
         rounds=rounds_run,
@@ -2179,7 +2112,6 @@ def _run_to_result(state: _LoopState, rounds_run: int) -> RunResult:
         kept_notes=kept_notes,
         sightings=tuple(state.last_sightings),
         repeating_keys=tuple(state.last_repeating),
-        audit_files=audit_files,
         ml_decisions=tuple(state.ml_decisions),
         ml_predictions=tuple(state.ml_predictions.values()),
     )

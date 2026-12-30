@@ -99,6 +99,7 @@ def _stand_in(series_id: int, identity: str, digest: str, *, rework: bool = Fals
         series_id=series_id,
         identity=identity,
         content_digest=digest,
+        claim_count=0,
         kind="rewrite" if rework else "download",
         join_parts=None,
     )

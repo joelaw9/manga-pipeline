@@ -11,8 +11,8 @@ decided.
 
 Pass 2 (current `scan` row): re-segments deterministically, searches active `search` templates fresh, runs
 `runner.run_chapter` using the cached base-unit evidence, and returns:
-- `Finished` (`edit.Edit`, `workflow.Done` with `after_commit` moving surviving `infill-audit/` PNGs from scratch to
-  `<paths.candidates>/infill-audit/...`, and `closed` hook for `Dropped`/`NeedsHuman`),
+- `Finished` (`edit.Edit`, `workflow.Done` with `after_commit` moving the ML decisions' pictures from scratch to
+  `<paths.candidates>/decided/...`, and `closed` hook for `Dropped`/`NeedsHuman`),
 - `Waiting("junk_decision", {"proposals": n})` updating `scan.document["waiting_keys"]` and
   `scan.document["waiting_units"]`, or
 - `NeedsHuman(reason)` clearing open `scan` rows.
@@ -37,7 +37,6 @@ from manga_pipeline import (
     edit,
     errors,
     images,
-    inpaint,
     page_store,
     strip,
     volumes,
@@ -569,7 +568,6 @@ class RunConfig(NamedTuple):
     key: str
     aspects: list[float] | None
     emb_ver: str | None
-    audit_scratch_dir: Path | None = None
 
 
 def _semantic_fn(
@@ -716,7 +714,6 @@ def run_options(cfg: config.Config, conn: db.Connection, rcfg: RunConfig, *, wit
     ocr_lines_fn = _make_ocr_lines_fn(cfg) if with_semantic else None
     ocr_boxes_fn = _make_ocr_boxes_fn(cfg) if with_semantic else None
     staff_credits_fn = _make_staff_credits_fn(cfg) if with_semantic else None
-    inpaint_fn = inpaint.for_config(cfg) if with_semantic else None
     series_has_ocr_stamp = _series_has_ocr_stamp(conn, chapter["series_id"]) if with_semantic else False
     return runner.RunOptions(
         series_key=key,
@@ -732,10 +729,7 @@ def run_options(cfg: config.Config, conn: db.Connection, rcfg: RunConfig, *, wit
         embed_fn=embed_fn,
         semantic_fn=semantic_fn,
         ocr_version=ocr.OCR_VERSION,
-        audit_scratch_dir=rcfg.audit_scratch_dir,
-        audit_folder_prefix=f"ch-{chapter['id']}-{chapter['claim_count']}"
-        if rcfg.audit_scratch_dir is not None
-        else None,
+        audit_folder_prefix=f"ch-{chapter['id']}-{chapter['claim_count']}",
         offers=offer.chapter_offers(conn, chapter["id"], chapter["content_digest"]),
         ml_score_fn=ml_score_fn,
         ml_auto_junk=bool(junk_cfg["ml_auto_junk"]) if ml_score_fn is not None else False,
@@ -744,7 +738,6 @@ def run_options(cfg: config.Config, conn: db.Connection, rcfg: RunConfig, *, wit
         rework=workflow.is_rework(chapter),
         ocr_lines_fn=ocr_lines_fn,
         staff_credits_fn=staff_credits_fn,
-        inpaint_fn=inpaint_fn,
         ocr_boxes_fn=ocr_boxes_fn,
         series_has_ocr_stamp=series_has_ocr_stamp,
     )
@@ -891,11 +884,10 @@ def _copy_dir_under(src: Path, dst: Path, cand_root: Path, label: str) -> None:
 
 def move_claim_outputs(
     cfg: config.Config,
-    audit_files: Sequence[tuple[Path, str]],
     ml_folders: Sequence[str],
     claim_dir: Path,
 ) -> None:
-    """Move rendered `infill-audit/` and staged `decided/` ML folders into `<paths.candidates>/` after commit.
+    """Move staged `decided/` ML folders into `<paths.candidates>/` after commit.
 
     Every folder is tried; the ones that fail are then raised together, all named in the message (a printed traceback
     shows only the first 15 errors of a group). `claim_dir` is removed either way.
@@ -903,16 +895,15 @@ def move_claim_outputs(
     try:
         cand_root = config.abs_path(cfg["paths"]["candidates"]).resolve()
         decided_src_root = claim_dir / question_store.DECIDED
-        moves = [(src, rel, "infill-audit") for src, rel in audit_files]
-        moves += [
-            (decided_src_root / folder, f"{question_store.DECIDED}/{folder}", "ml decided")
+        moves = [
+            (decided_src_root / folder, f"{question_store.DECIDED}/{folder}")
             for folder in ml_folders
             if (decided_src_root / folder).is_dir()
         ]
         failed: dict[str, OSError] = {}
-        for src, rel, label in moves:
+        for src, rel in moves:
             try:
-                _copy_dir_under(src, cand_root / rel, cand_root, label)
+                _copy_dir_under(src, cand_root / rel, cand_root, "ml decided")
             except OSError as e:
                 failed[rel] = e
         if failed:
@@ -1203,7 +1194,7 @@ def _question_outcome(
             raise
 
     def after_commit() -> None:
-        move_claim_outputs(ctx.cfg, (), list(ml_folders.values()), claim_dir)
+        move_claim_outputs(ctx.cfg, list(ml_folders.values()), claim_dir)
 
     after_cb = after_commit if ml_folders else None
     if held_reasons:
@@ -1239,7 +1230,7 @@ def _decide_outcome(
         raise RuntimeError(msg)
     chapter_id = int(chapter["id"])
     model_id = ctx.cfg["junk"]["ml_model"].strip()
-    dossier, kept_notes, audit_files = res.dossier, res.kept_notes, res.audit_files
+    dossier, kept_notes = res.dossier, res.kept_notes
     dossier_store.validate_draft(dossier)
     ml_folders = _stage_ml_decision_images(claim_dir, chapter, seg, key, res.ml_decisions)
     empty_rework = workflow.is_rework(chapter) and not res.edit["ops"]
@@ -1267,7 +1258,7 @@ def _decide_outcome(
             raise
 
     def after_commit() -> None:
-        move_claim_outputs(ctx.cfg, audit_files, list(ml_folders.values()), claim_dir)
+        move_claim_outputs(ctx.cfg, list(ml_folders.values()), claim_dir)
 
     def closed(conn: db.Connection) -> None:
         scan_store.write_sightings(conn, key, chapter["identity"], res.sightings)
@@ -1275,9 +1266,8 @@ def _decide_outcome(
         _refill(conn, chapter, key, 0)
         _delete_open_scans(conn, chapter["id"])
 
-    need_after = bool(audit_files or ml_folders)
-    done = workflow.Done(record=done_record, after_commit=after_commit if need_after else None, finish=empty_rework)
-    return Finished(res.edit, done, closed, claim_dir=claim_dir if need_after else None)
+    done = workflow.Done(record=done_record, after_commit=after_commit if ml_folders else None, finish=empty_rework)
+    return Finished(res.edit, done, closed, claim_dir=claim_dir if ml_folders else None)
 
 
 class _DecideInput(NamedTuple):
@@ -1363,12 +1353,11 @@ def _decide_pass(
         return _scan_pass(ctx, chapter, series, _ScanInput(key, emb_ver, override_layout))
     work = _scratch(ctx, chapter)
     pages_dir = work / "pages"
-    audit_scratch_dir = work / "audit"
     keep_claim_dir = False
     try:
         cbz, known = _chapter_source(ctx.cfg, ctx.conn, chapter)
         pages = extract(cbz, known, pages_dir, measure=not workflow.is_rework(chapter))
-        rcfg = RunConfig(chapter, key, aspects, emb_ver, audit_scratch_dir)
+        rcfg = RunConfig(chapter, key, aspects, emb_ver)
         opts = run_options(ctx.cfg, ctx.conn, rcfg, with_semantic=True)
         # After `opts`, whose `decided_at` the dossier keeps: `reach` looks back for the decisions stored since then.
         decisions = decision_store.Decisions(ctx.conn, key)

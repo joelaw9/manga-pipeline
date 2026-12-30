@@ -260,7 +260,7 @@ class Done:
 
     # Writes that belong with the outcome (e.g. the published_file row of a rename): run in the outcome's transaction.
     record: Callable[[db.Connection], object] | None = None  # its result is ignored
-    # Side effects that must run only after the outcome's transaction commits (e.g. moving infill-audit PNGs).
+    # Side effects that must run only after the outcome's transaction commits (e.g. moving ML decisions' pictures).
     after_commit: Callable[[], object] | None = None  # its result is ignored
     # End the chapter at its current stage (status='done', last_error=NULL, preserving notes).
     finish: bool = False
