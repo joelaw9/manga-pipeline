@@ -196,9 +196,9 @@ def _folder_ready(ctx: workflow.Context, series: db.Row) -> bool:
     A share not mounted (preflight.share_present: paths.library can be the mount point itself) is the share's problem:
     Unreachable("share").
 
-    Its own: those it published and those a crash left renamed in but unrecorded (a chapter at publish whose staged file
-    is gone and whose file has its staged size); anything else, or a folder that cannot be made or read, makes the
-    series needs_human.
+    Its own: those it published and those a crash left placed but unrecorded (a chapter at publish whose staged file
+    is gone and whose file has its staged size, or whose staged file still shares the target's inode); anything else,
+    or a folder that cannot be made or read, makes the series needs_human.
     """
     folder = config.to_local(ctx.cfg, series["folder"])
     try:
@@ -221,7 +221,7 @@ def _folder_ready(ctx: workflow.Context, series: db.Row) -> bool:
 
 
 def _own_files(ctx: workflow.Context, series: db.Row, folder: Path) -> set[str]:
-    """Names of the files the series published, and of those a crash left renamed in but unrecorded."""
+    """Names of the files the series published, and of those a crash left placed in but unrecorded."""
     own = {
         PurePosixPath(r[0]).name
         for r in ctx.conn.execute("SELECT library_path FROM published_file WHERE series_id = %s", (series["id"],))
@@ -232,10 +232,11 @@ def _own_files(ctx: workflow.Context, series: db.Row, folder: Path) -> set[str]:
         (series["id"],),
     ):
         target = folder / PurePosixPath(chapter["library_path"]).name
-        if (
-            not errors.exists(config.to_local(ctx.cfg, chapter["staged_path"]))
-            and errors.exists(target)
-            and target.stat().st_size == chapter["staged_size"]
+        staged = config.to_local(ctx.cfg, chapter["staged_path"])
+        staged_exists = errors.exists(staged)
+        if errors.exists(target) and (
+            (not staged_exists and target.stat().st_size == chapter["staged_size"])
+            or (staged_exists and target.samefile(staged))
         ):
             own.add(target.name)
     return own

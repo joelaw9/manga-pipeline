@@ -4,6 +4,7 @@ An admitted new series lands whole in its own folder under the run's 1 library s
 once Kavita lists it, its id is found by its name and folder, once per run, and it is an ordinary series.
 """
 
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -270,3 +271,26 @@ def test_an_unmounted_share_with_the_library_root_there_ends_the_export_run_and_
     assert list(world.library.iterdir()) == [], "no series folder made on the local disk under the mount point"
     assert stages(world, sid) == [("publish", "ready")] * 3, "published by a run that finds the share"
     assert world.rows("SELECT value FROM meta WHERE key = 'export.last_result'") == [("unreachable: share",)]
+
+
+@budget(load="db", seconds=20)
+def test_new_series_recovers_after_crash_between_link_and_unlink(world):
+    """_own_files accepts a target sharing staged's inode after a crash mid-place_new."""
+    sid, _ = ready(world, chapters=(1, 2))
+    real_place = export.publish.archive.place_new
+
+    def crash_first(staged, target):
+        if target.name == "Ch.1.cbz":
+            os.link(staged, target)
+            msg = "killed"
+            raise KeyboardInterrupt(msg)
+        return real_place(staged, target)
+
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(export.publish.archive, "place_new", crash_first)
+        with pytest.raises(KeyboardInterrupt):
+            world.run(export)
+    world.run(export)
+    assert world.rows("SELECT status FROM series WHERE id = %s", sid) == [("ok",)]
+    assert stages(world, sid) == [("confirm", "ready")] * 2
+    assert files(world, "Brand New Thing") == ["Ch.1.cbz", "Ch.2.cbz"]
