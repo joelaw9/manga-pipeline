@@ -1046,6 +1046,11 @@ def _proposal_cache_dir(cfg: config.Config) -> Path:
     return config.abs_path(cfg["paths"]["scratch"]) / SCRATCH / PROPOSALS_DIR
 
 
+def proposal_cache_path(cfg: config.Config, digest: str) -> Path:
+    """Return the scratch cache JSON path for proposal `digest`."""
+    return _proposal_cache_dir(cfg) / f"{digest}.json"
+
+
 class ProposalCache(NamedTuple):
     """Cached series-check result for a proposal digest."""
 
@@ -1085,7 +1090,7 @@ def save_proposal_cache(
         payload["checked_open_ids"] = sorted({int(i) for i in cache.checked_open_ids})
     if cache.checked_pub_ids is not None:
         payload["checked_pub_ids"] = sorted({int(i) for i in cache.checked_pub_ids})
-    target = folder / f"{digest}.json"
+    target = proposal_cache_path(cfg, digest)
     part = folder / f"{digest}-{uuid.uuid4().hex[:8]}.json.part"
     part.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
     part.replace(target)
@@ -1098,7 +1103,7 @@ def load_proposal_cache(
     db_state: Json,
 ) -> ProposalCache | None:
     """Return cached series-check ids for `digest` when valid and matching state, else None."""
-    target = _proposal_cache_dir(cfg) / f"{digest}.json"
+    target = proposal_cache_path(cfg, digest)
     try:
         raw: Json = json.loads(target.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -1504,7 +1509,9 @@ def stacked_sheets(tiles: Sequence[tuple[str, Image.Image]]) -> list[Image.Image
         )
         for label, im in tiles
     ]
-    sheet_w = max(200, max(im.width for _, im in width_scaled) + 8)
+    measure = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+    label_w = max(math.ceil(measure.textlength(lbl)) for lbl, _ in width_scaled) + 6
+    sheet_w = min(TILE_W + 8, max(200, max(im.width for _, im in width_scaled) + 8, label_w))
     max_h = LABEL_H + tile_max_h(sheet_w)
     max_tile_h = max_h - LABEL_H
     scaled = [
@@ -1987,7 +1994,7 @@ def _apply_previewed(
             )
         return None, [*_summary_lines(plan, args), *sheets, tail, f"digest: {plan.digest}"]
     shown = marker_path(folder, plan.digest, "others")
-    cache_file = _proposal_cache_dir(cfg) / f"{plan.digest}.json"
+    cache_file = proposal_cache_path(cfg, plan.digest)
     if shown.is_file():
         cached = load_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state)
         act, lines = (

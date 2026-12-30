@@ -163,6 +163,25 @@ def test_paint_mask_covers_search_and_infill_safety():
 
 
 @budget(load="pure")
+def test_mask_edge_ink_detects_plain_crossing_and_ignores_clean_art_and_empty_ring():
+    """`outcome.mask_edge_ink` detects ink crossing plain edges and returns False on clean ground, art, or empty."""
+    box = (40, 40, 80, 70)
+    mask = images.mask_text(np.ones((30, 40), dtype=bool))
+    clean = np.full((120, 120, 3), 250, dtype=np.uint8)
+    crossing = clean.copy()
+    crossing[50:56, 34:40] = 0  # black ink bar crossing the left mask edge on plain ground
+    art_rgb = np.random.default_rng(3).integers(0, 256, (120, 120, 3), dtype=np.uint8)
+
+    assert not outcome.mask_edge_ink(clean, box, mask)
+    assert outcome.mask_edge_ink(crossing, box, mask)
+    assert not outcome.mask_edge_ink(art_rgb, box, mask)
+    whole = images.mask_text(np.ones((120, 120), dtype=bool))
+    assert not outcome.mask_edge_ink(crossing, (0, 0, 120, 120), whole)
+    with pytest.raises(ValueError, match="out of bounds"):
+        outcome.mask_edge_ink(clean, (100, 100, 140, 140), mask)
+
+
+@budget(load="pure")
 def test_infill_limits_matches_infill_safety_for_size_boundaries():
     """`infill_limits` returns None under 32 px and exact floor boundaries matching `infill_safety_for_size`."""
     assert outcome.infill_limits(31, 100) is None
