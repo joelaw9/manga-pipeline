@@ -281,17 +281,19 @@ def read_cbz(cbz: Path, *, need_digest: bool = False) -> CbzPages | None:
     return CbzPages(content, names, raws, sizes, width, digest)
 
 
-def _range_covered(start: int, end: int, spans: Sequence[tuple[int, int]]) -> bool:
+def range_covered(start: int, end: int, spans: Sequence[tuple[int, int]]) -> bool:
+    """Return whether `[start, end)` lies wholly inside any span of `spans`."""
     return any(r0 <= start and end <= r1 for r0, r1 in spans)
 
 
-def _load_dossier(
+def load_dossier(
     conn: db.Connection,
     target: db.Row,
     pub_fallback: db.Row | None,
     *,
     is_file: bool,
 ) -> tuple[str, Json] | None:
+    """Return `(content_digest, document)` for the target's current `junk_dossier`, else None."""
     dossier_id = target["junk_dossier"] if is_file else (pub_fallback["junk_dossier"] if pub_fallback else None)
     if dossier_id is None:
         return None
@@ -321,7 +323,7 @@ def _op_removed_span(op: Json, page_heights: Mapping[int, int]) -> tuple[int, tu
     return None
 
 
-def _dossier_removed_by_page(
+def dossier_removed_by_page(
     dossier_digest: str,
     dossier_doc: Json,
     actual_digest: str,
@@ -354,10 +356,10 @@ def _check_dossier_removed(args: CutArgs, ctx: _DossierRefusalCtx | None) -> Non
     if ctx is None or (args.resolves is None and resolver_store.active_resolve() is None):
         return
     page_heights = {p["page"]: p["h"] for p in ctx.cv.pages}
-    removed_by_page, _ = _dossier_removed_by_page(ctx.dossier[0], ctx.dossier[1], ctx.actual_digest, page_heights)
+    removed_by_page, _ = dossier_removed_by_page(ctx.dossier[0], ctx.dossier[1], ctx.actual_digest, page_heights)
     page_removed = removed_by_page.get(ctx.page, ())
     y0, y1 = ctx.span
-    if _range_covered(y0, y1, page_removed) or _range_covered(ctx.anchor[0], ctx.anchor[1], page_removed):
+    if range_covered(y0, y1, page_removed) or range_covered(ctx.anchor[0], ctx.anchor[1], page_removed):
         label = target_label(args.chapter, is_file=args.is_file)
         msg = f"{label} page {ctx.page}: rows {y0}:{y1} are already removed in this file's current dossier"
         raise workflow.Refused(msg)
@@ -892,7 +894,7 @@ def seams_sheet(cfg: config.Config, args: Sequence[str], *, is_file: bool = Fals
     """Draw seam sheets for a question, chapter, published file, page, or strip window (`junk cut --seams`)."""
     with db.read_only_snapshot(cfg) as conn:
         target, _, layout, pub_fallback, spec = _resolve_seams_target(conn, args, is_file=is_file)
-        dossier = _load_dossier(conn, target, pub_fallback, is_file=is_file)
+        dossier = load_dossier(conn, target, pub_fallback, is_file=is_file)
     label = target_label(int(target["id"]), is_file=is_file)
     cbz = resolve_target_cbz(cfg, target, pub_fallback, is_file=is_file)
     if cbz is None:
@@ -910,7 +912,7 @@ def seams_sheet(cfg: config.Config, args: Sequence[str], *, is_file: bool = Fals
         )
         page_heights = {p["page"]: p["h"] for p in cv.pages}
         removed_by_page, mismatch = (
-            _dossier_removed_by_page(dossier[0], dossier[1], pages.digest, page_heights)
+            dossier_removed_by_page(dossier[0], dossier[1], pages.digest, page_heights)
             if dossier is not None
             else ({}, False)
         )
@@ -1630,7 +1632,7 @@ def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan
     with db.read_only_snapshot(cfg) as conn:
         inp = _inputs(conn, args)
         open_rows, pub_rows = load_series_chapters(conn, inp.series["id"]) if run_check else ([], [])
-        dossier = _load_dossier(conn, inp.chapter, inp.pub_fallback, is_file=args.is_file)
+        dossier = load_dossier(conn, inp.chapter, inp.pub_fallback, is_file=args.is_file)
         db_digest: str | None = (
             str(inp.chapter["content_digest"]) if (not args.is_file and inp.chapter["content_digest"]) else None
         )

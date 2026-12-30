@@ -13,6 +13,7 @@ Resolution rules:
 - Chapter notes report `kept` units only (`junk: kept <desc>: <reason>`); no badge-blank notes.
 """
 
+import math
 from collections.abc import Mapping, Sequence
 from typing import NamedTuple
 
@@ -134,18 +135,29 @@ def _infill_bounds_error(w_img: int, h_img: int, paint_box: tuple[int, int, int,
     return None
 
 
+def infill_limits(w_img: int, h_img: int) -> tuple[int, int, int] | None:
+    """Return `(max_w, max_h, max_area)` px limits for LaMa infill on a `w_img x h_img` page, or None if too small."""
+    if h_img < INFILL_MIN_PAGE_DIM or w_img < INFILL_MIN_PAGE_DIM:
+        return None
+    max_w = math.floor(INFILL_MAX_W_FRAC * w_img)
+    max_h = math.floor(min(INFILL_MAX_H_FRAC * w_img, h_img - 1))
+    max_area = math.floor(INFILL_MAX_AREA_FRAC * min(w_img * w_img, w_img * h_img))
+    return max_w, max_h, max_area
+
+
 def _infill_size_error(w_img: int, h_img: int, bw: int, bh: int, mask_px: int) -> str | None:
     if mask_px == 0:
         return "empty infill mask"
-    max_w = INFILL_MAX_W_FRAC * w_img
-    max_h = min(INFILL_MAX_H_FRAC * w_img, h_img - 1)
-    max_area = INFILL_MAX_AREA_FRAC * min(w_img * w_img, w_img * h_img)
+    limits = infill_limits(w_img, h_img)
+    if limits is None:
+        return f"page too small for infill ({w_img}x{h_img} < {INFILL_MIN_PAGE_DIM})"
+    max_w, max_h, max_area = limits
     if bw > max_w:
-        return f"infill width {bw}px exceeds {INFILL_MAX_W_FRAC:.0%} of page width ({max_w:.0f}px)"
+        return f"infill width {bw}px exceeds {INFILL_MAX_W_FRAC:.0%} of page width ({max_w}px)"
     if bh > max_h:
-        return f"infill height {bh}px exceeds limit ({max_h:.0f}px)"
+        return f"infill height {bh}px exceeds limit ({max_h}px)"
     if mask_px > max_area:
-        return f"infill area {mask_px}px exceeds limit ({max_area:.0f}px)"
+        return f"infill area {mask_px}px exceeds limit ({max_area}px)"
     return None
 
 

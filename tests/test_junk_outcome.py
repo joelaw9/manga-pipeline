@@ -181,6 +181,37 @@ def test_mask_edge_ink_detects_plain_crossing_and_ignores_clean_art_and_empty_ri
         outcome.mask_edge_ink(clean, (100, 100, 140, 140), mask)
 
 
+@budget(load="pure")
+def test_infill_limits_matches_infill_safety_for_size_boundaries():
+    """`infill_limits` returns None under 32 px and exact floor boundaries matching `infill_safety_for_size`."""
+    assert outcome.infill_limits(31, 100) is None
+    assert outcome.infill_limits(100, 31) is None
+    limits = outcome.infill_limits(101, 40)
+    assert limits is not None
+    mw, mh, area = limits
+    assert (mw, mh, area) == (60, 35, 484)
+    assert outcome.infill_safety_for_size(101, 40, (1, 1, 1 + mw, 9), images.mask_text(np.ones((8, mw), bool))) == (
+        True,
+        None,
+    )
+    assert not outcome.infill_safety_for_size(101, 40, (1, 1, 2 + mw, 9), images.mask_text(np.ones((8, mw + 1), bool)))[
+        0
+    ]
+    assert outcome.infill_safety_for_size(101, 40, (1, 1, 11, 1 + mh), images.mask_text(np.ones((mh, 10), bool))) == (
+        True,
+        None,
+    )
+    assert not outcome.infill_safety_for_size(
+        101, 40, (1, 1, 11, 2 + mh), images.mask_text(np.ones((mh + 1, 10), bool))
+    )[0]
+    area_ok = np.zeros((20, 25), bool)
+    area_ok.flat[:area] = True
+    area_over = np.zeros((20, 25), bool)
+    area_over.flat[: area + 1] = True
+    assert outcome.infill_safety_for_size(101, 40, (1, 1, 26, 21), images.mask_text(area_ok)) == (True, None)
+    assert not outcome.infill_safety_for_size(101, 40, (1, 1, 26, 21), images.mask_text(area_over))[0]
+
+
 @budget(load="fs")
 def test_outcome_cut_blank_check_and_ml_infill_gate(tmp_path: Path):
     arr = np.full((120, 200, 3), 255, dtype=np.uint8)
