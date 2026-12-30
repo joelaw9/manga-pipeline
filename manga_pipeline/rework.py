@@ -940,11 +940,7 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
     ] is not None:
         return workflow.Done()
     series = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (chapter["series_id"],))
-    listed = {f["path"]: f for f in ctx.kavita.series_files(series["kavita_series_id"])}
-    seen = listed.get(config.to_local(ctx.cfg, file["library_path"]))
-    if seen is None:
-        msg = f"Kavita does not list {file['library_path']} in series {series['kavita_series_id']}"
-        raise RuntimeError(msg)
+    seen = rewrite.kavita_listed_files(ctx, series["kavita_series_id"], [file["library_path"]])[0]
     dossier = dossier_store.latest_for_chapter(conn, chapter["id"])
     if dossier is None:
         return workflow.NeedsHuman(f"rework chapter {chapter['id']} has no dossier")

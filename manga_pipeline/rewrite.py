@@ -831,6 +831,21 @@ def _publish_pages(
     return _PublishPages(read, old_pages, new_pages, old_cover, None)
 
 
+def kavita_listed_files(
+    ctx: workflow.Context,
+    kavita_series_id: int,
+    stored_paths: Sequence[str],
+) -> list[kavita_client.SeriesFile]:
+    """Return Kavita's file entries for `stored_paths`, raising `RuntimeError` if any is missing."""
+    listed = {f["path"]: f for f in ctx.kavita.series_files(kavita_series_id)}
+    seen = [listed.get(config.to_local(ctx.cfg, p)) for p in stored_paths]
+    if any(s is None for s in seen):
+        missing = ", ".join(p for p, s in zip(stored_paths, seen, strict=True) if s is None)
+        msg = f"Kavita does not list {missing} in series {kavita_series_id}"
+        raise RuntimeError(msg)
+    return [s for s in seen if s is not None]
+
+
 def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workflow.NeedsHuman:
     """Queue the rewrite, or a better copy's replacement, on its file's row with the API key's user's progress.
 
@@ -850,13 +865,7 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
     old = config.to_local(ctx.cfg, file["library_path"])
     joined = list(chapter["join_parts"] or [])
     paths = [file["library_path"], *(_path_of(conn, i) for i in joined)]
-    listed = {f["path"]: f for f in ctx.kavita.series_files(series["kavita_series_id"])}
-    seen = [listed.get(config.to_local(ctx.cfg, p)) for p in paths]
-    if any(s is None for s in seen):  # a confirmed file Kavita lost: tried again by a later run, its attempts counted
-        msg = f"Kavita does not list {', '.join(p for p, s in zip(paths, seen, strict=True) if s is None)}"
-        msg += f" in series {series['kavita_series_id']}"
-        raise RuntimeError(msg)
-    files = [s for s in seen if s is not None]
+    files = kavita_listed_files(ctx, series["kavita_series_id"], paths)
     staged = config.to_local(ctx.cfg, chapter["staged_path"])
     target = config.to_local(ctx.cfg, chapter["library_path"])
     publish.require_staged_file(staged, chapter["staged_size"])

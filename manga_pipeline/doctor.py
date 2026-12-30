@@ -13,7 +13,7 @@ scan are not reported.
 In checks 1-3 a stored path under no share root is a problem; a share that drops ends checks 1-4 with 1 problem.
 """
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass
 from typing import Literal
 
@@ -98,47 +98,55 @@ def _read_snapshot(cfg: config.Config) -> _Snapshot:
     return _Snapshot(published, staged, protected, rules_keys, suwayomi_links, kavita_links)
 
 
+def _check_stored_paths(
+    cfg: config.Config,
+    entries: Sequence[tuple[str, str, Callable[[str], _Problem]]],
+) -> tuple[list[_Problem], list[str]]:
+    problems: list[_Problem] = []
+    warnings: list[str] = []
+    for stored, warn_label, make_problem in entries:
+        if workflow.unusable_here(stored):
+            warnings.append(f"warning: skipped Windows-unusable {warn_label}: {stored}")
+            continue
+        if found := _file_problem(cfg, stored):
+            problems.append(make_problem(found))
+    return problems, warnings
+
+
 def _check_library(cfg: config.Config, published: list[tuple[int, str]]) -> tuple[list[_Problem], list[str]]:
     library_root = config.abs_path(cfg["paths"]["library"])
     if not errors.exists(library_root):
         return [_Problem(f"library root {library_root} is missing")], []
-    problems: list[_Problem] = []
-    warnings: list[str] = []
-    for fid, stored in published:
-        if workflow.unusable_here(stored):
-            warnings.append(f"warning: skipped Windows-unusable library path (published_file {fid}): {stored}")
-            continue
-        if found := _file_problem(cfg, stored):
-            problems.append(
-                _Problem(f"{found} library file (published_file {fid}): {stored}", "library", fid, 0, stored)
-            )
-    return problems, warnings
+
+    def _entry(fid: int, stored: str) -> tuple[str, str, Callable[[str], _Problem]]:
+        def _problem(found: str) -> _Problem:
+            return _Problem(f"{found} library file (published_file {fid}): {stored}", "library", fid, 0, stored)
+
+        return stored, f"library path (published_file {fid})", _problem
+
+    return _check_stored_paths(cfg, [_entry(fid, stored) for fid, stored in published])
 
 
 def _check_staged(cfg: config.Config, staged: list[tuple[int, str, str]]) -> tuple[list[_Problem], list[str]]:
-    problems: list[_Problem] = []
-    warnings: list[str] = []
-    for cid, stage, stored in staged:
-        if workflow.unusable_here(stored):
-            warnings.append(f"warning: skipped Windows-unusable staged path (chapter {cid}): {stored}")
-            continue
-        if found := _file_problem(cfg, stored):
-            problems.append(
-                _Problem(f"{found} staged file (chapter {cid}, at {stage}): {stored}", "staged", cid, 0, stage, stored)
+    def _entry(cid: int, stage: str, stored: str) -> tuple[str, str, Callable[[str], _Problem]]:
+        def _problem(found: str) -> _Problem:
+            return _Problem(
+                f"{found} staged file (chapter {cid}, at {stage}): {stored}", "staged", cid, 0, stage, stored
             )
-    return problems, warnings
+
+        return stored, f"staged path (chapter {cid})", _problem
+
+    return _check_stored_paths(cfg, [_entry(cid, stage, stored) for cid, stage, stored in staged])
 
 
 def _check_protected_retention(cfg: config.Config, protected: set[str]) -> tuple[list[_Problem], list[str]]:
-    problems: list[_Problem] = []
-    warnings: list[str] = []
-    for stored in sorted(protected):
-        if workflow.unusable_here(stored):
-            warnings.append(f"warning: skipped Windows-unusable protected retention path: {stored}")
-            continue
-        if found := _file_problem(cfg, stored):
-            problems.append(_Problem(f"{found} protected retention file: {stored}", "retention", 0, 0, stored))
-    return problems, warnings
+    def _entry(stored: str) -> tuple[str, str, Callable[[str], _Problem]]:
+        def _problem(found: str) -> _Problem:
+            return _Problem(f"{found} protected retention file: {stored}", "retention", 0, 0, stored)
+
+        return stored, "protected retention path", _problem
+
+    return _check_stored_paths(cfg, [_entry(stored) for stored in sorted(protected)])
 
 
 def _file_problem(cfg: config.Config, stored: str) -> str | None:
