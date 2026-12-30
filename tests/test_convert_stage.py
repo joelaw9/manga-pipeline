@@ -1993,12 +1993,12 @@ def test_an_audit_folder_reported_as_existing_right_after_its_creation_gets_its_
 
 @budget(load="pool")
 def test_a_picture_that_cannot_be_written_fails_the_attempt_and_the_retry_completes_both(site, monkeypatch):
-    """Refuses the 1st after.png through the part's drain, then runs the chapter again."""
+    """Refuses the 1st after.png.part through the part's drain, then runs the chapter again."""
     chapter_id, _ = infill_chapter(site, pages(1), [audits.infill(1, 0, (10, 10, 60, 40))])
     real_save, refused = Image.Image.save, []
 
     def save(self, fp, *a, **kw):
-        if not refused and Path(fp).name == "after.png":
+        if not refused and Path(fp).name == "after.png.part":
             refused.append(fp)
             raise PermissionError(errno.EACCES, "denied", str(fp))
         return real_save(self, fp, *a, **kw)
