@@ -389,8 +389,8 @@ class Encoder:
     def cover(self, data: bytes, page_width: int, work_dir: Path) -> plan.CoverAvif:
         """Encode a volume cover's AVIF (covers) at page_width, through the AVIF gate at q80 (q90 retry).
 
-        At its own class and chroma. Returns {"ok", "score", "class", "yuv"} and, when it passed, "path" (in work_dir)
-        and "bytes".
+        At its own class, with colour covers at 4:4:4 (gray/tinted/gray-mark at 4:0:0). Returns {"ok", "score", "class",
+        "yuv"} and, when it passed, "path" (in work_dir) and "bytes".
         """
         work_dir = Path(work_dir)
         work_dir.mkdir(parents=True)

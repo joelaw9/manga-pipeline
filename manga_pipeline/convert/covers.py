@@ -73,10 +73,10 @@ def width(chapter_plan: plan.ChapterPlan) -> int:
 
 
 def cover_class(data: bytes) -> tuple[str, str]:
-    """(page class, avifenc --yuv) of a cover: its class from its pixels, its own chroma for a colour cover."""
+    """(page class, avifenc --yuv) of a cover: gray/tinted/gray-mark at 4:0:0, colour at 4:4:4."""
     rgb = np.asarray(images.open_image(data)[0].convert("RGB"))
     cls = images.page_class(rgb, images.COLOUR_BLOCK, images.TINT_P99, images.MARK_LIMITS)
-    return cls, plan.yuv_for(cls, images.chroma(data, images.detect(data)))
+    return cls, plan.yuv_for(cls, "444")
 
 
 def scaled(data: bytes, page_width: int) -> Image.Image:
@@ -97,7 +97,7 @@ def _replacing(out_dir: Path, fmt: str) -> Path:
 
 
 def _save_jpeg(im: Image.Image, out: Path) -> None:
-    im.convert("RGB").save(out, "JPEG", quality=JPEG_QUALITY, optimize=True, progressive=True)
+    im.convert("RGB").save(out, "JPEG", quality=JPEG_QUALITY, subsampling=0, optimize=True, progressive=True)
 
 
 def _save_png(im: Image.Image, out: Path) -> None:
@@ -119,8 +119,8 @@ SAVERS: dict[str, Callable[[Image.Image, Path], None]] = {
 def insert(out_dir: Path, cover: plan.OutcomeCover) -> InsertedCover:
     """Write an outcome's volume cover into out_dir as 000_cover.<ext>, in place of any page of that stem there.
 
-    Its AVIF that passed the gate (image.Encoder.cover) is copied; another format (SAVERS: JPEG q92, PNG, lossy WebP
-    q90) is encoded from the cover scaled to its page width. Returns {"name", "format", "score" (AVIF only, else
+    Its AVIF that passed the gate (image.Encoder.cover) is copied; another format (SAVERS: JPEG q92 4:4:4, PNG, lossy
+    WebP q90) is encoded from the cover scaled to its page width. Returns {"name", "format", "score" (AVIF only, else
     None), "bytes"}. Raises ValueError for a format with no encoding, before anything is removed.
     """
     if "avif" in cover:
