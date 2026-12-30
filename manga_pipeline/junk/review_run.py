@@ -55,10 +55,9 @@ class Usage(TypedDict, total=False):
 
 
 class ToolInput(TypedDict, total=False):
-    """The fields junk review reads of a tool use's input: a Read's path, a Bash call's command."""
+    """The fields junk review reads of a tool use's input: a Read's path."""
 
     file_path: str
-    command: str
 
 
 class ContentBlock(TypedDict, total=False):

@@ -237,6 +237,8 @@ def test_seams_strip_window_and_question_id(site):
         )
     q_lines = cut.seams_sheet(site.cfg, [str(qid)])
     assert any("sheet: " in ln for ln in q_lines), q_lines
+    with pytest.raises(workflow.Refused, match=r"junk seams takes START:END"):
+        cut.seams_sheet(site.cfg, [str(ch), "a:b"])
 
 
 # ---------------------------------------------------------------- propose / record / apply-if-clean

@@ -2,9 +2,9 @@
 
 Dumps its arguments, environment, prompt and the child config it was given, runs the canned junk commands of its plan,
 and prints canned stream-json lines: 1 assistant message per call, then the result. Its plan is plan.json beside it:
-{"dump": folder, "scratch": the run's paths.scratch, "actions": ["list" | "decide:<verdict>" | "decide_batch:<items>"
+{"dump": folder, "scratch": the run's paths.scratch, "actions": ["decide:<verdict>" | "decide_batch:<items>"
 | "crash" | "call:<the call's context>" | "read:<path>[,<path>...]" (1 message of Read tool uses, 1 line per content
-block, as stream-json prints them) | "show" (`junk show` of each listed id, each a Bash tool use in its own message)],
+block, as stream-json prints them)],
 "exit": code, "reply": result dict or null}.
 
 As Claude Code does, a junk call whose text no `Bash(...)` rule of its --allowedTools allows is not run: it is
@@ -79,16 +79,15 @@ def tool_uses(message_id, uses, context):
 
 
 class Run:
-    """The plan's actions in turn: the ids its last list returned, the log of junk commands, the messages printed.
+    """The plan's actions in turn: the ids from the prompt, the log of junk commands, the messages printed.
 
     A tool use's message carries the context of the last `call:` (0 before one).
     """
 
     def __init__(self, junk, prompt_ids=()):
-        """Start with no list, no log and no message printed."""
-        self.junk, self.listed, self.prompt_ids, self.log, self.calls, self.context = (
+        """Start with no log and no message printed."""
+        self.junk, self.prompt_ids, self.log, self.calls, self.context = (
             junk,
-            [],
             list(prompt_ids),
             [],
             0,
@@ -96,8 +95,8 @@ class Run:
         )
 
     def act(self, action):
-        """Run 1 action of the plan (crash aside): a printed message, or junk commands (a list prints its own)."""
-        if action.startswith(("call:", "read:")) or action == "show":
+        """Run 1 action of the plan (crash aside): a printed message or a junk command."""
+        if action.startswith(("call:", "read:")):
             self._message(action)
         else:
             self._command(action)
@@ -110,34 +109,21 @@ class Run:
             print(line, flush=True)
             print(line, flush=True)
             self.calls += 1
-        elif action.startswith("read:"):
+        else:  # read:
             paths = action.split(":", 1)[1].split(",")
             reads = [(f"t{self.calls}-{n}", "Read", {"file_path": p}) for n, p in enumerate(paths)]
             tool_uses(f"m{self.calls}", reads, self.context)
             self.calls += 1
-        else:  # show
-            assert self.listed, "fake_claude: 'show' requires a non-empty prior 'list'"
-            for cid in self.listed:
-                self.log.append(["show", *self.junk("show", cid)])
-                show = [(f"t{self.calls}", "Bash", {"command": self.junk.text("show", cid)})]
-                tool_uses(f"m{self.calls}", show, self.context)
-                self.calls += 1
 
     def _command(self, action):
         junk = self.junk
-        if action == "list":
-            tool_uses(f"m{self.calls}", [(f"t{self.calls}", "Bash", {"command": junk.text("list")})], self.context)
-            self.calls += 1
-            code, out = junk("list")
-            self.listed = [line.split("\t")[0] for line in out.splitlines() if line]
-            self.log.append(["list", code, self.listed])
-        elif action.startswith("decide:"):
-            ids = self.listed or self.prompt_ids
-            assert ids, f"fake_claude: {action!r} requires a non-empty prior 'list' or prompt ids"
+        if action.startswith("decide:"):
+            ids = self.prompt_ids
+            assert ids, f"fake_claude: {action!r} requires prompt ids"
             self.log.extend(["decide", *junk("decide", cid, action.split(":")[1])] for cid in ids)
         elif action.startswith("decide_batch:"):
             raw = action.split(":", 1)[1].strip()
-            pairs = raw.split() if ":" in raw else [f"{cid}:{raw}" for cid in (self.listed or self.prompt_ids)]
+            pairs = raw.split() if ":" in raw else [f"{cid}:{raw}" for cid in self.prompt_ids]
             cmd_text = junk.text("decide", "--batch", *pairs)
             tool_uses(f"m{self.calls}", [(f"t{self.calls}", "Bash", {"command": cmd_text})], self.context)
             self.calls += 1

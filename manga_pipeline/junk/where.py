@@ -84,6 +84,8 @@ def decided_by(
     conn: db.Connection,
     row: decision_store.DecisionRow,
     series: Sequence[str] = (),
+    *,
+    idx: decision_store.Index | None = None,
 ) -> list[Unit]:
     """Return the sighted units `row` decides now, sorted (empty for `found_by='search'`)."""
     if row.found_by == "search":
@@ -106,7 +108,8 @@ def decided_by(
     if not rows:
         return []
     lookups: dict[str, decision_store.Decisions] = {}
-    idx = decision_store.index(conn)
+    if idx is None:
+        idx = decision_store.index(conn)
     units: set[Unit] = set()
     for sk, ident, s_kind, s_value in rows:
         sk_s, ident_s, kind_s, val_s = str(sk), str(ident), str(s_kind), str(s_value)

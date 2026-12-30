@@ -774,7 +774,9 @@ def junk_show(cfg: config.Config, args: argparse.Namespace) -> None:
     """Print open junk candidates as junk/show.py words them (`junk show`), all or none."""
     review_id = os.environ.get(review.REVIEW_ID_VARIABLE)
     with db.read_only_snapshot(cfg) as conn:
-        rows = [review.get_open(conn, i, review_id) for i in args.ids]
+        waited = question_store.waited_on(conn)
+        idx = decision_store.index(conn)
+        rows = [review.get_open(conn, i, review_id, waited=waited, idx=idx) for i in args.ids]
         for row in rows:
             print("\n".join(show.lines(cfg, conn, row)))
 
@@ -877,10 +879,11 @@ def junk_row(cfg: config.Config, args: argparse.Namespace) -> None:
             msg = f"no series has the key(s) {missing}"
             raise workflow.Refused(msg)
         acts = decision_store.acts_of(conn, args.ids)
+        idx = decision_store.index(conn) if args.where else None
         for row in rows:
             print(_decision_line(row, acts))
             if args.where:
-                units = where.decided_by(conn, row, args.series)
+                units = where.decided_by(conn, row, args.series, idx=idx)
                 print("\n".join(f"  {u.series_key}\t{u.identity}\t{u.key_kind}" for u in units) or "  no sighted unit")
             else:
                 print(f"  {question_store.kept_images(cfg, row.images)}")

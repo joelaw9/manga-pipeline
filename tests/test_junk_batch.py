@@ -938,3 +938,33 @@ def test_decide_decide_batch_and_refusal_read_index_once(site, monkeypatch):
     with pytest.raises(errors.Refused, match="not open"):
         review.get_open(conn, covered_qid, None)
     assert calls == 1, f"expected 1 index read on get_open refusal, got {calls}"
+
+
+@budget(load="db")
+def test_junk_show_reads_index_once(site, tmp_path, capsys, monkeypatch):
+    """Multi-id `junk show` under a read-only snapshot builds decision_store.index once."""
+    cfg, conn = site
+    ser = Series(cfg, conn, "Show")
+    q1 = ser.question(FAR[0])
+    q2 = ser.question(FAR[1])
+    for tile in (FAR[0], FAR[1]):
+        info_path = question_store.folder(cfg, f"Show-block-{tile:x}") / "info.json"
+        info = json.loads(info_path.read_text(encoding="utf-8"))
+        info.update(removed=[], cited=[])
+        info_path.write_text(json.dumps(info), encoding="utf-8")
+
+    calls = 0
+    real_index = decision_store.index
+
+    def counting_index(c):
+        nonlocal calls
+        calls += 1
+        return real_index(c)
+
+    monkeypatch.setattr(decision_store, "index", counting_index)
+    path = str(config_file(tmp_path, cfg))
+    assert cli.main(["--config", path, "junk", "show", str(q1), str(q2)]) == 0
+    assert calls == 1, f"expected 1 index read for multi-id junk show, got {calls}"
+    out = capsys.readouterr().out
+    assert f"question {q1}:" in out
+    assert f"question {q2}:" in out

@@ -352,19 +352,33 @@ def test_redecide_refuses_an_unknown_a_twice_named_or_a_same_nature_decision(sit
 
 
 @budget(load="db")
-def test_cli_redecide_and_row_where(site, tmp_path, capsys):
+def test_cli_redecide_and_row_where(site, tmp_path, capsys, monkeypatch):
     cfg, conn = site
     row = decide(conn, "S", FAR[0], "junk")
+    row2 = decide(conn, "S", FAR[1], "junk")
     seen(conn, "S", FAR[0], "c1")
+    seen(conn, "S", FAR[1], "c2")
     path = str(config_file(tmp_path, cfg))
-    assert cli.main(["--config", path, "junk", "row", str(row), "--where"]) == 0
-    assert "S\tc1\tsignature" in capsys.readouterr().out
+    calls = 0
+    real_index = decision_store.index
+
+    def counting_index(c):
+        nonlocal calls
+        calls += 1
+        return real_index(c)
+
+    monkeypatch.setattr(decision_store, "index", counting_index)
+    assert cli.main(["--config", path, "junk", "row", str(row), str(row2), "--where"]) == 0
+    assert calls == 1, f"expected 1 index read for multi-id junk row --where, got {calls}"
+    out = capsys.readouterr().out
+    assert "S\tc1\tsignature" in out
+    assert "S\tc2\tsignature" in out
     assert cli.main(["--config", path, "junk", "redecide", str(row), "content"]) == 0
     assert "junk act" in capsys.readouterr().out
     new = one(conn, "SELECT max(id) FROM decision")
     assert cli.main(["--config", path, "junk", "redecide", str(new), "--retire"]) == 0
     assert "junk act" in capsys.readouterr().out
-    assert active(conn) == []
+    assert [r[0] for r in active(conn)] == [row2]
 
 
 @budget(load="db")

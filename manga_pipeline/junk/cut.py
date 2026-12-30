@@ -1,8 +1,7 @@
 """`junk cut` (SPEC "Junk decisions", decision commands): unified strip & pages remembered cuts.
 
-- `junk seams [--file] QUESTION_ID`
-- `junk seams [--file] ID`
-- `junk seams [--file] ID PAGE|START:END|head|tail`
+- `junk seams QUESTION_ID`
+- `junk seams [--file] ID [PAGE|START:END|head|tail]`
 - `junk cut CHAPTER[:PAGE] START:END [--box X0,Y0,X1,Y1] [--resolves ID] [--record DIGEST | --apply-if-clean]`
 
 Writes `found_by='search'` decisions with `geometry={"kind": "cut", "pad_top": ..., "pad_bottom": ...}` via
@@ -543,7 +542,7 @@ def resolve_determiner(conn: db.Connection, resolves: int | None) -> str:
 
 
 def _load_chapter_series(conn: db.Connection, chapter_id: int) -> tuple[db.Row, db.Row, canvas.Layout, db.Row | None]:
-    return load_target(conn, chapter_id, is_file=False, verb="cut")
+    return load_target(conn, chapter_id, is_file=False, verb="inspect seams")
 
 
 # ---------------------------------------------------------------- junk seams
@@ -564,7 +563,7 @@ def _resolve_seams_target(
         raise workflow.Refused(msg)
     ident = int(first)
     if is_file:
-        pub, ser, layout, fb = load_target(conn, ident, is_file=True, verb="cut")
+        pub, ser, layout, fb = load_target(conn, ident, is_file=True, verb="inspect seams")
         return pub, ser, layout, fb, args[1] if len(args) == SEAM_ARGS_MAX else None
     if len(args) == 1:
         q_rows = question_store.open_by_ids(conn, [ident])
@@ -874,7 +873,7 @@ def _seams_strip(
     elif spec == "tail":
         windows = [("tail", (max(0, h - SEAM_WINDOW), h))]
     elif ":" in spec:
-        a, b = parse_row_range(spec)
+        a, b = parse_row_range(spec, label="junk seams")
         windows = [(f"{a}-{b}", (max(0, a - CONTEXT), min(h, b + CONTEXT)))]
     else:
         msg = f"junk seams on a strip series takes head, tail, or START:END, got {spec!r}"

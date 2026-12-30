@@ -252,7 +252,7 @@ def review_log(cfg):
 
 
 @budget(load="subprocess", seconds=20)
-def test_the_review_counts_images_read_questions_shown_and_unsure_verdicts(world, tmp_path, monkeypatch):
+def test_the_review_counts_images_read_and_unsure_verdicts(world, tmp_path, monkeypatch):
     monkeypatch.setenv("MANGA_PIPELINE_LOGGING_LEVEL", "INFO")
     with closing(db.connect(world.cfg)) as conn, db.transaction(conn):  # an earlier review's unsure mark
         conn.execute(

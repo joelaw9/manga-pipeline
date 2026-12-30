@@ -1,7 +1,8 @@
-"""The junk commands Claude and a person use (SPEC "Junk decisions", review; "CLI").
+"""The junk commands a person uses (`junk list`, `junk show`, `junk decide`), and `junk decide` when Claude runs it.
 
-`junk list`, `junk show`, `junk decide`. No lock; 1 short transaction each. `junk review` (the command that starts
-Claude) is review_run. Operates on the `question`, `offer`, `decision`, `decision_key`, and `act` tables.
+SPEC "Junk decisions", review; "CLI". No lock; 1 short transaction each. `junk review` (the command that starts Claude,
+allowing only `junk decide` and `junk inspect`) is review_run. Operates on the `question`, `offer`, `decision`,
+`decision_key`, and `act` tables.
 """
 
 from collections.abc import Container, Sequence
@@ -229,10 +230,21 @@ def _get_open(
     return row
 
 
-def get_open(conn: db.Connection, question_id: int, review_id: str | None) -> question_store.QuestionRow:
+def get_open(
+    conn: db.Connection,
+    question_id: int,
+    review_id: str | None,
+    *,
+    waited: set[int] | None = None,
+    idx: decision_store.Index | None = None,
+) -> question_store.QuestionRow:
     """Return the `QuestionRow` of `question_id`; `Refused` unless it is open (and listed by `review_id` if given)."""
     return _get_open(
-        conn, question_id, review_id, waited=question_store.waited_on(conn), idx=decision_store.index(conn)
+        conn,
+        question_id,
+        review_id,
+        waited=question_store.waited_on(conn) if waited is None else waited,
+        idx=decision_store.index(conn) if idx is None else idx,
     )
 
 

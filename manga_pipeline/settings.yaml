@@ -39,7 +39,7 @@ validate:
 junk:
   claude_model: ""     # Claude model passed to claude -p --model; empty = CLI default
   review_limit: 2      # reviews listing a candidate before it is stuck (needs_human)
-  review_batch: 20     # candidates junk list gives Claude per review
+  review_batch: 20     # candidates junk review gives Claude per review
   review_min: 0        # fewest reviewable candidates that start a review; 0 = no minimum
   review_max_wait_minutes: 60   # the oldest reviewable candidate this old starts a review under review_min
   ml_model: ""         # versioned ML bundle name under paths.ml_models; empty = local ML disabled
