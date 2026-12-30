@@ -1905,3 +1905,77 @@ def test_publish_validates_edit_outside_transaction_and_rechecks_cover_state_ins
     assert "mask_of_out_tx" in calls
     assert "current_state_in_tx" in calls
     assert cover_state == "stale:1"
+
+
+@budget(load="fs")
+def test_copy_replacing_with_xml_none_omits_comicinfo(tmp_path):
+    """`copy_replacing(..., None)` omits `ComicInfo.xml` and preserves all other members byte-for-byte."""
+    src = tmp_path / "src.cbz"
+    dst = tmp_path / "dst.cbz"
+    src.write_bytes(cbz(pages=2, seed="copy-none"))
+    rewrite.copy_replacing(src, dst, None)
+    with zipfile.ZipFile(src) as z_src, zipfile.ZipFile(dst) as z_dst:
+        assert not any(archive.is_comicinfo(n) for n in z_dst.namelist())
+        src_pages = archive.archive_pages(z_src.namelist())
+        dst_pages = archive.archive_pages(z_dst.namelist())
+        assert dst_pages == src_pages
+        for n in src_pages:
+            assert z_dst.read(n) == z_src.read(n)
+
+
+@budget(load="db", seconds=15)
+def test_publish_run_copy_checks_staged_before_retention_kept_and_reads_pages_out(world, monkeypatch):
+    """Better-copy `rewrite.publish_run` checks `staged` before `retention.kept` and uses `ConvertResult.pages_out`."""
+    library(world)
+    ((sid,),) = world.rows("SELECT id FROM series WHERE name = %s", SERIES)
+    ((fid,),) = world.rows(
+        "SELECT id FROM published_file WHERE series_id = %s AND library_path LIKE %s",
+        sid,
+        "%Vol.1 Ch.1.cbz",
+    )
+    dl = config.abs_path(world.cfg["paths"]["downloads"]) / "Src" / "S" / "Ch.1.cbz"
+    dl.parent.mkdir(parents=True, exist_ok=True)
+    dl.write_bytes(cbz(pages=2, seed="dl-copy"))
+    staged = config.abs_path(world.cfg["paths"]["staging"]) / "copy-ch1.cbz"
+    staged_bytes = cbz(pages=2, seed="copy-ch1")
+    staged.write_bytes(staged_bytes)
+    convert_json = json.dumps({"cover": None, "reshape": None, "pages_out": 5})
+    ((cid,),) = world.rows(
+        """INSERT INTO chapter (series_id, kind, identity, number, stage, status, claimed_by, published_file_id,
+            download_path, content_digest, staged_path, staged_size, library_path, comicinfo_series, comicinfo_number,
+            naming_kind, naming_volume_source, convert_result, discovered_at, updated_at)
+        VALUES (%s, 'download', '["",null,null,1,""]', 1, 'publish', 'claimed', 'export', %s,
+            'downloads/Src/S/Ch.1.cbz', 'dig-copy', 'staging/copy-ch1.cbz', %s, %s, %s, '1', 'main', 'none', %s,
+            now(), now())
+        RETURNING id""",
+        sid,
+        fid,
+        len(staged_bytes),
+        f"library/{SERIES}/Vol.1 Ch.1.cbz",
+        SERIES,
+        convert_json,
+    )
+    with closing(db.connect(world.cfg)) as conn:
+        ctx = world.context(conn, "export")
+        ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+
+        def fail_kept(*_a, **_kw):
+            msg = "retention.kept must not run when staged is missing or wrong size"
+            raise AssertionError(msg)
+
+        with monkeypatch.context() as mp:
+            mp.setattr(retention, "kept", fail_kept)
+            staged.unlink()
+            with pytest.raises(FileNotFoundError, match="missing"):
+                rewrite.publish_run(ctx, ch)
+            staged.write_bytes(staged_bytes + b"!")
+            with pytest.raises(FileNotFoundError, match="size"):
+                rewrite.publish_run(ctx, ch)
+
+        staged.write_bytes(staged_bytes)
+        out = rewrite.publish_run(ctx, ch)
+        assert isinstance(out, workflow.Done)
+        with db.transaction(conn):
+            assert out.record is not None
+            out.record(conn)
+    assert world.rows("SELECT carry_new_pages FROM published_file WHERE id = %s", fid) == [(5,)]

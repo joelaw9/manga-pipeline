@@ -246,7 +246,7 @@ def convert_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
     # the file itself says what it holds (a record may not list an old cover): any cover page goes
     dropped = next((i for i, n in enumerate(page_names) if is_cover(n)), None)
     holds = dropped is not None
-    kept = [m for m in members if not is_cover(m[0])]
+    kept = [m for m in members if not is_cover(m[0]) and not archive.is_comicinfo(m[0])]
     state = NONE if holds or cover_volume(file["cover_state"]) is not None else file["cover_state"]  # unfit stays
     inserted: EncodedPage | None = None
     why: str | None = None

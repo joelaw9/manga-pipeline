@@ -608,12 +608,12 @@ def comicinfo_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | wor
     pages = comicinfo.read_pages(old)
     if converted:
         pages = rewrite_covers.shift_pages(pages, converted)
-        fields["PageCount"] = page_count(config.to_local(ctx.cfg, chapter["staged_path"]))
+        fields["PageCount"] = _non_cover_page_count(source) + (1 if converted["inserted_index"] is not None else 0)
     xml = comicinfo.build(fields, pages)
     workflow.holds_claim(ctx, chapter)
-    if converted:  # convert's staged file, its ComicInfo.xml replaced in place
+    if converted:  # convert's staged file: append ComicInfo.xml (or replace if one is already present)
         staged = config.to_local(ctx.cfg, chapter["staged_path"])
-        size = archive.replace_member(staged, archive.COMICINFO, xml)
+        size = archive.append_member(staged, archive.COMICINFO, xml)
     else:
         staged = config.abs_path(ctx.cfg["paths"]["staging"]) / convert.staged_name(conn, chapter)
         size = copy_replacing(source, staged, xml)
@@ -655,15 +655,33 @@ def page_count(cbz: Path) -> int:
         return len(archive.archive_pages(z.namelist()))
 
 
+def _non_cover_page_count(cbz: Path) -> int:
+    """How many non-cover pages a CBZ holds (its member list only)."""
+    with zipfile.ZipFile(cbz) as z:
+        return sum(1 for n in archive.archive_pages(z.namelist()) if not rewrite_covers.is_cover(n))
+
+
+def require_staged_file(staged: Path, expected_size: int | None) -> None:
+    """Raise FileNotFoundError unless `staged` exists on disk at `expected_size`."""
+    with workflow.share_errors():
+        if not errors.exists(staged):
+            msg = f"staged file {staged} is missing"
+            raise FileNotFoundError(msg)
+        actual_size = staged.stat().st_size
+        if actual_size != expected_size:
+            msg = f"staged file {staged} size {actual_size} != expected {expected_size}"
+            raise FileNotFoundError(msg)
+
+
 def copy_replacing(
     source: Path,
     dest: Path,
-    xml: bytes,
+    xml: bytes | None,
     *,
     omit: Collection[str] = (),
     replace: Mapping[str, bytes] | None = None,
 ) -> int:
-    """Write dest: source's members in order, with ComicInfo.xml replaced by `xml` (stored last).
+    """Write dest: source's members in order, with ComicInfo.xml replaced by `xml` (or omitted when None).
 
     Strips any non-junk ComicInfo.xml at any depth. The members named in `omit` are left out (a page removal's or strip
     cut's omitted members); the members named in `replace` are written in place under their own names with the given
@@ -693,7 +711,10 @@ def copy_replacing(
     if missing:
         msg = f"{source}: replace member(s) not found: {sorted(missing)}"
         raise ValueError(msg)
-    size = archive.write(dest, [*((n, d) for n, d, _ in members), (archive.COMICINFO, xml)])
+    out = [(n, d) for n, d, _ in members]
+    if xml is not None:
+        out.append((archive.COMICINFO, xml))
+    size = archive.write(dest, out)
     try:
         archive.verify_crcs(
             dest,
@@ -744,10 +765,7 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
     files = [s for s in seen if s is not None]
     staged = config.to_local(ctx.cfg, chapter["staged_path"])
     target = config.to_local(ctx.cfg, chapter["library_path"])
-    new_pages = page_count(staged)
-    converted: rewrite_covers.RewriteResult | None = (
-        None if chapter["convert_result"] is None else rewrite_covers.read_result(chapter["convert_result"])
-    )
+    require_staged_file(staged, chapter["staged_size"])
     clash = publish.path_clash(conn, file["series_id"], chapter["library_path"], file["id"])
     if clash == "library" or (target != old and errors.exists(target)):
         return workflow.NeedsHuman(f"{target} is already in the library; a library file is never overwritten")
@@ -755,9 +773,12 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
         return workflow.NeedsHuman(f"{target} is queued for another file; a library file is never overwritten")
     copy = chapter["kind"] == "download"  # a better copy (SPEC "Library copies")
     read, old_pages = _read_pages(files) if joined else (files[0]["pages_read"], page_count(old))
+    converted: rewrite_covers.RewriteResult | None = None
     if joined:
+        new_pages = page_count(staged)
         cover, shift, pending_copy = None, 0, None
     elif copy:
+        new_pages = convert.read_result(chapter["convert_result"])["pages_out"]
         values = publish.row_values(conn, chapter)
         cover, shift = values["cover_state"], copy_shift(read, old_pages, new_pages)
         workflow.holds_claim(ctx, chapter)
@@ -765,7 +786,12 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
         original = None if kept is None else config.to_stored(ctx.cfg, kept)
         pending_copy = json.dumps({"values": values, "digest": chapter["content_digest"], "original": original})
     else:
-        cover, shift = converted["cover_state"] if converted else None, new_pages - old_pages
+        converted = None if chapter["convert_result"] is None else rewrite_covers.read_result(chapter["convert_result"])
+        if converted is not None:
+            new_pages = _non_cover_page_count(old) + (1 if converted["inserted_index"] is not None else 0)
+            cover, shift = converted["cover_state"], new_pages - old_pages
+        else:
+            new_pages, cover, shift = old_pages, None, 0
         pending_copy = None
 
     def record(c: db.Connection) -> None:
