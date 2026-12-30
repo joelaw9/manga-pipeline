@@ -16,6 +16,7 @@ safeguarded for unapplied files in the cluster) without invoking Claude when non
 """
 
 import logging
+import math
 import os
 import shutil
 import sys
@@ -28,7 +29,7 @@ from typing import NamedTuple
 import yaml
 
 from manga_pipeline import config, db, errors, workflow
-from manga_pipeline.junk import locate, question_store, reach, resolver_store, review_run
+from manga_pipeline.junk import badges, locate, question_store, reach, resolver_store, review_run
 
 log = logging.getLogger(__name__)
 
@@ -182,8 +183,22 @@ def place_lines(found: locate.Found) -> list[str]:
         return [f"  place: not found ({found.reason})"]
     out: list[str] = []
     for p in found.places:
-        rows = f" strip_rows={p.rows[0]}:{p.rows[1]}" if found.is_strip else ""
-        out.append(f"  place: page={p.page} box={','.join(map(str, p.box))}{rows} picture={p.picture}")
+        parts = [f"page={p.page}", f"box={','.join(map(str, p.box))}"]
+        if found.is_strip:
+            parts.append(f"strip_rows={p.rows[0]}:{p.rows[1]}")
+        if p.page_size is not None:
+            parts.append(f"page_size={p.page_size[0]}x{p.page_size[1]}")
+        if p.ring_frac is not None:
+            note = "plain" if p.ring_frac >= badges.RING_MIN else "check picture"
+            parts.append(f"ring={math.floor(100 * p.ring_frac)}% ({note})")
+        if p.infill_limits is not None:
+            mw, mh, area = p.infill_limits
+            parts.append(f"max_infill_box={mw}x{mh} (padded_area<={area})")
+        if p.unit_rows is not None:
+            key = "strip_unit_rows" if found.is_strip else "unit_rows"
+            parts.append(f"{key}={p.unit_rows[0]}:{p.unit_rows[1]}")
+        parts.append(f"picture={p.picture}")
+        out.append(f"  place: {' '.join(parts)}")
     if found.total > len(found.places):
         out.append(f"  places: the first {len(found.places)} of {found.total}")
     return out

@@ -167,6 +167,7 @@ def claude_command(cfg: config.Config, allowed: Sequence[str], add_dirs: Sequenc
         "--strict-mcp-config",
         "--setting-sources",
         "",
+        "--disable-slash-commands",
         "--output-format",
         "stream-json",
         "--verbose",
@@ -425,26 +426,31 @@ def _run_claude(
 def launch(call: Call) -> Outcome:
     """Run 1 Claude session, its transcript kept (SPEC "Logging"); return how it ended and its final result text."""
     token = call.env.get("CLAUDE_CODE_OAUTH_TOKEN", "")
-    prompt = call.prompt.read_text(encoding="utf-8").replace("{prefix}", call.prefix)
-    if call.manifest:
-        prompt = f"{prompt}\n\n{call.manifest}\n"
+    system_prompt = call.prompt.read_text(encoding="utf-8").replace("{prefix}", call.prefix)
+    user_msg = f"{call.manifest}\n" if call.manifest else "Begin.\n"
     call.cwd.mkdir(parents=True, exist_ok=True)
     call.out.mkdir(parents=True, exist_ok=True)
+    sys_prompt_file = call.out / f"{call.session_id}.system.md"
+    run_call = call._replace(cmd=[*call.cmd, "--system-prompt-file", str(sys_prompt_file)])
     out = call.out / f"{call.session_id}.jsonl"
     err = call.out / f"{call.session_id}.stderr"
     done: subprocess.CompletedProcess[bytes] | None = None
-    with out.open("wb") as stdout, err.open("wb") as stderr:
-        try:
-            done = _run_claude(call, prompt.encode("utf-8"), stdout=stdout, stderr=stderr, cwd=call.cwd)
-        except subprocess.TimeoutExpired:
-            pass
-        finally:
-            stdout.flush()
-            stderr.flush()
-            _keep(call.session_id, "prompt", _scrub(prompt, token))
-            lines = _reply(out, call.session_id, token)
-            if said := _scrub(err.read_bytes().decode("utf-8", errors="replace"), token):
-                _keep(call.session_id, "stderr", said)
+    try:
+        sys_prompt_file.write_bytes(system_prompt.encode("utf-8"))
+        with out.open("wb") as stdout, err.open("wb") as stderr:
+            try:
+                done = _run_claude(run_call, user_msg.encode("utf-8"), stdout=stdout, stderr=stderr, cwd=call.cwd)
+            except subprocess.TimeoutExpired:
+                pass
+            finally:
+                stdout.flush()
+                stderr.flush()
+                _keep(call.session_id, "prompt", _scrub(f"{system_prompt}\n\n{user_msg}", token))
+                lines = _reply(out, call.session_id, token)
+                if said := _scrub(err.read_bytes().decode("utf-8", errors="replace"), token):
+                    _keep(call.session_id, "stderr", said)
+    finally:
+        sys_prompt_file.unlink(missing_ok=True)
     tail = _stderr_tail(err, token)
     suffix = f"; stderr: {tail}" if tail else ""
     if done is None:
