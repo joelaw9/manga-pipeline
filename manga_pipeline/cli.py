@@ -780,9 +780,18 @@ def _junk_decide_batch(cfg: config.Config, args: argparse.Namespace, review_id: 
         msg = "--subject and --origin go with positional IDs, not --batch (use ID:NATURE:SUBJECT:ORIGIN)"
         raise workflow.Refused(msg)
     items = [review.parse_batch_item(t) for t in args.batch]
+    skipped: list[int] = []
     with _junk_db(cfg) as conn:
-        written = review.decide_batch(conn, items, review_id, db.now(conn))
-    log.info("junk question(s) %s decided in batch by %s (decisions %s)", items, decider, written)
+        written = review.decide_batch(conn, items, review_id, db.now(conn), skipped=skipped)
+    if skipped:
+        print(f"skipped {len(skipped)} already-closed question(s): {', '.join(map(str, skipped))}")
+    log.info(
+        "junk question(s) %s decided in batch by %s (decisions %s, skipped %s)",
+        items,
+        decider,
+        written,
+        skipped,
+    )
 
 
 def _parse_id_verdict_tokens(
@@ -821,13 +830,23 @@ def junk_decide(cfg: config.Config, args: argparse.Namespace) -> None:
         _junk_decide_batch(cfg, args, review_id, decider)
         return
     ids, verdict = _parse_decide_tokens(args.tokens)
+    skipped: list[int] = []
     with _junk_db(cfg) as conn:
-        if args.subject is not None or args.origin is not None:
+        if args.subject is not None or args.origin is not None or review_id is not None:
             items = [review.BatchItem(i, verdict, args.subject, args.origin) for i in ids]
-            written = review.decide_batch(conn, items, review_id, db.now(conn))
+            written = review.decide_batch(conn, items, review_id, db.now(conn), skipped=skipped)
         else:
             written = review.decide(conn, ids, verdict, review_id, db.now(conn))
-    log.info("junk question(s) %s decided %s by %s (decisions %s)", ids, verdict, decider, written)
+    if skipped:
+        print(f"skipped {len(skipped)} already-closed question(s): {', '.join(map(str, skipped))}")
+    log.info(
+        "junk question(s) %s decided %s by %s (decisions %s, skipped %s)",
+        ids,
+        verdict,
+        decider,
+        written,
+        skipped,
+    )
 
 
 def _decision_line(row: decision_store.DecisionRow, acts: dict[int, list[str]]) -> str:

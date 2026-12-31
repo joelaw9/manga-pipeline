@@ -459,6 +459,46 @@ def _record(
     return written
 
 
+def _open_for_decide(
+    conn: db.Connection,
+    question_ids: Sequence[int],
+    review_id: str | None,
+    *,
+    skipped: list[int] | None = None,
+) -> tuple[list[question_store.QuestionRow], list[int], decision_store.Index]:
+    """Open `question_ids` for `decide`/`decide_batch`, skipping closed listed rows only under `review_id`."""
+    if len(set(question_ids)) != len(question_ids):
+        msg = f"a question is named twice: {list(question_ids)}"
+        raise Refused(msg)
+    if review_id is None:
+        opened, idx = _open_all(conn, question_ids, None)
+        return opened, list(range(len(opened))), idx
+    waited = question_store.waited_on(conn)
+    idx = decision_store.index(conn)
+    by_id = {r.id: r for r in question_store.open_by_ids(conn, question_ids)}
+    d18_ids = [r.id for r in by_id.values() if r.offered and r.unsure]
+    d18_offers = question_store.active_d18_offers(conn, d18_ids) if d18_ids else {}
+    opened = []
+    kept_indices: list[int] = []
+    for pos, qid in enumerate(question_ids):
+        row = by_id.get(qid)
+        if row is None:
+            msg = f"junk question {qid} is not open: no such question"
+            raise Refused(msg)
+        if row.review_id != review_id or row.review_open != 1:
+            msg = f"junk question {qid} was not listed by this review"
+            raise Refused(msg)
+        decisions = decision_store.Decisions.of_index(idx, row.series_key)
+        offer_state = d18_offers.get(row.id) if row.offered and row.unsure else None
+        if row.id not in waited or not question_store.is_open(row, decisions, offer_state=offer_state):
+            if skipped is not None:
+                skipped.append(qid)
+            continue
+        opened.append(row)
+        kept_indices.append(pos)
+    return opened, kept_indices, idx
+
+
 def decide(
     conn: db.Connection,
     question_ids: Sequence[int],
@@ -469,7 +509,9 @@ def decide(
     """Record `verdict` on open questions in 1 atomic transaction; return written `decision_id`s."""
     norm = normalize_verdict(verdict)
     with db.transaction(conn):
-        rows, idx = _open_all(conn, question_ids, review_id)
+        rows, _, idx = _open_for_decide(conn, question_ids, review_id)
+        if not rows:
+            return []
         return _record(conn, rows, norm, review_id, _RecordOpts(at, idx))
 
 
@@ -533,6 +575,8 @@ def decide_batch(
     items: Sequence[BatchItem],
     review_id: str | None,
     at: str,
+    *,
+    skipped: list[int] | None = None,
 ) -> list[int]:
     """Record mixed `BatchItem`s in 1 atomic transaction, all or none; return written `decision_id`s."""
     if not items:
@@ -545,15 +589,20 @@ def decide_batch(
         ordered_tags = tuple(t for t in decision_store.FEEDBACK_TAGS if t in item.tags)
         normalized.append(item._replace(verdict=verdict, tags=ordered_tags))
     with db.transaction(conn):
-        rows, idx = _open_all(conn, [it.question_id for it in normalized], review_id)
+        rows, kept_indices, idx = _open_for_decide(
+            conn, [it.question_id for it in normalized], review_id, skipped=skipped
+        )
+        if not rows:
+            return []
+        kept_items = [normalized[i] for i in kept_indices]
         written: list[int] = []
         act_id: int | None = None
-        if review_id is None and any(it.verdict != "unsure" for it in normalized):
-            spec = " ".join(f"{it.question_id}:{it.verdict.replace(' ', '-')}" for it in normalized)
+        if review_id is None and any(it.verdict != "unsure" for it in kept_items):
+            spec = " ".join(f"{it.question_id}:{it.verdict.replace(' ', '-')}" for it in kept_items)
             act_id = decision_store.new_act(conn, f"junk decide --batch {spec}", at)
         unsure_ids: list[int] = []
         reach_queue: list[tuple[int, tuple[decision_store.KeySpec, ...]]] = []
-        for row, item in zip(rows, normalized, strict=True):
+        for row, item in zip(rows, kept_items, strict=True):
             if item.verdict == "unsure":
                 unsure_ids.append(row.id)
                 continue
@@ -574,6 +623,6 @@ def decide_batch(
                 written.append(did)
         if unsure_ids:
             conn.execute("UPDATE question SET unsure = TRUE WHERE id = ANY(%s)", (unsure_ids,))
-        _check_batch_conflicts(conn, rows, normalized, set(written))
+        _check_batch_conflicts(conn, rows, kept_items, set(written))
         _flush_reach(conn, reach_queue)
     return written

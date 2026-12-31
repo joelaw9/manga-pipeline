@@ -409,10 +409,10 @@ def test_the_junk_command_prefix_is_posix_with_forward_slashes():
 
 
 @budget(load="pure")
-def test_the_prompt_is_version_24_determiner_only():
-    """Prompt v24 is determiner-only: picture-read rule, A1/A3/badge/contains-junk rules, batching, no list/show/cut."""
+def test_the_prompt_is_version_25_determiner_only():
+    """Prompt v25 is determiner-only: picture-read rule, official-credit guard, overlaid-on-panel rule, batching."""
     text = review_run.PROMPT.read_text(encoding="utf-8")
-    assert "prompt version 24" in text
+    assert "prompt version 25" in text
     assert "determiner only" in text
     assert "junk cut" not in text
     assert "junk settle" not in text
@@ -421,6 +421,10 @@ def test_the_prompt_is_version_24_determiner_only():
     assert "{prefix} show" not in text
     assert "NEVER answer `junk` from OCR text alone" in text
     assert "cut-off edge of a panel" in text
+    assert "NEVER official credits" in text
+    assert "MSTORYHUB" in text
+    assert "ALWAYS `contains-junk`" in text
+    assert "ALWAYS read BOTH `unit.png` and `context.png`" in text
     assert "parallel" in text
     assert "contains-junk" in text
     assert "official next-chapter preview panels" in text
