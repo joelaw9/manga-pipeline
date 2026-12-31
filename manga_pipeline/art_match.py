@@ -1,7 +1,8 @@
 """How much of a download's art a published copy holds (SPEC "Library copies", the same art).
 
-A copy's pages are laid out as 1 narrow grey strip, so how a source slices or scales them does not matter; windows of
-the download's strip are searched in the published one. Pure: page bytes in, a number out; no config, archive or
+A copy's pages are laid out as 1 narrow grey strip, so how a source slices or scales them does not matter; other
+side margins, or spreads cut into single pages, change the art's scale and lower the match. Windows of the download's
+strip are searched in the published one. Pure: page bytes in, a number out; no config, archive or
 database.
 """
 

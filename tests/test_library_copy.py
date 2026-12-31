@@ -911,6 +911,15 @@ def through_junk_by_art(world, download, published):
     return path
 
 
+def take_held(world):
+    """Take the 1 held chapter as a person does (`chapter take`): it goes on with the published file."""
+    ((chapter_id,),) = world.rows("SELECT id FROM chapter")
+    with closing(db.connect(world.cfg)) as conn:
+        library_copy.take(world.cfg, conn, chapter_id)
+    world.run(process)
+    assert world.rows("SELECT took_file, stage FROM chapter") == [(True, "comicinfo")], outcome(world)
+
+
 @pytest.mark.real_art
 @budget(load="db", seconds=4)
 def test_a_wider_copy_of_the_same_art_cut_into_other_pages_takes_its_file(world):
@@ -921,28 +930,31 @@ def test_a_wider_copy_of_the_same_art_cut_into_other_pages_takes_its_file(world)
 @pytest.mark.real_art
 @budget(load="db", seconds=4)
 def test_another_chapter_of_the_same_number_and_length_is_held_then_taken_by_a_person(world):
-    path = through_junk_by_art(world, art_cbz(2, width=200), art_cbz(1))
+    file = art_cbz(1)
+    path = through_junk_by_art(world, art_cbz(2, width=200), file)
     _stage, status, error = outcome(world)
     assert status == "needs_human", error
     assert error.startswith(workflow.COPY_HELD), error
     assert "art match" in error, error
     assert path.exists(), "a held download stays in place"
-    assert (world.library / "Solo Leveling" / "Ch.5.cbz").read_bytes() == art_cbz(1), "the file is untouched"
+    assert (world.library / "Solo Leveling" / "Ch.5.cbz").read_bytes() == file, "the file is untouched"
     assert world.rows("SELECT count(*) FROM handled_chapter WHERE outcome = 'duplicate'") == [(0,)]
-    ((chapter_id,),) = world.rows("SELECT id FROM chapter")
-    with closing(db.connect(world.cfg)) as conn:
-        library_copy.take(world.cfg, conn, chapter_id)
-    world.run(process)
-    assert world.rows("SELECT took_file, stage FROM chapter") == [(True, "comicinfo")], outcome(world)
+    take_held(world)
 
 
 @pytest.mark.real_art
 @budget(load="db", seconds=4)
-def test_a_copy_of_a_published_file_that_cannot_be_read_is_held_for_chapter_take(world):
-    through_junk_by_art(world, art_cbz(1, width=200), b"PK not an archive")
+@pytest.mark.parametrize(
+    "broken",
+    [lambda: b"PK not an archive", lambda: zipped({"001.png": fx.art_pages(1, (240,))[0][:2000]})],
+    ids=["archive", "page"],
+)
+def test_a_published_file_that_cannot_be_read_holds_its_copy_until_a_person_takes_it(world, broken):
+    through_junk_by_art(world, art_cbz(1, width=200), broken())
     _stage, status, error = outcome(world)
     assert (status, error.startswith(workflow.COPY_HELD)) == ("needs_human", True), error
     assert "the published file cannot be read" in error, error
+    take_held(world)
 
 
 @pytest.fixture
@@ -993,7 +1005,7 @@ def test_a_cover_page_is_no_art_of_the_chapter(two_files):
 
 @pytest.mark.real_art
 @budget(load="fs")
-def test_a_missing_share_is_unreachable_and_a_missing_file_an_error(two_files, monkeypatch):
+def test_an_error_of_the_share_or_a_missing_file_is_no_verdict(two_files, monkeypatch):
     cfg, download, published = two_files
     config.to_local(cfg, published["library_path"]).unlink()
     with pytest.raises(FileNotFoundError):
@@ -1003,7 +1015,7 @@ def test_a_missing_share_is_unreachable_and_a_missing_file_an_error(two_files, m
         raise OSError(errno.ETIMEDOUT, "timed out")
 
     monkeypatch.setattr(library_copy, "_file_path", gone)
-    with pytest.raises(workflow.Unreachable):
+    with pytest.raises(TimeoutError):
         library_copy.other_art(cfg, download, published, "pages")
 
 

@@ -52,14 +52,18 @@ def present_score(ours, theirs):
 @pytest.mark.parametrize(
     ("ours", "theirs"),
     [
-        (fx.art_pages(1, (300,)), fx.art_pages(1, CUTS)),
-        (fx.art_pages(1, CUTS), fx.art_pages(1, (150,))),
-        ([fx.png(Image.new("RGB", (160, 1400), "white"))], fx.art_pages(1, CUTS)),
+        ((300,), CUTS),
+        (CUTS, (150,)),
     ],
-    ids=["ours-short", "theirs-short", "ours-blank"],
+    ids=["ours-short", "theirs-short"],
 )
-def test_copies_with_too_little_art_give_no_score(ours, theirs):
-    assert score(ours, theirs) is None
+def test_a_copy_too_short_gives_no_score(ours, theirs):
+    assert score(fx.art_pages(1, ours), fx.art_pages(1, theirs)) is None
+
+
+@budget(load="fs")
+def test_a_blank_copy_gives_no_score():
+    assert score([fx.png(Image.new("RGB", (160, 1400), "white"))], fx.art_pages(1, CUTS)) is None
 
 
 @budget(load="fs")

@@ -308,13 +308,12 @@ def other_art(cfg: config.Config, cbz: Path, published: db.Row, layout: str) -> 
     that cannot be read, which validate has read.
     """
     ours = art_match.strip(_pages(cbz))
-    with workflow.share_errors():
-        try:
-            theirs = art_match.strip(_pages(_file_path(cfg, published)))
-        except images.DECODE_ERRORS as e:
-            if isinstance(e, OSError) and e.errno is not None:
-                raise
-            return NotSameChapter(f"the published file cannot be read: {type(e).__name__}: {e}")
+    try:
+        theirs = art_match.strip(_pages(_file_path(cfg, published)))
+    except images.DECODE_ERRORS as e:
+        if isinstance(e, OSError) and e.errno is not None:
+            raise
+        return NotSameChapter(f"the published file cannot be read: {type(e).__name__}: {e}")
     score = art_match.match(ours, theirs)
     if score is None:
         return NotSameChapter("too little art to compare")
