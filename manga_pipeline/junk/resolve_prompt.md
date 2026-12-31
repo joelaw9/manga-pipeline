@@ -56,10 +56,15 @@ This is a non-interactive headless run: never ask whether to continue, and proce
      art/gradient/panel lines unless the picture shows a pure uniform margin where an adjacent icon/line lowered the
      OCR ring and a wider box around the full mark clears it (preserving `determiner=ml`).
    - `box_size=WxH` / `(exceeds single-box --infill)`: native OCR box size; the warning is informational when the
-     edge-clamped `+8` px padded box exceeds `max_infill_box` or `padded_area` — try boxing separate marks or
-     `--shape`, else `cut`, plain `blank` on plain ground, or `no_safe_geometry`.
+     edge-clamped `+8` px padded box exceeds `max_infill_box` or `padded_area` — when `wide_infill_box` is shown and
+     the box fits it, use Branch 3 on the whole banner; else try boxing separate marks or `--shape`, else `cut`,
+     plain `blank` on plain ground, or `no_safe_geometry`.
    - `max_infill_box=MWxMH (padded_area<=A)`: maximum padded infill box width, height, and masked pixel area on that page
      (`blank --infill` pads +8 px per side, so keep the named box <= `(MW-16)x(MH-16)` away from page edges).
+   - `wide_infill_box=MWxMH (padded_area<=A)`: shown only for a mark in 1 file. `blank --infill` accepts a box up to this
+     size, but paints ONLY the page it is cut from: give `FILE_ID:PAGE` and `--resolves`, and repeat it for each
+     place. Box the whole banner, all its lines. LaMa redraws much more art here: judge the preview harder, and on any
+     smear, ghost letter, or lost face, speech or line art record `no_safe_geometry`.
    - `strip_unit_rows=A:B` / `unit_rows=A:B`: enclosing unit's row span (`strip_unit_rows` in strip rows, `unit_rows` in
      native page rows on `pages` series).
    Rows come in 2 kinds, and mixing them up cuts story art:
@@ -89,8 +94,8 @@ This is a non-interactive headless run: never ask whether to continue, and proce
      and keeps auto-ring flat fill, **unless another item in this session or another place of this item shows the same
      stamp on art** (and `determiner != ml`), in which case go straight to Branch 3 (`blank --infill`). If an `ml` item
      lies on art (plain `blank` refuses with `ring under 98%`), record `no_safe_geometry`.
-   - Branch 3 — Compact mark, logo, or stamp with ANY art, shading, gradient, texture, or panel line touching or
-     within ~15 px (and `determiner != ml`; NEVER `--infill` speech bubbles, dialogue text, multi-line credit cards,
+   - Branch 3 — Compact mark, logo, or stamp, or a site's wide banner that fits `wide_infill_box`, with ANY
+     art, shading, gradient, texture, or panel line touching or within ~15 px (and `determiner != ml`; NEVER `--infill` speech bubbles, dialogue text, multi-line credit cards other than such a banner,
      tiny/thin low-feature marks lacking distinct typography or logo edges, or partial/half ads such as removing only
      1 line of a 2-line `READ AT ... / TO SUPPORT US!` promo — cover the whole ad or record `no_safe_geometry`): go
      straight to `blank --infill --apply-if-clean` on your 1st try (do NOT probe with plain `blank` first).

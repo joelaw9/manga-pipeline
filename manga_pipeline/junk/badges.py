@@ -22,7 +22,7 @@ Pixels are uint8 arrays; boxes are (x0, y0, x1, y1), end-exclusive.
 import base64
 import io
 from collections.abc import Collection, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import NamedTuple, Self
 
 import cv2
@@ -71,6 +71,7 @@ SHAPE_CLOSE = 3  # px: the square that closes a shape's agreeing pixels (compres
 SHAPE_PAD = 6  # px a non-solid shape's paint and polygon grow (scale and antialiasing between chapters)
 SOLID_PAD = 8  # px a solid shape's polygon grows for full-enclosure LaMa infill clearance
 SOLID_GRAD_MIN = 0.25  # minimum Sobel gx and gy Pearson correlation over b.mask for solid=True shapes
+EXACT_GRAD_MIN = 0.95  # the same for exact ones: a re-encoded copy of the page they were cut from passes, no sibling
 # decimals of a Sobel correlation that rank 2 sightings: templates cut from the same pixels score 1 but for rounding
 GRAD_PLACES = 6
 RING_MIN = 0.98  # a match (box or shape) whose ring share is under this is on art: skipped, never painted
@@ -81,6 +82,7 @@ class Badge:
     """A badge's template: its luma (the mask's tight box) and mask, its chapter's width, the fill override or None.
 
     shape: a polygon a person traced (make_shape): its mask is the filled polygon, not the pixels off the ring's colour.
+    exact: a solid shape whose paint only its own previewed page may get: a sighting needs EXACT_GRAD_MIN.
     """
 
     luma: NDArray[np.uint8]
@@ -89,6 +91,7 @@ class Badge:
     fill: tuple[int, int, int] | None
     shape: bool
     solid: bool = False
+    exact: bool = False
 
     def key_text(self) -> str:
         """Return the badge as a decision key: its luma + mask PNG (base64) | its width | its fill override or ring.
@@ -278,9 +281,7 @@ def scaled(badge: Badge, width: int) -> Badge:
     h, w = badge.luma.shape
     size = (max(1, round(w * s)), max(1, round(h * s)))
     lu = cv2.resize(badge.luma, size, interpolation=cv2.INTER_AREA)
-    return Badge(
-        np.asarray(lu, dtype=np.uint8), _resized(badge.mask, size), width, badge.fill, badge.shape, solid=badge.solid
-    )
+    return replace(badge, luma=np.asarray(lu, dtype=np.uint8), mask=_resized(badge.mask, size), width=width)
 
 
 def _resized(mask: NDArray[np.bool_], size: tuple[int, int]) -> NDArray[np.bool_]:
@@ -561,11 +562,12 @@ def _sightings(page: NDArray[np.uint8], i: int, b: Badge) -> list[_Sighting]:
     """Return the places scaled shape badge `b` (index `i`) fits on a page, best candidate first, taken or not.
 
     Solid shapes refine via `_refine_place(..., corr=True)` and require 2D Sobel gradient correlation
-    >= `SOLID_GRAD_MIN` over `b.mask`.
+    >= `SOLID_GRAD_MIN` over `b.mask`, exact ones >= `EXACT_GRAD_MIN`.
     """
     grads = _solid_template_grads(b) if b.solid else None
     if b.solid and grads is None:
         return []
+    grad_min = EXACT_GRAD_MIN if b.exact else SOLID_GRAD_MIN
     th, tw = b.luma.shape
     out: list[_Sighting] = []
     for x, y in _candidates(page, b):
@@ -577,7 +579,7 @@ def _sightings(page: NDArray[np.uint8], i: int, b: Badge) -> list[_Sighting]:
         if corr < CORR_MIN:
             continue
         grad = 0.0 if grads is None else _solid_grad_corr(area, b.mask, grads)
-        if grads is not None and grad < SOLID_GRAD_MIN:
+        if grads is not None and grad < grad_min:
             continue
         out.append(_Sighting(i, b, (bx, by, bx + tw, by + th), delta, corr, grad))
     return out

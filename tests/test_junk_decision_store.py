@@ -871,15 +871,52 @@ def test_set_infill_toggles_via_undoable_act_and_refuses_invalid(tmp_path):
         assert decision_store.infill_enabled(restored)
 
 
+@pytest.mark.parametrize(
+    "geometry",
+    [
+        '{"kind":"paint","shape":true,"solid":true,"exact":1}',
+        '{"kind":"paint","shape":true,"solid":false,"exact":true}',
+        '{"kind":"cut","pad_top":0,"pad_bottom":0,"exact":true}',
+    ],
+)
+@budget(load="pure")
+def test_an_exact_geometry_must_be_a_solid_paint(geometry):
+    arr = np.full((80, 80, 3), 255, np.uint8)
+    arr[20:60, 20:60] = 20
+    key = badges.search_key(badges.make_shape(arr, [(18, 18), (62, 18), (62, 62), (18, 62)], 800, None, solid=True))
+    row = decision_store.DecisionRow(
+        id=1,
+        series_key="s1",
+        nature="junk",
+        determiner="human",
+        subject=None,
+        origin=None,
+        tags=(),
+        command=None,
+        found_by="search",
+        resolves=None,
+        images=None,
+        decided_at="",
+        retired_by=None,
+        superseded_by=None,
+        active=True,
+        geometry=geometry,
+    )
+    with pytest.raises(ValueError, match="exact"):
+        decision_store.parse_search_template(row, key)
+
+
+@pytest.mark.parametrize("exact", [False, True])
 @budget(load="db")
-def test_solid_paint_geometry_round_trips_validates_and_survives_set_infill(tmp_path):
+def test_solid_paint_geometry_round_trips_validates_and_survives_set_infill(tmp_path, exact):
     """Optional geometry.solid round-trips into Badge.solid, rejects invalid combos, and survives set_infill."""
     cfg = site_cfg(tmp_path)
     arr = np.full((80, 80, 3), 255, np.uint8)
     arr[20:60, 20:60] = 20
     tpl = badges.make_shape(arr, [(18, 18), (62, 18), (62, 62), (18, 62)], 800, None, solid=True)
     tpl_key = badges.search_key(tpl)
-    solid_geom = '{"kind":"paint","fill":null,"shape":true,"infill":true,"solid":true}'
+    extra = {"exact": True} if exact else {}
+    solid_geom = json.dumps({"kind": "paint", "fill": None, "shape": True, "infill": True, "solid": True, **extra})
     with closing(db.connect(cfg)) as conn:
         with db.transaction(conn):
             at = db.now(conn)
@@ -914,8 +951,10 @@ def test_solid_paint_geometry_round_trips_validates_and_survives_set_infill(tmp_
             "shape": True,
             "infill": False,
             "solid": True,
+            **extra,
         }
-        assert decision_store.parse_search_template(new_row, tpl_key).badge.solid is True
+        badge = decision_store.parse_search_template(new_row, tpl_key).badge
+        assert (badge.solid, badge.exact) == (True, exact)
 
     bad_cut = decision_store.DecisionRow(
         1,

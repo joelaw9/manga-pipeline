@@ -261,7 +261,7 @@ def test_file_fallback_resolver_sheets_guards_and_determiner(site, tmp_path, mon
         resolve_dir,
         resolve_id,
         ["Alpha"],
-        [resolver_store.ScopeItem(1, "Alpha", "signature", sig_str, dec_claude)],
+        [resolver_store.ScopeItem(1, "Alpha", "signature", sig_str, dec_claude, 1)],
     )
     monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, resolve_id)
     monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(resolve_dir))
@@ -365,7 +365,7 @@ def _setup_preview_gate(site, monkeypatch, tmp_path):
         resolve_dir,
         resolve_id,
         ["PrevGate"],
-        [resolver_store.ScopeItem(1, "PrevGate", "signature", sig_str, dec_claude)],
+        [resolver_store.ScopeItem(1, "PrevGate", "signature", sig_str, dec_claude, 1)],
     )
     monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, resolve_id)
     monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(resolve_dir))
@@ -459,7 +459,7 @@ def _cut_session(site, monkeypatch, tmp_path, pages):
         dec = _seed_decision(conn, "CutPrev", sig, nature="junk", determiner="claude")
         _seed_dossier_with_kept(conn, "CutPrev", pf_id, "signature", sig, chapter_id=None, decision_id=dec)
     folder = tmp_path / "resolve_cut"
-    item = resolver_store.ScopeItem(1, "CutPrev", "signature", sig, dec)
+    item = resolver_store.ScopeItem(1, "CutPrev", "signature", sig, dec, 1)
     resolver_store.write_scope(folder, "res-cut", ["CutPrev"], [item])
     monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, "res-cut")
     monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(folder))

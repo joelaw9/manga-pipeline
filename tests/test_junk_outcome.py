@@ -182,6 +182,27 @@ def test_mask_edge_ink_detects_plain_crossing_and_ignores_clean_art_and_empty_ri
 
 
 @budget(load="pure")
+def test_exact_limits_are_wider_in_width_and_area_only():
+    w, h = 1000, 3000
+    assert outcome.infill_limits(w, h) == (600, 350, 120_000)
+    assert outcome.infill_limits(w, h, exact=True) == (900, 350, 250_000)
+
+    def safe(bw: int, bh: int, *, exact: bool) -> tuple[bool, str | None]:
+        return outcome.infill_safety_for_size(
+            w, h, (10, 10, 10 + bw, 10 + bh), images.mask_text(np.ones((bh, bw), bool)), exact=exact
+        )
+
+    assert safe(900, 200, exact=True) == (True, None)
+    assert not safe(900, 200, exact=False)[0]
+    ok, why = safe(901, 200, exact=True)
+    assert not ok
+    assert why is not None
+    assert "90%" in why, "the refusal names the limit used"
+    assert not safe(900, 300, exact=True)[0], "over the area"
+    assert not safe(300, 351, exact=True)[0], "over the height"
+
+
+@budget(load="pure")
 def test_infill_limits_matches_infill_safety_for_size_boundaries():
     """`infill_limits` returns None under 32 px and exact floor boundaries matching `infill_safety_for_size`."""
     assert outcome.infill_limits(31, 100) is None
@@ -626,3 +647,47 @@ def test_placement_coverage_returns_none_on_malformed_mask():
         "mask_source": "adaptive",
     }
     assert outcome.placement_coverage(arr, p, tpl) is None
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(("exact", "resolution"), [(True, "infilled"), (False, "kept")])
+def test_a_wide_paint_on_art_is_applied_only_from_an_exact_template(tmp_path: Path, exact, resolution):
+    tight, box = (60, 400, 340, 440), (52, 392, 348, 448)  # 74% of the page's width with its margin
+    page = np.random.default_rng(1).integers(0, 256, (1000, 400, 3), dtype=np.uint8)
+    cv = canvas.build_canvas([_save_page(tmp_path, "001.png", page)[0]], ["001.png"], [(400, 1000)], layout="pages")
+    badge = _make_badge((280, 40), 400)
+    key = "|".join(badge.key_text().split("|")[:2])
+    geometry: dict[str, object] = {"fill": None, "shape": True, "solid": True, "infill": True}
+    row = _search_row(40, geometry={**geometry, "exact": True} if exact else geometry)
+    decisions = _decisions_with([(row, key)])
+    (tpl,) = decisions.search_templates().values()
+    placement: propose_lookup.Placement = {
+        "id": 200,
+        "kind": "placement",
+        "template_id": tpl.template_id,
+        "decision_id": 40,
+        "key_value": key,
+        "page": 0,
+        "tight": tight,
+        "box": box,
+        "rows": (400, 440),
+        "fill": (255, 255, 255),
+        "ring_frac": 0.2,
+        "ground": "art",
+        "tpl_kind": "paint",
+        "pad_top": 0,
+        "pad_bottom": 0,
+        "shape": True,
+        "mask": images.mask_text(np.ones((box[3] - box[1], box[2] - box[0]), dtype=bool)),
+        "flat": False,
+        "infill": True,
+        "parent": None,
+    }
+    result = outcome.resolve(
+        cv,
+        [],
+        propose_lookup.PageScanExtras((placement,), (), (), {}),
+        {200: propose_lookup.Judgement("junk", "human", 40, "template", "own")},
+        outcome.ResolveOptions(decisions=decisions),
+    )
+    assert result.resolutions[200].resolution == resolution, result.resolutions[200].note

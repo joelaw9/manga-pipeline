@@ -102,7 +102,10 @@ def put_library(cfg: config.Config, file: Path) -> Path | None:
 
 
 def protected_stored(conn: db.Connection) -> set[str]:
-    """Return stored retention paths still referenced by open rebuilds, queued restores, or pending rewrites."""
+    """Return stored retention paths still referenced by open rebuilds, queued restores or pending rewrites.
+
+    Also the original of a file an exact paint (junk/badges.py) waits to reach: it could not be undone without it.
+    """
     rows = conn.execute(
         """SELECT f.original FROM chapter c JOIN published_file f ON f.id = c.published_file_id
         WHERE c.status <> 'done' AND f.original IS NOT NULL
@@ -112,7 +115,11 @@ def protected_stored(conn: db.Connection) -> set[str]:
         WHERE pending_path IS NOT NULL AND pending_copy->>'restore' = 'true' AND previous IS NOT NULL
         UNION
         SELECT pending_previous FROM published_file
-        WHERE pending_path IS NOT NULL AND pending_previous IS NOT NULL""",
+        WHERE pending_path IS NOT NULL AND pending_previous IS NOT NULL
+        UNION
+        SELECT f.original FROM reach r JOIN published_file f ON f.id = r.published_file_id
+        JOIN decision d ON d.id = r.decision_id
+        WHERE f.original IS NOT NULL AND d.found_by = 'search' AND d.geometry::jsonb @> '{"exact": true}'""",
         (f"staging/{config.LINK_FOLDER}/",),
     ).fetchall()
     return {str(row[0]) for row in rows}

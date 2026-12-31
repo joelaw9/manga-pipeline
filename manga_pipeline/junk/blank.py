@@ -11,12 +11,14 @@
 `INFILL_PREVIEW_MAX` hits, check own-file `outcome.mask_edge_ink`, and paginate remaining/ineligible hits into
 `*-other-matches*.png`. Inside `junk resolve`, `--infill --apply-if-clean` requires a prior preview sheet before
 recording. Writes `found_by='search'` decisions with
-`geometry={"kind": "paint", "fill": ..., "shape": ..., "infill": ...}` (plus `"solid": true` when solid) via
+`geometry={"kind": "paint", "fill": ..., "shape": ..., "infill": ...}` (plus `"solid": true` when solid,
+and `"exact": true` when its paint passes only an exact template's limits) via
 `decision_store.upsert` and snapshots under `<paths.candidates>/decided/` via `question_store.write_decided_images`.
 Overlap refusal is scoped strictly to active `tpl.kind == "paint"` templates of the series. Only the matches a proposal
 wins against those templates count: on the sheets, in the printed totals and for `reach`.
 """
 
+import dataclasses
 import hashlib
 import json
 import threading
@@ -29,7 +31,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-from manga_pipeline import archive, config, db, errors, images, inpaint, strip, workflow
+from manga_pipeline import archive, config, db, errors, images, inpaint, rework, strip, workflow
 from manga_pipeline.junk import badges, decision_store, geometry_cmd, outcome, resolver_store
 from manga_pipeline.replies import Json
 
@@ -319,11 +321,55 @@ def _check_infill_own(args: BlankArgs, rgb: np.ndarray, badge: badges.Badge, m: 
     if not outcome.paint_mask_covers_search(m.mask, m.box, badge.mask, m.tight):
         msg = f"{label}: --infill refused (paint mask does not cover search mask)"
         raise workflow.Refused(msg)
-    ok, why = outcome.infill_safety(rgb, m.box, m.mask)
+    ok, why = outcome.infill_safety(rgb, m.box, m.mask, exact=badge.exact)
     if not ok:
         msg = f"{label}: --infill refused ({why})"
         raise workflow.Refused(msg)
     return m
+
+
+def _over_usual_limits(rgb: np.ndarray, box: images.Box, finds: badges.Finds) -> bool:
+    """Return whether the named mark's infill fails the limits of a template that is not exact."""
+    own = next((m for m in [*finds.matches, *finds.skipped] if badges.overlaps(m.tight, box)), None)
+    return own is not None and not outcome.infill_safety(rgb, own.box, own.mask)[0]
+
+
+def _check_undoable(cfg: config.Config, files: Sequence[db.Row]) -> None:
+    """Refuse an exact paint in a published file it could not be undone in: one without its original on disk."""
+    for file in files:
+        if not rework.has_on_disk_original(cfg, file):
+            msg = f"file {file['id']}: a paint this large needs the file's original on disk, to undo it"
+            raise workflow.Refused(msg)
+
+
+def _check_matched_undoable(cfg: config.Config, badge: badges.Badge, matched: Sequence[int]) -> None:
+    """Refuse an exact paint that also matches a published file it could not be undone in."""
+    if not badge.exact or not matched:
+        return
+    with db.read_only_snapshot(cfg) as conn:
+        rows = conn.execute("SELECT * FROM published_file WHERE id = ANY(%s) ORDER BY id", (list(matched),)).fetchall()
+    _check_undoable(cfg, rows)
+
+
+def _check_exact_scope(args: BlankArgs, key: str) -> None:
+    """Refuse an exact paint inside `junk resolve` but for an item whose mark is in the named file alone.
+
+    It paints only the page it is cut from, so the mark's other files would keep theirs.
+    """
+    active = resolver_store.active_resolve()
+    if active is None:
+        return
+    items = [
+        it
+        for it in resolver_store.read_scope(active[1]).items
+        if it.series_key == key and it.decision_id == args.resolves
+    ]
+    if not items:
+        msg = "a paint this large needs --resolves with its item's decision id"
+        raise workflow.Refused(msg)
+    if not (args.is_file and any(it.only_file == args.chapter for it in items)):
+        msg = "a paint this large is only for --file with an item's file, when no other file holds its mark"
+        raise workflow.Refused(msg)
 
 
 def _pick_own_match(
@@ -405,7 +451,7 @@ def _check_paint_overlap(args: BlankArgs, inp: _Inputs, rgb: np.ndarray, new: _P
             tpl.infill
             and tpl.decision.determiner != decision_store.ML
             and outcome.paint_mask_covers_search(m.mask, m.box, tpl.badge.mask, m.tight)
-            and outcome.infill_safety(rgb, m.box, m.mask)[0]
+            and outcome.infill_safety(rgb, m.box, m.mask, exact=tpl.badge.exact)[0]
         )
         covers = bool(m.mask) and outcome.paint_mask_covers_search(m.mask, m.box, badge.mask, own.tight)
         if can_cover and covers:
@@ -504,7 +550,7 @@ def _page_surviving_hits(
     for m in finds.skipped:
         if (
             outcome.paint_mask_covers_search(m.mask, m.box, new.badge.mask, m.tight)
-            and (outcome.infill_safety(rgb, m.box, m.mask)[0])
+            and outcome.infill_safety(rgb, m.box, m.mask, exact=new.badge.exact)[0]
         ):
             surviving.append((m, True))
         else:
@@ -668,7 +714,14 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
     except ValueError as e:
         msg = f"{label}: {e}"
         raise workflow.Refused(msg) from None
-    own = _pick_own_match(args, rgb, box, badge, badges.find(rgb, [badge], pages.width))
+    finds = badges.find(rgb, [badge], pages.width)
+    if args.infill and _over_usual_limits(rgb, box, finds):
+        badge = dataclasses.replace(badge, exact=True)
+        finds = badges.find(rgb, [badge], pages.width)
+    own = _pick_own_match(args, rgb, box, badge, finds)
+    if badge.exact:
+        _check_exact_scope(args, inp.key)
+        _check_undoable(cfg, [] if inp.pub_fallback is None else [inp.pub_fallback])
     new = _proposed(badge, list(inp.paints.values()), infill=args.infill)
     _check_paint_overlap(args, inp, rgb, new, own)
     found = geometry_cmd.in_threads(
@@ -848,7 +901,7 @@ def matches_sheets(tiles: Sequence[tuple[str, Image.Image]]) -> list[Image.Image
 def _infill_eligible(badge: badges.Badge, lp: strip.LaidPage, m: badges.Match) -> bool:
     return (
         outcome.paint_mask_covers_search(m.mask, m.box, badge.mask, m.tight)
-        and outcome.infill_safety_for_size(lp["w"], lp["h"], m.box, m.mask)[0]
+        and outcome.infill_safety_for_size(lp["w"], lp["h"], m.box, m.mask, exact=badge.exact)[0]
     )
 
 
@@ -1123,6 +1176,7 @@ def propose(cfg: config.Config, args: BlankArgs) -> list[str]:
     """Propose a paint template, writing only its sheets; return the lines to print with its digest."""
     plan, pages = _plan(cfg, args)
     if plan.summary is not None:
+        _check_matched_undoable(cfg, plan.new.badge, plan.summary.matched_pub_ids)
         geometry_cmd.save_proposal_cache(
             cfg,
             plan.digest,
@@ -1140,7 +1194,7 @@ def propose(cfg: config.Config, args: BlankArgs) -> list[str]:
     ]
 
 
-def _geometry_json(args: BlankArgs) -> str:
+def _geometry_json(args: BlankArgs, *, exact: bool) -> str:
     solid = args.infill
     obj: dict[str, Json] = {
         "kind": "paint",
@@ -1150,6 +1204,8 @@ def _geometry_json(args: BlankArgs) -> str:
     }
     if solid:
         obj["solid"] = True
+    if exact:
+        obj["exact"] = True
     return json.dumps(obj, separators=(",", ":"))
 
 
@@ -1188,6 +1244,7 @@ def _write_blank(
     ctx: _WriteCtx,
 ) -> tuple[int, list[str]]:
     plan, pages, matched = ctx.plan, ctx.pages, ctx.matched
+    _check_matched_undoable(cfg, plan.new.badge, matched)
     n = pages.indexes.index(plan.page)
     matched_hit = next((m for m in plan.found[n].matches if badges.overlaps(m.tight, plan.box)), None)
     if matched_hit is not None:
@@ -1210,7 +1267,7 @@ def _write_blank(
         "paint",
         command_text(args),
         badges.search_key(plan.new.badge),
-        _geometry_json(args),
+        _geometry_json(args, exact=plan.new.badge.exact),
         plan.page,
         mine.box,
         None,
@@ -1359,6 +1416,7 @@ def _apply_previewed(
             open_rows, pub_rows = geometry_cmd.load_series_chapters(ro, plan.inputs.chapter["series_id"])
         own_label = geometry_cmd.scan_label(args.chapter, is_file=args.is_file)
         summary, looks = _run_resolve_paint_check(cfg, open_rows, pub_rows, plan.new, own_label)
+        _check_matched_undoable(cfg, plan.new.badge, summary.matched_pub_ids)
         if looks:
             other_paths = _save_resolve_other_sheets(cfg, args, plan.page, looks)
             geometry_cmd.save_proposal_cache(

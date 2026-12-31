@@ -5,6 +5,9 @@ A person's box made a template, its key, and the matcher on pages. Fixtures are 
   badge_mangastic9.png     "MangaStic9.com" in white with a gray outline on a light page (Serena ch 32)
 """
 
+import io
+from dataclasses import replace
+
 import numpy as np
 import pytest
 from PIL import Image
@@ -787,3 +790,33 @@ def test_of_solid_templates_cut_from_the_same_pixels_the_larger_wins(wide_first)
         listed = [wide, narrow] if wide_first else [narrow, wide]
         winners.append([m.fill for m in badges.find(page, listed, 600).matches])
     assert winners == [[(2, 2, 2)]] * 12, "equal scores go to the template with the larger mask"
+
+
+@budget(seconds=2.0, load="pure")
+def test_an_exact_template_matches_its_own_page_reencoded_and_no_sibling():
+    stamp = icon_stamp(mirrored=False)
+    h, w = stamp.shape[:2]
+    rng = np.random.default_rng(3)
+    own = np.full((1000, 800, 3), 200, np.uint8)
+    own[100 : 100 + h, 100 : 100 + w] = stamp
+    noise = rng.integers(-70, 71, (h, w, 1))
+    sibling = np.full_like(own, 255)
+    sibling[300 : 300 + h, 200 : 200 + w] = np.clip(stamp.astype(np.int16) + noise, 0, 255).astype(np.uint8)
+    plain = badges.make_shape(own, _rect_pts(100, 100, 100 + w, 100 + h), 800, None, solid=True)
+    exact = replace(plain, exact=True)
+    assert badges.scaled(exact, 400).exact
+
+    def hits(page: np.ndarray, badge: badges.Badge) -> list[badges.Match]:
+        found = badges.find(page, [badge], 800)
+        return found.matches + found.skipped
+
+    buf = io.BytesIO()
+    Image.fromarray(own).save(buf, "JPEG", quality=60)
+    (again,) = hits(np.asarray(Image.open(buf).convert("RGB")), exact)
+    assert again.grad >= badges.EXACT_GRAD_MIN
+    (loose,) = hits(sibling, plain)
+    assert badges.SOLID_GRAD_MIN <= loose.grad < badges.EXACT_GRAD_MIN
+    assert hits(sibling, exact) == [], "no match at all, on plain ground too"
+    narrow = badges.make_shape(own, _rect_pts(100, 100, 100 + w - 20, 100 + h), 800, None, solid=True)
+    both = badges.find(sibling, [exact, narrow], 800)
+    assert [m.badge for m in both.matches + both.skipped] == [1], "the exact one takes no mark from another template"

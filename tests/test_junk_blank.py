@@ -1475,3 +1475,121 @@ def test_resolve_paint_check_slot6_outlier_promotion(site, tmp_path, monkeypatch
     assert len(not_shown) == 1, lines2
     assert f"published file {pub_ids[expected_overflow]} page 0" in not_shown[0], not_shown[0]
     assert f"published file {pub_ids[expected_slot6]} page 0" not in not_shown[0], not_shown[0]
+
+
+WIDE = (100, 400, 660, 470)  # a banner 70% of the page's width
+WIDE_ARGS = ",".join(map(str, WIDE))
+TOO_WIDE_ARGS = "20,400,780,470"
+
+
+def _banner_page(seed: int) -> np.ndarray:
+    """Return an 800x1000 page of art with a banner at WIDE."""
+    rng = np.random.default_rng(seed)
+    small = Image.fromarray(rng.integers(0, 256, (250, 200, 3), dtype=np.uint8))
+    im = small.resize((800, 1000), Image.Resampling.BICUBIC)
+    draw = ImageDraw.Draw(im)
+    for n in range(14):
+        x = WIDE[0] + 40 * n
+        draw.rectangle((x, WIDE[1], x + 18 + n, WIDE[3] - 1), fill=(255, 255, 255), outline=(0, 0, 0), width=4)
+    draw.line((WIDE[0], 435, WIDE[2] - 1, 435), fill=(0, 0, 0), width=5)
+    return np.asarray(im).copy()
+
+
+def _wide(target: str, options: blank.BlankOptions = INFILL) -> blank.BlankArgs:
+    return blank.parse(target, WIDE_ARGS, None, None, options)
+
+
+@budget(load="db", seconds=20)
+def test_a_wide_infill_is_recorded_as_exact_and_paints_its_own_page_only(site, monkeypatch):
+    monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: lambda rgb, _m: rgb)
+    page = _banner_page(1)
+    sibling = _banner_page(2)
+    ch = _write_pages(site, page, sibling)
+    first, text = _record(site, _wide(f"{ch}:0"))
+    assert "page 1" not in text, "the sibling page is no match"
+    second, _ = _record(site, _wide(f"{ch}:1"))
+    with closing(db.connect(site.cfg)) as conn:
+        by_id = {t.decision.id: t for t in decision_store.search_templates(conn, "Alpha").values()}
+    assert by_id[first].badge.exact
+    assert by_id[second].badge.exact, "the first one does not stand in its way"
+    small, _ = _record(
+        site, blank.parse(f"{_write_pages(site, _small_mark(page))}:0", "300,700,420,760", None, None, INFILL)
+    )
+    with closing(db.connect(site.cfg)) as conn:
+        by_id = {t.decision.id: t for t in decision_store.search_templates(conn, "Alpha").values()}
+    assert not by_id[small].badge.exact, "a paint within the usual limits stays usual"
+
+
+def _small_mark(page: np.ndarray) -> np.ndarray:
+    out = page.copy()
+    _draw_mark(out, (300, 700, 420, 760))
+    return out
+
+
+@budget(load="db", seconds=20)
+def test_a_wide_infill_of_a_file_needs_its_original_on_disk(site, monkeypatch):
+    monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: lambda rgb, _m: rgb)
+    fid = _publish_alpha(site, "wide.cbz", _banner_page(1))
+    args = blank.parse(f"{fid}:0", WIDE_ARGS, None, None, blank.BlankOptions(infill=True, is_file=True))
+    with pytest.raises(workflow.Refused, match=rf"file {fid}: a paint this large needs the file's original"):
+        blank.propose(site.cfg, args)
+    _keep_original(site, fid, _banner_page(1))
+    blank.propose(site.cfg, args)
+    twin = _publish_alpha(site, "twin.cbz", _banner_page(1))
+    with pytest.raises(workflow.Refused, match=rf"file {twin}: a paint this large"):
+        blank.propose(site.cfg, args)
+
+
+def _keep_original(site, fid: int, page: np.ndarray) -> None:
+    original = config.abs_path(site.cfg["paths"]["retention"]) / f"{fid}.cbz"
+    archive.write(original, [("001.png", _png_bytes(page))])
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute(
+            "UPDATE published_file SET original = %s, source_name = 'wide' WHERE id = %s",
+            (config.to_stored(site.cfg, original), fid),
+        )
+
+
+@budget(load="db", seconds=20)
+def test_a_wide_infill_of_a_published_chapter_needs_its_files_original_too(site, monkeypatch):
+    monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: lambda rgb, _m: rgb)
+    page = _banner_page(1)
+    ch = _write_pages(site, page)
+    fid = _publish_alpha(site, "chapter.cbz", page)
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE chapter SET published_file_id = %s WHERE id = %s", (fid, ch))
+    with pytest.raises(workflow.Refused, match=rf"file {fid}: a paint this large needs the file's original"):
+        blank.propose(site.cfg, _wide(f"{ch}:0"))
+    _keep_original(site, fid, page)
+    digest_of(blank.propose(site.cfg, _wide(f"{ch}:0")))
+
+
+@budget(load="db", seconds=20)
+def test_an_infill_past_the_wide_limits_is_refused_with_those_limits(site):
+    ch = _write_pages(site, _banner_page(1))
+    with pytest.raises(workflow.Refused, match="exceeds 90% of page width"):
+        blank.propose(site.cfg, blank.parse(f"{ch}:0", TOO_WIDE_ARGS, None, None, INFILL))
+
+
+@budget(load="db", seconds=20)
+def test_a_wide_infill_inside_junk_resolve_is_for_a_mark_in_the_named_file_alone(site, tmp_path, monkeypatch):
+    monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: lambda rgb, _m: rgb)
+    page = _banner_page(1)
+    fid = _publish_alpha(site, "wide.cbz", page)
+    _keep_original(site, fid, page)
+    args = blank.parse(f"{fid}:0", WIDE_ARGS, None, None, blank.BlankOptions(infill=True, is_file=True))
+    folder = _enter_resolve(tmp_path, monkeypatch)
+
+    def scoped(decision_id: int | None, only_file: int | None) -> None:
+        item = resolver_store.ScopeItem(1, "Alpha", "signature", "k", decision_id, only_file)
+        resolver_store.write_scope(folder, "r1", ["Alpha"], [item])
+
+    for only_file in (None, fid + 1):
+        scoped(None, only_file)
+        with pytest.raises(workflow.Refused, match="when no other file holds its mark"):
+            blank.propose(site.cfg, args)
+    scoped(7, fid)
+    with pytest.raises(workflow.Refused, match="needs --resolves"):
+        blank.propose(site.cfg, args)
+    scoped(None, fid)
+    digest_of(blank.propose(site.cfg, args))

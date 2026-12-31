@@ -36,6 +36,7 @@ class ScopeItem(NamedTuple):
     key_kind: str
     key_value: str
     decision_id: int | None
+    only_file: int | None  # the file holding its mark; None: 2 or more do
 
 
 class Scope(NamedTuple):
@@ -116,6 +117,7 @@ def write_scope(
                 "key_kind": it.key_kind,
                 "key_value": it.key_value,
                 "decision_id": it.decision_id,
+                "only_file": it.only_file,
             }
             for it in items
         ],
@@ -136,6 +138,7 @@ def _parse_scope_item(raw: Json, path: Path) -> ScopeItem:
     key_kind = raw.get("key_kind")
     key_value = raw.get("key_value")
     decision_id = raw.get("decision_id")
+    only_file = raw.get("only_file")
     if type(item_id) is not int or item_id <= 0:
         msg = f"{path}: scope item id must be a positive int"
         raise workflow.Refused(msg)
@@ -151,7 +154,10 @@ def _parse_scope_item(raw: Json, path: Path) -> ScopeItem:
     if decision_id is not None and (type(decision_id) is not int or decision_id <= 0):
         msg = f"{path}: scope item decision_id must be a positive int or null"
         raise workflow.Refused(msg)
-    return ScopeItem(item_id, series_key, key_kind, key_value, decision_id)
+    if only_file is not None and (type(only_file) is not int or only_file <= 0):
+        msg = f"{path}: scope item only_file must be a positive int or null"
+        raise workflow.Refused(msg)
+    return ScopeItem(item_id, series_key, key_kind, key_value, decision_id, only_file)
 
 
 def read_scope(resolve_dir: Path) -> Scope:
