@@ -1,8 +1,7 @@
 """Dossier, judged_unit, and infill_audit storage (SPEC "Junk decisions", Dossier).
 
 Owns reads, writes, and unnamed-dossier garbage collection for `dossier`, `judged_unit`, and `infill_audit`.
-`published_file.junk_dossier` is the 1 authoritative owner of a file's current dossier; `dossier.published_file_id`
-is always written NULL, so a replace, join or restore never leaves a stale pointer.
+`published_file.junk_dossier` is the 1 authoritative owner of a file's current dossier.
 """
 
 import json
@@ -21,7 +20,7 @@ RESOLUTIONS = ("removed", "blanked", "infilled", "subtracted", "kept")
 AUDIT_ANSWERS = ("ok", "bad")
 
 _DOSSIER_COLS = sql.SQL(
-    "id, series_key, chapter_id, published_file_id, content_digest, decided_at, rounds, units,"
+    "id, series_key, chapter_id, content_digest, decided_at, rounds, units,"
     " proposals, natures, resolutions, segment_version, ocr_version, document"
 )
 
@@ -93,7 +92,6 @@ class DossierRow(NamedTuple):
     id: int
     series_key: str
     chapter_id: int | None
-    published_file_id: int | None
     content_digest: str
     decided_at: str
     rounds: int
@@ -237,21 +235,20 @@ def validate_draft(draft: DossierDraft, *, skip_edit: bool = False) -> None:
 
 
 def _row_to_dossier(row: db.Row) -> DossierRow:
-    doc = parse_json_object(str(row[13]), "dossier.document")
+    doc = parse_json_object(str(row[12]), "dossier.document")
     return DossierRow(
         id=int(row[0]),
         series_key=str(row[1]),
         chapter_id=None if row[2] is None else int(row[2]),
-        published_file_id=None if row[3] is None else int(row[3]),
-        content_digest=str(row[4]),
-        decided_at=str(row[5]),
-        rounds=int(row[6]),
-        units=int(row[7]),
-        proposals=int(row[8]),
-        natures=_parse_counts(str(row[9]), "dossier.natures"),
-        resolutions=_parse_counts(str(row[10]), "dossier.resolutions"),
-        segment_version=int(row[11]),
-        ocr_version=None if row[12] is None else str(row[12]),
+        content_digest=str(row[3]),
+        decided_at=str(row[4]),
+        rounds=int(row[5]),
+        units=int(row[6]),
+        proposals=int(row[7]),
+        natures=_parse_counts(str(row[8]), "dossier.natures"),
+        resolutions=_parse_counts(str(row[9]), "dossier.resolutions"),
+        segment_version=int(row[10]),
+        ocr_version=None if row[11] is None else str(row[11]),
         document=doc,
     )
 
@@ -264,9 +261,9 @@ def save_dossier(conn: db.Connection, draft: DossierDraft, *, validated_edit: bo
         db.one_row(
             conn,
             """INSERT INTO dossier
-                (series_key, chapter_id, published_file_id, content_digest, decided_at, rounds, units,
+                (series_key, chapter_id, content_digest, decided_at, rounds, units,
                  proposals, natures, resolutions, segment_version, ocr_version, document)
-            VALUES (%s, %s, NULL, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING id""",
             (
                 draft.series_key,

@@ -1,4 +1,4 @@
-"""page_store and chapter_edit: the page measurements and the junk edit the stage phases share.
+"""page_store: the page measurements the stage phases share.
 
 SPEC "Parts", hand-off between parts.
 """
@@ -6,7 +6,6 @@ SPEC "Parts", hand-off between parts.
 import json
 import shutil
 
-import psycopg
 import pytest
 from PIL import Image
 
@@ -108,20 +107,10 @@ def test_step_0003_upgrades_a_database_with_page_rows(tmp_path, monkeypatch):
     conn.close()
 
 
-@budget(load="db")
-@pytest.mark.parametrize("edit", ["null", "[]", "3", '"x"', "not json"])
-def test_chapter_edit_holds_only_a_json_object(conn, edit):
-    chapter_id = new_chapter(conn)
-    with pytest.raises(psycopg.errors.CheckViolation), db.transaction(conn):
-        conn.execute("INSERT INTO chapter_edit (chapter_id, edit) VALUES (%s, %s)", (chapter_id, edit))
-
-
 @budget(load="db", seconds=2.0)
-def test_state_reset_empties_chapter_edit_and_page_rows(conn, tmp_path):
+def test_state_reset_empties_page_rows(conn, tmp_path):
     chapter_id = new_chapter(conn)
     with db.transaction(conn):
-        conn.execute("INSERT INTO chapter_edit (chapter_id, edit) VALUES (%s, %s)", (chapter_id, '{"drop_pages": [1]}'))
         page_store.save(conn, chapter_id, images.measure_pages(chapter_cbz(tmp_path / "c.cbz", n=1, blank=False)))
     workflow.reset(conn)
-    assert one(conn, "SELECT count(*) FROM chapter_edit") == 0, "reset clears the junk edits"
     assert one(conn, "SELECT count(*) FROM page") == 0, "reset clears the page rows"

@@ -1033,7 +1033,7 @@ def test_download_volume_accepts_unnumbered_download(tmp_path):
 
 @budget(load="db")
 def test_chapter_drop_takes_a_download_at_convert_when_nothing_is_staged(world):
-    """A plain download held needs_human at convert with no staged file is droppable and clears its junk_scan."""
+    """A plain download held needs_human at convert with no staged file is droppable and clears its scan."""
     _, path = world.download(world.manga_id, "Chapter 12", data=cbz())
     world.run(intake)
     with WorldConn(world) as conn:
@@ -1043,8 +1043,8 @@ def test_chapter_drop_takes_a_download_at_convert_when_nothing_is_staged(world):
             "UPDATE chapter SET stage = 'convert', status = 'needs_human', last_error = 'drops every page' WHERE id = 1"
         )
         conn.execute(
-            "INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)"
-            ' VALUES (1, %s, %s, \'{"layout": "strip", "marks": [], "short": []}\', %s)',
+            "INSERT INTO scan (chapter_id, series_id, series_key, layout, content_digest, segment_version,"
+            " scanned_at, document) VALUES (1, %s, 'Alpha', 'strip', %s, 1, %s, '{}')",
             (sid, digest, db.now(conn)),
         )
     command(cli.chapter_drop, world, chapter=1)
@@ -1052,8 +1052,8 @@ def test_chapter_drop_takes_a_download_at_convert_when_nothing_is_staged(world):
     assert retained(world, path).exists(), "download is kept in retention"
     assert world.rows("SELECT status, last_error FROM chapter WHERE id = 1") == [("done", "dropped by a person")]
     assert world.rows("SELECT outcome FROM handled_chapter WHERE outcome = 'dropped'") == [("dropped",)]
-    assert world.rows("SELECT count(*) FROM junk_scan WHERE chapter_id = 1") == [(0,)], (
-        "chapter drop deletes the chapter's junk_scan row"
+    assert world.rows("SELECT count(*) FROM scan WHERE chapter_id = 1") == [(0,)], (
+        "chapter drop deletes the chapter's scan row"
     )
 
 

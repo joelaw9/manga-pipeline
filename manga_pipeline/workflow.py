@@ -1575,7 +1575,7 @@ def drop_chapter(conn: db.Connection, chapter_id: int, record: Callable[[db.Conn
     """Drop a needs_human chapter for a person (chapter drop): done where it stands.
 
     Re-reads the chapter and re-runs every droppable check inside the transaction before calling record(conn, row)
-    (which performs file acts and records any handled row), marking the chapter done and deleting its junk_scan row.
+    (which performs file acts and records any handled row), marking the chapter done and deleting its scan row.
     """
     with db.transaction(conn):
         row = droppable(conn, chapter_id)
@@ -1584,14 +1584,13 @@ def drop_chapter(conn: db.Connection, chapter_id: int, record: Callable[[db.Conn
             sql.SQL("UPDATE chapter SET {drop} WHERE id = %s").format(drop=_DROPPED),
             (DROPPED_BY_PERSON, db.now(conn), chapter_id),
         )
-        conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter_id,))
         conn.execute("DELETE FROM scan WHERE chapter_id = %s", (chapter_id,))
 
 
 def drop_own_conversion(conn: db.Connection, file_id: int) -> list[str]:
     """End published file file_id's own conversion held for a person (OWN_CONVERSION) as chapter drop ends a chapter.
 
-    Runs in the caller's transaction, deleting its junk_scan row and recording nothing as handled; returns its staged
+    Runs in the caller's transaction, deleting its scan row and recording nothing as handled; returns its staged
     paths, for the caller to remove.
     """
     db.require_transaction(conn, "drop_own_conversion")
@@ -1603,7 +1602,6 @@ def drop_own_conversion(conn: db.Connection, file_id: int) -> list[str]:
         (DROPPED_BY_PERSON, db.now(conn), file_id),
     ).fetchall()
     if rows:
-        conn.execute("DELETE FROM junk_scan WHERE chapter_id = ANY(%s)", ([r["id"] for r in rows],))
         conn.execute("DELETE FROM scan WHERE chapter_id = ANY(%s)", ([r["id"] for r in rows],))
     return [r["staged_path"] for r in rows if r["staged_path"]]
 
@@ -1720,7 +1718,6 @@ def _finish(ctx: Context, chapter: db.Row, outcome: OUTCOMES | Unreachable) -> b
         elif limit_reason is not None:
             needs_human(ctx.conn, "chapter", chapter["id"], limit_reason)
         if isinstance(outcome, Dropped):
-            ctx.conn.execute("DELETE FROM junk_scan WHERE chapter_id = %s", (chapter["id"],))
             ctx.conn.execute("DELETE FROM scan WHERE chapter_id = %s", (chapter["id"],))
         if isinstance(outcome, RECORDED) and outcome.record:
             outcome.record(ctx.conn)

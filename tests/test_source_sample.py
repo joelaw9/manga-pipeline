@@ -69,8 +69,8 @@ def test_a_wider_copy_would_replace_its_files_and_the_sample_touches_no_download
     assert not [w for w in world.suwayomi.writes if w[0] in ("enqueue", "start_downloader", "set_in_library")]
     assert downloads(world) == before, "nothing is written under mangas/"
     assert list(scratch(world).iterdir()) == [], "a killed run's files are emptied and the sample's folder is gone"
-    assert world.rows("SELECT count(*) FROM junk_scan") == [(0,)], "a sample is stored nowhere"
-    assert world.rows("SELECT count(*) FROM junk_seen") == [(0,)]
+    assert world.rows("SELECT count(*) FROM scan") == [(0,)], "a sample is stored nowhere"
+    assert world.rows("SELECT count(*) FROM sighting") == [(0,)]
 
 
 @pytest.mark.real_art

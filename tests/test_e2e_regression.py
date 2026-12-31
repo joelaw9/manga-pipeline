@@ -855,7 +855,6 @@ def test_tally_dossier_counts_removed_blanked_and_row_crops():
         id=1,
         series_key="S",
         chapter_id=10,
-        published_file_id=None,
         content_digest="d",
         decided_at="2026-01-01T00:00:00Z",
         rounds=1,

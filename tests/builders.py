@@ -1,6 +1,5 @@
 """Fixture builders: a config with its own folders and its file, series and chapter rows, fake downloads."""
 
-import json
 import os
 import time
 from contextlib import closing, contextmanager
@@ -376,31 +375,6 @@ TILES = (
     "a5a5a5a55a5a5a5a",
     "3c3c3c3cc3c3c3c3",
 )
-
-
-def waiting_chapter(conn, series_id, identity, status, ids):
-    """Add a junk chapter in status waiting on ids (its scan row recorded); return its id."""
-    cid = add_chapter(conn, series_id, identity, "junk", number=int(identity[1:]))
-    waiting_on = "junk_decision" if status == "waiting" else None
-    with db.transaction(conn):
-        conn.execute("UPDATE chapter SET status = %s, waiting_on = %s WHERE id = %s", (status, waiting_on, cid))
-        conn.execute(
-            """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at, candidates, bundles)
-            VALUES (%s, %s, 'd', '{}', %s, %s, %s)""",
-            (cid, series_id, AT, json.dumps(ids), json.dumps([{"ids": ids, "size": 2}])),
-        )
-    return cid
-
-
-def candidate(conn, series_key, kind, n):
-    """Add an open junk candidate of kind on TILES[n]; return its id."""
-    with db.transaction(conn):
-        return one(
-            conn,
-            """INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at)
-            VALUES (%s, %s, %s, 'r', %s, %s) RETURNING id""",
-            (series_key, kind, f"{TILES[n]}|0.5", f"f{n}", AT),
-        )
 
 
 def series_of(conn, name, layout):

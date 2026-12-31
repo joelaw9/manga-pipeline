@@ -825,9 +825,16 @@ def test_step_0081_gives_stored_split_scans_and_every_edit_their_null_page_count
                     (n, scan),
                 )
                 conn.execute("INSERT INTO chapter_edit (chapter_id, edit) VALUES (%s, '{\"split\": false}')", (n,))
-    with closing(db.connect(cfg)) as conn:
-        got = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM junk_scan ORDER BY chapter_id")]
-        edits = [json.loads(r[0]) for r in conn.execute("SELECT edit FROM chapter_edit ORDER BY chapter_id")]
+    pre_0118 = tmp_path / "pre_0118"
+    pre_0118.mkdir()
+    for step in SHIPPED.glob("*.sql"):
+        if step.stem < "0118":
+            shutil.copy(step, pre_0118)
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", pre_0118)
+        with closing(db.connect(cfg)) as conn:
+            got = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM junk_scan ORDER BY chapter_id")]
+            edits = [json.loads(r[0]) for r in conn.execute("SELECT edit FROM chapter_edit ORDER BY chapter_id")]
     assert got == [
         {"layout": "pages", "split": True, "marks": [], "pages": None, **BADGES},
         {**json.loads(scans[1]), **BADGES},
@@ -869,9 +876,16 @@ def test_step_0091_gives_kept_unsplit_page_scans_no_halved_pairs_and_leaves_junk
                 VALUES (1, 'download', '["", null, "", "4", ""]', 4, 'junk', 'ready', 't', 't')"""
             )
             conn.execute("INSERT INTO chapter_edit (chapter_id, edit) VALUES (4, '{}')")
-    with closing(db.connect(cfg)) as conn:
-        kept = [r[0] for r in conn.execute("SELECT scan FROM chapter_edit ORDER BY chapter_id")]
-        live = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM junk_scan ORDER BY chapter_id")]
+    pre_0118 = tmp_path / "pre_0118"
+    pre_0118.mkdir()
+    for step in SHIPPED.glob("*.sql"):
+        if step.stem < "0118":
+            shutil.copy(step, pre_0118)
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", pre_0118)
+        with closing(db.connect(cfg)) as conn:
+            kept = [r[0] for r in conn.execute("SELECT scan FROM chapter_edit ORDER BY chapter_id")]
+            live = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM junk_scan ORDER BY chapter_id")]
     assert [None if k is None else json.loads(k) for k in kept] == [
         {**json.loads(scans[0]), "halves": [], **BADGES},
         {**json.loads(scans[1]), **BADGES},
@@ -908,9 +922,16 @@ def test_step_0092_gives_kept_strip_scans_no_short_blocks_and_leaves_junk_scans(
                     (n, scan),
                 )
                 conn.execute("INSERT INTO chapter_edit (chapter_id, edit, scan) VALUES (%s, '{}', %s)", (n, scan))
-    with closing(db.connect(cfg)) as conn:
-        kept = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM chapter_edit ORDER BY chapter_id")]
-        live = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM junk_scan ORDER BY chapter_id")]
+    pre_0118 = tmp_path / "pre_0118"
+    pre_0118.mkdir()
+    for step in SHIPPED.glob("*.sql"):
+        if step.stem < "0118":
+            shutil.copy(step, pre_0118)
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", pre_0118)
+        with closing(db.connect(cfg)) as conn:
+            kept = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM chapter_edit ORDER BY chapter_id")]
+            live = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM junk_scan ORDER BY chapter_id")]
     assert kept == [{**json.loads(scans[0]), "short": [], **BADGES}, {**json.loads(scans[1]), **BADGES}], (
         "a kept strip scan gains no short blocks; a page scan is unchanged"
     )
@@ -948,9 +969,16 @@ def test_step_0112_gives_every_stored_scan_no_skipped_shapes_and_its_badge_match
                     (n, scan),
                 )
                 conn.execute("INSERT INTO chapter_edit (chapter_id, edit, scan) VALUES (%s, '{}', %s)", (n, scan))
-    with closing(db.connect(cfg)) as conn:
-        kept = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM chapter_edit ORDER BY chapter_id")]
-        live = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM junk_scan ORDER BY chapter_id")]
+    pre_0118 = tmp_path / "pre_0118"
+    pre_0118.mkdir()
+    for step in SHIPPED.glob("*.sql"):
+        if step.stem < "0118":
+            shutil.copy(step, pre_0118)
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", pre_0118)
+        with closing(db.connect(cfg)) as conn:
+            kept = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM chapter_edit ORDER BY chapter_id")]
+            live = [json.loads(r[0]) for r in conn.execute("SELECT scan FROM junk_scan ORDER BY chapter_id")]
     want = [json.loads(s) for s in scans]
     want[0]["badges"] = [{**match, "flat": False}, {**match, "page": 1, "flat": False}]
     want = [{**w, "badge_skipped": []} for w in want]
@@ -998,12 +1026,19 @@ def test_step_0106_adds_to_a_kept_scan_the_keys_its_own_done_wrote(tmp_path, mon
                 )
             with db.transaction(conn):
                 conn.execute("INSERT INTO junk_watermark VALUES (%s, 'later')", (s,))
-    with closing(db.connect(cfg)) as conn:
-        got = [r[0] for r in conn.execute("SELECT scan_watermarks FROM chapter_edit ORDER BY chapter_id")]
-        with db.transaction(conn):  # its record gone: applied again
-            conn.execute("DELETE FROM schema_step WHERE name = '0106_scan_watermarks_own'")
-        db.apply_steps(conn)
-        again = [r[0] for r in conn.execute("SELECT scan_watermarks FROM chapter_edit ORDER BY chapter_id")]
+    pre_0118 = tmp_path / "pre_0118"
+    pre_0118.mkdir()
+    for step in SHIPPED.glob("*.sql"):
+        if step.stem < "0118":
+            shutil.copy(step, pre_0118)
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", pre_0118)
+        with closing(db.connect(cfg)) as conn:
+            got = [r[0] for r in conn.execute("SELECT scan_watermarks FROM chapter_edit ORDER BY chapter_id")]
+            with db.transaction(conn):  # its record gone: applied again
+                conn.execute("DELETE FROM schema_step WHERE name = '0106_scan_watermarks_own'")
+            db.apply_steps(conn)
+            again = [r[0] for r in conn.execute("SELECT scan_watermarks FROM chapter_edit ORDER BY chapter_id")]
     assert got == [["found", "given"], ["given"]], (
         "a key its own Done wrote is added; another series' key and a key learned later are left out"
     )
@@ -1314,7 +1349,6 @@ def test_junk_redesign_tables_and_junk_dossier_column_exist(tmp_path):
     with closing(db.connect(db_cfg(tmp_path))) as conn:
         assert tables(conn) >= REDESIGN_TABLES
         assert "question" in db.WORKFLOW_TABLES
-        assert "junk_candidate" not in db.WORKFLOW_TABLES
         col = conn.execute(
             """SELECT data_type FROM information_schema.columns
             WHERE table_schema = 'public' AND table_name = 'published_file' AND column_name = 'junk_dossier'"""
@@ -1431,11 +1465,11 @@ def test_phase8a_deletes_and_state_reset_with_redesign_tables(tmp_path):
             )
             dos = one(
                 conn,
-                """INSERT INTO dossier (series_key, chapter_id, published_file_id, content_digest, decided_at,
+                """INSERT INTO dossier (series_key, chapter_id, content_digest, decided_at,
                     rounds, units, proposals, natures, resolutions, segment_version, document)
-                VALUES ('Alpha', %s, %s, 'd', '2026-12-20T00:00:00+00:00', 1, 0, 0, '{}', '{}', 2, '{}')
+                VALUES ('Alpha', %s, 'd', '2026-12-20T00:00:00+00:00', 1, 0, 0, '{}', '{}', 2, '{}')
                 RETURNING id""",
-                (cid, pf_id),
+                (cid,),
             )
             conn.execute(
                 """INSERT INTO question (series_key, key_kind, key_value, reasons, folder, created_at)
@@ -1589,3 +1623,31 @@ def test_step_0117_adds_partial_indexes_used_by_planner(tmp_path):
             )
         assert "published_file_junk_dossier" in plan_dossier, plan_dossier
         assert "published_file_carry_cover" in plan_cover, plan_cover
+
+
+@budget(load="db")
+def test_step_0118_drops_legacy_junk_tables_chapter_edit_and_dossier_published_file_id(tmp_path):
+    """Step 0118 removes chapter_edit, dossier.published_file_id, and all 10 pre-0113 junk_* tables."""
+    dropped_tables = {
+        "chapter_edit",
+        "junk_act",
+        "junk_act_row",
+        "junk_candidate",
+        "junk_decision",
+        "junk_decision_embedding",
+        "junk_ml_prediction",
+        "junk_offer",
+        "junk_scan",
+        "junk_seen",
+        "junk_watermark",
+    }
+    with closing(db.connect(db_cfg(tmp_path))) as conn:
+        assert dropped_tables.isdisjoint(tables(conn))
+        dossier_cols = {
+            r[0]
+            for r in conn.execute(
+                "SELECT column_name FROM information_schema.columns"
+                " WHERE table_schema = 'public' AND table_name = 'dossier'"
+            )
+        }
+        assert "published_file_id" not in dossier_cols

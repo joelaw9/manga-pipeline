@@ -609,11 +609,7 @@ def cleanup(cfg: config.Config, conn: db.Connection) -> int:
         conn.execute("UPDATE question SET closed_at = NULL WHERE id = ANY(%s)", (unstamp,))
         conn.execute("DELETE FROM question WHERE id = ANY(%s)", ([r.id for r in gone],))
         named = {str(r[0]) for r in conn.execute("SELECT folder FROM question").fetchall()}
-        named |= {str(r[0]) for r in conn.execute("SELECT folder FROM junk_candidate").fetchall()}
         named |= {str(r[0]) for r in conn.execute("SELECT images FROM decision WHERE images IS NOT NULL").fetchall()}
-        named |= {
-            str(r[0]) for r in conn.execute("SELECT images FROM junk_decision WHERE images IS NOT NULL").fetchall()
-        }
     root = config.abs_path(cfg["paths"]["candidates"])
     keep_decided(cfg, conn)
     for row in gone:

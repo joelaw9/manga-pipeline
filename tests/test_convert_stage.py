@@ -1,7 +1,7 @@
 """The convert stage (stages/convert.py; SPEC "Conversion", "Calibration").
 
 Its staged file and record, the program errors that need a human, scratch life, the post-check, and the calibration
-of a series arriving a few chapters at a time. Tools and scorer are the fakes; each test inserts its own chapter_edit
+of a series arriving a few chapters at a time. Tools and scorer are the fakes; each test inserts its own dossier
 row.
 """
 

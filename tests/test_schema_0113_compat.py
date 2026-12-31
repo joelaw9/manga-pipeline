@@ -62,11 +62,11 @@ def _seed_all_new_tables(conn, series_id, chapter_id, file_id, tag="a"):
         )
         dossier_id = one(
             conn,
-            """INSERT INTO dossier (series_key, chapter_id, published_file_id, content_digest, decided_at,
+            """INSERT INTO dossier (series_key, chapter_id, content_digest, decided_at,
                 rounds, units, proposals, natures, resolutions, segment_version, document)
-            VALUES (%s, %s, %s, 'digest-1', '2026-12-24T00:00:00Z', 1, 2, 1, '{}', '{}', 1, '{}')
+            VALUES (%s, %s, 'digest-1', '2026-12-24T00:00:00Z', 1, 2, 1, '{}', '{}', 1, '{}')
             RETURNING id""",
-            (sk, chapter_id, file_id),
+            (sk, chapter_id),
         )
         conn.execute(
             """INSERT INTO judged_unit (dossier_id, unit_no, series_key, key_kind, key_value, nature, determiner,

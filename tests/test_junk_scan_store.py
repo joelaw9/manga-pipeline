@@ -2,7 +2,6 @@
 
 import math
 from contextlib import closing
-from pathlib import Path
 
 import numpy as np
 import pytest
@@ -311,20 +310,3 @@ def test_delete_from_scan_live_paths(tmp_path):
         assert claimed["id"] == c_dropped
         workflow.work(ctx, claimed, lambda _ctx, _ch: workflow.Dropped("test drop"))
         assert scan_store.load_scan(conn, c_dropped) is None
-
-
-@budget(load="fs")
-def test_every_delete_from_junk_scan_is_paired_with_scan():
-    root = Path(__file__).resolve().parent.parent / "manga_pipeline"
-    paired = 0
-    for path in sorted(root.rglob("*.py")):
-        lines = path.read_text(encoding="utf-8").splitlines()
-        for i, line in enumerate(lines):
-            if "DELETE FROM junk_scan" not in line:
-                continue
-            next_line = lines[i + 1] if i + 1 < len(lines) else ""
-            assert "DELETE FROM scan" in next_line or "scan_store.delete_scan" in next_line, (
-                f"{path.relative_to(root)}:{i + 1} missing paired scan removal"
-            )
-            paired += 1
-    assert paired == 5

@@ -553,32 +553,6 @@ def test_cleanup_preserves_d18_question_until_newer_decision_lands(site):
     assert one(conn, "SELECT closed_at FROM question WHERE id = %s", (q.id,)) is not None, "newer decision closes D18"
 
 
-@budget(load="db")
-def test_cleanup_orphan_sweep_spares_legacy_candidate_and_decision_folders(site):
-    """`question_store.cleanup` spares `junk_candidate.folder` and `junk_decision.images`."""
-    cfg, conn = site
-    root = config.abs_path(cfg["paths"]["candidates"])
-    cand_dir = root / "legacy-cand-1"
-    dec_dir = root / "legacy-dec-1"
-    for p in (cand_dir, dec_dir):
-        p.mkdir(parents=True, exist_ok=True)
-        os.utime(p, (time.time() - 2 * 86400, time.time() - 2 * 86400))
-    with db.transaction(conn):
-        conn.execute(
-            "INSERT INTO junk_candidate (series_key, kind, key, reason, folder, created_at) "
-            "VALUES ('S', 'page', 'k1|1.0', 'r', 'legacy-cand-1', %s)",
-            (DECIDED_EARLY,),
-        )
-        conn.execute(
-            "INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, images) "
-            "VALUES ('S', 'page', 'k2|1.0', 'junk', 'human', %s, 'legacy-dec-1')",
-            (DECIDED_EARLY,),
-        )
-    question_store.cleanup(cfg, conn)
-    assert cand_dir.exists(), "open legacy candidate folder survives question_store sweep"
-    assert dec_dir.exists(), "legacy decision images folder survives question_store sweep"
-
-
 @budget(load="fs")
 def test_render_page_context_washes_removed_ranges_and_refuses_unknown_page(tmp_path):
     """`render_page_context` washes removed rows grey and raises `ValueError` for missing page."""

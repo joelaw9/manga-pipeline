@@ -491,7 +491,6 @@ def link(
             )
             if converting_held_new:
                 workflow.move_chapters(conn, series_id, series_id)
-                conn.execute("DELETE FROM junk_scan WHERE series_id = %s", (series_id,))
                 conn.execute("DELETE FROM scan WHERE series_id = %s", (series_id,))
                 conn.execute("DELETE FROM series_conversion WHERE series_id = %s", (series_id,))
                 conn.execute("DELETE FROM series_calibration WHERE series_id = %s", (series_id,))
@@ -567,7 +566,6 @@ def _merge_held(conn: db.Connection, held_id: int, series_id: int) -> None:
         ON CONFLICT DO NOTHING""",
         (series_id, held_id),
     )
-    conn.execute("DELETE FROM junk_scan WHERE series_id = %s", (held_id,))
     conn.execute("DELETE FROM scan WHERE series_id = %s", (held_id,))
     conn.execute("DELETE FROM series_conversion WHERE series_id = %s", (held_id,))
     conn.execute("DELETE FROM series_calibration WHERE series_id = %s", (held_id,))

@@ -25,8 +25,9 @@ from tests.world import World
 def test_a_database_holding_old_absolute_paths_is_refused(tmp_path, monkeypatch):
     cfg = site_cfg(tmp_path, built=False)
     before = tmp_path / "schema"
-    shutil.copytree(db.SCHEMA, before)
-    (before / "0043_concurrency.sql").unlink()
+    shutil.copytree(
+        db.SCHEMA, before, ignore=lambda _, names: [n for n in names if n >= "0118" or n == "0043_concurrency.sql"]
+    )
     with monkeypatch.context() as m:
         m.setattr(db, "SCHEMA", before)
         with closing(db.connect(cfg)) as conn:  # a database an older version built and filled
