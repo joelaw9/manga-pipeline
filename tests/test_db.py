@@ -1563,3 +1563,29 @@ def test_redesign_schema_check_constraints_and_single_wording_key(tmp_path):
                     VALUES (%s, %s, 'S', 'signature', 'k', %s, %s, %s, %s, %s)""",
                     (dos, unit_no, nature, determiner, dec_id, rule, resolution),
                 )
+
+
+@budget(load="db")
+def test_step_0117_adds_partial_indexes_used_by_planner(tmp_path):
+    """Step 0117 adds published_file_junk_dossier and published_file_carry_cover, both usable by PG planner."""
+    with closing(db.connect(db_cfg(tmp_path))) as conn:
+        indexes = {
+            r[0]
+            for r in conn.execute(
+                "SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'published_file'"
+            )
+        }
+        assert {"published_file_junk_dossier", "published_file_carry_cover"} <= indexes
+        with conn.transaction():
+            conn.execute("SET LOCAL enable_seqscan = off")
+            plan_dossier = "\n".join(
+                r[0] for r in conn.execute("EXPLAIN SELECT id FROM published_file WHERE junk_dossier = 1")
+            )
+            plan_cover = "\n".join(
+                r[0]
+                for r in conn.execute(
+                    "EXPLAIN SELECT series_id FROM published_file WHERE carry_cover AND indexed_since IS NULL"
+                )
+            )
+        assert "published_file_junk_dossier" in plan_dossier, plan_dossier
+        assert "published_file_carry_cover" in plan_cover, plan_cover

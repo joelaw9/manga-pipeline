@@ -351,3 +351,48 @@ def test_clean_dossiers_skips_write_transaction_when_none_unnamed(tmp_path: Path
         monkeypatch.setattr(export.db, "transaction", track_tx)
         export.clean_dossiers(workflow.context(cfg, conn, "export"))
     assert tx_calls == 0
+
+
+@budget(load="db")
+def test_open_infill_audits_orders_and_filters_answered(tmp_path: Path):
+    """open_infill_audits returns only unanswered audits on confirmed files, ordered by (pf_id, unit_no)."""
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        cid = add_chapter(conn, sid, '["", null, "", "1", ""]')
+        judged = (
+            JudgedUnitDraft(0, "signature", "k0", "junk", "claude", decision_id=1, resolution="infilled"),
+            JudgedUnitDraft(1, "signature", "k1", "junk", "claude", decision_id=2, resolution="infilled"),
+            JudgedUnitDraft(2, "signature", "k2", "junk", "claude", decision_id=3, resolution="infilled"),
+        )
+        with db.transaction(conn):
+            did1 = dossier_store.save_dossier(
+                conn,
+                _draft(
+                    cid,
+                    judged=judged,
+                    audits=(
+                        InfillAuditDraft(0, 1, "infill-audit/a0"),
+                        InfillAuditDraft(1, 2, "infill-audit/a1"),
+                        InfillAuditDraft(2, 3, "infill-audit/a2"),
+                    ),
+                ),
+            )
+            dossier_store.answer_infill_audit(conn, did1, 1, "ok", "2026-12-27T00:00:00+00:00")
+            did2 = dossier_store.save_dossier(
+                conn,
+                _draft(
+                    cid,
+                    judged=judged[:1],
+                    audits=(InfillAuditDraft(0, 1, "infill-audit/b0"),),
+                ),
+            )
+        pf1 = _add_published(conn, sid, "lib/ch1.cbz", junk_dossier=did1)
+        _add_published(conn, sid, "lib/ch2.cbz", junk_dossier=did2, state="unconfirmed")
+        pf3 = _add_published(conn, sid, "lib/ch3.cbz", junk_dossier=did2)
+        got = dossier_store.open_infill_audits(conn)
+        assert got == [
+            (pf1, dossier_store.InfillAuditRow(did1, 0, 1, "infill-audit/a0", None)),
+            (pf1, dossier_store.InfillAuditRow(did1, 2, 3, "infill-audit/a2", None)),
+            (pf3, dossier_store.InfillAuditRow(did2, 0, 1, "infill-audit/b0", None)),
+        ]

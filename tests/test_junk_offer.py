@@ -540,3 +540,19 @@ def test_offer_file_refuses_original_queues_rework_attaches_and_withdraws(site, 
     code, out = run_offer(site, tmp_path, capsys, "--file", pf_lib, 2)
     assert code == 2
     assert "adopted" in out
+
+
+@budget(load="db")
+def test_offer_dry_run_uses_snapshot_on_rw_connection_and_rescan_requires_transaction(site):
+    """offer/withdraw dry_run works via db.snapshot on a read-write conn; rescan requires an open transaction."""
+    chapter_id = at_junk(site)
+    with closing(db.connect(site.cfg)) as conn:
+        lines = offer_mod.offer(conn, chapter_id, 2, offer_mod.OfferOptions(dry_run=True))
+        assert any("dry run" in line for line in lines)
+        assert site.rows("SELECT count(*) FROM offer WHERE chapter_id = %s", chapter_id) == [(0,)]
+        offer_mod.offer(conn, chapter_id, 2)
+        wlines = offer_mod.withdraw(conn, chapter_id, 2, dry_run=True)
+        assert any("dry run" in line for line in wlines)
+        assert site.rows("SELECT count(*) FROM offer WHERE chapter_id = %s", chapter_id) == [(1,)]
+        with pytest.raises(RuntimeError, match="rescan runs inside the caller's transaction"):
+            offer_mod.rescan(conn, chapter_id)

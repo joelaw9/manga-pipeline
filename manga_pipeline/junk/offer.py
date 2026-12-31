@@ -151,7 +151,7 @@ def offer(
     if region.kind == "rows" and (region.start is None or region.end is None or not (0 <= region.start < region.end)):
         msg = f"chapter {chapter_id}: invalid row range {region!r}"
         raise workflow.Refused(msg)
-    with conn.transaction() if dry_run else db.transaction(conn):
+    with db.snapshot(conn) if dry_run else db.transaction(conn):
         chapter = chapter_for_offer(conn, chapter_id)
         existing = _page_offers(conn, chapter_id, page)
         same_digest = [o for o in existing if o.content_digest == chapter["content_digest"]]
@@ -191,7 +191,7 @@ def withdraw(
 ) -> list[str]:
     """Delete matching offer row(s) on `page` of a chapter (or all offers on `page` when `region` is None)."""
     _check_page(chapter_id, page)
-    with conn.transaction() if dry_run else db.transaction(conn):
+    with db.snapshot(conn) if dry_run else db.transaction(conn):
         chapter = chapter_for_offer(conn, chapter_id, withdraw=True)
         existing = _page_offers(conn, chapter_id, page)
         targets = existing if region is None else [o for o in existing if o.region == region]
@@ -235,6 +235,7 @@ def write_page_offer(
 
 def rescan(conn: db.Connection, chapter_id: int) -> None:
     """Delete the chapter's open scans so it is scanned again with the updated offers."""
+    db.require_transaction(conn, "rescan")
     conn.execute("DELETE FROM scan WHERE chapter_id = %s", (chapter_id,))
 
 
