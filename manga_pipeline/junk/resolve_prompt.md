@@ -84,25 +84,29 @@ This is a non-interactive headless run: never ask whether to continue, and proce
      and keeps auto-ring flat fill. If an `ml` item lies on art (plain `blank` refuses with `ring under 98%`), record
      `no_safe_geometry`.
    - Branch 3 — Compact mark, logo, or stamp with ANY art, shading, gradient, texture, or panel line touching or
-     within ~15 px (and `determiner != ml`; NEVER `--infill` speech bubbles, dialogue text, or multi-line credit
-     cards): go straight to `blank --infill --apply-if-clean` on your 1st try (do NOT probe with plain `blank` first).
-     Draw a tight box or `--shape X,Y ...` polygon enclosing the whole mark (icons, borders, chevrons, halos); use
-     `--shape` whenever a rectangle would clip adjacent faces/bubbles or fail safety checks. Inside `junk resolve`, the
+     within ~15 px (and `determiner != ml`; NEVER `--infill` speech bubbles, dialogue text, multi-line credit cards,
+     tiny/thin low-feature marks lacking distinct typography or logo edges, or partial/half ads such as removing only
+     1 line of a 2-line `READ AT ... / TO SUPPORT US!` promo — cover the whole ad or record `no_safe_geometry`): go
+     straight to `blank --infill --apply-if-clean` on your 1st try (do NOT probe with plain `blank` first).
+     Draw a tight box or `--shape X,Y ...` polygon enclosing the whole mark (icons, borders, chevrons, halos, mascot
+     ears/tips); use `--shape` for any non-rectangular badge (circles, mascots, angled banners, protruding icons) or
+     whenever a rectangle would clip adjacent faces/bubbles or fail safety checks. Inside `junk resolve`, the
      1st call writes 1:1 vertical before-over-after `matches:` preview sheet(s) without recording anything (up to 6
      infill hits get full LaMa previews — the named target first, then own-file edge-ink hits, then worst-scoring; any
      remaining infill hits beyond 6 and any ineligible skipped-on-art hits appear on `*-other-matches*.png` as unpainted
      crops with a red mask outline
      for infill or orange outline for skipped on art). `Read` EVERY `matches:` sheet and verify ZERO leftover icon,
-     border, chevron, halo, or ghost-bar residue on the LaMa previews, pay extra attention to any `[edge ink!]` tile or
-     warning (drawn ink crossing the mask edge on plain ground, such as lettering clipped by the box/shape), and verify
-     every red outline covers only junk and clips no story art or speech bubble outline. If spotless, re-run the exact
-     same command with `--apply-if-clean` to check the series and record. When Call 2 flags weak (`grad < 0.32`) or
-     `edge ink` hits in other files it records nothing and writes `*-others*.png` `matches:` sheets instead (listing
-     any additional flagged files past 6 with their page; check them with `inspect --file FILE_ID PAGE` for
-     `published file ID` or `inspect CHAPTER_ID PAGE` for `chapter ID`, or record `no_safe_geometry` if
-     uninspectable): `Read` every sheet, and re-run the exact same command a 3rd time only if
-     every flagged hit is safe; if a corner/icon/tail or lettering is clipped, adjust the box/shape once and inspect
-     the new preview before confirming (never widen past the mark to evade safety checks).
+     ear/tip scrap (even 2-3 px of logo border), border, chevron, halo, or ghost-bar residue on the LaMa previews, pay
+     extra attention to any `[edge ink!]` tile or warning (drawn ink crossing the mask edge on plain ground, such as
+     lettering clipped by the box/shape), and verify every red outline covers only junk and clips no story art or speech
+     bubble outline. If spotless, re-run the exact same command with `--apply-if-clean` to check the series and record.
+     When Call 2 flags weak (`grad < 0.32`) or `edge ink` hits in other files — or whenever at least 1 other file
+     matches (showing the single lowest-`grad` other-file sanity check, preferring infill hits) — it records nothing and
+     writes `*-others*.png` `matches:` sheets instead (listing any additional flagged files past 6 with their page;
+     check them with `inspect --file FILE_ID PAGE` for `published file ID` or `inspect CHAPTER_ID PAGE` for `chapter ID`,
+     or record `no_safe_geometry` if uninspectable): `Read` every sheet, and re-run the exact same command a 3rd time
+     only if every shown hit is safe; if a corner/icon/tail or lettering is clipped, adjust the box/shape once and
+     inspect the new preview before confirming (never widen past the mark to evade safety checks).
      If refused or not clean, record `no_safe_geometry`. Never `cut` a mark on art.
    - Settled vs not-covered rules (overlap & multi-mark completion):
      - A place is settled when you see `"paint decision <N> recorded"`, `"cut decision <N> recorded"`,

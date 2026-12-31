@@ -1085,67 +1085,96 @@ def test_resolve_infill_call2_flags_weak_and_edge_ink_and_reuses_cache_on_call3(
         assert not list(resolve_dir.glob("*.ok"))
 
 
+def _clear_search_state(conn) -> None:
+    conn.execute("DELETE FROM reach")
+    conn.execute("DELETE FROM act_row")
+    conn.execute("DELETE FROM decision_key")
+    conn.execute("DELETE FROM decision WHERE found_by = 'search'")
+    conn.execute("DELETE FROM act")
+
+
+def _assert_fallback_full_scan(site, conn, args, marker_ctx: tuple, *, legacy: bool) -> None:
+    resolve_dir, dig = marker_ctx
+    _clear_search_state(conn)
+    geometry_cmd.marker_path(resolve_dir, dig, "preview").write_text("ok\n", encoding="utf-8")
+    geometry_cmd.marker_path(resolve_dir, dig, "others").write_text("ok\n", encoding="utf-8")
+    if legacy:
+        geometry_cmd.save_proposal_cache(
+            site.cfg, dig, "Alpha", blank.state(conn, "Alpha"), geometry_cmd.ProposalCache([])
+        )
+    else:
+        geometry_cmd.proposal_cache_path(site.cfg, dig).unlink(missing_ok=True)
+    act, lines = blank.apply_if_clean(site.cfg, conn, args)
+    assert act is not None
+    assert not any("series check reused" in ln for ln in lines), lines
+    assert any("published files: checked 3, 2 clean hit(s)" in ln for ln in lines), lines
+
+
 @budget(load="db", seconds=30)
 def test_resolve_infill_call2_clean_records_in_2_calls_and_call3_legacy_cache_falls_back(site, tmp_path, monkeypatch):
-    """Clean cross-files record on Call 2; missing or legacy cache on Call 3 falls back to a full scan."""
+    """Single-file records on Call 2; clean other-file shows infill sanity check; legacy cache falls back."""
     box = (60, 60, 140, 120)
     mask_ok = images.mask_text(np.ones((60, 80), bool))
     target_pg = np.full((300, 300, 3), 255, np.uint8)
     target_pg[0, 0, 0] = 100
     _draw_mark(target_pg, box)
     ch = _write_pages(site, target_pg)
-    clean_pg = np.full((300, 300, 3), 255, np.uint8)
-    clean_pg[0, 0, 0] = 101
-    _publish_alpha(site, "clean.cbz", clean_pg)
     resolve_dir = _enter_resolve(tmp_path, monkeypatch)
 
+    # 1. With 0 other matching files, Call 2 records directly with no -others sheet.
     monkeypatch.setattr(
         badges,
         "find",
         lambda rgb, _b, _w: (
             badges.Finds([], [])
-            if rgb.shape[0] < 300 or rgb.shape[1] < 300
+            if rgb.shape[0] < 300 or rgb.shape[1] < 300 or int(rgb[0, 0, 0]) != 100
             else badges.Finds([_match_for(box, mask_ok, grad=0.90, ring_frac=0.99)], [])
         ),
     )
     args = blank.parse(f"{ch}:0", "60,60,140,120", None, None, blank.BlankOptions(infill=True))
     with closing(db.connect(site.cfg)) as conn:
         assert blank.apply_if_clean(site.cfg, conn, args)[0] is None  # Call 1
-        act2, lines2 = blank.apply_if_clean(site.cfg, conn, args)  # Call 2
-        assert act2 is not None
-        assert not any("-others" in ln for ln in lines2), lines2
+        act_single, lines_single = blank.apply_if_clean(site.cfg, conn, args)  # Call 2
+        assert act_single is not None
+        assert not any("-others" in ln for ln in lines_single), lines_single
         assert not list(resolve_dir.glob("*.ok"))
 
-        # Legacy cache lacking checked_*_ids triggers full scan on Call 3 without "series check reused".
-        conn.execute("DELETE FROM reach")
-        conn.execute("DELETE FROM act_row")
-        conn.execute("DELETE FROM decision_key")
-        conn.execute("DELETE FROM decision WHERE found_by = 'search'")
-        conn.execute("DELETE FROM act")
-        _, lines1 = blank.apply_if_clean(site.cfg, conn, args)
-        dig = next(ln.split("digest: ", 1)[1] for ln in lines1 if ln.startswith("digest: "))
-        geometry_cmd.marker_path(resolve_dir, dig, "others").write_text("ok\n", encoding="utf-8")
-        geometry_cmd.save_proposal_cache(
-            site.cfg, dig, "Alpha", blank.state(conn, "Alpha"), geometry_cmd.ProposalCache([])
-        )
-        act3, lines3 = blank.apply_if_clean(site.cfg, conn, args)
-        assert act3 is not None
-        assert not any("series check reused" in ln for ln in lines3), lines3
-        assert any("published files: checked 2, 1 clean hit(s)" in ln for ln in lines3), lines3
+        # 2. Clean other-file matches (1 flat, 1 infill): Call 2 shows infill sanity check, Call 3 reuses cache.
+        _clear_search_state(conn)
+        flat_pg, infill_pg = np.full((300, 300, 3), 255, np.uint8), np.full((300, 300, 3), 255, np.uint8)
+        flat_pg[0, 0, 0], infill_pg[0, 0, 0] = 101, 102
+        _publish_alpha(site, "clean_flat.cbz", flat_pg)
+        pf_infill = _publish_alpha(site, "clean_infill.cbz", infill_pg)
 
-        # Missing cache JSON on Call 3 also falls back to a full scan without "series check reused".
-        conn.execute("DELETE FROM reach")
-        conn.execute("DELETE FROM act_row")
-        conn.execute("DELETE FROM decision_key")
-        conn.execute("DELETE FROM decision WHERE found_by = 'search'")
-        conn.execute("DELETE FROM act")
-        geometry_cmd.marker_path(resolve_dir, dig, "preview").write_text("ok\n", encoding="utf-8")
-        geometry_cmd.marker_path(resolve_dir, dig, "others").write_text("ok\n", encoding="utf-8")
-        geometry_cmd.proposal_cache_path(site.cfg, dig).unlink(missing_ok=True)
-        act4, lines4 = blank.apply_if_clean(site.cfg, conn, args)
-        assert act4 is not None
-        assert not any("series check reused" in ln for ln in lines4), lines4
-        assert any("published files: checked 2, 1 clean hit(s)" in ln for ln in lines4), lines4
+        def _find_clean_others(rgb, _b, _w):
+            if rgb.shape[0] < 300 or rgb.shape[1] < 300:
+                return badges.Finds([], [])
+            tag = int(rgb[0, 0, 0])
+            if tag == 101:
+                return badges.Finds([_match_for(box, mask_ok, grad=0.60, ring_frac=0.99)], [])
+            if tag == 102:
+                return badges.Finds([], [_match_for(box, mask_ok, grad=0.80, ring_frac=0.50)])
+            return badges.Finds([_match_for(box, mask_ok, grad=0.90, ring_frac=0.99)], [])
+
+        monkeypatch.setattr(badges, "find", _find_clean_others)
+        monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: lambda prgb, _m: prgb)
+        _, lines1 = blank.apply_if_clean(site.cfg, conn, args)  # Call 1
+        dig = next(ln.split("digest: ", 1)[1] for ln in lines1 if ln.startswith("digest: "))
+        act2, lines2 = blank.apply_if_clean(site.cfg, conn, args)  # Call 2
+        assert act2 is None
+        assert any(
+            f"lowest-grad other-file sanity check (0 flagged): published file {pf_infill} page 0 grad=0.80" in ln
+            for ln in lines2
+        ), lines2
+        assert any("-others" in ln for ln in lines2), lines2
+        act2_confirm, lines2_confirm = blank.apply_if_clean(site.cfg, conn, args)  # Call 3
+        assert act2_confirm is not None
+        assert any("series check reused from previous call; 0 new file(s) checked" in ln for ln in lines2_confirm)
+        assert not list(resolve_dir.glob("*.ok"))
+
+        # 3 & 4. Legacy cache and missing cache both fall back to full scan on Call 3.
+        _assert_fallback_full_scan(site, conn, args, (resolve_dir, dig), legacy=True)
+        _assert_fallback_full_scan(site, conn, args, (resolve_dir, dig), legacy=False)
 
 
 @budget(load="pure")
