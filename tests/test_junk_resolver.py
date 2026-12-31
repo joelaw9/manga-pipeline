@@ -574,6 +574,38 @@ def test_resolve_run_idle_writes_last_success(site):
         assert db.meta_get(conn, "junk-resolve.last_success") is not None
 
 
+@budget(load="db")
+def test_junk_resolve_series_drains_only_those_series(site, monkeypatch):
+    with closing(db.connect(site.cfg)) as conn:
+        ids = {}
+        with db.transaction(conn):
+            for n, key in enumerate(("Alpha", "Beta", "Gamma")):
+                ids[key], pf_id, _ = _seed_series_and_file(conn, site.cfg, series_key=key)
+                sig = images.sig_to_str(images.signature(Image.fromarray(_banner_page(y=20 + 60 * n))))
+                dec = _seed_decision(conn, key, sig)
+                _seed_dossier_with_kept(conn, key, pf_id, "signature", sig, decision_id=dec)
+        batches: list[list[str]] = []
+
+        def batch(_cfg, _conn, _folder, items):
+            batches.append([it.series_key for it in items])
+            return False
+
+        monkeypatch.setattr(resolve_run, "_run_one_batch", batch)
+        resolve_run.run(site.cfg, conn)
+        resolve_run.run(site.cfg, conn, series_keys={"Alpha", "Gamma"})
+        resolve_run.run(site.cfg, conn, series_keys={"Delta"})
+    assert batches == [["Alpha", "Beta", "Gamma"], ["Alpha", "Gamma"]]
+
+    seen: list[object] = []
+    monkeypatch.setattr(resolve_run, "run", lambda *_a, **kw: seen.append(kw["series_keys"]))
+    with closing(db.connect(site.cfg)) as conn:
+        for argv in (["resolve"], ["resolve", "--series", str(ids["Alpha"]), str(ids["Beta"])]):
+            cli.junk_resolve(site.cfg, cli.parser().parse_args(["junk", *argv]), conn)
+        assert seen == [None, {"Alpha", "Beta"}]
+        with pytest.raises(workflow.Refused, match="series 999 not found"):
+            cli.junk_resolve(site.cfg, cli.parser().parse_args(["junk", "resolve", "--series", "999"]), conn)
+
+
 @budget(load="pure")
 def test_resolve_command_allows_only_resolver_tools(tmp_path):
     cfg_data: Any = {

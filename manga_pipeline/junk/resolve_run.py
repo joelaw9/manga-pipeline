@@ -25,7 +25,7 @@ import math
 import shutil
 import time
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -82,12 +82,17 @@ def command(cfg: config.Config, prefix: str, resolve_dir: Path) -> list[str]:
     return review_run.claude_command(cfg, allowed, [resolve_dir, candidates_dir])
 
 
-def _select_batch(conn: db.Connection, cfg: config.Config) -> list[resolver_store.WorklistItem]:
-    """Select unattempted non-`template` worklist items a series at a time (manual-only `template` items skipped)."""
+def _select_batch(
+    conn: db.Connection, cfg: config.Config, series_keys: Collection[str] | None
+) -> list[resolver_store.WorklistItem]:
+    """Select unattempted non-`template` worklist items a series at a time (manual-only `template` items skipped).
+
+    series_keys: only these series' items; None: every series'.
+    """
     batch = min(int(cfg["junk"]["review_batch"]), RESOLVE_BATCH)
     by_series: dict[str, list[resolver_store.WorklistItem]] = {}
     for item in resolver_store.worklist(conn, include_attempted=False):
-        if item.key_kind == "template":
+        if item.key_kind == "template" or (series_keys is not None and item.series_key not in series_keys):
             continue
         by_series.setdefault(item.series_key, []).append(item)
     out: list[resolver_store.WorklistItem] = []
@@ -442,8 +447,17 @@ def _run_one_batch(
     return not unreachable and not had_stale
 
 
-def run(cfg: config.Config, conn: db.Connection, *, scheduled: bool = False) -> None:
-    """Drain unattempted worklist items in back-to-back sessions; raises `ReviewError` when Claude fails."""
+def run(
+    cfg: config.Config,
+    conn: db.Connection,
+    *,
+    scheduled: bool = False,
+    series_keys: Collection[str] | None = None,
+) -> None:
+    """Drain unattempted worklist items (of `series_keys`, if given) in back-to-back sessions.
+
+    Raises `ReviewError` when Claude fails.
+    """
     if scheduled and (since := pause.paused(conn)) is not None:
         log.info("junk resolve: automation paused since %s: stopping before starting", since)
         return
@@ -465,7 +479,7 @@ def run(cfg: config.Config, conn: db.Connection, *, scheduled: bool = False) -> 
                     sessions,
                 )
                 return
-        items = _select_batch(conn, cfg)
+        items = _select_batch(conn, cfg, series_keys)
         if not items:
             if sessions == 0:
                 log.info("junk resolve: nothing on worklist")

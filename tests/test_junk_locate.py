@@ -1,5 +1,6 @@
 """`junk/locate.py`: the place of a resolver worklist item's mark, in the pixels `cut` and `blank` take."""
 
+import dataclasses
 import errno
 import io
 import json
@@ -24,6 +25,7 @@ from manga_pipeline.junk import (
     ocr,
     outcome,
     propose_lookup,
+    question_store,
     resolve_run,
     resolver_store,
     segment,
@@ -1016,3 +1018,114 @@ def test_locate_filters_dossier_removed_lines_with_cover_and_digest_check(site, 
         assert [p.page for p in f_mismatch.places] == [1, 2]
         assert f_mismatch.places[0].ring_frac is not None
         assert f_mismatch.places[0].ring_frac >= badges.RING_MIN
+
+
+def keep_picture(cfg, arr: np.ndarray, name: str = "kept") -> str:
+    """Keep `arr` as a decision's unit picture; return the folder's name."""
+    folder = config.abs_path(cfg["paths"]["candidates"]) / question_store.DECIDED / name
+    folder.mkdir(parents=True)
+    Image.fromarray(arr).save(folder / "unit.png")
+    return name
+
+
+NO_UNIT_KEY = images.sig_to_str(images.signature(Image.fromarray(art(99, 400, 90))))
+PICTURE_MARK = (120, 700, 280, 740)
+
+
+def locate_by_picture(site, tmp_path: Path, pages: Sequence[np.ndarray], picture: np.ndarray | None, count: int = 1):
+    """Locate `count` items whose key matches no unit of a file of `pages`, with a kept picture."""
+    cbz = config.abs_path(site.cfg["paths"]["library"]) / "Alpha" / "Alpha.cbz"
+    write_cbz(cbz, [(f"{n:03}.png", p) for n, p in enumerate(pages, 1)])
+    name = None if picture is None else keep_picture(site.cfg, picture)
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with closing(db.connect(site.cfg)) as conn:
+        fid = publish(conn, site.cfg, cbz)
+        items = [item(fid, NO_UNIT_KEY)._replace(decision_images=name)] * count
+        return locate.locate(site.cfg, conn, items, tmp_path / "work", dest)
+
+
+@budget(load="db")
+def test_an_item_no_unit_matches_is_found_by_its_kept_picture(site, tmp_path, monkeypatch):
+    page = marked(3, PICTURE_MARK)
+    shrunk: list[int] = []
+    real = locate.cv2.resize
+    monkeypatch.setattr(locate.cv2, "resize", lambda im, size, **kw: (shrunk.append(size[0]), real(im, size, **kw))[1])
+    pages = [art(2), page, art(4)]
+    first, second = locate_by_picture(site, tmp_path, pages, page[500:900], count=2)
+    for found in (first, second):
+        (place,) = found.places
+        assert place.page == 1
+        assert np.abs(np.subtract(place.box, PICTURE_MARK)).max() <= 3
+    pictures = 2
+    assert shrunk.count(locate.PICTURE_W) == len(pages) + pictures, "the file's pages are read for the search once"
+
+
+@budget(load="db")
+@pytest.mark.parametrize("case", ["another picture", "2 places", "no picture", "flat", "taller than every page"])
+def test_a_kept_picture_without_exactly_1_place_leaves_the_item_not_found(site, tmp_path, case):
+    page = marked(3, PICTURE_MARK)
+    pages = [art(2), page, art(4)]
+    picture: np.ndarray | None = page[500:900]
+    if case == "another picture":
+        picture = marked(8, PICTURE_MARK)[500:900]
+    elif case == "2 places":
+        pages.append(page)
+    elif case == "no picture":
+        picture = None
+    elif case == "flat":
+        picture = np.full((400, 400, 3), 128, np.uint8)
+    else:
+        pages, picture = [p[600:900] for p in pages], page[500:900]
+    (found,) = locate_by_picture(site, tmp_path, pages, picture)
+    assert found.reason == "no unit of its file matches its key"
+
+
+@budget(load="db")
+@pytest.mark.parametrize("with_block", [True, False])
+def test_a_leaf_under_the_kept_picture_is_read_only_without_a_block(site, tmp_path, monkeypatch, with_block):
+    real_cut = segment.segment_chapter
+    read: list[tuple[int, int]] = []
+
+    def with_a_leaf(*args, **kwargs):
+        seg = real_cut(*args, **kwargs)
+        hit = next(u for u in seg.units if u["rows"] == (1200, 2400))
+        leaf: segment.Unit = {**hit, "id": 999, "kind": "leaf", "rows": (1850, 1990)}
+        others = [u for u in seg.units if with_block or u is not hit]
+        return dataclasses.replace(seg, units=(*others, leaf))
+
+    monkeypatch.setattr(segment, "segment_chapter", with_a_leaf)
+    real = canvas.render_rows
+    monkeypatch.setattr(canvas, "render_rows", lambda cv, a, b: (read.append((a, b)), real(cv, a, b))[1])
+    page = marked(3, PICTURE_MARK)
+    (found,) = locate_by_picture(site, tmp_path, [art(2), page, art(4)], page[600:850])
+    assert [p.page for p in found.places] == [1]
+    assert set(read) == {(1200, 2400) if with_block else (1850, 1990)}
+
+
+@budget(load="pure")
+def test_picture_hits_on_1_page_are_apart_by_half_the_pictures_height():
+    page = np.random.default_rng(1).integers(0, 255, (300, locate.PICTURE_W), np.uint8)
+    picture = page[100:140].copy()
+    assert locate.picture_hits([page], picture) == [(0, 100)], "the rows beside a place are the same place"
+    page[200:240] = picture
+    assert sorted(locate.picture_hits([page], picture)) == [(0, 100), (0, 200)]
+
+
+@budget(load="db")
+def test_a_picture_found_unit_with_every_line_covered_is_not_reported_as_covered(site, tmp_path, monkeypatch):
+    monkeypatch.setattr(locate, "_filter_template_covered", lambda *_a: ([], (7,)))
+    page = marked(3, PICTURE_MARK)
+    (found,) = locate_by_picture(site, tmp_path, [art(2), page], page[500:900])
+    assert not found.covered_by, "covered_by would settle the item with nobody looking"
+    assert found.reason == "every site line where its kept picture was found is already covered"
+
+
+@budget(load="db")
+def test_a_share_gone_during_the_picture_search_ends_the_locate(site, tmp_path, monkeypatch):
+    def gone(*_a):
+        raise OSError(errno.EIO, "the share is gone")
+
+    monkeypatch.setattr(question_store, "kept_images", gone)
+    with pytest.raises(workflow.Unreachable):
+        locate_by_picture(site, tmp_path, [art(2)], None)
