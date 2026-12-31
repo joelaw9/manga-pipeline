@@ -1,11 +1,11 @@
 """Where the mark of a resolver worklist item lies (SPEC "Junk decisions", The resolver: Place).
 
 A worklist item holds a key and a published file, not a position. Each item's sample file is cut into units again,
-every unit matching the item is read with the primary OCR, and the lines naming a site are checked against the series'
-active search templates (filtering out lines already covered); remaining lines become places: a page, a box in that
-page's own pixels, grown over the banner's other lines between them, and a picture. When every matching unit has site
-lines and all are covered, no pictures are drawn and `covered_by` lists the covering decision IDs. `locate.py` changes
-no decision.
+every unit matching the item (when none does, the rows where its kept picture is found) is read with the primary OCR,
+and the lines naming a site are checked against the series' active search templates (filtering out lines already
+covered); remaining lines become places: a page, a box in that page's own pixels, grown over the banner's other lines
+between them, and a picture. When every matching unit has site lines and all are covered, no pictures are drawn and
+`covered_by` lists the covering decision IDs. `locate.py` changes no decision.
 """
 
 import logging
@@ -35,6 +35,7 @@ from manga_pipeline.junk import (
     outcome,
     propose,
     propose_lookup,
+    question_store,
     resolver_store,
     segment,
     sheet_draw,
@@ -47,6 +48,11 @@ SLIVER_SHARE = 0.2  # a line's part on a page is dropped when it is under this s
 COVER_SHARE = 0.85  # share of a projected line's area covered by active template masks/bands to skip it
 MAX_PLACES = 3  # places given per item, top first
 MARGIN = 300  # px of the page shown around a place
+PICTURE_W = 200  # px wide a kept picture and the pages are compared at
+PICTURE_ROWS = 400  # rows of the kept picture searched for, from its top; the rest is compared in parts this tall
+PICTURE_SLACK = 2  # rows, at PICTURE_W, a picture's scaling may shift it by
+PICTURE_MIN = 0.90  # correlation at which the kept picture is found: foreign pages reach 0.803 at most
+PICTURE_FLAT_STD = 2.0  # a picture whose luma varies no more than this is not searched
 
 type Box = tuple[int, int, int, int]
 
@@ -84,6 +90,7 @@ class _File(NamedTuple):
     from_original: bool
     undoable: bool
     removed_by_page: Mapping[int, Sequence[tuple[int, int]]]
+    greys: list[NDArray[np.uint8]]  # its pages as `_grey` gives them, filled at the first picture search
 
 
 class _UnitLine(NamedTuple):
@@ -250,6 +257,81 @@ def _matches(seg: segment.SegmentResult, item: resolver_store.WorklistItem) -> l
     return sorted(matched, key=lambda u: 0 if u["signature"] == item.key_value else 1)
 
 
+def _grey(im: Image.Image) -> NDArray[np.uint8]:
+    """Return an image in grey, PICTURE_W px wide."""
+    grey = np.asarray(im.convert("L"))
+    size = (PICTURE_W, max(1, round(grey.shape[0] * PICTURE_W / grey.shape[1])))
+    return np.asarray(cv2.resize(grey, size, interpolation=cv2.INTER_AREA), dtype=np.uint8)
+
+
+def picture_hits(pages: Sequence[NDArray[np.uint8]], picture: NDArray[np.uint8]) -> list[tuple[int, int]]:
+    """Return the places (page position, top row) correlating with a picture at PICTURE_MIN, at most 2 per page.
+
+    A page's second place starts more than half the picture's height from its first.
+    """
+    if float(picture.std()) <= PICTURE_FLAT_STD:
+        return []
+    out: list[tuple[int, int]] = []
+    half = len(picture) // 2
+    for pos, page in enumerate(pages):
+        if len(page) < len(picture):
+            continue
+        scores = np.nan_to_num(cv2.matchTemplate(page, picture, cv2.TM_CCOEFF_NORMED)[:, 0], posinf=0.0, neginf=0.0)
+        for _ in range(2):
+            y = int(scores.argmax())
+            if scores[y] < PICTURE_MIN:
+                break
+            out.append((pos, y))
+            scores[max(0, y - half) : y + half + 1] = -1.0
+    return out
+
+
+def _holds_picture(page: NDArray[np.uint8], picture: NDArray[np.uint8], y: int) -> bool:
+    """Return whether a page holds the whole picture from row y: every part of it correlates at PICTURE_MIN there.
+
+    The parts are equal and at most PICTURE_ROWS tall, so 1 changed part is not averaged away; a flat one is refused.
+    """
+    if y + len(picture) > len(page) + PICTURE_SLACK:
+        return False
+    for part in np.array_split(picture, math.ceil(len(picture) / PICTURE_ROWS)):
+        window = page[max(0, y - PICTURE_SLACK) : y + len(part) + PICTURE_SLACK]
+        if float(part.std()) <= PICTURE_FLAT_STD:
+            return False
+        scores = cv2.matchTemplate(window, part[: len(window)], cv2.TM_CCOEFF_NORMED)
+        if np.nan_to_num(scores, posinf=0.0, neginf=0.0).max() < PICTURE_MIN:
+            return False
+        y += len(part)
+    return True
+
+
+def _picture_rows(cfg: config.Config, file: _File, item: resolver_store.WorklistItem) -> strip.Rows | None:
+    """Return the canvas rows the item's kept picture covers in its file; None when not at exactly 1 place."""
+    with workflow.share_errors():
+        kept = question_store.kept_images(cfg, item.decision_images)
+        if kept == "none":
+            return None
+        try:
+            picture = _grey(strip.open_page(Path(kept) / "unit.png"))
+        except images.DECODE_ERRORS as e:
+            if errors.is_share_error(e):
+                raise
+            log.warning("junk resolve: the kept picture %s cannot be read: %s", item.decision_images, e)
+            return None
+    cv = file.seg.cv
+    if not file.greys:
+        file.greys.extend(_grey(strip.open_page(p["path"])) for p in cv.pages)
+    hits = picture_hits(file.greys, picture[:PICTURE_ROWS])
+    if len(hits) != 1:
+        return None
+    ((pos, y),) = hits
+    grey = file.greys[pos]
+    if not _holds_picture(grey, picture, y):
+        return None
+    p = cv.pages[pos]
+    scale = p["th"] / len(grey)
+    return p["top"] + math.floor(y * scale), p["top"] + min(p["th"], math.ceil((y + len(picture)) * scale))
+
+
 def _draw(page: Image.Image, box: Box, dest: Path) -> None:
     """Write the place's picture: the box in red with MARGIN px around it, and rulers in the page's own pixels."""
     x0, y0, x1, y1 = box
@@ -305,17 +387,16 @@ def _open(cfg: config.Config, conn: db.Connection, file_id: int, work: Path) -> 
         if errors.is_share_error(e):
             raise
         return f"a page cannot be decoded: {type(e).__name__}"
-    return _File(seg, pages.indexes, from_original, undoable, removed_by_page)
+    return _File(seg, pages.indexes, from_original, undoable, removed_by_page, [])
 
 
-def _projected_lines(cfg: config.Config, cv: canvas.Canvas, units: Sequence[segment.Unit]) -> _UnitText:
-    """Read the units' unsuppressed text lines, projected onto their pages."""
+def _projected_lines(cfg: config.Config, cv: canvas.Canvas, units: Sequence[strip.Rows]) -> _UnitText:
+    """Read the unsuppressed text lines in each unit's canvas rows, projected onto their pages."""
     words = cfg["junk"]
     site: list[_UnitLine] = []
     other: list[_UnitLine] = []
     missing_site = False
-    for unit in units:
-        top, end = unit["rows"]
+    for top, end in units:
         found = len(site)
         for (x0, y0, x1, y1), line in ocr.boxes(
             canvas.render_rows(cv, top, end), words["ocr_device"], ocr.models_dir(cfg)
@@ -397,12 +478,30 @@ def _find(
     stem: Path,
     cov_ctx: _CoverageCtx,
 ) -> Found:
-    """Return an item's uncovered places on its opened file, or `covered_by` when all matching units are covered."""
-    units = _matches(file.seg, item)
-    if not units:
-        return _not_found("no unit of its file matches its key")
+    """Return an item's uncovered places in its matching units, else in the rows of its kept picture."""
     cv = file.seg.cv
-    text = _projected_lines(cfg, cv, units)
+    units = _matches(file.seg, item)
+    if units:
+        return _places(file, item, stem, cov_ctx, _projected_lines(cfg, cv, [u["rows"] for u in units]))
+    rows = _picture_rows(cfg, file, item)
+    if rows is None:
+        return _not_found("no unit of its file matches its key")
+    found = _places(file, item, stem, cov_ctx, _projected_lines(cfg, cv, [rows]))
+    if found.places:
+        return found
+    # `covered_by` settles the item with nobody looking: a picture's place is not certain enough for that.
+    reason = found.reason or "every site line of its kept picture is already covered"
+    at = canvas.box_to_pages(cv, (0, rows[0], cv.width, rows[1]))[0]
+    return _not_found(
+        f"{reason}; its kept picture was found on page {file.indexes[at.page]} from page row {at.box[1]} to {at.box[3]}"
+    )
+
+
+def _places(
+    file: _File, item: resolver_store.WorklistItem, stem: Path, cov_ctx: _CoverageCtx, text: _UnitText
+) -> Found:
+    """Return the places of read units' uncovered site lines, or `covered_by` when all their lines are covered."""
+    cv = file.seg.cv
     if not text.site:
         return _not_found("no text line of its unit names a site")
     projected = _filter_dossier_removed(text.site, file)

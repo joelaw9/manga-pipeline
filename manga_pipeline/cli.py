@@ -1049,20 +1049,28 @@ def junk_blank(cfg: config.Config, args: argparse.Namespace, conn: db.Connection
     log.info("junk act %s: %s", act, blank.command_text(request))
 
 
+def _rules_key(conn: db.Connection, series_id: int) -> str:
+    """Return a series' rules key; Refused for an unknown series or one without a key."""
+    row = conn.execute("SELECT rules_key FROM series WHERE id = %s", (series_id,)).fetchone()
+    if row is None or not row["rules_key"]:
+        msg = f"series {series_id} not found or has no rules_key"
+        raise workflow.Refused(msg)
+    return str(row["rules_key"])
+
+
 def junk_resolve(cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
     """Run Claude's geometry resolver (`junk resolve`)."""
-    resolve_run.run(cfg, locked_connection(conn), scheduled=args.scheduled)
+    locked = locked_connection(conn)
+    keys = None if args.series is None else {_rules_key(locked, sid) for sid in args.series}
+    resolve_run.run(cfg, locked, scheduled=args.scheduled, series_keys=keys)
 
 
 def junk_resolve_retry(_cfg: config.Config, args: argparse.Namespace, conn: db.Connection | None) -> None:
     """Clear `resolver_attempt` rows at the current `METHOD_VERSION` for a series/key (`junk resolve-retry`)."""
     locked = locked_connection(conn)
-    series = locked.execute("SELECT id, rules_key FROM series WHERE id = %s", (args.series_id,)).fetchone()
-    if series is None or not series["rules_key"]:
-        msg = f"series {args.series_id} not found or has no rules_key"
-        raise workflow.Refused(msg)
-    cleared = resolver_store.clear_attempt(locked, str(series["rules_key"]), key_value=args.key)
-    print(f"cleared {cleared} resolver attempt(s) for series {args.series_id} ({series['rules_key']})")
+    key = _rules_key(locked, args.series_id)
+    cleared = resolver_store.clear_attempt(locked, key, key_value=args.key)
+    print(f"cleared {cleared} resolver attempt(s) for series {args.series_id} ({key})")
 
 
 def junk_resolve_record(cfg: config.Config, args: argparse.Namespace) -> None:
@@ -1093,11 +1101,7 @@ def junk_worklist(cfg: config.Config, args: argparse.Namespace) -> None:
     with closing(db.read_only(cfg)) as conn:
         skey: str | None = None
         if args.series is not None:
-            row = conn.execute("SELECT id, rules_key FROM series WHERE id = %s", (args.series,)).fetchone()
-            if row is None or not row["rules_key"]:
-                msg = f"series {args.series} not found or has no rules_key"
-                raise workflow.Refused(msg)
-            skey = str(row["rules_key"])
+            skey = _rules_key(conn, args.series)
         items = resolver_store.worklist(conn, series_key=skey, include_attempted=args.all)
     if not items:
         print("worklist is empty")
@@ -1422,6 +1426,9 @@ def _junk_no_train_command(no_train: argparse.ArgumentParser) -> None:
 def _junk_resolve_commands(add_parser: Callable[..., argparse.ArgumentParser]) -> None:
     """Add `junk resolve`, `junk resolve-retry`, `junk resolve-record`, and `junk worklist` subparsers."""
     resolve_ = add_parser("resolve", help="let Claude resolve kept worklist geometry (claude -p)")
+    resolve_.add_argument(
+        "--series", type=int, nargs="+", action="extend", metavar="SERIES_ID", help="only these series' marks"
+    )
     resolve_.set_defaults(command="junk resolve")
     res_retry = add_parser(
         "resolve-retry",
@@ -1739,6 +1746,16 @@ def _sigterm_guard() -> Generator[None]:
         signal.signal(signal.SIGTERM, prior)
 
 
+def _check_targets(p: argparse.ArgumentParser, args: argparse.Namespace) -> None:
+    """Exit 2 for a scheduled run that names its series or chapters: those are for runs by hand."""
+    if not args.scheduled:
+        return
+    if args.command == "process" and (args.series is not None or args.chapter is not None):
+        p.error("--scheduled cannot be combined with --series or --chapter")
+    if args.command == "junk resolve" and args.series is not None:
+        p.error("--scheduled cannot be combined with --series")
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run the command line's command; return its exit code.
 
@@ -1755,8 +1772,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     command = COMMANDS[args.command]
     if args.scheduled and not command.automated:
         p.error(f"--scheduled is only for the commands the timers and tasks start, not {args.command}")
-    if args.command == "process" and args.scheduled and (args.series is not None or args.chapter is not None):
-        p.error("--scheduled cannot be combined with --series or --chapter")
+    _check_targets(p, args)
     cfg = _machine_settings(p, command, args)
     conns: list[db.Connection] = []
     with _sigterm_guard():

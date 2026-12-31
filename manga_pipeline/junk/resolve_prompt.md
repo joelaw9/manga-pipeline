@@ -140,6 +140,8 @@ This is a non-interactive headless run: never ask whether to continue, and proce
    - No mark shown, or `place: not found`: when the reason is `all site lines are already removed`, inspect the
      `decided_unit` image read in Turn 1 — if it shows no non-text logo or badge, record `no_safe_geometry` directly
      without running `seams` (fall back to `seams`/`inspect` if `decided_unit` is absent or shows a non-OCR mark).
+     When the reason names the page and rows of its kept picture, start with `inspect --file FILE_ID PAGE --rulers
+     --rows START:END` on them (native page rows, never for `seams` or a strip `cut`): the mark is there.
      Otherwise run `seams --file` first using the manifest's `target:` line
      (`zone=first`/`zone=last` maps to `head`/`tail`; `page_rows=` are native page rows, not strip rows) and skip any
      rows washed grey / marked `already removed` visually (never cut ranges washed grey or `already removed`).

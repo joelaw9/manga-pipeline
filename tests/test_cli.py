@@ -1157,6 +1157,7 @@ def test_process_cli_repeated_target_flags_extend_list():
     [
         ["--scheduled", "process", "--series", "1"],
         ["--scheduled", "process", "--chapter", "1"],
+        ["--scheduled", "junk", "resolve", "--series", "1"],
         ["process", "--series", "1", "--chapter", "2"],
     ],
 )
