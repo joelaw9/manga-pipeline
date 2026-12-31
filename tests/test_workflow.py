@@ -4,6 +4,7 @@ Claim by priority, outcomes, attempt limit, needs_human, share errors, guarded o
 records.
 """
 
+import dataclasses
 import errno
 import socket
 from contextlib import closing
@@ -12,7 +13,7 @@ from datetime import timedelta
 import psycopg
 import pytest
 
-from manga_pipeline import config, db, errors, export, incidents, intake, notify, pause, status, workflow
+from manga_pipeline import config, db, errors, export, incidents, intake, lock, notify, pause, status, workflow
 from manga_pipeline.db import sql
 from manga_pipeline.junk import ocr, scan_store, segment
 from manga_pipeline.metadata import sources as metadata_sources
@@ -1622,3 +1623,133 @@ def test_intake_and_export_finally_raises_db_error_when_not_failed(tmp_path, mon
             target = export.work
         with pytest.raises(db.LockNotAvailable, match="cleanup lock timeout"):
             target(ctx)
+
+
+@budget(load="db")
+def test_context_rejects_both_target_series_and_target_chapters(ctx):
+    with pytest.raises(ValueError, match="target_series"):
+        dataclasses.replace(ctx, target_series=(1,), target_chapters=(2,))
+
+
+@budget(load="db")
+def test_claim_filters_by_target_series(ctx):
+    alpha = add_series(ctx.conn, "Alpha", "kavita")
+    beta = add_series(ctx.conn, "Beta", "kavita")
+    gamma = add_series(ctx.conn, "Gamma", "kavita")
+    add_chapter(ctx.conn, alpha, "a1", "junk", number=1)
+    b1 = add_chapter(ctx.conn, beta, "b1", "junk", number=1)
+    g1 = add_chapter(ctx.conn, gamma, "g1", "junk", number=1)
+
+    targeted = dataclasses.replace(ctx, target_series=(beta, gamma))
+    assert present(workflow.claim(targeted, ("junk",)))["id"] == b1, "skips untargeted higher-priority Alpha"
+    with db.transaction(ctx.conn):
+        ctx.conn.execute("UPDATE chapter SET status = 'done', claimed_by = NULL WHERE id = %s", (b1,))
+    assert present(workflow.claim(targeted, ("junk",)))["id"] == g1
+    with db.transaction(ctx.conn):
+        ctx.conn.execute("UPDATE chapter SET status = 'done', claimed_by = NULL WHERE id = %s", (g1,))
+    assert workflow.claim(targeted, ("junk",)) is None, "Alpha remains untouched"
+
+    with pytest.raises(ValueError, match="targeted Context"):
+        workflow.claim(targeted, ("junk",), series_id=alpha)
+
+
+@budget(load="db")
+def test_claim_filters_by_target_chapters_and_scopes_gates(ctx):
+    series = scan_series(ctx, "S")
+    c1 = junk(ctx, series, "c1", scanned=True)
+    c2 = junk(ctx, series, "c2", scanned=False)
+    c3 = junk(ctx, series, "c3", scanned=False)
+
+    # Single targeted chapter: scanned c1 is not held back by unscanned siblings c2/c3.
+    one = dataclasses.replace(ctx, target_chapters=(c1,))
+    assert present(workflow.claim(one, ("junk", "convert")))["id"] == c1
+    with db.transaction(ctx.conn):
+        ctx.conn.execute(
+            "UPDATE chapter SET stage = 'convert', status = 'ready', claimed_by = NULL WHERE id = %s",
+            (c1,),
+        )
+    assert present(workflow.claim(one, ("junk", "convert")))["id"] == c1, "convert gate ignores untargeted siblings"
+    with db.transaction(ctx.conn):
+        ctx.conn.execute(
+            "UPDATE chapter SET stage = 'junk', status = 'ready', claimed_by = NULL WHERE id = %s",
+            (c1,),
+        )
+
+    # 2 targeted chapters: unscanned c2 still holds back scanned c1 (while untargeted c3 does not).
+    two = dataclasses.replace(ctx, target_chapters=(c1, c2))
+    assert present(workflow.claim(two, ("junk", "convert")))["id"] == c2
+    with db.transaction(ctx.conn):
+        ctx.conn.execute("UPDATE chapter SET status = 'ready', claimed_by = NULL WHERE id = %s", (c2,))
+        _save_test_scan(ctx.conn, c2, series, "c2")
+    assert present(workflow.claim(two, ("junk", "convert")))["id"] == c1, "untargeted unscanned c3 does not block c1"
+    with db.transaction(ctx.conn):
+        ctx.conn.execute(
+            "UPDATE chapter SET stage = 'convert', status = 'ready', claimed_by = NULL WHERE id = %s",
+            (c1,),
+        )
+    assert present(workflow.claim(two, ("junk", "convert")))["id"] == c2, (
+        "convert gate still holds c1 behind targeted junk chapter c2"
+    )
+
+    # Active claim by another owner on an untargeted sibling still blocks the series.
+    with db.transaction(ctx.conn):
+        ctx.conn.execute("UPDATE chapter SET status = 'ready', claimed_by = NULL WHERE id = %s", (c2,))
+        ctx.conn.execute("UPDATE chapter SET status = 'claimed', claimed_by = 'process@other' WHERE id = %s", (c3,))
+    with db.open_connection(ctx.cfg) as other_conn, lock.held(other_conn, ("process@other",)):
+        assert workflow.claim(one, ("junk", "convert")) is None, "concurrency exclusion still holds"
+
+
+@budget(load="db")
+def test_end_waits_filters_by_target_series_and_target_chapters(ctx):
+    s1 = add_series(ctx.conn, "Alpha", "kavita")
+    s2 = add_series(ctx.conn, "Beta", "kavita")
+    c1 = add_chapter(ctx.conn, s1, "a1", "junk", number=1)
+    c2 = add_chapter(ctx.conn, s2, "b1", "junk", number=1)
+    c3 = add_chapter(ctx.conn, s2, "b2", "junk", number=2)
+    with db.transaction(ctx.conn):
+        ctx.conn.execute("UPDATE chapter SET status = 'waiting', waiting_on = 'junk_decision'")
+
+    by_chapter = dataclasses.replace(ctx, target_chapters=(c2,))
+    assert workflow.end_waits(by_chapter, "junk_decision", lambda _c, _r: True) == 1
+    statuses = dict(ctx.conn.execute("SELECT id, status FROM chapter").fetchall())
+    assert statuses == {c1: "waiting", c2: "ready", c3: "waiting"}
+
+    by_series = dataclasses.replace(ctx, target_series=(s2,))
+    assert workflow.end_waits(by_series, "junk_decision", lambda _c, _r: True) == 1
+    statuses = dict(ctx.conn.execute("SELECT id, status FROM chapter").fetchall())
+    assert statuses == {c1: "waiting", c2: "ready", c3: "ready"}
+
+
+@budget(load="db")
+def test_run_part_skips_meta_records_when_targeted(ctx):
+    s1 = add_series(ctx.conn, "Alpha", "kavita")
+    c1 = add_chapter(ctx.conn, s1, "a1", "junk", number=1)
+    prior = {
+        f"{ctx.owner}.last_start": "2026-01-01T00:00:00+00:00",
+        f"{ctx.owner}.last_end": "2026-01-01T00:05:00+00:00",
+        f"{ctx.owner}.last_result": "ok",
+        f"{ctx.owner}.last_success": "2026-01-01T00:05:00+00:00",
+    }
+    with db.transaction(ctx.conn):
+        db.meta_set_many(ctx.conn, list(prior.items()))
+        ctx.conn.execute("UPDATE chapter SET status = 'claimed', claimed_by = %s WHERE id = %s", (ctx.owner, c1))
+
+    targeted = dataclasses.replace(ctx, target_series=(s1,))
+    workflow.run_part(targeted, lambda _ctx: None)
+    got = dict(ctx.conn.execute("SELECT key, value FROM meta WHERE key LIKE %s", (f"{ctx.owner}.%",)).fetchall())
+    assert got == prior, "successful targeted run leaves existing meta run records intact"
+    assert ctx.conn.execute("SELECT status, claimed_by FROM chapter WHERE id = %s", (c1,)).fetchone()[:] == (
+        "ready",
+        None,
+    ), "still releases own dead claims"
+
+    def boom(_ctx):
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        workflow.run_part(targeted, boom)
+    got_after_err = dict(
+        ctx.conn.execute("SELECT key, value FROM meta WHERE key LIKE %s", (f"{ctx.owner}.%",)).fetchall()
+    )
+    assert got_after_err == prior, "failed targeted run also leaves existing meta run records intact"
