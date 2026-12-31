@@ -88,7 +88,7 @@ def _ctx(
                 ((300, 68, 410, 94), "READ AT"),
                 ((290, 138, 480, 162), "TO SUPPORT US!"),
             ],
-            False,
+            True,
         ),
         ("likemanga", [((300, 100, 520, 132), "likemanga.io")], True),
         ("likemanga", [((300, 100, 520, 132), "ljkemanga.jo")], True),
@@ -130,7 +130,7 @@ def _ctx(
         "violet-com",
         "madara",
         "madara-companion",
-        "drake-lines",
+        "drake-pill",
         "likemanga-lines",
         "likemanga-ocr-typo-jo",
         "likemanga-space-ink",
@@ -500,18 +500,50 @@ def test_likemanga_line_below_a_seam_is_painted_from_row_4(tmp_path: Path, gap: 
 
 @budget(load="fs")
 @pytest.mark.parametrize(
-    ("top", "off_px", "first_row"),
-    [(0, 25, 0), (0, 27, 4), (0, None, 4), (1, 0, 4)],
-    ids=["89-percent-plain", "88-percent-plain", "art", "read-below-row-0"],
+    ("top", "curr_off_px", "prev_off_px", "first_row"),
+    [
+        (0, 11, None, 0),
+        (0, 12, None, 4),
+        (0, 25, 0, 0),
+        (0, 27, 0, 4),
+        (0, 20, 11, 0),
+        (0, 20, 12, 4),
+        (0, None, 0, 4),
+        (1, 0, None, 0),
+        (1, 27, 0, 4),
+        (6, 0, None, 0),
+        (10, 0, None, 2),
+        (10, None, 0, 4),
+    ],
+    ids=[
+        "top0-95pct-plain-art-prev",
+        "top0-94pct-plain-art-prev",
+        "top0-89pct-plain-plain-prev",
+        "top0-88pct-plain-plain-prev",
+        "top0-91pct-curr-95pct-prev",
+        "top0-91pct-curr-94pct-prev",
+        "top0-art-plain-prev",
+        "top1-plain",
+        "top1-88pct-plain-held",
+        "top6-plain",
+        "top10-plain",
+        "top10-art",
+    ],
 )
-def test_likemanga_line_read_from_row_0_below_a_seam_is_painted_from_row_0_on_plain_ground(
-    tmp_path: Path, top: int, off_px: int | None, first_row: int
+def test_likemanga_line_below_a_seam_uses_plain_ground_clearance(
+    tmp_path: Path, top: int, curr_off_px: int | None, prev_off_px: int | None, first_row: int
 ):
-    """Lettering tops above row 4 are painted too, but only where 89 % of those rows is 1 colour: art has to join."""
+    """Rows 0..3 start above row 4 (at max(0, ly0 - 8)) only when plain (95 %, or 89 % with 95 % plain prev)."""
     seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, 500))])
-    if off_px is not None:
+    if prev_off_px is not None:
+        prev = Image.new("RGB", (800, 500), (255, 255, 255))
+        if prev_off_px > 0:
+            prev.paste((215, 215, 215), (310, 496, 310 + prev_off_px, 500))  # 40 levels off white
+        prev.save(seg.cv.pages[0]["path"])
+    if curr_off_px is not None:
         page = Image.new("RGB", (800, 500), (255, 255, 255))
-        page.paste((215, 215, 215), (310, 0, 310 + off_px, 4))  # of the 236 px painted; too light for edge ink
+        if curr_off_px > 0:
+            page.paste((215, 215, 215), (310, 0, 310 + curr_off_px, 4))  # 40 levels off white; not edge ink
         page.save(seg.cv.pages[1]["path"])
     unit = seg.units[0]
     unit["rows"] = (0, 1000)
@@ -521,26 +553,71 @@ def test_likemanga_line_read_from_row_0_below_a_seam_is_painted_from_row_0_on_pl
 
 
 @budget(load="fs")
+def test_likemanga_line_at_row_12_below_seam_skips_seam_check(tmp_path: Path):
+    """At top=12 (ry0=4), `_first_painted_row` is skipped so the previous page is never opened."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, 500))])
+    curr = Image.new("RGB", (800, 500), (255, 255, 255))
+    curr.paste((215, 215, 215), (310, 0, 330, 4))  # 91.5 % plain, would open page 0 if seam check ran
+    curr.save(seg.cv.pages[1]["path"])
+    Path(seg.cv.pages[0]["path"]).unlink()
+    unit = seg.units[0]
+    unit["rows"] = (0, 1000)
+    res = ocr_stamps.find_stamps(seg.cv, unit, [((300, 512, 520, 545), "LIKEMANGA.IO")], _ctx())
+    assert res.refused is None
+    assert [(m.page, m.box) for m in res.matches] == [(1, (292, 4, 528, 53))]
+
+
+@budget(load="fs")
 @pytest.mark.parametrize(
-    ("box", "text", "mark"),
-    [
-        ((112, 7567, 328, 7596), "violetscans.org", (0, 7522, 386, 7620)),
-        ((94, 3826, 294, 3861), "nightscans.org", (14, 3808, 332, 3880)),
-        ((669, 329, 736, 349), "bibimanga.com", (608, 262, 738, 375)),
-    ],
-    ids=["violet", "nightscans", "bibimanga"],
+    ("inside_plain", "first_row"),
+    [(True, 0), (False, 4)],
+    ids=["plain-only-in-scaled-span", "art-in-scaled-span"],
 )
-def test_pill_mask_clears_the_whole_mark(tmp_path: Path, box: images.Box, text: str, mark: images.Box):
+def test_likemanga_seam_prev_page_width_scaling(tmp_path: Path, *, inside_plain: bool, first_row: int):
+    """A 91.5 % plain seam checks the previous page's bottom 4 rows scaled to that page's width."""
+    # Two 800-wide pages set canvas modal width to 800, so page 0 (400x500) scales to top=0..1000.
+    seg = _make_seg(tmp_path, [("001.png", (400, 500)), ("002.png", (800, 500)), ("003.png", (800, 500))])
+    rng = np.random.default_rng(17)
+    if inside_plain:
+        prev_arr = rng.integers(40, 200, size=(500, 400, 3), dtype=np.uint8)
+        prev_arr[496:500, 146:264] = 255  # scaled [292, 528] * 400 / 800
+    else:
+        prev_arr = np.full((500, 400, 3), 255, dtype=np.uint8)
+        prev_arr[496:500, 146:264] = rng.integers(40, 200, size=(4, 118, 3), dtype=np.uint8)
+    Image.fromarray(prev_arr, "RGB").save(seg.cv.pages[0]["path"])
+    curr = Image.new("RGB", (800, 500), (255, 255, 255))
+    curr.paste((215, 215, 215), (310, 0, 330, 4))  # 80 / 944 off -> 91.5 % plain, in [0.89, 0.95)
+    curr.save(seg.cv.pages[1]["path"])
+    unit = seg.units[0]
+    unit["rows"] = (1000, 1500)
+    res = ocr_stamps.find_stamps(seg.cv, unit, [((300, 1, 520, 45), "LIKEMANGA.IO")], _ctx())
+    assert res.refused is None
+    assert [(m.page, m.box) for m in res.matches] == [(1, (292, first_row, 528, 53))]
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("page_w", "box", "text", "mark"),
+    [
+        (800, (112, 7567, 328, 7596), "violetscans.org", (0, 7522, 386, 7620)),
+        (800, (94, 3826, 294, 3861), "nightscans.org", (14, 3808, 332, 3880)),
+        (800, (669, 329, 736, 349), "bibimanga.com", (608, 262, 738, 375)),
+        (720, (569, 11346, 704, 11371), "rinkocomics.com", (506, 11326, 719, 11387)),
+        (1000, (692, 4421, 995, 4470), "drakescans.com", (608, 4398, 1000, 4480)),
+    ],
+    ids=["violet", "nightscans", "bibimanga", "rinkocomics", "drake"],
+)
+def test_pill_mask_clears_the_whole_mark(tmp_path: Path, page_w: int, box: images.Box, text: str, mark: images.Box):
     """The mask of an address read on a real page holds its site's whole mark, logo and arrow tip, with clearance."""
     top = box[1] - 200
-    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    seg = _make_seg(tmp_path, [("001.png", (page_w, 1200))])
     line = (box[0], 200, box[2], 200 + box[3] - box[1])
     res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [(line, text)], _ctx())
     (m,) = res.matches
     x0, y0, x1, y1 = mark
     assert m.box[0] <= max(0, x0 - 4), "left"
     assert m.box[1] <= y0 - top - 4, "top"
-    assert m.box[2] >= min(800, x1 + 4), "right"
+    assert m.box[2] >= min(page_w, x1 + 4), "right"
     assert m.box[3] >= y1 - top + 4, "bottom"
 
 
@@ -562,7 +639,7 @@ def test_likemanga_line_at_the_top_of_the_first_page_is_painted_from_row_0(tmp_p
         (500, (300, 485, 520, 515), "likemanga.io", "multiple pages"),
         (500, (300, 465, 520, 495), "likemanga.io", "page boundary"),
         (4, (300, 500, 520, 504), "likemanga.io", "page boundary"),
-        (500, (300, 503, 520, 533), "drakescans.com", "page boundary"),
+        (500, (300, 503, 520, 533), "mangayy.org", "page boundary"),
     ],
     ids=["across-the-seam", "clearance-over-the-bottom-edge", "page-of-4-rows", "another-site-below-the-seam"],
 )

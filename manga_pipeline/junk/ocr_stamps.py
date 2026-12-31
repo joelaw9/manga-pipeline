@@ -44,15 +44,16 @@ _ASURA_MIN_ZONE_PX = 4
 MAX_STAMP_W_FRAC = 0.55
 MAX_STAMP_H_FRAC = 0.25
 MAX_STAMP_AREA_FRAC = 0.10
+_SEAM_PLAIN_MIN = 0.95
 
 
 @dataclass(frozen=True)
 class StampProfile:
     """1 full-line-anchored OCR stamp profile and its native mask padding rules.
 
-    `seam_rows` (line mode): below a page seam the anchor's mask starts at this row of its page or lower, so the infill
-    has the page's own art above the stamp to join. Ink above that row stays, so it must end above the site's usual
-    lettering; on plain ground an anchor read from the page's first row is painted from there (`_first_painted_row`).
+    `seam_rows` (line mode): below a page seam, on art the anchor's mask starts at this row of its page or lower so the
+    infill has the page's own art above the stamp to join; when its clearance reaches into rows `0..seam_rows - 1` on
+    plain ground (`_first_painted_row`), it is not held to `seam_rows` and starts at `max(0, ly0 - LINE_DILATE_PX)`.
     None refuses an anchor whose clearance crosses the seam.
     """
 
@@ -131,7 +132,11 @@ PROFILES: tuple[StampProfile, ...] = (
             re.compile(r"^read\s+at:?$", re.IGNORECASE),
             re.compile(r"^to\s+support\s+us!?$", re.IGNORECASE),
         ),
-        mode="lines",
+        mode="pill",
+        pad_l=5.0,
+        pad_r=1.0,
+        pad_t=1.6,
+        pad_b=0.8,
     ),
     StampProfile(
         name="likemanga",
@@ -216,7 +221,7 @@ PROFILES: tuple[StampProfile, ...] = (
         pad_l=7.4,
         pad_r=2.0,
         pad_t=3.8,
-        pad_b=1.8,
+        pad_b=2.8,
     ),
     StampProfile(
         name="asmotoon",
@@ -462,18 +467,33 @@ def _anchor_pad(
     return max(floor, pl * cw), max(floor, pr * cw), max(floor, profile.pad_t * cw), max(floor, profile.pad_b * cw)
 
 
-def _first_painted_row(anchor: _NativeBox, seam_rows: int, ctx: _StampBuildCtx) -> int:
-    """Return the first row to paint below a page seam: `seam_rows`, or 0 on plain ground for an anchor read there.
-
-    Lettering that starts above `seam_rows` would leave its tops there. Plain ground needs no rows to join; art does.
-    """
-    x0, y0, x1, _ = anchor.box
-    if y0 > 0:
-        return seam_rows
-    page = _native_page(ctx.cv.pages[anchor.pos], ctx.native_cache)
-    crop = page.crop((max(0, x0 - LINE_DILATE_PX), 0, min(page.width, x1 + LINE_DILATE_PX), seam_rows))
+def _plain_share_of(page: Image.Image, box: images.Box) -> float:
+    crop = page.crop(box)
     rows = np.asarray(crop.convert("RGB"), dtype=np.int16).reshape(-1, 3)
-    return 0 if outcome.plain_share(outcome.median_distance(rows)) >= outcome.EDGE_PLAIN_MIN else seam_rows
+    return outcome.plain_share(outcome.median_distance(rows))
+
+
+def _first_painted_row(anchor: _NativeBox, seam_rows: int, ctx: _StampBuildCtx) -> int:
+    """Return the first row to paint below a page seam: 0 on plain ground, else `seam_rows`.
+
+    Plain ground needs no rows above the stamp to join; art does. Rows `0..seam_rows - 1` across the dilated line width
+    pass outright at `_SEAM_PLAIN_MIN`; in `[outcome.EDGE_PLAIN_MIN, _SEAM_PLAIN_MIN)` (where the stamp's own tops
+    can occupy those rows), the previous page's bottom `seam_rows` over the same span must also reach
+    `_SEAM_PLAIN_MIN` so continuing art across the seam stays bridged.
+    """
+    x0, _, x1, _ = anchor.box
+    page = _native_page(ctx.cv.pages[anchor.pos], ctx.native_cache)
+    bx0, bx1 = max(0, x0 - LINE_DILATE_PX), min(page.width, x1 + LINE_DILATE_PX)
+    curr_plain = _plain_share_of(page, (bx0, 0, bx1, min(page.height, seam_rows)))
+    if curr_plain >= _SEAM_PLAIN_MIN:
+        return 0
+    if curr_plain < outcome.EDGE_PLAIN_MIN:
+        return seam_rows
+    prev = _native_page(ctx.cv.pages[anchor.pos - 1], ctx.native_cache)
+    px0 = min(prev.width - 1, max(0, round(bx0 * prev.width / page.width)))
+    px1 = min(prev.width, max(px0 + 1, round(bx1 * prev.width / page.width)))
+    prev_plain = _plain_share_of(prev, (px0, max(0, prev.height - seam_rows), px1, prev.height))
+    return 0 if prev_plain >= _SEAM_PLAIN_MIN else seam_rows
 
 
 def _build_stamp_geometry(
@@ -525,7 +545,7 @@ def _build_stamp_geometry(
     for line_item in (anchor, *companions):
         lx0, ly0, lx1, ly1 = line_item.box
         ry0, ry1 = ly0 - LINE_DILATE_PX, ly1 + LINE_DILATE_PX
-        if line_item is anchor and has_prev_page and profile.seam_rows is not None:
+        if line_item is anchor and has_prev_page and profile.seam_rows is not None and ry0 < profile.seam_rows:
             ry0 = max(ry0, _first_painted_row(anchor, profile.seam_rows, ctx))
         if (ry0 < 0 and has_prev_page) or (ry1 > page_h and has_next_page) or min(page_h, ry1) <= ry0:
             return f"{profile.name} line box crosses page boundary"
