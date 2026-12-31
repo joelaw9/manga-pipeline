@@ -49,7 +49,8 @@ COVER_SHARE = 0.85  # share of a projected line's area covered by active templat
 MAX_PLACES = 3  # places given per item, top first
 MARGIN = 300  # px of the page shown around a place
 PICTURE_W = 200  # px wide a kept picture and the pages are compared at
-PICTURE_ROWS = 400  # rows of the kept picture compared, from its top
+PICTURE_ROWS = 400  # rows of the kept picture searched for, from its top; the rest is compared in parts this tall
+PICTURE_SLACK = 2  # rows, at PICTURE_W, a picture's scaling may shift it by
 PICTURE_MIN = 0.90  # correlation at which the kept picture is found: foreign pages reach 0.803 at most
 PICTURE_FLAT_STD = 2.0  # a picture whose luma varies no more than this is not searched
 
@@ -285,8 +286,26 @@ def picture_hits(pages: Sequence[NDArray[np.uint8]], picture: NDArray[np.uint8])
     return out
 
 
+def _holds_picture(page: NDArray[np.uint8], picture: NDArray[np.uint8], y: int) -> bool:
+    """Return whether a page holds the whole picture from row y: every part of it correlates at PICTURE_MIN there.
+
+    The parts are equal and at most PICTURE_ROWS tall, so 1 changed part is not averaged away; a flat one is refused.
+    """
+    if y + len(picture) > len(page) + PICTURE_SLACK:
+        return False
+    for part in np.array_split(picture, math.ceil(len(picture) / PICTURE_ROWS)):
+        window = page[max(0, y - PICTURE_SLACK) : y + len(part) + PICTURE_SLACK]
+        if float(part.std()) <= PICTURE_FLAT_STD:
+            return False
+        scores = cv2.matchTemplate(window, part[: len(window)], cv2.TM_CCOEFF_NORMED)
+        if np.nan_to_num(scores, posinf=0.0, neginf=0.0).max() < PICTURE_MIN:
+            return False
+        y += len(part)
+    return True
+
+
 def _picture_rows(cfg: config.Config, file: _File, item: resolver_store.WorklistItem) -> strip.Rows | None:
-    """Return the canvas rows the item's kept picture covers in its file; None with no picture or not exactly 1 hit."""
+    """Return the canvas rows the item's kept picture covers in its file; None when not at exactly 1 place."""
     with workflow.share_errors():
         kept = question_store.kept_images(cfg, item.decision_images)
         if kept == "none":
@@ -305,11 +324,12 @@ def _picture_rows(cfg: config.Config, file: _File, item: resolver_store.Worklist
     if len(hits) != 1:
         return None
     ((pos, y),) = hits
+    grey = file.greys[pos]
+    if not _holds_picture(grey, picture, y):
+        return None
     p = cv.pages[pos]
-    scale = p["th"] / len(file.greys[pos])
-    top = p["top"] + math.floor(y * scale)
-    last = cv.pages[-1]
-    return top, min(last["top"] + last["th"], top + max(1, math.ceil(len(picture) * scale)))
+    scale = p["th"] / len(grey)
+    return p["top"] + math.floor(y * scale), p["top"] + min(p["th"], math.ceil((y + len(picture)) * scale))
 
 
 def _draw(page: Image.Image, box: Box, dest: Path) -> None:

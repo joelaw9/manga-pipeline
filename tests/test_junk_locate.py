@@ -13,7 +13,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import archive, config, db, images, workflow
+from manga_pipeline import archive, config, db, errors, images, workflow
 from manga_pipeline.junk import (
     badges,
     canvas,
@@ -30,6 +30,7 @@ from manga_pipeline.junk import (
     segment,
 )
 
+from tests.builders import WinFileNotFoundError, site_cfg
 from tests.test_junk_stage import Site
 from tests.timing import budget
 
@@ -1103,6 +1104,33 @@ def test_a_kept_picture_taller_than_the_part_compared_is_read_whole(site, tmp_pa
     page = marked(3, (120, 1100, 280, 1140))
     (found,) = locate_by_picture(site, tmp_path, [art(2), page, art(4)], page[100:1180])
     assert [p.page for p in found.places] == [1], "the mark lies under the compared rows"
+
+
+@budget(load="db")
+@pytest.mark.parametrize("case", ["another lower part", "over 2 pages"])
+def test_a_kept_picture_not_whole_on_1_page_leaves_the_item_not_found(site, tmp_path, case):
+    page = marked(3, (120, 1100, 280, 1140))
+    if case == "another lower part":
+        picture = page[100:1180].copy()
+        picture[900:] = art(9)[900:1080]
+    else:
+        picture = np.concatenate([page[200:], art(4)[:300]])
+    (found,) = locate_by_picture(site, tmp_path, [art(2), page, art(4)], picture)
+    assert found.reason == "no unit of its file matches its key"
+
+
+@budget(load="fs")
+def test_kept_images_raises_when_the_share_dropped(tmp_path, monkeypatch):
+    def dropped(_path, **_kwargs):
+        error = WinFileNotFoundError(errno.ENOENT, "bad net path")
+        error.winerror = 53
+        raise error
+
+    cfg = site_cfg(tmp_path, built=False)
+    monkeypatch.setattr(errors.Path, "stat", dropped)
+    monkeypatch.setattr(errors.Path, "resolve", lambda path: path)
+    with pytest.raises(FileNotFoundError):
+        question_store.kept_images(cfg, "kept")
 
 
 @budget(load="pure")
