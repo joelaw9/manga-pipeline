@@ -170,10 +170,20 @@ def place_lines(found: locate.Found) -> list[str]:
         if p.page_size is not None:
             parts.append(f"page_size={p.page_size[0]}x{p.page_size[1]}")
         if p.ring_frac is not None:
-            note = "plain" if p.ring_frac >= badges.RING_MIN else "check picture"
+            note = "plain" if p.ring_frac >= badges.RING_MIN else "non-plain OCR ring; plain blank refuses <98%"
             parts.append(f"ring={math.floor(100 * p.ring_frac)}% ({note})")
         if p.infill_limits is not None:
+            x0, y0, x1, y1 = p.box
+            bw, bh = x1 - x0, y1 - y0
             mw, mh, area = p.infill_limits
+            exceeds = False
+            if p.page_size is not None:
+                pw, ph = p.page_size
+                px0, py0 = max(0, x0 - badges.SOLID_PAD), max(0, y0 - badges.SOLID_PAD)
+                px1, py1 = min(pw, x1 + badges.SOLID_PAD), min(ph, y1 + badges.SOLID_PAD)
+                exceeds = (px1 - px0) > mw or (py1 - py0) > mh or (px1 - px0) * (py1 - py0) > area
+            size_note = " (exceeds single-box --infill)" if exceeds else ""
+            parts.append(f"box_size={bw}x{bh}{size_note}")
             parts.append(f"max_infill_box={mw}x{mh} (padded_area<={area})")
         if p.unit_rows is not None:
             key = "strip_unit_rows" if found.is_strip else "unit_rows"

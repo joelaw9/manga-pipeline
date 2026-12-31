@@ -1374,3 +1374,96 @@ def test_flat_blank_propose_paginates_matches_sheets_and_scales_tall_tiles(site,
         with Image.open(mp) as im:
             assert max(im.size) <= groups.SHEET_LONG_EDGE
             assert im.width * im.height <= groups.SHEET_PIXELS
+
+
+@budget(load="db", seconds=20)
+def test_infill_refuses_plain_ground_match_failing_infill_safety(site, tmp_path, monkeypatch):
+    """`blank --infill` runs `infill_safety` on plain-ground (`ring >= 98%`) matches too, not only skipped ones."""
+    box = (60, 60, 140, 120)
+    mask_ok = images.mask_text(np.ones((60, 80), bool))
+    pg = np.full((300, 300, 3), 255, np.uint8)
+    _draw_mark(pg, box)
+    ch = _write_pages(site, pg)
+    _enter_resolve(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        badges,
+        "find",
+        lambda *_a, **_kw: badges.Finds([_match_for(box, mask_ok, grad=0.90, ring_frac=0.99)], []),
+    )
+    monkeypatch.setattr(outcome, "infill_safety", lambda *_a, **_kw: (False, "box too wide"))
+    args = blank.parse(f"{ch}:0", "60,60,140,120", None, None, blank.BlankOptions(infill=True))
+    with (
+        closing(db.connect(site.cfg)) as conn,
+        pytest.raises(workflow.Refused, match=r"--infill refused \(box too wide\)"),
+    ):
+        blank.apply_if_clean(site.cfg, conn, args)
+
+
+@budget(load="db", seconds=30)
+@pytest.mark.parametrize(
+    "case",
+    [
+        (False, 1, 3, "pf7", "pf6"),
+        (True, 1, 5, "pf6", "pf7"),
+        (False, 1, 2, "pf6", "pf7"),
+        (False, 3, 3, "pf6", "pf7"),
+    ],
+    ids=[
+        "promotes-3-hit-outlier",
+        "keeps-edge-ink-slot6",
+        "ignores-under-min-hits",
+        "ignores-tie-with-shown-max",
+    ],
+)
+def test_resolve_paint_check_slot6_outlier_promotion(site, tmp_path, monkeypatch, case):
+    """Call 2 swaps the top overflow outlier (>= 3 hits, > shown max) into slot 6 only when slot 6 lacks `edge_ink`."""
+    slot6_edge_ink, pf2_hits, overflow_hits, expected_slot6, expected_overflow = case
+    boxes = (
+        (60, 60, 140, 120),
+        (180, 60, 260, 120),
+        (60, 160, 140, 220),
+        (180, 160, 260, 220),
+        (60, 260, 140, 320),
+    )
+    mask_ok = images.mask_text(np.ones((60, 80), bool))
+    target_pg = np.full((400, 400, 3), 255, np.uint8)
+    target_pg[0, 0, 0] = 100
+    _draw_mark(target_pg, boxes[0])
+    ch = _write_pages(site, target_pg)
+    pub_ids: dict[str, int] = {}
+    for i in range(1, 9):
+        pg = np.full((400, 400, 3), 255, np.uint8)
+        pg[0, 0, 0] = 100 + i
+        if 1 <= i <= 5 or (i == 6 and slot6_edge_ink):
+            pg[80:88, 54:60] = 0
+        pub_ids[f"pf{i}"] = _publish_alpha(site, f"ch{i:02d}.cbz", pg)
+    _enter_resolve(tmp_path, monkeypatch)
+
+    def _matches(count: int, grad: float) -> list[badges.Match]:
+        return [_match_for(boxes[k], mask_ok, grad=grad, ring_frac=0.99) for k in range(count)]
+
+    def _fake_find(rgb, _badges, _width):
+        if rgb.shape[0] < 400 or rgb.shape[1] < 400:
+            return badges.Finds([], [])
+        idx = int(rgb[0, 0, 0]) - 100
+        if idx == 0:
+            return badges.Finds(_matches(1, 0.90), [])
+        if 1 <= idx <= 5:
+            return badges.Finds(_matches(pf2_hits if idx == 2 else 1, 0.10 + idx * 0.01), [])
+        if idx == 6:
+            return badges.Finds(_matches(2, 0.20), [])
+        if idx == 7:
+            return badges.Finds(_matches(overflow_hits, 0.25), [])
+        return badges.Finds(_matches(1, 0.26), [])
+
+    monkeypatch.setattr(badges, "find", _fake_find)
+    monkeypatch.setattr(blank.inpaint, "for_config", lambda _cfg: lambda prgb, _m: prgb)
+    args = blank.parse(f"{ch}:0", "60,60,140,120", None, None, blank.BlankOptions(infill=True))
+    with closing(db.connect(site.cfg)) as conn:
+        assert blank.apply_if_clean(site.cfg, conn, args)[0] is None
+        act2, lines2 = blank.apply_if_clean(site.cfg, conn, args)
+    assert act2 is None
+    not_shown = [ln for ln in lines2 if "other flagged files not shown (2):" in ln]
+    assert len(not_shown) == 1, lines2
+    assert f"published file {pub_ids[expected_overflow]} page 0" in not_shown[0], not_shown[0]
+    assert f"published file {pub_ids[expected_slot6]} page 0" not in not_shown[0], not_shown[0]

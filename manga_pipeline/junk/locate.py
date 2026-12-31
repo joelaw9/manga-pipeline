@@ -30,7 +30,9 @@ from manga_pipeline.junk import (
     geometry_cmd,
     marks,
     ocr,
+    ocr_stamps,
     outcome,
+    propose,
     propose_lookup,
     resolver_store,
     segment,
@@ -180,8 +182,15 @@ def _covering_ids(box: Box, regions: Sequence[_Region]) -> tuple[int, ...]:
 
 
 def _names_site(line: str, words: ocr.WordLists) -> bool:
-    """Return whether 1 text line names a site: a junk word (a weak one at any unit height) or a pure-junk domain."""
-    return bool(ocr.text_hits(line, 0, words)) or auto_rules.domain_or_qr_junk(line, (), words) is not None
+    """Return whether 1 unsuppressed text line names a site, promo phrase, or known stamp."""
+    if ocr.is_suppressed(line, words):
+        return False
+    return (
+        bool(ocr.text_hits(line, 0, words))
+        or auto_rules.domain_or_qr_junk(line, (), words) is not None
+        or propose.has_promo_phrase(line)
+        or ocr_stamps.might_contain_stamp(line)
+    )
 
 
 def _matches(seg: segment.SegmentResult, item: resolver_store.WorklistItem) -> list[segment.Unit]:
