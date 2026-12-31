@@ -1118,7 +1118,13 @@ COMMANDS: dict[str, Command] = {
         S,
         "process",
         PROCESS_CHECKS,
-        lambda cfg, args, conn: process.run(cfg, locked_connection(conn), scheduled=args.scheduled),
+        lambda cfg, args, conn: process.run(
+            cfg,
+            locked_connection(conn),
+            scheduled=args.scheduled,
+            series_ids=args.series,
+            chapter_ids=args.chapter,
+        ),
         automated=True,
     ),
     "export": Command(
@@ -1253,7 +1259,26 @@ def parser() -> argparse.ArgumentParser:
     )
     commands = p.add_subparsers(dest="command", required=True, metavar="COMMAND")
     commands.add_parser("intake", help="discover, validate and identify new downloads")
-    commands.add_parser("process", help="junk removal and conversion")
+    process_cmd = commands.add_parser("process", help="junk removal and conversion")
+    process_target = process_cmd.add_mutually_exclusive_group()
+    process_target.add_argument(
+        "--series",
+        action="extend",
+        nargs="+",
+        type=int,
+        default=None,
+        metavar="SERIES_ID",
+        help="work only these series",
+    )
+    process_target.add_argument(
+        "--chapter",
+        action="extend",
+        nargs="+",
+        type=int,
+        default=None,
+        metavar="CHAPTER_ID",
+        help="work only these chapters",
+    )
     commands.add_parser("export", help="ComicInfo.xml, publish into the library, confirm")
     commands.add_parser("status", help="what is waiting, on what, and what needs a human")
     report_cmd = commands.add_parser("report", help="savings, conversion flags, worklist, and library format stats")
@@ -1702,6 +1727,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     command = COMMANDS[args.command]
     if args.scheduled and not command.automated:
         p.error(f"--scheduled is only for the commands the timers and tasks start, not {args.command}")
+    if args.command == "process" and args.scheduled and (args.series is not None or args.chapter is not None):
+        p.error("--scheduled cannot be combined with --series or --chapter")
     cfg = _machine_settings(p, command, args)
     conns: list[db.Connection] = []
     with _sigterm_guard():

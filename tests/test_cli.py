@@ -1139,3 +1139,34 @@ def test_retired_and_yes_gated_phase_4_forms_exit_2(argv):
     with pytest.raises(SystemExit) as exc:
         cli.parser().parse_args(argv)
     assert exc.value.code == 2
+
+
+@budget(load="pure")
+def test_process_cli_repeated_target_flags_extend_list():
+    parsed_s = cli.parser().parse_args(["process", "--series", "6", "--series", "8", "9"])
+    assert (parsed_s.command, parsed_s.series, parsed_s.chapter) == ("process", [6, 8, 9], None)
+    parsed_c = cli.parser().parse_args(["process", "--chapter", "10", "--chapter", "11"])
+    assert (parsed_c.command, parsed_c.series, parsed_c.chapter) == ("process", None, [10, 11])
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    "argv",
+    [
+        ["--scheduled", "process", "--series", "1"],
+        ["--scheduled", "process", "--chapter", "1"],
+        ["process", "--series", "1", "--chapter", "2"],
+    ],
+)
+def test_process_cli_rejects_scheduled_with_target_and_both_series_and_chapter(argv):
+    with pytest.raises(SystemExit) as exc:
+        cli.main(argv)
+    assert exc.value.code == 2
+
+
+@budget(load="db")
+@pytest.mark.parametrize("flag", ["--series", "--chapter"])
+def test_process_cli_refuses_missing_target_exit_2(site, flag, capsys):
+    adopt(site)
+    assert cli.main([*(a for item in site for a in ("--set", item)), "process", flag, "99999"]) == 2
+    assert "99999" in capsys.readouterr().err

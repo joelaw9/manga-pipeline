@@ -210,6 +210,20 @@ class Context:
     suwayomi_cache: SuwayomiCache = field(default_factory=SuwayomiCache)
     # True for a --scheduled part run: drain stops before the next claim once the automation is paused.
     scheduled: bool = False
+    # Optional target filter for manual process runs (SPEC "Parts"): mutually exclusive.
+    target_series: tuple[int, ...] | None = None
+    target_chapters: tuple[int, ...] | None = None
+
+    def __post_init__(self) -> None:
+        """Reject conflicting target_series and target_chapters on one Context."""
+        if self.target_series is not None and self.target_chapters is not None:
+            msg = "Context cannot set both target_series and target_chapters"
+            raise ValueError(msg)
+
+    @property
+    def targeted(self) -> bool:
+        """Return whether this run targets specific series or chapters."""
+        return self.target_series is not None or self.target_chapters is not None
 
 
 def suwayomi_library(ctx: Context) -> list[suwayomi_replies.Manga]:
@@ -422,7 +436,9 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None, *, 
     junk-stage chapter while its series has a ready junk-stage chapter not yet scanned (every one is scanned before any
     is decided; a scan is current while its series and content digest are the chapter's). In both of those gates a
     chapter that does not replace an adopted file ignores those that do: a download is decided and converted without
-    waiting for its series' conversions to be scanned, while a conversion waits for every chapter of its series. A
+    waiting for its series' conversions to be scanned, while a conversion waits for every chapter of its series. When
+    ctx.target_series or ctx.target_chapters is set, only matching series or chapters are claimed; with
+    ctx.target_chapters set, both gates check only the targeted chapters (SPEC "Parts"). A
     new series' chapter waits at validate while its series has no naming basis and any of its chapters is at discover
     (the basis is chosen over the whole batch), and at junk while its series has no layout, fewer than
     strip.SAMPLE_CHAPTERS of its chapters past validate (with a download path this machine can use) and any chapter
@@ -432,13 +448,21 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None, *, 
     longer held are freed first (SPEC "State"). Returns the claimed row (its claim_count is this claim's), or None when
     nothing is ready.
     """
+    if series_id is not None and ctx.targeted:
+        msg = "claim cannot combine series_id with a targeted Context"
+        raise ValueError(msg)
+    series_ids = (
+        [series_id] if series_id is not None else (list(ctx.target_series) if ctx.target_series is not None else None)
+    )
+    chapter_ids = list(ctx.target_chapters) if ctx.target_chapters is not None else None
     stages = [s for s in stages if s not in ctx.unreachable]
     with db.transaction(ctx.conn):
         free_dead_claims(ctx.conn, part=ctx.part, owner=ctx.owner)  # other owners' dead claims: ready again
         params = _params(
             ctx,
             stages=stages,
-            series_id=series_id,
+            series_ids=series_ids,
+            chapter_ids=chapter_ids,
             failed=sorted(ctx.failed | ctx.deferred),
             part_stages=list(PART_STAGES[ctx.part]),
             windows=_is_windows(),
@@ -454,13 +478,15 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None, *, 
                     FROM chapter u
                     WHERE u.stage = 'junk' AND u.status = 'ready' AND u.id <> ALL(%(failed)s::bigint[])
                         AND {u_not_paused}
-                        AND (%(series_id)s::bigint IS NULL OR u.series_id = %(series_id)s::bigint)
+                        AND (%(series_ids)s::bigint[] IS NULL OR u.series_id = ANY(%(series_ids)s::bigint[]))
+                        AND (%(chapter_ids)s::bigint[] IS NULL OR u.id = ANY(%(chapter_ids)s::bigint[]))
                         AND NOT {u_scanned}
                     GROUP BY u.series_id)
                 SELECT c.id FROM chapter c JOIN series s ON s.id = c.series_id
                 WHERE c.status = 'ready' AND c.stage = ANY(%(stages)s::text[])
                     AND s.status = 'ok' AND {scope} AND {admitted}
-                    AND (%(series_id)s::bigint IS NULL OR c.series_id = %(series_id)s::bigint)
+                    AND (%(series_ids)s::bigint[] IS NULL OR c.series_id = ANY(%(series_ids)s::bigint[]))
+                    AND (%(chapter_ids)s::bigint[] IS NULL OR c.id = ANY(%(chapter_ids)s::bigint[]))
                     AND c.id <> ALL(%(failed)s::bigint[]) AND {c_not_paused}
                     AND NOT (%(windows)s AND (coalesce(c.download_path, (
                             SELECT f.library_path FROM published_file f WHERE f.id = c.published_file_id), '')
@@ -473,6 +499,7 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None, *, 
                     AND NOT (c.stage = 'convert' AND EXISTS (
                         SELECT 1 FROM chapter j
                         WHERE j.series_id = c.series_id AND j.stage = 'junk' AND j.status = 'ready'
+                            AND (%(chapter_ids)s::bigint[] IS NULL OR j.id = ANY(%(chapter_ids)s::bigint[]))
                             AND j.id <> ALL(%(failed)s::bigint[]) AND {j_not_paused}
                             AND ({c_adopted} OR NOT {j_adopted})))
                     AND NOT (c.stage = 'junk' AND {c_scanned} AND EXISTS (
@@ -718,17 +745,22 @@ def end_waits(
 ) -> int:
     """Make every in-scope chapter waiting on `on` ready again at its stage when holds(ctx, chapter) is true.
 
+    When ctx.target_series or ctx.target_chapters is set, only matching series or chapters are checked.
     Or needs_human when it returns a NeedsHuman (no further wait can help). Transient errors and Unreachable
     propagate without charging an attempt; any other exception records 1 attempt, adds the chapter to the run's failed
     set (a later check in the same run skips it) and escalates to needs_human at workflow.attempt_limit. An exception
     of a `stop_on` type is charged so too, then ends the check for this run. The chapters of a needs_human series keep
     waiting. Returns how many chapters it made ready.
     """
+    series_ids = list(ctx.target_series) if ctx.target_series is not None else None
+    chapter_ids = list(ctx.target_chapters) if ctx.target_chapters is not None else None
     rows = ctx.conn.execute(
         sql.SQL("""SELECT c.* FROM chapter c JOIN series s ON s.id = c.series_id
         WHERE c.status = 'waiting' AND c.waiting_on = %(on)s AND s.status = 'ok' AND {scope}
+            AND (%(series_ids)s::bigint[] IS NULL OR c.series_id = ANY(%(series_ids)s::bigint[]))
+            AND (%(chapter_ids)s::bigint[] IS NULL OR c.id = ANY(%(chapter_ids)s::bigint[]))
             AND c.id <> ALL(%(failed)s::bigint[]) ORDER BY c.id""").format(scope=SCOPE),
-        _params(ctx, on=on, failed=sorted(ctx.failed)),
+        _params(ctx, on=on, failed=sorted(ctx.failed), series_ids=series_ids, chapter_ids=chapter_ids),
     ).fetchall()
     limit = ctx.cfg["workflow"]["attempt_limit"]
     made_ready = 0
@@ -1605,13 +1637,15 @@ def run_part(ctx: Context, body: Callable[[Context], object]) -> None:
     """Run a part (SPEC "Parts"): record its start, release its own stale claims, run body(ctx), record its end.
 
     The end records its result ("ok", "unreachable: <service>, …" or "error"), and its last success when the result is
-    ok. Unreachable raised outside a stage (discovery, a wait check) ends the run; either way the exit code stays 0.
-    Any other exception is recorded as "error" and left to the caller, unlogged.
+    ok. Targeted runs (`ctx.targeted`) skip `<owner>.*` meta run-record writes so they do not mask stalls or register
+    ad-hoc hosts. Unreachable raised outside a stage (discovery, a wait check) ends the run; either way the exit code
+    stays 0. Any other exception is recorded as "error" and left to the caller, unlogged.
     """
-    start = db.now(ctx.conn)
-    with db.transaction(ctx.conn):
-        db.meta_set(ctx.conn, f"{ctx.owner}.last_start", start)
-        db.meta_set_if_absent(ctx.conn, f"{ctx.owner}.first_start", start)
+    if not ctx.targeted:
+        start = db.now(ctx.conn)
+        with db.transaction(ctx.conn):
+            db.meta_set(ctx.conn, f"{ctx.owner}.last_start", start)
+            db.meta_set_if_absent(ctx.conn, f"{ctx.owner}.first_start", start)
     result = "error"
     services: set[str] = set()
     terminated = False
@@ -1629,18 +1663,23 @@ def run_part(ctx: Context, body: Callable[[Context], object]) -> None:
         result = "ok"
     finally:
         if not terminated:
-            if result != "error":
-                services |= set(ctx.unreachable.values())
-                if services:
-                    result = f"unreachable: {', '.join(sorted(services))}"
-                _record_run_end(ctx, result)
-            else:
-                try:
-                    _record_run_end(ctx, result)
-                except db.Error as e:
-                    log.warning("%s: could not record run end (%s): %s", ctx.owner, result, e)
-            counts = ", ".join(f"{ctx.counts[kind]} {kind}" for kind in ("done", "waiting", "failed"))
-            log.info("%s: run ended: %s (%s)", ctx.owner, result, counts)
+            _finish_run_part(ctx, result, services)
+
+
+def _finish_run_part(ctx: Context, result: str, services: set[str]) -> None:
+    if result != "error":
+        services |= set(ctx.unreachable.values())
+        if services:
+            result = f"unreachable: {', '.join(sorted(services))}"
+        if not ctx.targeted:
+            _record_run_end(ctx, result)
+    elif not ctx.targeted:
+        try:
+            _record_run_end(ctx, result)
+        except db.Error as e:
+            log.warning("%s: could not record run end (%s): %s", ctx.owner, result, e)
+    counts = ", ".join(f"{ctx.counts[kind]} {kind}" for kind in ("done", "waiting", "failed"))
+    log.info("%s: run ended: %s (%s)", ctx.owner, result, counts)
 
 
 def _record_run_end(ctx: Context, result: str) -> None:

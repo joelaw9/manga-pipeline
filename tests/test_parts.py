@@ -1,5 +1,6 @@
 """The 3 part loops run in turn in-process on a world of fakes (SPEC "Parts", "Chapter stages")."""
 
+import copy
 import errno
 import logging
 import os
@@ -8,7 +9,7 @@ from pathlib import Path
 
 import pytest
 
-from manga_pipeline import cli, config, db, export, intake, process, redownload, workflow
+from manga_pipeline import cli, config, db, export, intake, lock, process, redownload, workflow
 from manga_pipeline.clients import http
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
@@ -664,3 +665,171 @@ def test_export_kavita_write_incident_wiring(site, monkeypatch):
     mode[0] = 4
     run_part(site.cfg, export)
     assert (queued, cleared) == (["q"], ["c"]), "pass below threshold clears sent incident"
+
+
+@budget(load="db", seconds=5)
+def test_process_targeted_series_works_only_named_series(site):
+    alpha_dl = site.download("Alpha", 2)
+    beta_dl = site.download("Beta", 2, data=cbz(credit=True))
+    run_part(site.cfg, intake)
+    beta_sid = one_series(site.cfg, beta_dl)
+
+    with closing(db.connect(site.cfg)) as conn:
+        process.run(site.cfg, conn, series_ids=[beta_sid])
+    assert chapter_of(site.cfg, alpha_dl)[0][:2] == ("junk", "ready"), "untargeted Alpha untouched"
+    assert chapter_of(site.cfg, beta_dl)[0][1::3] == ("waiting", "junk_decision")
+    assert meta(site.cfg, "process") == {}, "targeted run writes no meta run records"
+
+    decide_junk(site.cfg)
+    with closing(db.connect(site.cfg)) as conn:
+        process.run(site.cfg, conn, series_ids=[beta_sid])
+    assert chapter_of(site.cfg, alpha_dl)[0][:2] == ("junk", "ready"), "untargeted Alpha still untouched"
+    assert chapter_of(site.cfg, beta_dl)[0][:2] == ("comicinfo", "ready"), "wait pass + convert finished Beta"
+
+
+@budget(load="db", seconds=5)
+def test_process_targeted_chapter_speedruns_past_other_series_chapters(site, caplog):
+    c1_dl = site.download("Alpha", 2)
+    c2_dl = site.download("Alpha", 3)
+    run_part(site.cfg, intake)
+    ((c1_id,),) = rows(site.cfg, "SELECT id FROM chapter WHERE download_path = %s", config.to_stored(site.cfg, c1_dl))
+
+    with closing(db.connect(site.cfg)) as conn:
+        process.run(site.cfg, conn, chapter_ids=[c1_id])
+    assert chapter_of(site.cfg, c1_dl)[0][:2] == ("comicinfo", "ready"), "targeted chapter finished junk and convert"
+    assert chapter_of(site.cfg, c2_dl)[0][:2] == ("junk", "ready"), "sibling chapter left untouched"
+
+    caplog.clear()
+    with closing(db.connect(site.cfg)) as conn, caplog.at_level(logging.INFO, logger="manga_pipeline.process"):
+        process.run(site.cfg, conn, chapter_ids=[c1_id])
+    assert f"target chapter {c1_id}" in caplog.text
+    assert "ready at comicinfo" in caplog.text
+
+
+@budget(load="db", seconds=5)
+def test_process_targeted_mixed_chapters_logs_non_process_target_even_when_other_finishes(site, caplog):
+    c1_dl = site.download("Alpha", 2)
+    c2_dl = site.download("Alpha", 3)
+    run_part(site.cfg, intake)
+    ((c1_id,),) = rows(site.cfg, "SELECT id FROM chapter WHERE download_path = %s", config.to_stored(site.cfg, c1_dl))
+    ((c2_id,),) = rows(site.cfg, "SELECT id FROM chapter WHERE download_path = %s", config.to_stored(site.cfg, c2_dl))
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE chapter SET stage = 'validate' WHERE id = %s", (c2_id,))
+
+    with closing(db.connect(site.cfg)) as conn, caplog.at_level(logging.INFO, logger="manga_pipeline.process"):
+        process.run(site.cfg, conn, chapter_ids=[c1_id, c2_id])
+    assert chapter_of(site.cfg, c1_dl)[0][:2] == ("comicinfo", "ready")
+    assert f"target chapter {c2_id}" in caplog.text
+    assert "ready at validate" in caplog.text
+
+
+@budget(load="db", seconds=5)
+def test_process_targeted_logs_blocker_when_series_claimed_by_other_owner(site, caplog):
+    c1_dl = site.download("Alpha", 2)
+    c2_dl = site.download("Alpha", 3)
+    run_part(site.cfg, intake)
+    ((c1_id,),) = rows(site.cfg, "SELECT id FROM chapter WHERE download_path = %s", config.to_stored(site.cfg, c1_dl))
+    ((c2_id,),) = rows(site.cfg, "SELECT id FROM chapter WHERE download_path = %s", config.to_stored(site.cfg, c2_dl))
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("UPDATE chapter SET status = 'claimed', claimed_by = 'process@other' WHERE id = %s", (c2_id,))
+
+    with (
+        closing(db.connect(site.cfg)) as other_conn,
+        lock.held(other_conn, ("process@other",)),
+        closing(db.connect(site.cfg)) as conn,
+        caplog.at_level(logging.INFO, logger="manga_pipeline.process"),
+    ):
+        process.run(site.cfg, conn, chapter_ids=[c1_id])
+    assert chapter_of(site.cfg, c1_dl)[0][:2] == ("junk", "ready"), "blocked chapter stayed ready"
+    assert "series claimed by process@other" in caplog.text
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    "case",
+    [
+        ({"status": "claimed", "claimed_by": "process@a"}, None, {}, {}, "claimed by process@a"),
+        ({"status": "waiting", "waiting_on": "open_copy"}, None, {}, {}, "waiting on open_copy"),
+        ({"status": "needs_human", "last_error": "bad"}, None, {}, {}, "needs_human: bad"),
+        ({}, "failed", {}, {}, "failed in this run"),
+        ({}, "deferred", {}, {}, "deferred in this run"),
+        ({}, "unreachable", {}, {}, "stage junk skipped (share unreachable)"),
+        ({"retry_after": "2999-01-01T00:00:00+00:00"}, None, {}, {}, "retry pause until 2999-01-01T00:00:00+00:00"),
+        ({}, None, {}, {"rk": "process@b"}, "rules_key claimed by process@b"),
+        ({"rules_key": None}, None, {}, {"None": "process@b"}, "ready at junk"),
+    ],
+)
+def test_process_blocker_reason_reports_plain_facts(site, case):
+    overrides, ctx_mut, claimed_series, claimed_rules, want = case
+    with closing(db.connect(site.cfg)) as conn:
+        ctx = workflow.context(site.cfg, conn, "process")
+        if ctx_mut == "failed":
+            ctx.failed.add(10)
+        elif ctx_mut == "deferred":
+            ctx.deferred.add(10)
+        elif ctx_mut == "unreachable":
+            ctx.unreachable["junk"] = "share"
+        fields = {
+            "id": 10,
+            "series_id": 1,
+            "stage": "junk",
+            "status": "ready",
+            "claimed_by": None,
+            "waiting_on": None,
+            "retry_after": None,
+            "last_error": None,
+            "download_path": "downloads/a.cbz",
+            "library_path": None,
+            "series_folder": "library/A",
+            "rules_key": "rk",
+            **overrides,
+        }
+        got = process.blocker_reason(
+            ctx,
+            db.row(**fields),
+            now="2026-01-01T00:00:00+00:00",
+            claimed_series=claimed_series,
+            claimed_rules=claimed_rules,
+        )
+    assert got == want
+
+
+@budget(load="db", seconds=3)
+def test_process_targeted_refuses_unknown_or_ineligible_targets(site):
+    alpha_dl = site.download("Alpha", 2)
+    run_part(site.cfg, intake)
+    alpha_sid = one_series(site.cfg, alpha_dl)
+    ((alpha_cid,),) = rows(
+        site.cfg, "SELECT id FROM chapter WHERE download_path = %s", config.to_stored(site.cfg, alpha_dl)
+    )
+
+    with closing(db.connect(site.cfg)) as conn:
+        with pytest.raises(workflow.Refused, match="no series 99999"):
+            process.run(site.cfg, conn, series_ids=[99999])
+        with pytest.raises(workflow.Refused, match="no chapter 99999"):
+            process.run(site.cfg, conn, chapter_ids=[99999])
+        with pytest.raises(workflow.Refused, match="invalid series id"):
+            process.run(site.cfg, conn, series_ids=[1 << 63])
+        with pytest.raises(workflow.Refused, match="invalid chapter id"):
+            process.run(site.cfg, conn, chapter_ids=[0])
+
+        restricted_cfg = copy.deepcopy(site.cfg)
+        restricted_cfg["series"]["only"] = ["Other"]
+        with pytest.raises(workflow.Refused, match="out of scope"):
+            process.run(restricted_cfg, conn, series_ids=[alpha_sid])
+        with pytest.raises(workflow.Refused, match="out of scope"):
+            process.run(restricted_cfg, conn, chapter_ids=[alpha_cid])
+
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET status = 'needs_human' WHERE id = %s", (alpha_sid,))
+        with pytest.raises(workflow.Refused, match="needs_human"):
+            process.run(site.cfg, conn, series_ids=[alpha_sid])
+
+        with db.transaction(conn):
+            conn.execute(
+                "UPDATE series SET status = 'ok', origin = 'new', admitted_at = NULL WHERE id = %s", (alpha_sid,)
+            )
+        with pytest.raises(workflow.Refused, match="not admitted"):
+            process.run(site.cfg, conn, chapter_ids=[alpha_cid])
+
+    assert meta(site.cfg, "process") == {}, "refused runs write no meta run records"

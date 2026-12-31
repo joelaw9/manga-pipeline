@@ -1,18 +1,20 @@
 """Part process (SPEC "Parts"): junk, then convert, picking by priority after every chapter.
 
 A series' ready junk stage chapters are all scanned before any is decided, and all run before any of it converts
-(workflow.claim), with 1 exception: a download does not wait for its series' adopted files' conversions to be scanned
+(workflow.claim), with 2 exceptions: a download does not wait for its series' adopted files' conversions to be scanned
 or decided (its own chapter's adopted file still to be converted it waits for: library_copy.judge), while those
 conversions wait for every ready junk-stage chapter of the series (SPEC "State"), and are picked after every other
-chapter. First it removes what a killed run of it left: chapter scratch folders on this
-machine, and staged files no chapter names (SPEC "Conversion"). junk review cleans up the junk candidates (SPEC "Junk
-decisions").
+chapter; and a targeted `--chapter` run checks both gates only among the named chapters. First it removes what a killed
+run of it left: chapter scratch folders on this machine, and staged files no chapter names (SPEC "Conversion"). junk
+review cleans up the junk candidates (SPEC "Junk decisions").
 """
 
+import dataclasses
 import logging
 import re
 import shutil
 import time
+from collections.abc import Collection
 from pathlib import Path
 
 from manga_pipeline import chapter_checks, config, db, errors, rework, rewrite_covers, workflow
@@ -47,11 +49,190 @@ STAGED_KEEP_S = 24 * 3600  # a staged file no chapter names is deleted once this
 WAIT_CHECK_S = 300  # a drain's wait passes are this far apart: a decision frees its chapters within about 5 minutes
 RUN_BUDGET_S = 3 * 3600  # a run stops claiming after this long: it ends before the machines' 4-hour kill
 _clock = time.monotonic  # the wait passes' and the run budget's clock (a test patches it)
+_BIGINT_MAX = (1 << 63) - 1
 
 
-def run(cfg: config.Config, conn: db.Connection, *, scheduled: bool = False) -> None:
+def _check_ids(kind: str, raw: Collection[int]) -> tuple[int, ...]:
+    ids = tuple(sorted(set(raw)))
+    bad = [val for val in ids if val < 1 or val > _BIGINT_MAX]
+    if bad:
+        msg = f"invalid {kind} id: {', '.join(map(str, bad))}"
+        raise workflow.Refused(msg)
+    return ids
+
+
+def _check_series_eligible(cfg: config.Config, row: db.Row, *, series_id: int) -> None:
+    if not workflow.row_in_scope(cfg, row):
+        msg = f"series {series_id} ({row['name']}) is out of scope"
+        raise workflow.Refused(msg)
+    if row["origin"] == "new" and row["admitted_at"] is None:
+        msg = f"series {series_id} ({row['name']}) is not admitted"
+        raise workflow.Refused(msg)
+    if row["status"] != "ok":
+        msg = f"series {series_id} ({row['name']}) is {row['status']}"
+        raise workflow.Refused(msg)
+
+
+def _validate_targets(
+    cfg: config.Config,
+    conn: db.Connection,
+    *,
+    series_ids: Collection[int] | None,
+    chapter_ids: Collection[int] | None,
+) -> tuple[tuple[int, ...] | None, tuple[int, ...] | None]:
+    if series_ids is not None and chapter_ids is not None:
+        msg = "cannot combine series_ids and chapter_ids"
+        raise ValueError(msg)
+    if series_ids is not None:
+        ids = _check_ids("series", series_ids)
+        rows = conn.execute(
+            """SELECT id, name, alt_name, comicinfo_series, localized_name, original_name,
+                kavita_library_id, status, origin, admitted_at
+            FROM series WHERE id = ANY(%s::bigint[])""",
+            (list(ids),),
+        ).fetchall()
+        by_id = {int(row["id"]): row for row in rows}
+        missing = [sid for sid in ids if sid not in by_id]
+        if missing:
+            msg = f"no series {', '.join(map(str, missing))}"
+            raise workflow.Refused(msg)
+        for sid in ids:
+            _check_series_eligible(cfg, by_id[sid], series_id=sid)
+        return ids, None
+    if chapter_ids is not None:
+        ids = _check_ids("chapter", chapter_ids)
+        rows = conn.execute(
+            """SELECT c.id, c.series_id, s.name, s.alt_name, s.comicinfo_series, s.localized_name,
+                s.original_name, s.kavita_library_id, s.status, s.origin, s.admitted_at
+            FROM chapter c JOIN series s ON s.id = c.series_id
+            WHERE c.id = ANY(%s::bigint[])""",
+            (list(ids),),
+        ).fetchall()
+        by_id = {int(row["id"]): row for row in rows}
+        missing = [cid for cid in ids if cid not in by_id]
+        if missing:
+            msg = f"no chapter {', '.join(map(str, missing))}"
+            raise workflow.Refused(msg)
+        for cid in ids:
+            row = by_id[cid]
+            _check_series_eligible(cfg, row, series_id=int(row["series_id"]))
+        return None, ids
+    return None, None
+
+
+def _status_reason(row: db.Row) -> str | None:
+    status = str(row["status"])
+    if status == "claimed":
+        return f"claimed by {row['claimed_by']}"
+    if status == "waiting":
+        return f"waiting on {row['waiting_on']}"
+    if status == "needs_human":
+        return f"needs_human: {row['last_error']}"
+    return None
+
+
+def blocker_reason(
+    ctx: workflow.Context,
+    row: db.Row,
+    *,
+    now: str,
+    claimed_series: dict[int, str],
+    claimed_rules: dict[str, str],
+) -> str:
+    """Return a plain-fact reason why a targeted chapter at a process stage was not finished."""
+    if (reason := _status_reason(row)) is not None:
+        return reason
+    stage = str(row["stage"])
+    cid = int(row["id"])
+    sid = int(row["series_id"])
+    rules_key = row["rules_key"]
+    checks: tuple[tuple[bool, str], ...] = (
+        (cid in ctx.failed, "failed in this run"),
+        (cid in ctx.deferred, "deferred in this run"),
+        (stage in ctx.unreachable, f"stage {stage} skipped ({ctx.unreachable.get(stage)} unreachable)"),
+        (row["retry_after"] is not None and str(row["retry_after"]) > now, f"retry pause until {row['retry_after']}"),
+        (sid in claimed_series, f"series claimed by {claimed_series.get(sid)}"),
+        (
+            rules_key is not None and str(rules_key) in claimed_rules,
+            f"rules_key claimed by {claimed_rules.get(str(rules_key))}",
+        ),
+        (
+            workflow.unusable_here(str(row["download_path"] or row["library_path"] or ""))
+            or workflow.unusable_here(str(row["series_folder"] or "")),
+            "unusable path on Windows",
+        ),
+    )
+    for matched, message in checks:
+        if matched:
+            return message
+    return f"{row['status']} at {stage}"
+
+
+def _log_unfinished_targets(ctx: workflow.Context) -> None:
+    """Log targeted chapters' end states and blockers for any still open at process stages."""
+    if not ctx.targeted:
+        return
+    if ctx.target_series is not None:
+        where = db.sql.SQL(
+            "c.series_id = ANY(%(ids)s::bigint[]) AND c.stage = ANY(%(stages)s::text[]) AND c.status <> 'done'"
+        )
+        ids = list(ctx.target_series)
+    elif ctx.target_chapters is not None:
+        where = db.sql.SQL("c.id = ANY(%(ids)s::bigint[])")
+        ids = list(ctx.target_chapters)
+    else:
+        return
+    rows = ctx.conn.execute(
+        db.sql.SQL("""SELECT c.id, c.series_id, c.stage, c.status, c.claimed_by, c.waiting_on, c.retry_after,
+            c.last_error, c.download_path, f.library_path, s.folder AS series_folder, s.rules_key
+        FROM chapter c
+        JOIN series s ON s.id = c.series_id
+        LEFT JOIN published_file f ON f.id = c.published_file_id
+        WHERE {where}
+        ORDER BY c.id""").format(where=where),
+        {"ids": ids, "stages": list(STAGES)},
+    ).fetchall()
+    if not rows:
+        return
+    claimed_rows = ctx.conn.execute(
+        """SELECT o.series_id, os.rules_key, o.claimed_by
+        FROM chapter o JOIN series os ON os.id = o.series_id
+        WHERE o.status = 'claimed' AND o.stage = ANY(%s::text[])""",
+        (list(workflow.PART_STAGES["process"]),),
+    ).fetchall()
+    claimed_series = {int(r["series_id"]): str(r["claimed_by"]) for r in claimed_rows}
+    claimed_rules = {str(r["rules_key"]): str(r["claimed_by"]) for r in claimed_rows if r["rules_key"] is not None}
+    now = db.now(ctx.conn)
+    for row in rows:
+        if row["stage"] not in STAGES or row["status"] == "done":
+            log.info(
+                "process: target chapter %d (series %d): %s at %s",
+                row["id"],
+                row["series_id"],
+                row["status"],
+                row["stage"],
+            )
+            continue
+        reason = blocker_reason(ctx, row, now=now, claimed_series=claimed_series, claimed_rules=claimed_rules)
+        log.info("process: target chapter %d (series %d) unfinished: %s", row["id"], row["series_id"], reason)
+
+
+def run(
+    cfg: config.Config,
+    conn: db.Connection,
+    *,
+    scheduled: bool = False,
+    series_ids: Collection[int] | None = None,
+    chapter_ids: Collection[int] | None = None,
+) -> None:
     """conn: the command's connection, holding its run lock (cli.main)."""
-    workflow.run_part(workflow.context(cfg, conn, "process", scheduled=scheduled), work)
+    target_series, target_chapters = _validate_targets(cfg, conn, series_ids=series_ids, chapter_ids=chapter_ids)
+    ctx = dataclasses.replace(
+        workflow.context(cfg, conn, "process", scheduled=scheduled),
+        target_series=target_series,
+        target_chapters=target_chapters,
+    )
+    workflow.run_part(ctx, work)
 
 
 def work(ctx: workflow.Context) -> None:
@@ -60,6 +241,10 @@ def work(ctx: workflow.Context) -> None:
     A wait pass runs before the first claim and again before a claim once WAIT_CHECK_S have passed since the last one
     ended. Once RUN_BUDGET_S have passed since the run began, no chapter is claimed and the drain ends.
     """
+    if ctx.target_series is not None:
+        log.info("process: targeting series %s", ", ".join(map(str, ctx.target_series)))
+    elif ctx.target_chapters is not None:
+        log.info("process: targeting chapters %s", ", ".join(map(str, ctx.target_chapters)))
     start = _clock()
     with workflow.share_errors():
         clean_scratch(ctx.cfg)
@@ -83,6 +268,7 @@ def work(ctx: workflow.Context) -> None:
         ctx.unreachable["junk"] = e.service
         clip_sha = ""
     workflow.drain(ctx, STAGES, between=between, clip_sha=clip_sha)
+    _log_unfinished_targets(ctx)
 
 
 def wait_pass(ctx: workflow.Context) -> None:

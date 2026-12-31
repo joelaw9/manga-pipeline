@@ -540,7 +540,7 @@ def test_cli_passes_scheduled_flag_to_parts(site, monkeypatch, argv_part, mod, s
     """cli.main passes --scheduled through as scheduled=True/False to intake, process, export, and junk resolve."""
     adopt(site)
     seen = []
-    monkeypatch.setattr(mod, "run", lambda _cfg, _conn, *, scheduled=False: seen.append(scheduled))
+    monkeypatch.setattr(mod, "run", lambda _cfg, _conn, *, scheduled=False, **_kw: seen.append(scheduled))
     argv = ["--scheduled", *argv_part] if scheduled else list(argv_part)
     assert main(site, *argv) == 0
     assert seen == [scheduled]
