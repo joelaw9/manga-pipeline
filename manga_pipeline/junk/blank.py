@@ -436,7 +436,7 @@ def _check_paint_overlap(args: BlankArgs, inp: _Inputs, rgb: np.ndarray, new: _P
 
 
 class PaintLook(NamedTuple):
-    """Worst flagged cross-file hit for a `junk resolve` `blank --infill` Call 2 check."""
+    """Worst cross-file hit (`flagged_count >= 1`) or sanity-check hit (`flagged_count == 0`) for `junk resolve`."""
 
     label: str
     cbz: Path
@@ -561,7 +561,7 @@ def _run_resolve_paint_check(
     new: _Proposed,
     own_label: str,
 ) -> tuple[geometry_cmd.CheckSummary, list[PaintLook]]:
-    """Run the series paint check and collect worst cross-file `edge_ink` or low-`grad` looks."""
+    """Run the series paint check and collect flagged cross-file looks (or 1 lowest-grad sanity-check look)."""
     looks_by_label: dict[str, PaintLook] = {}
     lock = threading.Lock()
 
@@ -1229,7 +1229,7 @@ def _save_resolve_other_sheets(
     page: int,
     looks: Sequence[PaintLook],
 ) -> list[Path]:
-    """Render up to `PAINT_LOOKS_MAX` flagged cross-file hits at 1:1 vertical (`INFILL_PREVIEW_PAD`)."""
+    """Render up to `PAINT_LOOKS_MAX` cross-file hits at 1:1 vertical (`INFILL_PREVIEW_PAD`)."""
     top = list(looks[:PAINT_LOOKS_MAX])
     inpainter = inpaint.for_config(cfg) if any(lk.infill for lk in top) else None
     tiles: list[tuple[str, Image.Image]] = []
@@ -1304,7 +1304,8 @@ def _confirm_cached_blank(
 def _flagged_other_lines(looks: Sequence[PaintLook]) -> list[str]:
     if looks and all(lk.flagged_count == 0 for lk in looks):
         lk = looks[0]
-        return [f"lowest-grad other-file sanity check (0 flagged): {lk.label} page {lk.page} grad={lk.match.grad:.2f}"]
+        kind_text = "infill" if lk.infill else "flat"
+        return [f"other-file sanity check (0 flagged): {lk.label} page {lk.page} {kind_text} grad={lk.match.grad:.2f}"]
     edge_cnt = sum(1 for lk in looks if lk.edge_ink)
     weak_cnt = sum(1 for lk in looks if lk.match.grad < RESOLVE_WEAK_GRAD)
     lines = [
@@ -1325,7 +1326,7 @@ def _flagged_other_lines(looks: Sequence[PaintLook]) -> list[str]:
 def _apply_previewed(
     cfg: config.Config, conn: db.Connection, args: BlankArgs, folder: Path
 ) -> tuple[int | None, list[str]]:
-    """Preview own file first; on Call 2 flag weak/`edge_ink` cross-file hits before recording on Call 3."""
+    """Preview own file first; on Call 2 preview flagged (or 1 sanity-check) other-file hit before Call 3 records."""
     plan, pages = _plan(cfg, args, run_check=False)
     marker = geometry_cmd.marker_path(folder, plan.digest, "preview")
     shown = geometry_cmd.marker_path(folder, plan.digest, "others")

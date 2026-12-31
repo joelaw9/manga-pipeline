@@ -950,7 +950,9 @@ def junk_undo(cfg: config.Config, args: argparse.Namespace) -> None:
     if res.unrestorable:
         ids = " ".join(str(i) for i in res.unrestorable)
         print(f"excluded {len(res.unrestorable)} un-restorable no-original file(s) from reach: {ids}")
-    log.info("junk act %s undid act %s", res.act_id, args.act)
+        log.info("junk act %s undid act %s (excluded un-restorable files: %s)", res.act_id, args.act, ids)
+    else:
+        log.info("junk act %s undid act %s", res.act_id, args.act)
 
 
 def junk_backup(cfg: config.Config, args: argparse.Namespace) -> None:

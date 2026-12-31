@@ -628,6 +628,7 @@ def _insert_search_pf(site, series_id: int, ident: str, dec_kv: tuple[int, str],
     previous = opts.get("previous")
     pending_path = opts.get("pending_path")
     pending_copy = opts.get("pending_copy")
+    resolution = opts.get("resolution") or "infilled"
     lib_rel = f"library/S/Ch.{ident}.cbz"
     lib_abs = config.to_local(cfg, lib_rel)
     _write_cbz(lib_abs, 2)
@@ -684,7 +685,7 @@ def _insert_search_pf(site, series_id: int, ident: str, dec_kv: tuple[int, str],
                 units=1,
                 proposals=0,
                 natures={"junk": 1},
-                resolutions={"infilled": 1},
+                resolutions={resolution: 1},
                 segment_version=1,
                 ocr_version=None,
                 document={"edit": {"version": 1, "ops": []}},
@@ -697,7 +698,7 @@ def _insert_search_pf(site, series_id: int, ident: str, dec_kv: tuple[int, str],
                         determiner="claude",
                         decision_id=dec_id,
                         rule=None,
-                        resolution="infilled",
+                        resolution=resolution,
                         note=None,
                     ),
                 ),
@@ -745,7 +746,7 @@ def test_undo_search_restore_first_guard_and_reach_exclusion(site):
     with pytest.raises(errors.Refused, match=f"rewrite restore {pf_restorable}"):
         redecide.undo(cfg, conn, act_id, AT)
 
-    # Non-restore pending_path (e.g. metadata rewrite) does NOT bypass the guard.
+    # Non-restore pending_path (e.g. metadata rewrite) refuses as busy (not "can be restored").
     with db.transaction(conn):
         conn.execute(
             """UPDATE published_file
@@ -754,14 +755,31 @@ def test_undo_search_restore_first_guard_and_reach_exclusion(site):
             WHERE id = %s""",
             (pf_restorable,),
         )
-    with pytest.raises(errors.Refused, match=f"rewrite restore {pf_restorable}"):
+    with pytest.raises(errors.Refused, match=f"busy.*{pf_restorable}"):
         redecide.undo(cfg, conn, act_id, AT)
 
-    # Queued restore passes the guard AND excludes pf_restorable + pf_unrestorable from reach.
+    # Briefly busy (awaiting Kavita indexed_since) also refuses as busy rather than treating as unrestorable.
     with db.transaction(conn):
         conn.execute(
             """UPDATE published_file
-            SET pending_path = 'library/S/Ch.2.cbz', pending_staged = 'staging/s.cbz',
+            SET pending_path = NULL, pending_staged = NULL, pending_step = NULL,
+                pending_size = NULL, indexed_since = %s
+            WHERE id = %s""",
+            (AT, pf_restorable),
+        )
+    with pytest.raises(errors.Refused, match=f"busy.*{pf_restorable}"):
+        redecide.undo(cfg, conn, act_id, AT)
+
+    # 4. Already-restored no-original file (dossier no longer applies dec_id, sighting remains) is excluded from reach.
+    pf_already_restored = _insert_search_pf(site, series_id, "4", (dec_id, kv))
+    with db.transaction(conn):
+        conn.execute("UPDATE published_file SET junk_dossier = NULL WHERE id = %s", (pf_already_restored,))
+
+    # Queued restore passes the guard AND excludes pf_restorable, pf_already_restored, and pf_unrestorable from reach.
+    with db.transaction(conn):
+        conn.execute(
+            """UPDATE published_file
+            SET indexed_since = NULL, pending_path = 'library/S/Ch.2.cbz', pending_staged = 'staging/s.cbz',
                 pending_step = 0, pending_size = 100, pending_copy = '{"restore": true}'
             WHERE id = %s""",
             (pf_restorable,),
@@ -770,3 +788,29 @@ def test_undo_search_restore_first_guard_and_reach_exclusion(site):
     assert res.unrestorable == (pf_unrestorable,)
     reached_ids = {e.published_file_id for e in reach.list_open(conn)}
     assert reached_ids == {pf_orig}
+
+    # Re-undoing the already-undone act fails immediately with "undone already" (not the restore guard).
+    with pytest.raises(errors.Refused, match="undone already"):
+        redecide.undo(cfg, conn, act_id, AT)
+
+
+@budget(load="db")
+@pytest.mark.parametrize("resolution", ["removed", "blanked"])
+def test_undo_search_guard_covers_cuts_and_blanks_and_skips_set_infill(site, resolution):
+    """Guard covers removed/blanked search units, and skips acts that restore decisions (e.g. set_infill)."""
+    cfg, conn = site
+    series_id = int(db.one_row(conn, "SELECT id FROM series WHERE rules_key = 'S'")[0])
+    act_id, dec_id, kv = _search_paint_decision(conn, "S", infill=True)
+    prev_rel = f"retention/library-files/S/Ch.{resolution}.cbz"
+    _write_cbz(config.to_local(cfg, prev_rel), 2)
+    pf_id = _insert_search_pf(site, series_id, resolution, (dec_id, kv), previous=prev_rel, resolution=resolution)
+
+    with pytest.raises(errors.Refused, match=f"rewrite restore {pf_id}"):
+        redecide.undo(cfg, conn, act_id, AT)
+
+    # Undoing a set_infill act restores dec_id, so the guard skips even when a blanked no-original file uses new_id.
+    with db.transaction(conn):
+        audit_act = decision_store.new_act(conn, "junk audit --answer 1 0 bad", AT)
+        new_id = decision_store.set_infill(conn, dec_id, on=False, act_id=audit_act)
+        conn.execute("UPDATE judged_unit SET decision_id = %s WHERE decision_id = %s", (new_id, dec_id))
+    redecide.undo(cfg, conn, audit_act, AT)

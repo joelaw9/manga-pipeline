@@ -1107,7 +1107,7 @@ def _assert_fallback_full_scan(site, conn, args, marker_ctx: tuple, *, legacy: b
     act, lines = blank.apply_if_clean(site.cfg, conn, args)
     assert act is not None
     assert not any("series check reused" in ln for ln in lines), lines
-    assert any("published files: checked 3, 2 clean hit(s)" in ln for ln in lines), lines
+    assert any("published files: checked 4, 3 clean hit(s)" in ln for ln in lines), lines
 
 
 @budget(load="db", seconds=30)
@@ -1143,8 +1143,11 @@ def test_resolve_infill_call2_clean_records_in_2_calls_and_call3_legacy_cache_fa
         _clear_search_state(conn)
         flat_pg, infill_pg = np.full((300, 300, 3), 255, np.uint8), np.full((300, 300, 3), 255, np.uint8)
         flat_pg[0, 0, 0], infill_pg[0, 0, 0] = 101, 102
+        infill_pg2 = np.full((300, 300, 3), 255, np.uint8)
+        infill_pg2[0, 0, 0] = 103
         _publish_alpha(site, "clean_flat.cbz", flat_pg)
         pf_infill = _publish_alpha(site, "clean_infill.cbz", infill_pg)
+        _publish_alpha(site, "clean_infill_hi.cbz", infill_pg2)
 
         def _find_clean_others(rgb, _b, _w):
             if rgb.shape[0] < 300 or rgb.shape[1] < 300:
@@ -1154,6 +1157,8 @@ def test_resolve_infill_call2_clean_records_in_2_calls_and_call3_legacy_cache_fa
                 return badges.Finds([_match_for(box, mask_ok, grad=0.60, ring_frac=0.99)], [])
             if tag == 102:
                 return badges.Finds([], [_match_for(box, mask_ok, grad=0.80, ring_frac=0.50)])
+            if tag == 103:
+                return badges.Finds([], [_match_for(box, mask_ok, grad=0.95, ring_frac=0.50)])
             return badges.Finds([_match_for(box, mask_ok, grad=0.90, ring_frac=0.99)], [])
 
         monkeypatch.setattr(badges, "find", _find_clean_others)
@@ -1163,7 +1168,7 @@ def test_resolve_infill_call2_clean_records_in_2_calls_and_call3_legacy_cache_fa
         act2, lines2 = blank.apply_if_clean(site.cfg, conn, args)  # Call 2
         assert act2 is None
         assert any(
-            f"lowest-grad other-file sanity check (0 flagged): published file {pf_infill} page 0 grad=0.80" in ln
+            f"other-file sanity check (0 flagged): published file {pf_infill} page 0 infill grad=0.80" in ln
             for ln in lines2
         ), lines2
         assert any("-others" in ln for ln in lines2), lines2
