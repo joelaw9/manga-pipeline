@@ -11,6 +11,7 @@ import logging
 import os
 from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
+from typing import Literal
 
 from manga_pipeline import archive, config, db, errors, rewrite, workflow
 from manga_pipeline.clients import http
@@ -197,3 +198,31 @@ def _series_why(conn: db.Connection, file: db.Row) -> str | None:
     if publish.path_clash(conn, file["series_id"], target, file["id"]) is not None:
         return f"its previous name {target} is taken"
     return None
+
+
+def offline_restore_status(
+    cfg: config.Config,
+    conn: db.Connection,
+    file_id: int,
+) -> Literal["restorable", "busy", "unrestorable"]:
+    """Classify `file_id` for `rewrite restore` without Kavita HTTP: `'restorable'`, `'busy'`, or `'unrestorable'`."""
+    if cfg["export"]["retention_days"] <= 0:
+        return "unrestorable"
+    file = _read(cfg, conn, file_id)
+    if file is None:
+        return "unrestorable"
+    why = _why(conn, file)
+    if why == "busy":
+        return "busy"
+    if why is not None:
+        return "unrestorable"
+    previous = file["previous"]
+    library_path = file["library_path"]
+    if (
+        previous is None
+        or workflow.unusable_here(previous)
+        or workflow.unusable_here(library_path)
+        or workflow.unusable_here(_target(file))
+    ):
+        return "unrestorable"
+    return "unrestorable" if isinstance(_previous_read(cfg, file), str) else "restorable"

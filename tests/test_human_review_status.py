@@ -141,7 +141,7 @@ def _block(series_key, i, determiner, at, nature="junk") -> decision_store.Decis
     )
 
 
-def _seed_history(conn):
+def _seed_history(cfg, conn):
     """1 row per age in each charted table; return the seeded facts as (chart, hours back, dims...) tuples."""
     now = datetime.fromisoformat(db.now(conn))
     at = [(now - timedelta(hours=h)).isoformat() for h in AGES_H]
@@ -204,7 +204,7 @@ def _seed_history(conn):
     assert human_row is not None
     no_train = redecide.no_train(conn, [claude_row], at[2])
     redecide.redecide(conn, [human_row], "content", at[3])
-    redecide.undo(conn, no_train, at[4])
+    redecide.undo(cfg, conn, no_train, at[4])
     facts += [
         ("acts", AGES_H[0], "ml", "ml auto-junk", "wrote"),
         ("acts", AGES_H[1], "claude", "junk cut", "wrote"),
@@ -223,7 +223,7 @@ def _seed_history(conn):
 def test_each_chart_counts_its_rows_once_in_the_range(tmp_path, range_name):
     cfg = site_cfg(tmp_path)
     with closing(db.connect(cfg)) as conn:
-        facts = _seed_history(conn)
+        facts = _seed_history(cfg, conn)
     got = dashboard.charts(cfg, range_name)
     span = SPAN_H[range_name]
     for name, chart in got["charts"].items():
@@ -244,7 +244,7 @@ def test_each_chart_counts_its_rows_once_in_the_range(tmp_path, range_name):
 def test_a_row_falls_in_its_local_bucket(tmp_path):
     cfg = site_cfg(tmp_path)
     with closing(db.connect(cfg)) as conn:
-        _seed_history(conn)
+        _seed_history(cfg, conn)
         rows = conn.execute(
             "SELECT discovered_at FROM chapter WHERE kind = 'download' AND download_path IS NULL"
         ).fetchall()

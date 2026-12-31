@@ -436,7 +436,7 @@ def _check_paint_overlap(args: BlankArgs, inp: _Inputs, rgb: np.ndarray, new: _P
 
 
 class PaintLook(NamedTuple):
-    """Worst flagged cross-file hit for a `junk resolve` `blank --infill` Call 2 check."""
+    """Worst cross-file hit (`flagged_count >= 1`) or sanity-check hit (`flagged_count == 0`) for `junk resolve`."""
 
     label: str
     cbz: Path
@@ -455,23 +455,36 @@ def _paint_hit_key(m: badges.Match, page: int, *, edge_ink: bool) -> tuple[bool,
     return (not edge_ink, m.grad, m.corr, -m.delta, page, m.tight)
 
 
+def _sanity_hit_key(
+    m: badges.Match, page: int, *, is_infill: bool
+) -> tuple[bool, float, float, float, int, images.Box]:
+    return (not is_infill, m.grad, m.corr, -m.delta, page, m.tight)
+
+
+type _FlaggedPick = tuple[tuple[bool, float, float, float, int, images.Box], PaintLook]
+
+
 def _pick_worse_look(
     rgb: np.ndarray,
     surviving: Sequence[tuple[badges.Match, bool]],
     where: tuple[str, Path, int],
-    best: tuple[tuple[bool, float, float, float, int, images.Box], PaintLook] | None,
-) -> tuple[tuple[tuple[bool, float, float, float, int, images.Box], PaintLook] | None, int]:
+    best: _FlaggedPick | None,
+    sanity: _FlaggedPick | None,
+) -> tuple[_FlaggedPick | None, _FlaggedPick | None, int]:
     label, cbz, own_page = where
     flagged = 0
     for m, is_infill in surviving:
         ei = outcome.mask_edge_ink(rgb, m.box, m.mask)
         if not ei and m.grad >= RESOLVE_WEAK_GRAD:
+            s_key = _sanity_hit_key(m, own_page, is_infill=is_infill)
+            if sanity is None or s_key < sanity[0]:
+                sanity = (s_key, PaintLook(label, cbz, own_page, m, is_infill, edge_ink=False, flagged_count=0))
             continue
         flagged += 1
         cand_key = _paint_hit_key(m, own_page, edge_ink=ei)
         if best is None or cand_key < best[0]:
             best = (cand_key, PaintLook(label, cbz, own_page, m, is_infill, ei))
-    return best, flagged
+    return best, sanity, flagged
 
 
 def _page_surviving_hits(
@@ -507,7 +520,8 @@ def _scan_one_paint_cbz(
     hits = 0
     rejected = 0
     flagged = 0
-    best: tuple[tuple[bool, float, float, float, int, images.Box], PaintLook] | None = None
+    best: _FlaggedPick | None = None
+    sanity: _FlaggedPick | None = None
     for i, raw in enumerate(pages.raws):
         try:
             rgb = images.open_rgb(raw)
@@ -519,9 +533,12 @@ def _scan_one_paint_cbz(
         hits += len(surviving)
         rejected += rej
         if collect_look and surviving:
-            best, page_flagged = _pick_worse_look(rgb, surviving, (label, cbz, pages.indexes[i]), best)
+            best, sanity, page_flagged = _pick_worse_look(rgb, surviving, (label, cbz, pages.indexes[i]), best, sanity)
             flagged += page_flagged
-    return geometry_cmd.Scan(hits, rejected), None if best is None else best[1]._replace(flagged_count=flagged)
+    look = None if best is None else best[1]._replace(flagged_count=flagged)
+    if look is None and sanity is not None:
+        look = sanity[1]
+    return geometry_cmd.Scan(hits, rejected), look
 
 
 def _run_paint_check(
@@ -544,7 +561,7 @@ def _run_resolve_paint_check(
     new: _Proposed,
     own_label: str,
 ) -> tuple[geometry_cmd.CheckSummary, list[PaintLook]]:
-    """Run the series paint check and collect worst cross-file `edge_ink` or low-`grad` looks."""
+    """Run the series paint check and collect flagged cross-file looks (or 1 lowest-grad sanity-check look)."""
     looks_by_label: dict[str, PaintLook] = {}
     lock = threading.Lock()
 
@@ -559,10 +576,18 @@ def _run_resolve_paint_check(
         return scan
 
     summary = geometry_cmd.scan_series_cbzs(cfg, open_rows, pub_rows, _scan)
-    looks = sorted(
-        looks_by_label.values(),
-        key=lambda lk: (*_paint_hit_key(lk.match, lk.page, edge_ink=lk.edge_ink), lk.label),
-    )
+    flagged_looks = [lk for lk in looks_by_label.values() if lk.flagged_count > 0]
+    if flagged_looks:
+        looks = sorted(
+            flagged_looks,
+            key=lambda lk: (*_paint_hit_key(lk.match, lk.page, edge_ink=lk.edge_ink), lk.label),
+        )
+    else:
+        unflagged = sorted(
+            looks_by_label.values(),
+            key=lambda lk: (*_sanity_hit_key(lk.match, lk.page, is_infill=lk.infill), lk.label),
+        )
+        looks = unflagged[:1]
     return summary, looks
 
 
@@ -1204,7 +1229,7 @@ def _save_resolve_other_sheets(
     page: int,
     looks: Sequence[PaintLook],
 ) -> list[Path]:
-    """Render up to `PAINT_LOOKS_MAX` flagged cross-file hits at 1:1 vertical (`INFILL_PREVIEW_PAD`)."""
+    """Render up to `PAINT_LOOKS_MAX` cross-file hits at 1:1 vertical (`INFILL_PREVIEW_PAD`)."""
     top = list(looks[:PAINT_LOOKS_MAX])
     inpainter = inpaint.for_config(cfg) if any(lk.infill for lk in top) else None
     tiles: list[tuple[str, Image.Image]] = []
@@ -1277,6 +1302,10 @@ def _confirm_cached_blank(
 
 
 def _flagged_other_lines(looks: Sequence[PaintLook]) -> list[str]:
+    if looks and all(lk.flagged_count == 0 for lk in looks):
+        lk = looks[0]
+        kind_text = "infill" if lk.infill else "flat"
+        return [f"other-file sanity check (0 flagged): {lk.label} page {lk.page} {kind_text} grad={lk.match.grad:.2f}"]
     edge_cnt = sum(1 for lk in looks if lk.edge_ink)
     weak_cnt = sum(1 for lk in looks if lk.match.grad < RESOLVE_WEAK_GRAD)
     lines = [
@@ -1297,7 +1326,7 @@ def _flagged_other_lines(looks: Sequence[PaintLook]) -> list[str]:
 def _apply_previewed(
     cfg: config.Config, conn: db.Connection, args: BlankArgs, folder: Path
 ) -> tuple[int | None, list[str]]:
-    """Preview own file first; on Call 2 flag weak/`edge_ink` cross-file hits before recording on Call 3."""
+    """Preview own file first; on Call 2 preview flagged (or 1 sanity-check) other-file hit before Call 3 records."""
     plan, pages = _plan(cfg, args, run_check=False)
     marker = geometry_cmd.marker_path(folder, plan.digest, "preview")
     shown = geometry_cmd.marker_path(folder, plan.digest, "others")

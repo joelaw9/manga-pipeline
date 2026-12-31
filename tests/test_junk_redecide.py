@@ -3,14 +3,26 @@
 Decisions live in `decision` / `decision_key` / `act` / `act_row`; sightings live in `sighting`.
 """
 
+import io
 import json
 from contextlib import closing
 
 import numpy as np
 import pytest
+from PIL import Image
 
-from manga_pipeline import cli, db, errors, images
-from manga_pipeline.junk import decision_store, marks, question_store, redecide, where
+from manga_pipeline import archive, cli, config, db, errors, images, rewrite
+from manga_pipeline.junk import (
+    badges,
+    decision_store,
+    dossier_store,
+    marks,
+    question_store,
+    reach,
+    redecide,
+    resolver_store,
+    where,
+)
 
 from tests.builders import add_series, adopted, config_file, one, present
 from tests.timing import budget
@@ -111,7 +123,7 @@ def deciding(conn, series_key, tile):
 @budget(load="db")
 @pytest.mark.parametrize("how", ["claude row", "import row", "retire", "contains junk"])
 def test_undo_of_a_redecide_restores_the_rows_exactly(site, how):
-    _cfg, conn = site
+    cfg, conn = site
     if how == "claude row":
         row = decide(conn, "S", FAR[0], "junk")
         before = active(conn)
@@ -129,13 +141,13 @@ def test_undo_of_a_redecide_restores_the_rows_exactly(site, how):
         before = active(conn)
         act = redecide.retire(conn, [row], AT)
     assert active(conn) != before, "the act changed the active decisions"
-    redecide.undo(conn, act, AT)
+    redecide.undo(cfg, conn, act, AT)
     assert active(conn) == before, "undo restores the active rows exactly: ids, determiners and every column"
 
 
 @budget(load="db")
 def test_redecide_to_contains_junk_strips_wording_keys_d72(site):
-    _cfg, conn = site
+    cfg, conn = site
     row = decide(conn, "S", FAR[0], "junk", wording="join our discord server")
     assert {k.key_kind for k in decision_store.keys_of(conn, row)} == {"signature", "wording"}
     act = redecide.redecide(conn, [row], "contains-junk", AT)
@@ -143,7 +155,7 @@ def test_redecide_to_contains_junk_strips_wording_keys_d72(site):
     assert list(decision_store.keys_of(conn, new_id)) == [decision_store.KeySpec("signature", key(FAR[0]))], (
         "D72: wording keys are stripped when re-deciding to contains junk"
     )
-    redecide.undo(conn, act, AT)
+    redecide.undo(cfg, conn, act, AT)
     assert {k.key_kind for k in decision_store.keys_of(conn, row)} == {"signature", "wording"}
 
 
@@ -169,7 +181,7 @@ def test_redecide_retire_and_no_train_refuse_search_template_decisions(site):
 
 @budget(load="db")
 def test_no_train_preserves_import_determiner_d59(site):
-    _cfg, conn = site
+    cfg, conn = site
     row = decide(conn, "S", FAR[0], "junk", "import")
     act = redecide.no_train(conn, [row], AT)
     new_id = one(conn, "SELECT max(id) FROM decision")
@@ -178,7 +190,7 @@ def test_no_train_preserves_import_determiner_d59(site):
     assert decision_store.NO_TRAIN in got.tags
     with pytest.raises(errors.Refused, match="marked no-train already"):
         redecide.no_train(conn, [new_id], AT)
-    redecide.undo(conn, act, AT)
+    redecide.undo(cfg, conn, act, AT)
     assert decision_store.NO_TRAIN not in present(decision_store.get(conn, row)).tags
     clear_set = redecide.no_train(conn, [row], AT)
     set_id = one(conn, "SELECT max(id) FROM decision")
@@ -242,7 +254,7 @@ def test_redecide_of_2_near_content_to_junk_together_is_accepted(site):
 
 @budget(load="db")
 def test_undo_checks_all_non_wording_keys_for_conflicts(site):
-    _cfg, conn = site
+    cfg, conn = site
     with db.transaction(conn):
         res = decision_store.upsert(
             conn,
@@ -263,24 +275,24 @@ def test_undo_checks_all_non_wording_keys_for_conflicts(site):
     # Re-occupy only the second key with a new active decision.
     taken_id = decide(conn, "S", FAR[1], "content")
     with pytest.raises(errors.Refused, match=f"decision {taken_id} now holds the key of decision {orig_id}"):
-        redecide.undo(conn, retire_act, AT)
+        redecide.undo(cfg, conn, retire_act, AT)
 
 
 @budget(load="db")
 def test_undo_refuses_an_undone_act_an_undo_and_an_act_changed_since(site):
-    _cfg, conn = site
+    cfg, conn = site
     row = decide(conn, "S", FAR[0], "junk")
     act = redecide.redecide(conn, [row], "content", AT)
     written = one(conn, "SELECT max(id) FROM decision")
     later = redecide.redecide(conn, [written], "junk", AT)
     with pytest.raises(errors.Refused, match="has changed since"):
-        redecide.undo(conn, act, AT)
-    undo = redecide.undo(conn, later, AT)
+        redecide.undo(cfg, conn, act, AT)
+    undo = redecide.undo(cfg, conn, later, AT)
     with pytest.raises(errors.Refused, match="undone already"):
-        redecide.undo(conn, later, AT)
+        redecide.undo(cfg, conn, later, AT)
     with pytest.raises(errors.Refused, match="is an undo"):
-        redecide.undo(conn, undo, AT)
-    redecide.undo(conn, act, AT)
+        redecide.undo(cfg, conn, undo.act_id, AT)
+    redecide.undo(cfg, conn, act, AT)
     assert deciding(conn, "S", FAR[0]) == "junk", "with the later act undone, the first is undone too"
 
 
@@ -392,7 +404,7 @@ def test_cli_redecide_and_row_where(site, tmp_path, capsys, monkeypatch):
 
 @budget(load="db")
 def test_undo_of_superseding_upsert_restores_superseded_decision(site):
-    _cfg, conn = site
+    cfg, conn = site
     old_id = decide(conn, "S", FAR[0], "content")
     with db.transaction(conn):
         act_id = decision_store.new_act(conn, "junk decide 1 junk", AT)
@@ -413,8 +425,8 @@ def test_undo_of_superseding_upsert_restores_superseded_decision(site):
     assert res.superseded_ids == (old_id,)
     assert decision_store.act_rows(conn, act_id, "retired") == []
 
-    undo_act = redecide.undo(conn, act_id, AT)
-    assert old_id in decision_store.act_rows(conn, undo_act, "restored")
+    undo_res = redecide.undo(cfg, conn, act_id, AT)
+    assert old_id in decision_store.act_rows(conn, undo_res.act_id, "restored")
     restored = decision_store.get(conn, old_id)
     superseded = decision_store.get(conn, new_id)
     assert restored is not None
@@ -429,7 +441,7 @@ def test_undo_of_superseding_upsert_restores_superseded_decision(site):
 @budget(load="db")
 def test_redecide_and_undo_read_index_at_most_once(site, monkeypatch):
     """Multi-series redecide uses own_decisions once (0 full index reads); redecide to content uses neither."""
-    _cfg, conn = site
+    cfg, conn = site
     ids = [decide(conn, f"S{i}", FAR[i], "junk") for i in range(3)]
     index_calls = 0
     own_calls = 0
@@ -478,7 +490,7 @@ def test_redecide_and_undo_read_index_at_most_once(site, monkeypatch):
             )
     own_calls = 0
     index_calls = 0
-    redecide.undo(conn, content_act, AT)
+    redecide.undo(cfg, conn, content_act, AT)
     assert (own_calls, index_calls) == (0, 1), (
         f"expected 1 index read for multi-series content undo, got {(own_calls, index_calls)}"
     )
@@ -537,3 +549,268 @@ def test_redecide_blocks_sig_wording_and_spot_conflicts_with_unrelated_series(si
     assert spot_src is not None
     with pytest.raises(redecide.Blocked):
         redecide.redecide(conn, [spot_src], "junk", AT)
+
+
+def _search_paint_decision(
+    conn, series_key: str, *, infill: bool = True, resolves: int | None = None
+) -> tuple[int, int, str]:
+    """Insert 1 search paint decision under a new act; return (act_id, decision_id, key_value)."""
+    rgb = np.full((24, 24, 3), 240, dtype=np.uint8)
+    rgb[4:20, 4:20] = 30
+    mask = np.zeros((24, 24), dtype=bool)
+    mask[4:20, 4:20] = True
+    badge = badges.Badge(rgb.mean(axis=2).astype(np.uint8), mask, 800, None, shape=True, solid=True)
+    kv = badges.search_key(badge)
+    geom = json.dumps({"kind": "paint", "fill": None, "shape": True, "solid": True, "infill": infill})
+    with db.transaction(conn):
+        act_id = decision_store.new_act(conn, "junk blank --infill", AT)
+        res = decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key=series_key,
+                nature="junk",
+                determiner="claude",
+                decided_at=AT,
+                keys=(decision_store.KeySpec("template", kv),),
+                found_by="search",
+                geometry=geom,
+                resolves=resolves,
+            ),
+            act_id=act_id,
+        )
+    assert res.decision_id is not None
+    return act_id, res.decision_id, kv
+
+
+@budget(load="db")
+def test_undo_search_clears_resolved_attempts_and_skips_set_infill_undo(site):
+    """Undoing a search template clears `resolved` attempts for its series; undoing `set_infill` leaves them."""
+    cfg, conn = site
+    target_id = decide(conn, "S", FAR[0], "contains junk")
+    act_id, dec_id, _kv = _search_paint_decision(conn, "S", infill=True, resolves=target_id)
+    resolver_store.record_attempt(conn, "S", "signature", key(FAR[0]), "resolved")
+    resolver_store.record_attempt(conn, "S", "signature", key(FAR[1]), "resolved")
+    resolver_store.record_attempt(conn, "S", "signature", key(FAR[2]), "no_safe_geometry")
+    resolver_store.record_attempt(conn, "T", "signature", key(FAR[0]), "resolved")
+
+    # Undoing a set_infill act restores dec_id, so resolver_attempt must stay untouched.
+    with db.transaction(conn):
+        audit_act = decision_store.new_act(conn, "junk audit --answer 1 0 bad", AT)
+        decision_store.set_infill(conn, dec_id, on=False, act_id=audit_act)
+    redecide.undo(cfg, conn, audit_act, AT)
+    rows_after_audit_undo = conn.execute(
+        "SELECT series_key, result FROM resolver_attempt ORDER BY series_key, result"
+    ).fetchall()
+    assert len(rows_after_audit_undo) == 4
+
+    # Undoing the search template itself clears S's 'resolved' rows, keeping 'no_safe_geometry' and T's rows.
+    redecide.undo(cfg, conn, act_id, AT)
+    remaining = [
+        (str(r[0]), str(r[1]))
+        for r in conn.execute("SELECT series_key, result FROM resolver_attempt ORDER BY series_key, result").fetchall()
+    ]
+    assert remaining == [("S", "no_safe_geometry"), ("T", "resolved")]
+
+
+def _write_cbz(path, pages: int = 2) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    buf = io.BytesIO()
+    Image.new("RGB", (32, 32), (240, 240, 240)).save(buf, "PNG")
+    raw = buf.getvalue()
+    archive.write(path, [(f"{i:03d}.png", raw) for i in range(1, pages + 1)])
+
+
+def _insert_search_pf(site, series_id: int, ident: str, dec_kv: tuple[int, str], **opts: str | None) -> int:
+    """Create a confirmed published file + dossier + sighting for `dec_id` with optional original/previous CBZs."""
+    cfg, conn = site
+    dec_id, kv = dec_kv
+    original = opts.get("original")
+    previous = opts.get("previous")
+    pending_path = opts.get("pending_path")
+    pending_copy = opts.get("pending_copy")
+    resolution = opts.get("resolution") or "infilled"
+    lib_rel = f"library/S/Ch.{ident}.cbz"
+    lib_abs = config.to_local(cfg, lib_rel)
+    _write_cbz(lib_abs, 2)
+    prev_values = None
+    if previous is not None:
+        prev_values = {
+            "version": 1,
+            "previous": previous,
+            "before": {"library_path": lib_rel},
+            "after": {
+                "library_path": lib_rel,
+                "comicinfo_series": "S",
+                "comicinfo_volume": None,
+                "comicinfo_number": ident,
+                "comicinfo_title": None,
+                "comicinfo_date": None,
+                "volume_source": None,
+                "unedited": None,
+            },
+        }
+    with db.transaction(conn):
+        conn.execute("UPDATE series SET kavita_series_id = 10, status = 'ok' WHERE id = %s", (series_id,))
+        pf_id = int(
+            db.one_row(
+                conn,
+                """INSERT INTO published_file
+                    (series_id, identity, library_path, state, size, origin, source_name,
+                     original, previous, previous_values, pending_path, pending_copy,
+                     comicinfo_series, comicinfo_number)
+                VALUES (%s, %s, %s, 'confirmed', 100, 'pipeline', 'src',
+                        %s, %s, %s, %s, %s, 'S', %s)
+                RETURNING id""",
+                (
+                    series_id,
+                    ident,
+                    lib_rel,
+                    original,
+                    previous,
+                    json.dumps(prev_values) if prev_values is not None else None,
+                    pending_path,
+                    pending_copy,
+                    ident,
+                ),
+            )[0]
+        )
+        d_id = dossier_store.save_dossier(
+            conn,
+            dossier_store.DossierDraft(
+                series_key="S",
+                chapter_id=None,
+                content_digest=f"dig-{ident}",
+                decided_at=AT,
+                rounds=1,
+                units=1,
+                proposals=0,
+                natures={"junk": 1},
+                resolutions={resolution: 1},
+                segment_version=1,
+                ocr_version=None,
+                document={"edit": {"version": 1, "ops": []}},
+                judged_units=(
+                    dossier_store.JudgedUnitDraft(
+                        unit_no=0,
+                        key_kind="template",
+                        key_value=kv,
+                        nature="junk",
+                        determiner="claude",
+                        decision_id=dec_id,
+                        rule=None,
+                        resolution=resolution,
+                        note=None,
+                    ),
+                ),
+            ),
+        )
+        conn.execute("UPDATE published_file SET junk_dossier = %s WHERE id = %s", (d_id, pf_id))
+        conn.execute(
+            """INSERT INTO sighting (series_key, identity, key_kind, key_value)
+            VALUES ('S', %s, 'template', %s)""",
+            (ident, decision_store.search_template_id(kv)),
+        )
+        if prev_values is not None:
+            row = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (pf_id,))
+            prev_values["after"] = rewrite.compared(row)
+            conn.execute(
+                "UPDATE published_file SET previous_values = %s WHERE id = %s",
+                (json.dumps(prev_values), pf_id),
+            )
+    return pf_id
+
+
+@budget(load="db")
+def test_undo_search_restore_first_guard_and_reach_exclusion(site):
+    """Undo refuses for restorable no-original files, ignores non-restore pending, and excludes queued/unrestorable."""
+    cfg, conn = site
+    series_id = int(db.one_row(conn, "SELECT id FROM series WHERE rules_key = 'S'")[0])
+    act_id, dec_id, kv = _search_paint_decision(conn, "S", infill=True)
+
+    # 1. File with on-disk original: safe to rebuild via reach.
+    orig_rel = "retention/src/S/Ch.1.cbz"
+    _write_cbz(config.to_local(cfg, orig_rel), 2)
+    pf_orig = _insert_search_pf(site, series_id, "1", (dec_id, kv), original=orig_rel)
+
+    # 2. Restorable no-original file (previous exists on disk).
+    prev_rel = "retention/library-files/S/Ch.2.cbz"
+    _write_cbz(config.to_local(cfg, prev_rel), 2)
+    pf_restorable = _insert_search_pf(site, series_id, "2", (dec_id, kv), previous=prev_rel)
+
+    # 3. Un-restorable no-original file (previous path missing on disk).
+    pf_unrestorable = _insert_search_pf(
+        site, series_id, "3", (dec_id, kv), previous="retention/library-files/S/missing.cbz"
+    )
+
+    # Refused while pf_restorable has no queued restore.
+    with pytest.raises(errors.Refused, match=f"rewrite restore {pf_restorable}"):
+        redecide.undo(cfg, conn, act_id, AT)
+
+    # Non-restore pending_path (e.g. metadata rewrite) refuses as busy (not "can be restored").
+    with db.transaction(conn):
+        conn.execute(
+            """UPDATE published_file
+            SET pending_path = 'library/S/Ch.2.cbz', pending_staged = 'staging/s.cbz',
+                pending_step = 0, pending_size = 100, pending_copy = NULL
+            WHERE id = %s""",
+            (pf_restorable,),
+        )
+    with pytest.raises(errors.Refused, match=f"busy.*{pf_restorable}"):
+        redecide.undo(cfg, conn, act_id, AT)
+
+    # Briefly busy (awaiting Kavita indexed_since) also refuses as busy rather than treating as unrestorable.
+    with db.transaction(conn):
+        conn.execute(
+            """UPDATE published_file
+            SET pending_path = NULL, pending_staged = NULL, pending_step = NULL,
+                pending_size = NULL, indexed_since = %s
+            WHERE id = %s""",
+            (AT, pf_restorable),
+        )
+    with pytest.raises(errors.Refused, match=f"busy.*{pf_restorable}"):
+        redecide.undo(cfg, conn, act_id, AT)
+
+    # 4. Already-restored no-original file (dossier no longer applies dec_id, sighting remains) is excluded from reach.
+    pf_already_restored = _insert_search_pf(site, series_id, "4", (dec_id, kv))
+    with db.transaction(conn):
+        conn.execute("UPDATE published_file SET junk_dossier = NULL WHERE id = %s", (pf_already_restored,))
+
+    # Queued restore passes the guard AND excludes pf_restorable, pf_already_restored, and pf_unrestorable from reach.
+    with db.transaction(conn):
+        conn.execute(
+            """UPDATE published_file
+            SET indexed_since = NULL, pending_path = 'library/S/Ch.2.cbz', pending_staged = 'staging/s.cbz',
+                pending_step = 0, pending_size = 100, pending_copy = '{"restore": true}'
+            WHERE id = %s""",
+            (pf_restorable,),
+        )
+    res = redecide.undo(cfg, conn, act_id, AT)
+    assert res.unrestorable == (pf_unrestorable,)
+    reached_ids = {e.published_file_id for e in reach.list_open(conn)}
+    assert reached_ids == {pf_orig}
+
+    # Re-undoing the already-undone act fails immediately with "undone already" (not the restore guard).
+    with pytest.raises(errors.Refused, match="undone already"):
+        redecide.undo(cfg, conn, act_id, AT)
+
+
+@budget(load="db")
+@pytest.mark.parametrize("resolution", ["removed", "blanked"])
+def test_undo_search_guard_covers_cuts_and_blanks_and_skips_set_infill(site, resolution):
+    """Guard covers removed/blanked search units, and skips acts that restore decisions (e.g. set_infill)."""
+    cfg, conn = site
+    series_id = int(db.one_row(conn, "SELECT id FROM series WHERE rules_key = 'S'")[0])
+    act_id, dec_id, kv = _search_paint_decision(conn, "S", infill=True)
+    prev_rel = f"retention/library-files/S/Ch.{resolution}.cbz"
+    _write_cbz(config.to_local(cfg, prev_rel), 2)
+    pf_id = _insert_search_pf(site, series_id, resolution, (dec_id, kv), previous=prev_rel, resolution=resolution)
+
+    with pytest.raises(errors.Refused, match=f"rewrite restore {pf_id}"):
+        redecide.undo(cfg, conn, act_id, AT)
+
+    # Undoing a set_infill act restores dec_id, so the guard skips even when a blanked no-original file uses new_id.
+    with db.transaction(conn):
+        audit_act = decision_store.new_act(conn, "junk audit --answer 1 0 bad", AT)
+        new_id = decision_store.set_infill(conn, dec_id, on=False, act_id=audit_act)
+        conn.execute("UPDATE judged_unit SET decision_id = %s WHERE decision_id = %s", (new_id, dec_id))
+    redecide.undo(cfg, conn, audit_act, AT)

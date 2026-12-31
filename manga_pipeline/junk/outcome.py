@@ -333,10 +333,10 @@ def _art_paint_rejection(
     determiner: str,
 ) -> str | None:
     """Return the rejection reason for an on-art paint placement, or None if infill applies."""
-    if not paint_mask_covers_search(p["mask"], p["box"], tpl.badge.mask, p["tight"]):
-        return "paint mask does not cover search mask"
     if not p["infill"]:
         return "on art with infill disabled"
+    if not paint_mask_covers_search(p["mask"], p["box"], tpl.badge.mask, p["tight"]):
+        return "paint mask does not cover search mask"
     if determiner == decision_store.ML:
         return "infill is disallowed for ML decisions"
     ok, why = infill_safety(rgb, p["box"], p["mask"])

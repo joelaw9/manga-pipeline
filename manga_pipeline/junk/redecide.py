@@ -6,13 +6,22 @@ retired, what it retired is active again. No lock; a person's command.
 """
 
 from collections.abc import Callable, Sequence
+from typing import NamedTuple
 
-from manga_pipeline import db, images
+from manga_pipeline import config, db, images, restore, rework, rewrite
 from manga_pipeline.errors import Refused
-from manga_pipeline.junk import decision_store, marks, reach
+from manga_pipeline.junk import decision_store, marks, reach, resolver_store
 
 NATURES = decision_store.NATURES
 NO_TRAIN_COMMAND = "junk no-train"  # an act's command starts so when it set or cleared no-train tags (junk show)
+_SEARCH_APPLIED_RESOLUTIONS = ("removed", "blanked", "infilled")
+
+
+class UndoResult(NamedTuple):
+    """Result of `redecide.undo`: the new undo act id and any un-restorable no-original files excluded from `reach`."""
+
+    act_id: int
+    unrestorable: tuple[int, ...] = ()
 
 
 def normalize_nature(raw: str) -> str:
@@ -313,34 +322,164 @@ def _undo_reach_targets(
     return targets
 
 
-def undo(conn: db.Connection, act: int, at: str) -> int:
-    """Reverse `act` in 1 new act: retire what it wrote, restore what it retired or superseded."""
-    with db.transaction(conn):
-        row = conn.execute("SELECT id, undoes, command FROM act WHERE id = %s", (act,)).fetchone()
-        if row is None:
-            msg = f"no junk act {act}"
-            raise Refused(msg)
-        if row[1] is not None:
-            msg = f"junk act {act} is an undo: re-decide again instead"
-            raise Refused(msg)
-        undone = conn.execute("SELECT id FROM act WHERE undoes = %s", (act,)).fetchone()
-        if undone is not None:
-            msg = f"junk act {act} is undone already (by act {undone[0]})"
-            raise Refused(msg)
-        wrote = decision_store.act_rows(conn, act, "wrote")
-        retired = decision_store.act_rows(conn, act, "retired")
-        sup_rows = (
-            conn.execute(
-                "SELECT id, superseded_by FROM decision WHERE superseded_by = ANY(%s) ORDER BY id",
-                (wrote,),
-            ).fetchall()
-            if wrote
-            else []
+def _validate_undo_act(
+    conn: db.Connection,
+    act: int,
+) -> tuple[db.Row, list[int], list[int], set[int], list[int]]:
+    """Validate `act` can be undone and return `(act_row, wrote, retired, superseded_by_ids, restored)`."""
+    row = conn.execute("SELECT id, undoes, command FROM act WHERE id = %s", (act,)).fetchone()
+    if row is None:
+        msg = f"no junk act {act}"
+        raise Refused(msg)
+    if row[1] is not None:
+        msg = f"junk act {act} is an undo: re-decide again instead"
+        raise Refused(msg)
+    undone = conn.execute("SELECT id FROM act WHERE undoes = %s", (act,)).fetchone()
+    if undone is not None:
+        msg = f"junk act {act} is undone already (by act {undone[0]})"
+        raise Refused(msg)
+    wrote = decision_store.act_rows(conn, act, "wrote")
+    retired = decision_store.act_rows(conn, act, "retired")
+    sup_rows = (
+        conn.execute(
+            "SELECT id, superseded_by FROM decision WHERE superseded_by = ANY(%s) ORDER BY id",
+            (wrote,),
+        ).fetchall()
+        if wrote
+        else []
+    )
+    superseded = [int(r[0]) for r in sup_rows]
+    superseded_by_ids = {int(r[1]) for r in sup_rows if r[1] is not None}
+    _validate_undo_rows(conn, act, wrote, retired, superseded)
+    restored = sorted({*retired, *superseded})
+    return row, wrote, retired, superseded_by_ids, restored
+
+
+def _already_restored_ids(
+    cfg: config.Config,
+    conn: db.Connection,
+    search_rows: Sequence[decision_store.DecisionRow],
+    applied_ids: set[int],
+) -> list[int]:
+    """Return confirmed no-original files matching `search_rows` via sighting whose dossier no longer uses it."""
+    search_md5s = [
+        decision_store.search_template_id(k.key_value)
+        for d in search_rows
+        for k in decision_store.keys_of(conn, d.id)
+        if k.key_kind == "template"
+    ]
+    if not search_md5s:
+        return []
+    series_keys = sorted({d.series_key for d in search_rows})
+    sighted = conn.execute(
+        """SELECT DISTINCT p.id, p.origin, p.original, p.source_name, p.joined_parts
+        FROM published_file p
+        JOIN series s ON s.id = p.series_id
+        JOIN sighting sg ON sg.series_key = s.rules_key AND sg.identity = p.identity
+        WHERE p.state = 'confirmed'
+          AND s.rules_key = ANY(%s)
+          AND sg.key_kind = 'template'
+          AND sg.key_value = ANY(%s)
+        ORDER BY p.id""",
+        (series_keys, search_md5s),
+    ).fetchall()
+    return [
+        int(p["id"]) for p in sighted if int(p["id"]) not in applied_ids and not rework.has_on_disk_original(cfg, p)
+    ]
+
+
+def _check_search_undo_originals(
+    cfg: config.Config,
+    conn: db.Connection,
+    act: int,
+    wrote: Sequence[int],
+    restored: Sequence[int],
+) -> tuple[list[int], list[int], tuple[int, ...]]:
+    """Pre-transaction share/DB check for search decisions written by `act` lacking usable on-disk originals.
+
+    Skipped when `restored` is non-empty (e.g. undoing `set_infill` restores the template active).
+    Returns `(queued_restore_ids, already_restored_ids, unrestorable_ids)` to exclude from `reach`.
+    """
+    if restored:
+        return [], [], ()
+    search_rows = [d for wid in wrote if (d := decision_store.get(conn, wid)) is not None and d.found_by == "search"]
+    if not search_rows:
+        return [], [], ()
+    search_ids = [d.id for d in search_rows]
+    rows = conn.execute(
+        """SELECT DISTINCT p.id, p.origin, p.original, p.source_name, p.joined_parts, p.pending_path, p.pending_copy
+        FROM published_file p
+        JOIN judged_unit ju ON ju.dossier_id = p.junk_dossier
+        WHERE p.state = 'confirmed'
+          AND ju.decision_id = ANY(%s)
+          AND ju.resolution = ANY(%s)
+        ORDER BY p.id""",
+        (search_ids, list(_SEARCH_APPLIED_RESOLUTIONS)),
+    ).fetchall()
+    queued_restore: list[int] = []
+    must_restore: list[int] = []
+    busy_files: list[int] = []
+    unrestorable: list[int] = []
+    for p in rows:
+        if rework.has_on_disk_original(cfg, p):
+            continue
+        fid = int(p["id"])
+        if p["pending_path"] is not None:
+            (queued_restore if rewrite.is_restore(p) else busy_files).append(fid)
+            continue
+        status = restore.offline_restore_status(cfg, conn, fid)
+        if status == "restorable":
+            must_restore.append(fid)
+        elif status == "busy":
+            busy_files.append(fid)
+        else:
+            unrestorable.append(fid)
+    if busy_files:
+        ids_str = " ".join(str(i) for i in busy_files)
+        msg = (
+            f"act {act}: {len(busy_files)} no-original file(s) are busy (pending rewrite or awaiting Kavita):"
+            f" wait and retry (file(s): {ids_str})"
         )
-        superseded = [int(r[0]) for r in sup_rows]
-        superseded_by_ids = {int(r[1]) for r in sup_rows if r[1] is not None}
-        _validate_undo_rows(conn, act, wrote, retired, superseded)
-        restored = sorted({*retired, *superseded})
+        raise Refused(msg)
+    if must_restore:
+        ids_str = " ".join(str(i) for i in must_restore)
+        msg = (
+            f"act {act}: {len(must_restore)} file(s) have no usable original on disk and can be restored;"
+            f" run `rewrite restore {ids_str}` first"
+        )
+        raise Refused(msg)
+    already_restored = _already_restored_ids(cfg, conn, search_rows, {int(p["id"]) for p in rows})
+    return queued_restore, already_restored, tuple(unrestorable)
+
+
+def undo(cfg: config.Config, conn: db.Connection, act: int, at: str) -> UndoResult:
+    """Reverse `act` in 1 new act: retire what it wrote, restore what it retired or superseded."""
+    _row0, wrote0, _ret0, _sup_by0, restored0 = _validate_undo_act(conn, act)
+    queued_restore, already_restored, unrestorable = _check_search_undo_originals(cfg, conn, act, wrote0, restored0)
+    with db.transaction(conn):
+        row, wrote, retired, superseded_by_ids, restored = _validate_undo_act(conn, act)
+        if queued_restore:
+            still_restoring = {
+                int(r[0])
+                for r in conn.execute(
+                    """SELECT id FROM published_file
+                    WHERE id = ANY(%s)
+                      AND pending_path IS NOT NULL
+                      AND pending_copy IS NOT NULL
+                      AND pending_copy->>'restore' = 'true'""",
+                    (queued_restore,),
+                ).fetchall()
+            }
+            if len(still_restoring) != len(queued_restore):
+                msg = f"act {act}: a queued restore changed while preparing undo; run `junk undo {act}` again"
+                raise Refused(msg)
+        search_series = sorted(
+            {
+                d.series_key
+                for wid in wrote
+                if (d := decision_store.get(conn, wid)) is not None and d.found_by == "search"
+            }
+        )
         new_id = decision_store.new_act(conn, f"junk undo {act}", at, undoes=act)
         decision_store.retire(conn, wrote, new_id)
         decision_store.restore(conn, restored, new_id)
@@ -349,5 +488,9 @@ def undo(conn: db.Connection, act: int, at: str) -> int:
             still_pending = reach.delete_for_decisions(conn, act_reach_ids)
             targets = _undo_reach_targets(conn, wrote, retired, superseded_by_ids, restored)
             if targets:
-                reach.record_for_decision(conn, targets, exclude_files=still_pending)
-    return new_id
+                exclude = still_pending | set(queued_restore) | set(already_restored) | set(unrestorable)
+                reach.record_for_decision(conn, targets, exclude_files=exclude)
+            if not restored and search_series:
+                for skey in search_series:
+                    resolver_store.clear_resolved_for_series(conn, skey)
+    return UndoResult(new_id, unrestorable)

@@ -824,10 +824,20 @@ class App:
             msg = f"act: must be a positive integer <= {batch_apply.ID_MAX}"
             raise TypeError(msg)
         with closing(self._writer()) as conn:
-            new = redecide.undo(conn, act_id, db.now(conn))
+            res = redecide.undo(self.cfg, conn, act_id, db.now(conn))
         self._invalidate_image_cache()
-        log.info("review tool: junk act %d undid act %d", new, act_id)
-        return {"act": new, "did": f"undid act {act_id}"}
+        did = f"undid act {act_id}"
+        out: dict[str, Json] = {"act": res.act_id, "did": did}
+        if res.unrestorable:
+            ids = " ".join(str(i) for i in res.unrestorable)
+            out["did"] = f"{did} (excluded un-restorable files from reach: {ids})"
+            out["unrestorable"] = list(res.unrestorable)
+            log.info(
+                "review tool: junk act %d undid act %d (excluded un-restorable files: %s)", res.act_id, act_id, ids
+            )
+        else:
+            log.info("review tool: junk act %d undid act %d", res.act_id, act_id)
+        return out
 
     def queue_list(self) -> junk_queue.Listing:
         """Return the Queue tab's list, read live in 1 snapshot."""
