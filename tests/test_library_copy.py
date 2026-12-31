@@ -6,6 +6,7 @@ or doubtful.
 
 import argparse
 import dataclasses
+import errno
 import io
 import json
 import random
@@ -18,6 +19,7 @@ from PIL import Image
 
 from manga_pipeline import (
     archive,
+    art_match,
     cli,
     config,
     db,
@@ -776,6 +778,10 @@ def test_an_earlier_copy_better_than_a_busy_file_is_held_then_takes_it_on_retry(
 # --- the rule alone (library_copy.decide): what a source review's sample is judged by
 
 
+def same_art():
+    """Stand in for other_art's answer on 2 copies of 1 chapter."""
+
+
 def our_copy(width: int = 940, bpp: float = 1.0, junk: float = 0, rating: int = 1) -> library_copy.Copy[float]:
     """Return our copy, its junk decided: 10 pages, strip length 20000, with these measures (bpp always measured)."""
     return library_copy.Copy(library_copy.Measures(10, width, 20000, bpp), rating, junk, 10)
@@ -844,14 +850,14 @@ def longer(pages: int, length: int, junk: float = 0) -> library_copy.Copy[float]
     ],
 )
 def test_the_better_copy_rule_on_2_copies(ours, theirs, want):
-    assert library_copy.decide(ours, theirs, "pages") == want, "SPEC 'Library copies': the better-copy rule"
+    assert library_copy.decide(ours, theirs, "pages", same_art) == want, "SPEC 'Library copies': the better-copy rule"
 
 
 @budget(load="pure")
 def test_the_better_copy_rule_needs_our_junk():
     with pytest.raises(ValueError, match="junk is not decided"):
         library_copy.decide(
-            library_copy.Copy(library_copy.Measures(10, 940, 20000, 1.0), 1, None, 10), their_copy(), "pages"
+            library_copy.Copy(library_copy.Measures(10, 940, 20000, 1.0), 1, None, 10), their_copy(), "pages", same_art
         )
 
 
@@ -859,15 +865,146 @@ def test_the_better_copy_rule_needs_our_junk():
 def test_strip_junk_differs_only_beyond_500_rows():
     strip = 20000  # the published copy's strip length
     assert (
-        library_copy.decide(our_copy(width=1000, junk=600), their_copy(junk=200, length=strip), "strip")
+        library_copy.decide(our_copy(width=1000, junk=600), their_copy(junk=200, length=strip), "strip", same_art)
         == library_copy.Better()
     )
     assert library_copy.decide(
-        our_copy(width=1000, junk=800), their_copy(junk=200, length=strip), "strip"
+        our_copy(width=1000, junk=800), their_copy(junk=200, length=strip), "strip", same_art
     ) == library_copy.Duplicate("more junk removed: 800 against 200")
-    assert library_copy.decide(longer(10, 26000), their_copy(length=strip), "strip") == library_copy.NotSameChapter(
-        "strip_length after junk 26000 against 20000"
+    assert library_copy.decide(
+        longer(10, 26000), their_copy(length=strip), "strip", same_art
+    ) == library_copy.NotSameChapter("strip_length after junk 26000 against 20000")
+
+
+@budget(load="pure")
+def test_another_chapters_art_is_not_the_same_chapter_whatever_its_rating():
+    other = library_copy.NotSameChapter("art match 0.20, below 0.45")
+    assert library_copy.decide(our_copy(width=2000, rating=2), their_copy(), "pages", lambda: other) == other
+
+
+@budget(load="pure")
+def test_the_art_is_not_read_when_the_lengths_differ():
+    def read():
+        pytest.fail("both files are decoded only when the lengths agree")
+
+    verdict = library_copy.decide(longer(13, 20000), their_copy(), "pages", read)
+    assert verdict == library_copy.NotSameChapter("pages_in after junk 13 against 10")
+
+
+# ---------------------------------------------------------------- the art (library_copy.other_art)
+
+ART_CUTS = (240, 480, 720)  # 3 pages of 160 x 240
+OTHER_CUTS = (200, 480, 720)
+
+
+def art_cbz(seed, cuts=ART_CUTS, width=160):
+    """Return a CBZ of the drawn chapter `seed`, cut into pages at `cuts`."""
+    return zipped({f"{n:03}.png": data for n, data in enumerate(fx.art_pages(seed, cuts, width), 1)})
+
+
+def through_junk_by_art(world, download, published):
+    """Take a download of Chapter 5 to junk's verdict against a published copy 160 px wide; return its path."""
+    _, path = world.download(world.manga_id, "Chapter 5", data=download)
+    world.run(intake)
+    published_copy(world, width=160, data=published)
+    world.run(process)
+    return path
+
+
+@pytest.mark.real_art
+@budget(load="db", seconds=4)
+def test_a_wider_copy_of_the_same_art_cut_into_other_pages_takes_its_file(world):
+    through_junk_by_art(world, art_cbz(1, width=200), art_cbz(1, OTHER_CUTS))
+    assert world.rows("SELECT took_file, stage FROM chapter") == [(True, "comicinfo")], outcome(world)
+
+
+@pytest.mark.real_art
+@budget(load="db", seconds=4)
+def test_another_chapter_of_the_same_number_and_length_is_held_then_taken_by_a_person(world):
+    path = through_junk_by_art(world, art_cbz(2, width=200), art_cbz(1))
+    _stage, status, error = outcome(world)
+    assert status == "needs_human", error
+    assert error.startswith(workflow.COPY_HELD), error
+    assert "art match" in error, error
+    assert path.exists(), "a held download stays in place"
+    assert (world.library / "Solo Leveling" / "Ch.5.cbz").read_bytes() == art_cbz(1), "the file is untouched"
+    assert world.rows("SELECT count(*) FROM handled_chapter WHERE outcome = 'duplicate'") == [(0,)]
+    ((chapter_id,),) = world.rows("SELECT id FROM chapter")
+    with closing(db.connect(world.cfg)) as conn:
+        library_copy.take(world.cfg, conn, chapter_id)
+    world.run(process)
+    assert world.rows("SELECT took_file, stage FROM chapter") == [(True, "comicinfo")], outcome(world)
+
+
+@pytest.mark.real_art
+@budget(load="db", seconds=4)
+def test_a_copy_of_a_published_file_that_cannot_be_read_is_held_for_chapter_take(world):
+    through_junk_by_art(world, art_cbz(1, width=200), b"PK not an archive")
+    _stage, status, error = outcome(world)
+    assert (status, error.startswith(workflow.COPY_HELD)) == ("needs_human", True), error
+    assert "the published file cannot be read" in error, error
+
+
+@pytest.fixture
+def two_files(tmp_path):
+    """Return other_art's (cfg, download, published row) for 2 copies of 1 drawn chapter."""
+    cfg = site_cfg(tmp_path, built=False)
+    published = config.abs_path(cfg["paths"]["library"]) / "S" / "Ch.5.cbz"
+    published.parent.mkdir(parents=True)
+    published.write_bytes(art_cbz(1))
+    download = tmp_path / "download.cbz"
+    download.write_bytes(art_cbz(1))
+    return cfg, download, db.row(library_path=config.to_stored(cfg, published), pending_path=None)
+
+
+@pytest.mark.real_art
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("layout", "score", "same"),
+    [("strip", 0.55, True), ("strip", 0.549, False), ("pages", 0.45, True), ("pages", 0.449, False)],
+)
+def test_each_layout_has_its_art_threshold(two_files, monkeypatch, layout, score, same):
+    cfg, download, published = two_files
+    monkeypatch.setattr(art_match, "match", lambda _ours, _theirs: score)
+    assert (library_copy.other_art(cfg, download, published, layout) is None) == same
+
+
+@pytest.mark.real_art
+@budget(load="fs")
+def test_copies_that_cannot_be_compared_are_not_the_same_chapter(two_files):
+    cfg, download, published = two_files
+    download.write_bytes(art_cbz(1, (240,)))  # 1 page
+    assert library_copy.other_art(cfg, download, published, "pages") == library_copy.NotSameChapter(
+        "too little art to compare"
     )
+
+
+@pytest.mark.real_art
+@budget(load="fs")
+def test_a_cover_page_is_no_art_of_the_chapter(two_files):
+    cfg, download, published = two_files
+    cover = {"000_cover.png": fx.art_pages(9, (240,))[0]}
+    chapter = {f"{n:03}.png": data for n, data in enumerate(fx.art_pages(1, (240,)), 1)}
+    download.write_bytes(zipped({**cover, **chapter}))
+    assert library_copy.other_art(cfg, download, published, "pages") == library_copy.NotSameChapter(
+        "too little art to compare"
+    ), "1 page is left"
+
+
+@pytest.mark.real_art
+@budget(load="fs")
+def test_a_missing_share_is_unreachable_and_a_missing_file_an_error(two_files, monkeypatch):
+    cfg, download, published = two_files
+    config.to_local(cfg, published["library_path"]).unlink()
+    with pytest.raises(FileNotFoundError):
+        library_copy.other_art(cfg, download, published, "pages")
+
+    def gone(_cfg, _published):
+        raise OSError(errno.ETIMEDOUT, "timed out")
+
+    monkeypatch.setattr(library_copy, "_file_path", gone)
+    with pytest.raises(workflow.Unreachable):
+        library_copy.other_art(cfg, download, published, "pages")
 
 
 # ---------------------------------------------------------------- adopted files (origin library)
@@ -947,7 +1084,7 @@ def test_copies_are_the_same_chapter_after_junk_though_not_before(world):
     finally:
         ctx.conn.close()
     assert abs(22576 - 26952) > library_copy.SAME_CHAPTER * 26952, "set up: with junk in, another chapter"
-    assert library_copy.decide(ours, theirs, "strip") == library_copy.Better(), (
+    assert library_copy.decide(ours, theirs, "strip", same_art) == library_copy.Better(), (
         "22,576 against 26,952 less its 4,376 of junk: the same chapter, and less junk removed"
     )
 

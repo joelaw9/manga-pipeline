@@ -146,8 +146,9 @@ def judge(s: Sampling, row: db.Row) -> list[str]:
         candidate = library_copy.our_copy(head, verdict.pages, sampled.edit, s.layout, name)
     except plan.NeedsHuman as e:
         return [f"{head}: its junk edit is refused ({e}): a person decides"]
-    published = library_copy.published_copy(s.ctx, row, s.layout.kind)
-    outcome = library_copy.decide(candidate, published, s.layout.kind)
+    kind = s.layout.kind
+    published = library_copy.published_copy(s.ctx, row, kind)
+    outcome = library_copy.decide(candidate, published, kind, lambda: library_copy.other_art(s.ctx.cfg, cbz, row, kind))
     # the page count the rule compared: after its junk edit's joins and splits, or as served against a file as served
     compared = candidate.measures.pages_in if published.shaped else candidate.served
     out = [
