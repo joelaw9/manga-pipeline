@@ -437,6 +437,23 @@ def test_paint_mask_coverage_skipped_for_plain_enforced_for_art(tmp_path: Path):
     assert res_art.resolutions[201].resolution == "kept"
     assert res_art.resolutions[201].note == "paint mask does not cover search mask"
 
+    p_art_no_infill: propose_lookup.Placement = {
+        **p_plain,
+        "id": 202,
+        "ring_frac": 0.5,
+        "ground": "art",
+        "infill": False,
+    }
+    res_no_infill = outcome.resolve(
+        cv,
+        [],
+        propose_lookup.PageScanExtras((p_art_no_infill,), (), (), {}),
+        {202: j_plain},
+        outcome.ResolveOptions(decisions=dec_plain),
+    )
+    assert res_no_infill.resolutions[202].resolution == "kept"
+    assert res_no_infill.resolutions[202].note == "on art with infill disabled"
+
 
 @budget(load="fs")
 def test_decision_4_10_mask_source_gates_stored_plain_masks(tmp_path: Path):
