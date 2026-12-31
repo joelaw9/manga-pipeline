@@ -970,7 +970,7 @@ def two_files(tmp_path):
 
 
 @pytest.mark.real_art
-@budget(load="fs")
+@budget(load="db")
 @pytest.mark.parametrize(
     ("layout", "score", "same"),
     [("strip", 0.55, True), ("strip", 0.549, False), ("pages", 0.45, True), ("pages", 0.449, False)],
@@ -982,7 +982,7 @@ def test_each_layout_has_its_art_threshold(two_files, monkeypatch, layout, score
 
 
 @pytest.mark.real_art
-@budget(load="fs")
+@budget(load="db")
 def test_copies_that_cannot_be_compared_are_not_the_same_chapter(two_files):
     cfg, download, published = two_files
     download.write_bytes(art_cbz(1, (240,)))  # 1 page
@@ -992,7 +992,7 @@ def test_copies_that_cannot_be_compared_are_not_the_same_chapter(two_files):
 
 
 @pytest.mark.real_art
-@budget(load="fs")
+@budget(load="db")
 def test_a_cover_page_is_no_art_of_the_chapter(two_files):
     cfg, download, published = two_files
     cover = {"000_cover.png": fx.art_pages(9, (240,))[0]}
@@ -1004,7 +1004,7 @@ def test_a_cover_page_is_no_art_of_the_chapter(two_files):
 
 
 @pytest.mark.real_art
-@budget(load="fs")
+@budget(load="db")
 def test_an_error_of_the_share_or_a_missing_file_is_no_verdict(two_files, monkeypatch):
     cfg, download, published = two_files
     config.to_local(cfg, published["library_path"]).unlink()
