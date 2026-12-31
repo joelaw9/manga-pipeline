@@ -1,13 +1,14 @@
 """Deterministic cross-series OCR-anchored stamp inpainting (SPEC "Junk decisions").
 
-Matches 18 compact scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
-building either filled-pill or sparse per-line dilated masks ready for LaMa ONNX inpainting.
+Matches 19 compact scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
+building filled-pill masks, per-site shapes for `lua`, `luascans`, `violet`, `rinkocomics`, or sparse per-line dilated
+masks, ready for LaMa ONNX inpainting.
 
-Pill profiles scale padding from anchor character width (`cw = (ax1 - ax0) / max(1, len(norm))`) with an 8 px
-minimum LaMa clearance floor; `asura` selects icon side from left/right Sobel gradient density
-on the native page. An anchor touching an existing overlay is painted already and skipped. All-or-nothing refusal per
-unit: refuses the entire unit if any other anchor splits across pages (including <20% slivers via
-`canvas.box_to_pages(..., min_share=0.0)`), any padded stamp crosses onto a neighboring page
+Pill profiles scale padding, or their shape's outline and clearance, from anchor character width
+(`cw = (ax1 - ax0) / max(1, len(norm))`) with an 8 px minimum LaMa clearance floor; `asura` selects icon side from
+left/right Sobel gradient density on the native page. An anchor touching an existing overlay is painted already and
+skipped. All-or-nothing refusal per unit: refuses the entire unit if any other anchor splits across pages (including
+<20% slivers via `canvas.box_to_pages(..., min_share=0.0)`), any padded or shaped stamp crosses onto a neighboring page
 (the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
 (`ocr.text_hits(residual, 0, words)`), pure-junk domain, or unsuppressed promo phrase, any stamp overlaps a non-stamp
 OCR box within `STORY_OCR_MARGIN` px, exceeds its profile's size/area cap, fails `outcome.infill_safety_for_size`, or
@@ -47,6 +48,23 @@ MAX_STAMP_AREA_FRAC = 0.10
 _SEAM_PLAIN_MIN = 0.95
 
 
+class StampShape(NamedTuple):
+    """A site mark's outline in character widths: x from the site name's left end, y from the address box's middle row.
+
+    `line_h` is the height of a level address box, `clear` the clearance around the outline, and `outline` the polygons
+    painted together.
+    """
+
+    line_h: float
+    clear: float
+    outline: tuple[tuple[tuple[float, float], ...], ...]
+
+
+def _ring(cx: float, cy: float, r: float) -> tuple[tuple[float, float], ...]:
+    """Return a round logo as a polygon of 24 points."""
+    return tuple((cx + r * math.cos(t * math.pi / 12), cy + r * math.sin(t * math.pi / 12)) for t in range(24))
+
+
 @dataclass(frozen=True)
 class StampProfile:
     """1 full-line-anchored OCR stamp profile and its native mask padding rules.
@@ -55,6 +73,8 @@ class StampProfile:
     infill has the page's own art above the stamp to join; when its clearance reaches into rows `0..seam_rows - 1` on
     plain ground (`_first_painted_row`), it is not held to `seam_rows` and starts at `max(0, ly0 - LINE_DILATE_PX)`.
     None refuses an anchor whose clearance crosses the seam.
+    `shape` (pill mode): the site mark's own outline, painted instead of the padded box; `anchor` then names the group
+    `site`, the site's name in the address.
     """
 
     name: str
@@ -66,6 +86,7 @@ class StampProfile:
     pad_t: float = 0.0
     pad_b: float = 0.0
     asura_icon_side: bool = False
+    shape: StampShape | None = None
     seam_rows: int | None = None
     companion_v_gap: float = COMPANION_V_GAP
     max_w_frac: float = MAX_STAMP_W_FRAC
@@ -91,26 +112,54 @@ PROFILES: tuple[StampProfile, ...] = (
     StampProfile(
         name="lua",
         anchor=re.compile(
-            r"^[\W_]*(?:https?://)?(?:www\.)?lua(?:comic|scans)\.(?:net|com|org)[\W_]*$",
+            r"^[\W_]*(?:https?://)?(?:www\.)?(?P<site>luacomic)\.(?:net|com|org)[\W_]*$",
             re.IGNORECASE,
         ),
         companions=(re.compile(r"^read\s+at:?$", re.IGNORECASE),),
         mode="pill",
-        pad_l=6.2,
-        pad_r=5.0,
-        pad_t=2.0,
-        pad_b=2.0,
+        shape=StampShape(
+            line_h=3.2,
+            clear=0.5,
+            outline=(
+                ((-5.1, 0), (-2.5, -2.5), (0.1, 0), (-2.5, 2.5)),
+                ((-2.5, -1.9), (13, -1.9), (14.9, 0), (13, 1.8), (-2.5, 1.8)),
+            ),
+        ),
+    ),
+    StampProfile(
+        name="luascans",
+        anchor=re.compile(
+            r"^[\W_]*(?:https?://)?(?:www\.)?(?P<site>luascans)\.(?:net|com|org)[\W_]*$",
+            re.IGNORECASE,
+        ),
+        companions=(re.compile(r"^read\s+at:?$", re.IGNORECASE),),
+        mode="pill",
+        shape=StampShape(
+            line_h=2.65,
+            clear=0.5,
+            outline=(
+                _ring(-1.6, 0, 1.8),
+                ((-1.6, -1.4), (11.5, -1.4), (13.8, 0), (11.5, 1.35), (-1.6, 1.35)),
+            ),
+        ),
     ),
     StampProfile(
         name="violet",
-        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:w{3,4}\.)?violetscans[.,:]?(?:org|com)[\W_]*$", re.IGNORECASE),
+        anchor=re.compile(
+            r"^[\W_]*(?:https?://)?(?:w{3,4}\.)?(?P<site>violetscans)[.,:]?(?:org|com)[\W_]*$",
+            re.IGNORECASE,
+        ),
         # OCR reads the colon as a letter.
         companions=(re.compile(r"^read\s+(?:this\s+series\s+)?(?:only\s+)?at[:!.il1]?$", re.IGNORECASE),),
         mode="pill",
-        pad_l=8.5,
-        pad_r=5.0,
-        pad_t=4.5,
-        pad_b=3.2,
+        shape=StampShape(
+            line_h=1.9,
+            clear=0.5,
+            outline=(
+                _ring(-4.3, -0.65, 3.4),
+                ((-4, -2.75), (17, -2.75), (19.5, -0.6), (17, 1.55), (-4, 1.55)),
+            ),
+        ),
     ),
     StampProfile(
         name="madara",
@@ -215,13 +264,18 @@ PROFILES: tuple[StampProfile, ...] = (
     ),
     StampProfile(
         name="rinkocomics",
-        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?rinkocomics[.,:]?com[\W_]*$", re.IGNORECASE),
+        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?(?P<site>rinkocomics)[.,:]?com[\W_]*$", re.IGNORECASE),
         companions=(),
         mode="pill",
-        pad_l=7.4,
-        pad_r=2.0,
-        pad_t=3.8,
-        pad_b=2.8,
+        shape=StampShape(
+            line_h=3.35,
+            clear=1.0,
+            outline=(
+                _ring(-3.8, 0.05, 2.95),
+                ((-3.8, -2.9), (-1, -4.2), (-0.5, -4), (-0.5, 0), (-3, 0)),
+                ((-3.8, -2.35), (15, -2.35), (16.3, -1.2), (16.3, 0.9), (15, 2.1), (-3.8, 2.1)),
+            ),
+        ),
     ),
     StampProfile(
         name="asmotoon",
@@ -496,7 +550,63 @@ def _first_painted_row(anchor: _NativeBox, seam_rows: int, ctx: _StampBuildCtx) 
     return 0 if prev_plain >= _SEAM_PLAIN_MIN else seam_rows
 
 
-def _build_stamp_geometry(
+def _grown(box: images.Box, px: int) -> images.Box:
+    return box[0] - px, box[1] - px, box[2] + px, box[3] + px
+
+
+def _draw_shape(
+    anchor: _NativeBox, companions: Sequence[_NativeBox], profile: StampProfile, shape: StampShape
+) -> tuple[images.Box, NDArray[np.bool_]]:
+    """Return the mark's box in page coordinates, which may reach past the page, and its mask over that box.
+
+    An address box taller than a level one is a tilted stamp: its outline grows up and down by the difference.
+    """
+    site = profile.anchor.match(anchor.norm)
+    if site is None:
+        msg = f"{anchor.norm!r} is no {profile.name} address"
+        raise ValueError(msg)
+    ax0, ay0, _, ay1 = anchor.box
+    cw = _char_width(anchor)
+    x, y = ax0 + site.start("site") * cw, (ay0 + ay1) / 2
+    clear = round(max(MIN_PAD_PX, shape.clear * cw))
+    tilt = max(0, round(ay1 - ay0 - shape.line_h * cw))
+    polygons = [np.rint([(x + px * cw, y + py * cw) for px, py in poly]).astype(np.int32) for poly in shape.outline]
+    boxes = [_grown(anchor.box, clear), *(_grown(comp.box, LINE_DILATE_PX) for comp in companions)]
+    points = np.vstack(polygons)
+    left, top = (int(v) for v in points.min(axis=0))
+    right, bottom = (int(v) for v in points.max(axis=0))
+    mx0 = min(left - clear, *(b[0] for b in boxes))
+    my0 = min(top - clear - tilt, *(b[1] for b in boxes))
+    mx1 = max(right + clear + 1, *(b[2] for b in boxes))
+    my1 = max(bottom + clear + tilt + 1, *(b[3] for b in boxes))
+    drawn = np.zeros((my1 - my0, mx1 - mx0), dtype=np.uint8)
+    for poly in polygons:
+        cv2.fillPoly(drawn, [poly - (mx0, my0)], 1)
+    drawn = cv2.dilate(drawn, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * clear + 1, 2 * clear + 1)))
+    drawn = cv2.dilate(drawn, np.ones((2 * tilt + 1, 1), dtype=np.uint8))
+    mask = drawn > 0
+    for bx0, by0, bx1, by1 in boxes:
+        mask[by0 - my0 : by1 - my0, bx0 - mx0 : bx1 - mx0] = True
+    return (mx0, my0, mx1, my1), mask
+
+
+def _cut_to_page(
+    name: str, box: images.Box, mask: NDArray[np.bool_], bounds: _PageBounds
+) -> tuple[images.Box, str] | str:
+    """Return the part of a drawn shape on its page, its box cut to the mask, or why the shape is refused."""
+    x0, y0, _, y1 = box
+    if (y0 < 0 and bounds.has_prev_page) or (y1 > bounds.h and bounds.has_next_page):
+        return f"{name} shape crosses page boundary"
+    px0, py0 = max(0, x0), max(0, y0)
+    on_page = mask[py0 - y0 : max(0, bounds.h - y0), px0 - x0 : max(0, bounds.w - x0)]
+    if not on_page.any():
+        return f"{name} shape lies outside its page"
+    rows, cols = np.flatnonzero(on_page.any(axis=1)), np.flatnonzero(on_page.any(axis=0))
+    r0, r1, c0, c1 = int(rows[0]), int(rows[-1]) + 1, int(cols[0]), int(cols[-1]) + 1
+    return (px0 + c0, py0 + r0, px0 + c1, py0 + r1), images.mask_text(on_page[r0:r1, c0:c1])
+
+
+def _build_pill_geometry(
     anchor: _NativeBox,
     companions: Sequence[_NativeBox],
     profile: StampProfile,
@@ -504,44 +614,56 @@ def _build_stamp_geometry(
     ctx: _StampBuildCtx,
 ) -> tuple[images.Box, str] | str:
     page_w, page_h, has_prev_page, has_next_page = bounds
-    rects: list[images.Box] = []
-    if profile.mode == "pill":
-        ax0, ay0, ax1, ay1 = anchor.box
-        if (ax1 - ax0) < (ay1 - ay0):
-            return f"{profile.name} anchor is rotated vertically"
-        pad_l, pad_r, pad_t, pad_b = _anchor_pad(anchor, profile, ctx.cv.pages[anchor.pos], ctx.native_cache)
-        raw_y0 = ay0 - pad_t
-        raw_y1 = ay1 + pad_b
-        if (raw_y0 < 0 and has_prev_page) or (raw_y1 > page_h and has_next_page):
-            return f"{profile.name} padded pill crosses page boundary"
+    ax0, ay0, ax1, ay1 = anchor.box
+    if (ax1 - ax0) < (ay1 - ay0):
+        return f"{profile.name} anchor is rotated vertically"
+    if profile.shape is not None:
+        return _cut_to_page(profile.name, *_draw_shape(anchor, companions, profile, profile.shape), bounds)
+    pad_l, pad_r, pad_t, pad_b = _anchor_pad(anchor, profile, ctx.cv.pages[anchor.pos], ctx.native_cache)
+    raw_y0 = ay0 - pad_t
+    raw_y1 = ay1 + pad_b
+    if (raw_y0 < 0 and has_prev_page) or (raw_y1 > page_h and has_next_page):
+        return f"{profile.name} padded pill crosses page boundary"
+    rects = [
+        (
+            max(0, math.floor(ax0 - pad_l)),
+            max(0, math.floor(raw_y0)),
+            min(page_w, math.ceil(ax1 + pad_r)),
+            min(page_h, math.ceil(raw_y1)),
+        )
+    ]
+    for comp in companions:
+        cx0, cy0, cx1, cy1 = comp.box
+        ry0, ry1 = cy0 - LINE_DILATE_PX, cy1 + LINE_DILATE_PX
+        if (ry0 < 0 and has_prev_page) or (ry1 > page_h and has_next_page):
+            return f"{profile.name} companion crosses page boundary"
         rects.append(
             (
-                max(0, math.floor(ax0 - pad_l)),
-                max(0, math.floor(raw_y0)),
-                min(page_w, math.ceil(ax1 + pad_r)),
-                min(page_h, math.ceil(raw_y1)),
+                max(0, cx0 - LINE_DILATE_PX),
+                max(0, ry0),
+                min(page_w, cx1 + LINE_DILATE_PX),
+                min(page_h, ry1),
             )
         )
-        for comp in companions:
-            cx0, cy0, cx1, cy1 = comp.box
-            ry0, ry1 = cy0 - LINE_DILATE_PX, cy1 + LINE_DILATE_PX
-            if (ry0 < 0 and has_prev_page) or (ry1 > page_h and has_next_page):
-                return f"{profile.name} companion crosses page boundary"
-            rects.append(
-                (
-                    max(0, cx0 - LINE_DILATE_PX),
-                    max(0, ry0),
-                    min(page_w, cx1 + LINE_DILATE_PX),
-                    min(page_h, ry1),
-                )
-            )
-        ux0 = min(r[0] for r in rects)
-        uy0 = min(r[1] for r in rects)
-        ux1 = max(r[2] for r in rects)
-        uy1 = max(r[3] for r in rects)
-        mask = np.ones((uy1 - uy0, ux1 - ux0), dtype=bool)
-        return (ux0, uy0, ux1, uy1), images.mask_text(mask)
+    ux0 = min(r[0] for r in rects)
+    uy0 = min(r[1] for r in rects)
+    ux1 = max(r[2] for r in rects)
+    uy1 = max(r[3] for r in rects)
+    mask = np.ones((uy1 - uy0, ux1 - ux0), dtype=bool)
+    return (ux0, uy0, ux1, uy1), images.mask_text(mask)
 
+
+def _build_stamp_geometry(
+    anchor: _NativeBox,
+    companions: Sequence[_NativeBox],
+    profile: StampProfile,
+    bounds: _PageBounds,
+    ctx: _StampBuildCtx,
+) -> tuple[images.Box, str] | str:
+    if profile.mode == "pill":
+        return _build_pill_geometry(anchor, companions, profile, bounds, ctx)
+    page_w, page_h, has_prev_page, has_next_page = bounds
+    rects: list[images.Box] = []
     for line_item in (anchor, *companions):
         lx0, ly0, lx1, ly1 = line_item.box
         ry0, ry1 = ly0 - LINE_DILATE_PX, ly1 + LINE_DILATE_PX
