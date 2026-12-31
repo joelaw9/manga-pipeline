@@ -4,12 +4,14 @@ PAGE_FIX holds tiny ICC profiles taken from real pages.
 """
 
 import io
+import itertools
+import random
 import tempfile
 import zipfile
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
 
 from manga_pipeline import archive, images
 
@@ -215,3 +217,23 @@ def crc_bad_comicinfo(path, pages):
     data[at + 8] = ord("6")
     Path(path).write_bytes(bytes(data))
     return path
+
+
+def art_pages(seed, cuts, width=160):
+    """Return PNG pages of a drawn chapter: 1 strip of shapes set by seed, cut at `cuts` (rows at 160 px wide).
+
+    Another seed is another chapter; the same seed with other cuts or another width is another copy of it.
+    """
+    rng = random.Random(seed)
+    strip = Image.new("L", (160, cuts[-1]), 255)
+    draw = ImageDraw.Draw(strip)
+    for _ in range(cuts[-1] // 4):
+        x, y, w, h = rng.randrange(160), rng.randrange(cuts[-1]), rng.randrange(8, 60), rng.randrange(8, 60)
+        draw.ellipse((x - w, y - h, x, y), fill=rng.randrange(256), outline=0, width=2)
+    out = []
+    for top, bottom in itertools.pairwise((0, *cuts)):
+        page = strip.crop((0, top, 160, bottom)).resize((width, round((bottom - top) * width / 160)))
+        data = io.BytesIO()
+        page.save(data, "PNG")
+        out.append(data.getvalue())
+    return out

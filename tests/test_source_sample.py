@@ -73,6 +73,21 @@ def test_a_wider_copy_would_replace_its_files_and_the_sample_touches_no_download
     assert world.rows("SELECT count(*) FROM junk_seen") == [(0,)]
 
 
+@pytest.mark.real_art
+@budget(load="db", seconds=4)
+@pytest.mark.parametrize(
+    ("drawn", "want"),
+    [(5, ": better: would replace"), (6, ": not the same chapter: a person decides (art match ")],
+    ids=["same-art", "another-chapter"],
+)
+def test_a_copy_is_compared_by_its_art(world, capsys, drawn, want):
+    (world.library / "Alpha" / "Ch.5.cbz").write_bytes(zipped(fx.art_pages(5, (200, 480, 720))))
+    manga, _ = offered(world, lambda _n: fx.art_pages(drawn, (240, 480, 720), width=200))
+    ran = sample(world, capsys, manga, "--chapters", "1")
+    assert ran.code == 0, ran
+    assert want in file_line(ran.lines, 5), ran.lines
+
+
 @budget(load="db", seconds=4)
 def test_a_recompressed_copy_is_a_duplicate(world, capsys):
     world.rows(

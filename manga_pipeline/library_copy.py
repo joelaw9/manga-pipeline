@@ -17,6 +17,7 @@ from pathlib import Path, PurePosixPath
 
 from manga_pipeline import (
     archive,
+    art_match,
     chapter_names,
     config,
     conversions,
@@ -41,7 +42,8 @@ from manga_pipeline.metadata import parts
 
 log = logging.getLogger(__name__)
 
-SAME_CHAPTER = 0.15  # page count or strip length within this share: the same chapter
+SAME_CHAPTER = 0.15  # page count or strip length within this share: the same chapter, if of the same art
+SAME_ART = {"strip": 0.55, "pages": 0.45}  # art match (art_match.match) of at least this, by layout: the same art
 NOT_WORSE = 0.95  # page width and bits per pixel at least this many times the published copy's: not worse
 WIDER = 1.05  # median page width this many times the published copy's: better
 BPP_BETTER = 1.2  # bits per pixel this many times the published copy's: better
@@ -149,7 +151,9 @@ def after_junk(
         ours, theirs, layout = _copy_of(ctx, chapter, published, ch_edit)
     except plan.NeedsHuman as e:
         return workflow.NeedsHuman(str(e))
-    return _outcome(ctx, chapter, published, decide(ours, theirs, layout))
+    download = config.to_local(ctx.cfg, chapter["download_path"])
+    verdict = decide(ours, theirs, layout, lambda: other_art(ctx.cfg, download, published, layout))
+    return _outcome(ctx, chapter, published, verdict)
 
 
 def _taken(
@@ -286,34 +290,76 @@ class Duplicate:
 
 @dataclass(frozen=True)
 class NotSameChapter:
-    """Our copy's length is not the published copy's: not the same chapter, a person decides; reason gives both."""
+    """Our copy's length or art is not the published copy's: not the same chapter, a person decides; reason says why."""
 
     reason: str
 
 
-def decide(ours: Copy[float], theirs: PublishedCopy, layout: str) -> Better | Duplicate | NotSameChapter:
+def _pages(cbz: Path) -> list[bytes]:
+    """Return the bytes of a CBZ's pages in reading order, a cover page left out."""
+    return [data for name, data in archive.pages(cbz) if not rewrite_covers.is_cover(name)]
+
+
+def other_art(cfg: config.Config, cbz: Path, published: db.Row, layout: str) -> NotSameChapter | None:
+    """Return why the download at cbz has not the published file's art (SPEC "Library copies"), None when it has.
+
+    An art match below the layout's SAME_ART, copies that cannot be compared, or a published file that cannot be read.
+    An error of the machine or the share (an OSError with an errno: a missing file too) is raised, as is a download
+    that cannot be read, which validate has read.
+    """
+    ours = art_match.strip(_pages(cbz))
+    try:
+        theirs = art_match.strip(_pages(_file_path(cfg, published)))
+    except images.DECODE_ERRORS as e:
+        if isinstance(e, OSError) and e.errno is not None:
+            raise
+        return NotSameChapter(f"the published file cannot be read: {type(e).__name__}: {e}")
+    score = art_match.match(ours, theirs)
+    if score is None:
+        return NotSameChapter("too little art to compare")
+    if score < SAME_ART[layout]:
+        return NotSameChapter(f"art match {score:.3f}, below {SAME_ART[layout]}")
+    return None
+
+
+def _other_chapter(
+    ours: Copy[float], theirs: PublishedCopy, junk: float, layout: str, art: Callable[[], NotSameChapter | None]
+) -> NotSameChapter | None:
+    """Return why our copy, which lost junk, is not the published file's chapter, None when it is.
+
+    Its length: our strip length, or our page count where theirs.shaped and else our served one, less junk where
+    theirs.junk_out, beyond SAME_CHAPTER of theirs.length. Else its art: art's answer, asked only when the lengths
+    agree, as it decodes both files.
+    """
+    strip = layout == "strip"
+    shaped = strip or theirs.shaped
+    length: float = ours.measures.strip_length if strip else ours.measures.pages_in if shaped else ours.served
+    if theirs.junk_out:
+        length -= junk
+    if abs(length - theirs.length) <= SAME_CHAPTER * theirs.length:
+        return art()
+    measure = ("strip_length" if strip else "pages_in") + ("" if shaped else " as served")
+    measure += " after junk" if theirs.junk_out else ""
+    return NotSameChapter(f"{measure} {length:.0f} against {theirs.length:.0f}")
+
+
+def decide(
+    ours: Copy[float], theirs: PublishedCopy, layout: str, art: Callable[[], NotSameChapter | None]
+) -> Better | Duplicate | NotSameChapter:
     """Apply the better-copy rule (SPEC "Library copies") to our copy, its junk decided, against the published file.
 
-    In order: not the same chapter (our strip length, or our page count where theirs.shaped and else our served one,
-    less our junk where theirs.junk_out, beyond SAME_CHAPTER of theirs.length); a higher edition rating is Better, a
-    lower one a Duplicate; a page width, or bits per pixel where theirs is known, below NOT_WORSE of theirs is a
-    Duplicate. Else Better when no more junk (strip: by more than JUNK_ROWS; only where theirs is known) and at least 1
-    of: width WIDER, bits per pixel BPP_BETTER, less junk; else a Duplicate. Pure; ValueError when our junk is not
-    known.
+    In order: not the same chapter (_other_chapter: the length, then the art, art giving other_art's answer); a higher
+    edition rating is Better, a lower one a Duplicate; a page width, or bits per pixel where theirs is known, below
+    NOT_WORSE of theirs is a Duplicate. Else Better when no more junk (strip: by more than JUNK_ROWS; only where theirs
+    is known) and at least 1 of: width WIDER, bits per pixel BPP_BETTER, less junk; else a Duplicate. Reads nothing
+    itself; ValueError when our junk is not known.
     """
     if ours.junk is None:
         msg = "our copy's junk is not decided: the better-copy rule judges a copy after its junk"
         raise ValueError(msg)
+    if (other := _other_chapter(ours, theirs, ours.junk, layout, art)) is not None:
+        return other
     mine, its = ours.measures, theirs.measures
-    strip = layout == "strip"
-    shaped = strip or theirs.shaped
-    length: float = mine.strip_length if strip else mine.pages_in if shaped else ours.served
-    if theirs.junk_out:
-        length -= ours.junk
-    if abs(length - theirs.length) > SAME_CHAPTER * theirs.length:
-        measure = ("strip_length" if strip else "pages_in") + ("" if shaped else " as served")
-        measure += " after junk" if theirs.junk_out else ""
-        return NotSameChapter(f"{measure} {length:.0f} against {theirs.length:.0f}")
     if ours.rating != theirs.rating:
         return Better() if ours.rating > theirs.rating else Duplicate("a lower edition rating")
     if mine.median_page_width < NOT_WORSE * its.median_page_width:

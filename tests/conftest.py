@@ -11,7 +11,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from manga_pipeline import inpaint, preflight
+from manga_pipeline import inpaint, library_copy, preflight
 from manga_pipeline.junk import ocr
 
 from tests import base_cfg, pg, timing
@@ -109,6 +109,7 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "gpu: needs the real Vship library and a GPU (run with --vship PATH)")
     config.addinivalue_line("markers", "real_ocr: runs real RapidOCR ONNX models on CPU instead of the instant fake")
     config.addinivalue_line("markers", "real_inpaint: runs real LaMa ONNX model on CPU instead of the instant fake")
+    config.addinivalue_line("markers", "real_art: compares 2 copies' art instead of finding it the same")
     if _runs_tests(config):
         pg.process = pg.Process()  # takes its pool databases here, outside every test's timing
 
@@ -182,6 +183,13 @@ def fake_inpaint(request, monkeypatch):
 
     monkeypatch.setattr(inpaint, "for_config", lambda _cfg: _mean_fill)
     monkeypatch.setattr(inpaint, "check_model", lambda _cfg: None)
+
+
+@pytest.fixture(autouse=True)
+def same_art(request, monkeypatch):
+    """Find every 2 copies' art the same, except in real_art tests: fake pages are too small to hold any."""
+    if not request.node.get_closest_marker("real_art"):
+        monkeypatch.setattr(library_copy, "other_art", lambda *_args: None)
 
 
 REAL_LONG_PATHS_VALUE = preflight.long_paths_value
