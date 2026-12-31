@@ -559,9 +559,40 @@
 </style>
 <style>
   /* The Status tab */
-  .st-wrap { padding: 16px; display: flex; flex-direction: column; gap: 16px; }
-  .st-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(420px, 1fr)); gap: 16px; }
+  .st-wrap { padding: 16px; display: flex; flex-direction: column; gap: 14px; }
+  .st-toolbar { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .st-msg { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; font-size: 12px; color: var(--text); }
+  .st-msg:empty { display: none; }
+  .st-restore-bar { background: var(--panel); border: 1px solid var(--border); border-radius: 8px; padding: 8px 12px; display: flex; flex-wrap: wrap; gap: 6px; align-items: center; font-size: 12px; }
+  .st-board { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 16px; align-items: start; }
+  .st-board .st-span-1 { grid-column: span 1; }
+  .st-board .st-span-2 { grid-column: span 2; }
+  .st-board .st-span-3 { grid-column: 1 / -1; }
+  @media (max-width: 1349px) {
+    .st-board { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .st-board .st-span-2, .st-board .st-span-3 { grid-column: 1 / -1; }
+  }
+  @media (max-width: 859px) {
+    .st-board { grid-template-columns: 1fr; }
+    .st-board .st-span-1, .st-board .st-span-2, .st-board .st-span-3 { grid-column: 1 / -1; }
+  }
   .st-card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 12px 16px; overflow-x: auto; }
+  .st-board .st-card { min-width: 0; padding: 0; overflow: visible; }
+  .st-board .st-card.st-drop-target { outline: 2px solid var(--accent); outline-offset: -2px; }
+  .st-card-head { list-style: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 10px 14px; cursor: pointer; user-select: none; }
+  .st-card-head::-webkit-details-marker { display: none; }
+  .st-card-head-left { display: flex; align-items: center; gap: 8px; min-width: 0; flex: 1 1 auto; }
+  .st-card-head-left::before { content: "▸"; color: var(--muted); font-size: 11px; flex: 0 0 auto; }
+  details.st-card[open] > .st-card-head .st-card-head-left::before { content: "▾"; }
+  .st-drag { color: var(--muted); cursor: grab; font-size: 12px; letter-spacing: -1px; padding: 0 2px; flex: 0 0 auto; }
+  .st-drag:active { cursor: grabbing; }
+  .st-title { font-size: 14px; font-weight: 600; white-space: nowrap; }
+  .st-summary { font-size: 12px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .st-card-tools { display: inline-flex; align-items: center; gap: 4px; flex: 0 0 auto; }
+  .st-card-tools button { background: var(--panel-2); color: var(--muted); border: 1px solid var(--border); border-radius: 4px; padding: 1px 6px; font-size: 11px; line-height: 1.4; cursor: pointer; }
+  .st-card-tools button:hover:not(:disabled) { color: var(--text); border-color: #4b5563; }
+  .st-card-tools button:disabled { opacity: 0.35; cursor: not-allowed; }
+  .st-card-body { padding: 0 14px 12px; border-top: 1px solid var(--border); padding-top: 10px; overflow-x: auto; }
   .st-card h3 { margin: 0 0 8px; font-size: 14px; }
   .st-note { color: var(--muted); font-size: 12px; margin: 0 0 8px; }
   .st-card table { border-collapse: collapse; width: 100%; font-size: 12px; }
@@ -764,9 +795,22 @@ function currentBand() {
 }
 
 function disagreeStrength(item) {
+  if (item.verdict === "contains junk") return -1;
   const m = itemMl(item);
   if (m.prob === null || m.prob === undefined) return -1;
   return item.verdict === "content" ? m.prob : (1 - m.prob);
+}
+
+function updateBandStrictLabel() {
+  const opt = document.querySelector('#bandSel option[value="strict"]');
+  if (!opt) return;
+  const jt = DATA?.ml_meta?.junk_threshold;
+  const kt = DATA?.ml_meta?.keep_threshold;
+  if (typeof jt === "number" && typeof kt === "number") {
+    opt.textContent = `Band: Strict Gate (≥${jt.toFixed(3)} / ≤${kt.toFixed(3)})`;
+  } else {
+    opt.textContent = "Band: Strict Gate";
+  }
 }
 
 function esc(s) {
@@ -1022,7 +1066,7 @@ function updateHeaderStats() {
     <span class="stat-chip flip">Changed since marked <b>${changed}</b></span>
     ${refresh}
     ${ml}
-    <span class="stat-chip ml" title="Recovered images of block, probe, page and band decisions not made by ML: ready to backfill into decided/">ML Backfill Ready <b>${DATA.recovered_eligible_count || 0}</b></span>
+    <span class="stat-chip ml" title="Recovered images of non-ML decisions: ready to backfill into decided/">ML Backfill Ready <b>${DATA.recovered_eligible_count || 0}</b></span>
   `;
   document.getElementById("notice").textContent = r.done || r.error ? ""
     : "The first full refresh is running. Until it ends there are no chapter or series counts: "
@@ -1396,14 +1440,17 @@ function jumpToDecision(did) {
 }
 
 function jumpToQueue(qid) {
+  if (UI.view === "queue") {
+    const el = document.querySelector(`.g-card[data-q="${qid}"]`);
+    if (el) el.scrollIntoView({ block: "center" });
+    JUMP_QID = null;
+    return;
+  }
+  JUMP_QID = qid;
   UI.view = "queue";
   document.querySelectorAll("#viewSeg button").forEach(x => x.classList.toggle("active", x.dataset.vw === "queue"));
   PUSH = true;
   render();
-  setTimeout(() => {
-    const el = document.querySelector(`.g-card[data-q="${qid}"]`);
-    if (el) el.scrollIntoView({ block: "center" });
-  }, 50);
 }
 
 let DRAWER_BLOCKER_GROUPS = [];
@@ -1672,7 +1719,7 @@ function renderItemDetails(unit) {
     ${resSummaryText(d.resolutions) ? `<div style="margin-top:6px; font-size:11px; color:var(--muted);">Resolutions: ${esc(resSummaryText(d.resolutions))}</div>` : ""}
     <table class="members-table" style="margin-top:8px;"><thead><tr><th>ID</th><th>Nature</th><th>Determiner</th><th>Decided</th><th>Written by</th><th>State</th></tr></thead><tbody>
       ${d.rows.map(r => `<tr><td>#${r.id}</td><td>${esc(r.nature)}</td><td>${esc(r.determiner)}</td><td>${esc(r.decided_at)}</td><td>${r.written_by ?? "-"}</td>
-        <td>${r.superseded_by ? "superseded by #" + r.superseded_by : r.retired_by ? "retired by act " + r.retired_by : "active"}${r.tags.includes("no-train") ? " · no-train" : ""}${r.tags.includes("blanked") ? " · blanked" : ""}</td></tr>`).join("")}
+        <td>${r.superseded_by ? "superseded by #" + r.superseded_by : r.retired_by ? "retired by act " + r.retired_by : "active"}${r.tags.includes("no-train") ? " · no-train" : ""}</td></tr>`).join("")}
     </tbody></table>`;
 }
 
@@ -1764,17 +1811,14 @@ function renderFocus() {
       <div class="card-head">
         <div>
           <div class="badges" style="margin-bottom:6px;">
-            <span class="badge ${item.verdict}">${item.verdict}</span>
+            <span class="badge ${item.verdict === "content" ? "keep" : "junk"}">${esc(item.verdict)}</span>
             ${isCluster ? `<span class="badge cluster">Cluster of ${ids.length} (#${rep.id} + ${ids.length - 1} more)</span>` : `<span class="badge meta">#${rep.id}</span>`}
             <span class="badge meta">${esc(UI.mode === "clusters" ? item.kinds.join(", ") : item.kind)}</span>
             <span class="badge meta">${esc(UI.mode === "clusters" ? item.deciders.join(", ") : item.decider)}</span>
             <span class="badge meta">${esc(item.series_key)}</span>
-            ${rep.has_chain ? `<span class="badge meta">chained</span>` : ""}
-            ${rep.credit ? `<span class="badge meta">credit</span>` : ""}
             ${imgBadgeHtml(rep)}
             ${mlBadgeHtml(item)}
             ${rep.no_train ? `<span class="badge meta">no-train</span>` : ""}
-            ${rep.tags.includes("blanked") ? `<span class="badge meta" title="a badge of its series blanks its mark (junk blanked)">blanked</span>` : ""}
             ${st !== "unreviewed" ? `<span class="badge status-${st}">Marked: ${st === "flag" ? "later" : st}</span>` : ""}
             ${stagedBadgesHtml(rep, ids)}
             ${rep.changed ? `<span class="badge status-flip" title="Marked ${esc(rep.changed.mark)} on a ${esc(rep.changed.verdict)} decision by ${esc(rep.changed.decider)}; the live decision is ${esc(rep.verdict)}">Changed since marked</span>` : ""}
@@ -2045,7 +2089,15 @@ function selOk() {
 const STATUS_RANGES = ["24h", "7d", "30d", "90d", "all"];
 const ST_COLOURS = ["#60a5fa", "#22c55e", "#f59e0b", "#ef4444", "#a78bfa", "#2dd4bf", "#f472b6", "#a3e635", "#fb923c", "#94a3b8"];
 const ST_SPLIT = {};  // chart name -> the dimension it is stacked by
+const ST_LAYOUT_KEY = "review_status_layout_v1";
+const ST_LAYOUT_VERSION = 1;
 let STATUS = null;  // {snap, charts, reach} of the last draw
+let STATUS_ML = { loading: false, data: null, error: null };  // independent /api/status/ml state
+let ST_SEQ = 0;
+let ST_ML_SEQ = 0;
+let ST_LAYOUT = null;  // {v, order, spans, collapsed, hidden}
+let ST_DRAG_ID = null;
+let ST_RESTORE_OPEN = false;
 let LAST_VIEW = null;  // the view the last render drew
 
 async function stFetch(url) {
@@ -2055,23 +2107,53 @@ async function stFetch(url) {
   return json;
 }
 
-async function renderStatus() {
+function updateStatusMlCard() {
+  if (UI.view !== "status") return;
+  const card = document.querySelector('details.st-card[data-st-sec="ml_model"]');
+  if (!card) return;
+  const mlPart = stMlModel();
+  const sum = card.querySelector(".st-summary");
+  const body = card.querySelector(".st-card-body");
+  if (sum) sum.innerHTML = mlPart.summary;
+  if (body) body.innerHTML = mlPart.body;
+}
+
+async function loadStatusMl() {
+  const seq = ++ST_ML_SEQ;
+  STATUS_ML = { loading: true, data: STATUS_ML.data, error: null };
+  updateStatusMlCard();
+  try {
+    const data = await stFetch("/api/status/ml");
+    if (seq !== ST_ML_SEQ) return;
+    STATUS_ML = { loading: false, data, error: null };
+  } catch (e) {
+    if (seq !== ST_ML_SEQ) return;
+    STATUS_ML = { loading: false, data: null, error: String(e.message || e) };
+  }
+  updateStatusMlCard();
+}
+
+async function renderStatus({ freshBar = false } = {}) {
+  const seq = ++ST_SEQ;
+  const range = UI.range;
   const app = document.getElementById("app");
   if (!STATUS) app.innerHTML = "Loading the status...";
+  void loadStatusMl();
   let snap, charts, reach;
   try {
     [snap, charts, reach] = await Promise.all([
       stFetch("/api/status"),
-      stFetch(`/api/status/charts/${UI.range}`),
+      stFetch(`/api/status/charts/${range}`),
       stFetch("/api/reach"),
     ]);
   } catch (e) {
+    if (seq !== ST_SEQ || range !== UI.range) return;
     if (UI.view === "status") app.textContent = "Could not load the status: " + e.message;
     return;
   }
-  if (UI.view !== "status") return;  // the person moved on meanwhile
+  if (seq !== ST_SEQ || range !== UI.range || UI.view !== "status") return;  // superseded, range switched back, or left tab
   STATUS = { snap, charts, reach };
-  drawStatus();
+  drawStatus({ freshBar });
 }
 
 function stTable(head, rows) {
@@ -2082,10 +2164,59 @@ function stTable(head, rows) {
 
 const stv = v => v === null || v === undefined ? "-" : esc(String(v));
 
-function drawStatus() {
-  const { snap, charts, reach } = STATUS;
+function stDefaultLayout(defs) {
+  return { v: ST_LAYOUT_VERSION, order: defs.map(d => d.id), spans: {}, collapsed: [], hidden: [] };
+}
+
+function normalizeStatusLayout(raw, defs) {
+  const known = new Set(defs.map(d => d.id));
+  const defOrder = defs.map(d => d.id);
+  if (!isPlainObj(raw) || raw.v !== ST_LAYOUT_VERSION) return stDefaultLayout(defs);
+  const uniq = arr => {
+    const out = [];
+    const seen = new Set();
+    if (!Array.isArray(arr)) return out;
+    for (const v of arr) {
+      if (typeof v === "string" && known.has(v) && !seen.has(v)) { seen.add(v); out.push(v); }
+    }
+    return out;
+  };
+  const order = uniq(raw.order);
+  const inOrder = new Set(order);
+  for (const id of defOrder) if (!inOrder.has(id)) order.push(id);
+  const spans = {};
+  if (isPlainObj(raw.spans)) {
+    for (const [k, v] of Object.entries(raw.spans)) {
+      if (known.has(k) && (v === 1 || v === 2 || v === 3)) spans[k] = v;
+    }
+  }
+  return { v: ST_LAYOUT_VERSION, order, spans, collapsed: uniq(raw.collapsed), hidden: uniq(raw.hidden) };
+}
+
+function loadStatusLayout(defs) {
+  if (ST_LAYOUT) {
+    ST_LAYOUT = normalizeStatusLayout(ST_LAYOUT, defs);
+    return ST_LAYOUT;
+  }
+  let parsed = null;
+  try {
+    const raw = localStorage.getItem(ST_LAYOUT_KEY);
+    if (raw) parsed = JSON.parse(raw);
+  } catch {}
+  ST_LAYOUT = normalizeStatusLayout(parsed, defs);
+  return ST_LAYOUT;
+}
+
+function saveStatusLayout() {
+  if (!ST_LAYOUT) return;
+  try {
+    localStorage.setItem(ST_LAYOUT_KEY, JSON.stringify(ST_LAYOUT));
+  } catch {}
+}
+
+function stSectionDefs(snap, charts, reach) {
   const now = snap.now;
-  const ranges = STATUS_RANGES.map(r => `<button data-r="${r}" class="${r === UI.range ? "active" : ""}">${r}</button>`).join("");
+  const r = reach || { count: 0, with_original: 0, without_original: 0, rebuild_max: 400, items: [] };
   const workers = stTable(
     ["Owner", "State", "Running", "Last start", "Last end", "Result", "Last success", "Success age", "Claims", "Oldest claim"],
     snap.workers.map(w => [
@@ -2104,35 +2235,346 @@ function drawStatus() {
   const active = stTable(["Decider", "Verdict", "Active", "no-train", "reviewed"],
     charts.active.map(a => [esc(a.decider), esc(a.verdict), a.n, a.no_train, a.reviewed]));
   const items = list => list.length ? `<ul class="st-list">${list.join("")}</ul>` : `<p class="st-note">none</p>`;
+  const mlPart = stMlModel();
+  const defs = [
+    {
+      id: "controls",
+      title: "Controls",
+      defaultSpan: 3,
+      summary: now.paused
+        ? `<span class="st-pill st-grey">paused</span> ${now.waiting} running`
+        : `<span class="st-pill st-green">running</span> ${now.waiting} running`,
+      body: stControls(now),
+    },
+    {
+      id: "workers",
+      title: "Workers",
+      defaultSpan: 3,
+      summary: `${snap.workers.filter(w => w.running).length}/${snap.workers.length} running`,
+      body: `<p class="st-note">running: holds its run lock now; watch has no row</p>${workers}`,
+    },
+    {
+      id: "stages",
+      title: "Stages (open chapters)",
+      defaultSpan: 3,
+      summary: `${snap.stages.length} active stage(s)`,
+      body: stages,
+    },
+    {
+      id: "ml_model",
+      title: "ML junk model",
+      defaultSpan: 3,
+      summary: mlPart.summary,
+      body: mlPart.body,
+    },
+    {
+      id: "chapters",
+      title: "Chapters by stage and status",
+      defaultSpan: 1,
+      summary: `${now.chapters.reduce((n, r) => n + r[2], 0)} total`,
+      body: stTable(["Stage", "Status", "Chapters"], now.chapters.map(r => r.map(stv))),
+    },
+    {
+      id: "waits",
+      title: "Waits",
+      defaultSpan: 1,
+      summary: `${now.waits.reduce((n, r) => n + r[1], 0)} waiting`,
+      body: stTable(["Waiting on", "Chapters"], now.waits.map(r => r.map(stv))),
+    },
+    {
+      id: "claims",
+      title: "Claims",
+      defaultSpan: 1,
+      summary: `${now.claims.length} active`,
+      body: stTable(["Owner", "Chapter", "Series", "Stage", "Age"],
+        now.claims.map(c => [esc(c.owner), c.chapter, esc(c.series), esc(c.stage), `${c.minutes} min`])),
+    },
+    {
+      id: "runs",
+      title: "Runs (meta)",
+      defaultSpan: 1,
+      summary: `${Object.keys(now.runs).length} owner(s)`,
+      body: stTable(["Owner", "Last start", "Last end", "Result"],
+        Object.entries(now.runs).map(([who, r]) => [esc(who), stv(r.last_start), stv(r.last_end), stv(r.last_result)])),
+    },
+    {
+      id: "needs_human",
+      title: `Needs human (${now.needs_human.length})`,
+      defaultSpan: 3,
+      summary: now.needs_human.length ? `<span class="st-pill st-red">${now.needs_human.length}</span>` : "0",
+      body: items(now.needs_human.map(([t, f]) => `<li>${esc(t)}${f ? ` <span class="st-note">-> ${esc(f)}</span>` : ""}</li>`)),
+    },
+    {
+      id: "reach",
+      title: `Reach (${r.count})`,
+      defaultSpan: 3,
+      summary: `${r.with_original} rebuild · ${r.without_original} rework`,
+      body: stReachBody(r),
+    },
+  ];
+  for (const [name, c] of Object.entries(charts.charts)) {
+    const ch = stChartContent(name, c, charts.buckets);
+    defs.push({
+      id: `chart:${name}`,
+      title: c.title,
+      defaultSpan: 1,
+      summary: ch.summary,
+      body: ch.body,
+    });
+  }
+  defs.push({
+    id: "active",
+    title: "Active junk decisions now",
+    defaultSpan: 1,
+    summary: `${charts.active.reduce((n, a) => n + a.n, 0)} active`,
+    body: `<p class="st-note">current counts only: tags carry no time</p>${active}`,
+  });
+  return defs;
+}
+
+function stMlModel() {
+  if (STATUS_ML.loading && !STATUS_ML.data) {
+    return { summary: "loading...", body: `<p class="st-note">Loading ML junk model status...</p>` };
+  }
+  if (STATUS_ML.error) {
+    return {
+      summary: `<span class="st-pill st-red">error</span>`,
+      body: `<p class="st-err">Could not load ML junk model status: ${esc(STATUS_ML.error)}</p>`,
+    };
+  }
+  const ml = STATUS_ML.data;
+  if (!ml) {
+    return { summary: `<span class="st-pill st-grey">off</span>`, body: `<p class="st-note">ML junk model is off (junk.ml_model is empty).</p>` };
+  }
+  const modePill = ml.auto_junk
+    ? `<span class="st-pill st-green">auto-junk active</span>`
+    : `<span class="st-pill st-amber">auto-junk shadow</span>`;
+  let head = "";
+  let summary = "";
+  if (ml.error !== null) {
+    head = `<p class="st-ctl"><b>${esc(ml.model_id)}</b> ${modePill}</p><p class="st-err">manifest unreadable: ${esc(ml.error)}</p>`;
+    summary = `<span class="st-pill st-red">manifest error</span> ${esc(ml.model_id)}`;
+  } else {
+    const trained = ml.trained_at ? esc(ml.trained_at.slice(0, 10)) : "unknown";
+    const since = ml.decisions_since === null ? "-" : Number(ml.decisions_since).toLocaleString();
+    const missing = ml.missing_embeddings === null ? "-" : Number(ml.missing_embeddings).toLocaleString();
+    head = `<p class="st-ctl"><b>${esc(ml.model_id)}</b> ${modePill} <span class="st-note" style="margin:0">trained ${trained} · ${since} new decision(s) since training · ${missing} missing embedding(s)</span></p>`;
+    summary = `${modePill} ${esc(ml.model_id)} · ${since} new · ${missing} missing emb`;
+  }
+  const rows = (ml.audit || []).map(g => {
+    const perKind = Object.entries(g.per_kind || {}).map(([k, [a, n]]) => `${esc(k)} ${a}/${n}`).join(", ") || "-";
+    const prec = g.precision_low !== null && g.precision_high !== null
+      ? `${g.precision_low.toFixed(2)}-${g.precision_high.toFixed(2)}` : "-";
+    const wLow = g.wilson_low !== null ? g.wilson_low.toFixed(2) : "-";
+    return [`${esc(g.outcome)} ${esc(g.nature)}`, `${g.agreed}/${g.decided}`, String(g.undecided), perKind, prec, wLow];
+  });
+  return {
+    summary,
+    body: head + stTable(["Group", "Agreed / Decided", "Undecided", "Per kind", "Precision", "95% Wilson low"], rows),
+  };
+}
+
+function stCard(def, span, collapsed, visIdx, visCount) {
+  const idAttr = esc(def.id);
+  const idJs = esc(JSON.stringify(def.id));
+  return `<details class="st-card st-span-${span}" data-st-sec="${idAttr}"${collapsed ? "" : " open"} ontoggle="stOnToggle(this)" ondragover="stDragOver(event, ${idJs})" ondragleave="stDragLeave(event, this)" ondrop="stDrop(event, ${idJs})">
+    <summary class="st-card-head">
+      <span class="st-card-head-left">
+        <span class="st-drag" draggable="true" title="Drag to reorder" onclick="event.preventDefault(); event.stopPropagation();" ondragstart="stDragStart(event, ${idJs})" ondragend="stDragEnd()">⋮⋮</span>
+        <span class="st-title">${esc(def.title)}</span>
+        <span class="st-summary">${def.summary}</span>
+      </span>
+      <span class="st-card-tools" onclick="event.preventDefault(); event.stopPropagation();">
+        <button type="button" title="Move up" ${visIdx <= 0 ? "disabled" : ""} onclick="stMoveSec(${idJs}, -1)">↑</button>
+        <button type="button" title="Move down" ${visIdx >= visCount - 1 ? "disabled" : ""} onclick="stMoveSec(${idJs}, 1)">↓</button>
+        <button type="button" title="Shrink column span" ${span <= 1 ? "disabled" : ""} onclick="stResizeSec(${idJs}, -1)">−</button>
+        <button type="button" title="Expand column span" ${span >= 3 ? "disabled" : ""} onclick="stResizeSec(${idJs}, 1)">+</button>
+        <button type="button" title="Hide section" onclick="stHideSec(${idJs})">×</button>
+      </span>
+    </summary>
+    <div class="st-card-body">${def.body}</div>
+  </details>`;
+}
+
+function drawStatus({ freshBar = false } = {}) {
+  const prevBar = freshBar ? "" : (document.getElementById("stBar")?.innerHTML || "");
+  const prevIds = document.getElementById("stRebuildIds")?.value || "";
+  const { snap, charts, reach } = STATUS;
+  const defs = stSectionDefs(snap, charts, reach);
+  const byId = new Map(defs.map(d => [d.id, d]));
+  const layout = loadStatusLayout(defs);
+  const hiddenSet = new Set(layout.hidden);
+  const collapsedSet = new Set(layout.collapsed);
+  const visibleIds = layout.order.filter(id => byId.has(id) && !hiddenSet.has(id));
+  const hiddenDefs = layout.hidden.map(id => byId.get(id)).filter(Boolean);
+  if (!hiddenDefs.length) ST_RESTORE_OPEN = false;
+
+  const ranges = STATUS_RANGES.map(r => `<button data-r="${r}" class="${r === UI.range ? "active" : ""}">${r}</button>`).join("");
+  const restoreBtn = hiddenDefs.length
+    ? `<button type="button" class="btn" onclick="stToggleRestoreBar()">Restore hidden (${hiddenDefs.length})</button>` : "";
+  const restoreBar = hiddenDefs.length && ST_RESTORE_OPEN
+    ? `<div class="st-restore-bar"><span class="st-note" style="margin:0">Hidden sections:</span>${
+      hiddenDefs.map(d => `<button type="button" class="btn" onclick="stRestoreSec(${esc(JSON.stringify(d.id))})">+ ${esc(d.title)}</button>`).join("")
+    }<button type="button" class="btn primary" onclick="stRestoreAll()">Restore all</button></div>` : "";
+  const cards = visibleIds.map((id, i) => {
+    const def = byId.get(id);
+    const span = layout.spans[id] || def.defaultSpan;
+    return stCard(def, span, collapsedSet.has(id), i, visibleIds.length);
+  }).join("");
+
   document.getElementById("app").innerHTML = `<div class="st-wrap">
-    <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;">
+    <div class="st-toolbar">
       <div class="seg" id="rangeSeg">${ranges}</div>
-      <button class="btn" onclick="renderStatus()">Refresh</button>
+      <button type="button" class="btn" onclick="renderStatus({ freshBar: true })">Refresh</button>
+      <button type="button" class="btn" onclick="stSetAllCollapsed(true)">Collapse all</button>
+      <button type="button" class="btn" onclick="stSetAllCollapsed(false)">Expand all</button>
+      ${restoreBtn}
+      <button type="button" class="btn" onclick="stResetLayout()">Reset layout</button>
       <span class="st-note" style="margin:0">read ${esc(snap.at)} (UTC); charts bucketed by ${esc(charts.bucket)} in the server's local time</span>
     </div>
-    ${stControls(now)}
-    <div class="st-card"><h3>Workers</h3><p class="st-note">running: holds its run lock now; watch has no row</p>${workers}</div>
-    <div class="st-card"><h3>Stages (open chapters)</h3>${stages}</div>
-    <div class="st-grid">
-      <div class="st-card"><h3>Chapters by stage and status</h3>${stTable(["Stage", "Status", "Chapters"], now.chapters.map(r => r.map(stv)))}</div>
-      <div class="st-card"><h3>Waits</h3>${stTable(["Waiting on", "Chapters"], now.waits.map(r => r.map(stv)))}</div>
-      <div class="st-card"><h3>Claims</h3>${stTable(["Owner", "Chapter", "Series", "Stage", "Age"],
-        now.claims.map(c => [esc(c.owner), c.chapter, esc(c.series), esc(c.stage), `${c.minutes} min`]))}</div>
-      <div class="st-card"><h3>Runs (meta)</h3>${stTable(["Owner", "Last start", "Last end", "Result"],
-        Object.entries(now.runs).map(([who, r]) => [esc(who), stv(r.last_start), stv(r.last_end), stv(r.last_result)]))}</div>
-    </div>
-    <div class="st-card"><h3>Needs human (${now.needs_human.length})</h3>${items(now.needs_human.map(([t, f]) => `<li>${esc(t)}${f ? ` <span class="st-note">-> ${esc(f)}</span>` : ""}</li>`))}</div>
-    ${stReach(reach)}
-    <div class="st-grid">${Object.entries(charts.charts).map(([name, c]) => stChart(name, c, charts.buckets)).join("")}
-      <div class="st-card"><h3>Active junk decisions now</h3><p class="st-note">current counts only: tags carry no time</p>${active}</div>
-    </div>
+    ${restoreBar}
+    <div id="stBar" class="st-msg"></div>
+    <div class="st-board">${cards}</div>
   </div>`;
+  const bar = document.getElementById("stBar");
+  if (bar) bar.innerHTML = prevBar;
+  const input = document.getElementById("stRebuildIds");
+  if (input && prevIds) input.value = prevIds;
   document.querySelectorAll("#rangeSeg button").forEach(b => b.onclick = () => { UI.range = b.dataset.r; PUSH = true; render(); });
   document.querySelectorAll("select[data-chart]").forEach(el => el.onchange = () => { ST_SPLIT[el.dataset.chart] = el.value; drawStatus(); });
 }
 
-function stReach(reach) {
-  const r = reach || { count: 0, with_original: 0, without_original: 0, rebuild_max: 400, items: [] };
+function stOnToggle(el) {
+  if (!el || el.isConnected === false || !ST_LAYOUT) return;
+  const id = el.dataset.stSec;
+  if (!id) return;
+  const isCollapsed = !el.open;
+  const had = ST_LAYOUT.collapsed.includes(id);
+  if (isCollapsed === had) return;
+  ST_LAYOUT.collapsed = isCollapsed
+    ? [...ST_LAYOUT.collapsed, id]
+    : ST_LAYOUT.collapsed.filter(x => x !== id);
+  saveStatusLayout();
+}
+
+function stSetAllCollapsed(collapse) {
+  if (!ST_LAYOUT) return;
+  const hiddenSet = new Set(ST_LAYOUT.hidden);
+  const vis = ST_LAYOUT.order.filter(id => !hiddenSet.has(id));
+  ST_LAYOUT.collapsed = collapse ? [...new Set([...ST_LAYOUT.collapsed, ...vis])] : ST_LAYOUT.collapsed.filter(id => hiddenSet.has(id));
+  document.querySelectorAll("details.st-card[data-st-sec]").forEach(el => { el.open = !collapse; });
+  saveStatusLayout();
+}
+
+function stMoveSec(id, delta) {
+  if (!ST_LAYOUT) return;
+  const hiddenSet = new Set(ST_LAYOUT.hidden);
+  const vis = ST_LAYOUT.order.filter(x => !hiddenSet.has(x));
+  const vi = vis.indexOf(id);
+  const targetId = vis[vi + delta];
+  if (vi < 0 || !targetId) return;
+  const a = ST_LAYOUT.order.indexOf(id);
+  const b = ST_LAYOUT.order.indexOf(targetId);
+  const next = [...ST_LAYOUT.order];
+  next[a] = targetId;
+  next[b] = id;
+  ST_LAYOUT.order = next;
+  saveStatusLayout();
+  drawStatus();
+}
+
+function stMoveSecTo(dragId, targetId) {
+  if (!ST_LAYOUT || !dragId || dragId === targetId) return;
+  const order = [...ST_LAYOUT.order];
+  const fromIdx = order.indexOf(dragId);
+  const targetIdx = order.indexOf(targetId);
+  if (fromIdx < 0 || targetIdx < 0) return;
+  order.splice(fromIdx, 1);
+  order.splice(targetIdx, 0, dragId);
+  ST_LAYOUT.order = order;
+  saveStatusLayout();
+  drawStatus();
+}
+
+function stDragStart(e, id) {
+  ST_DRAG_ID = id;
+  if (e.dataTransfer) {
+    e.dataTransfer.setData("text/plain", id);
+    e.dataTransfer.effectAllowed = "move";
+  }
+}
+
+function stDragOver(e, id) {
+  if (!ST_DRAG_ID || ST_DRAG_ID === id) return;
+  e.preventDefault();
+  e.currentTarget?.classList?.add("st-drop-target");
+}
+
+function stDragLeave(e, el) {
+  if (e?.relatedTarget && typeof el?.contains === "function" && el.contains(e.relatedTarget)) return;
+  el?.classList?.remove("st-drop-target");
+}
+
+function stDrop(e, targetId) {
+  e.preventDefault();
+  const src = ST_DRAG_ID || e.dataTransfer?.getData("text/plain");
+  stDragEnd();
+  if (src && src !== targetId) stMoveSecTo(src, targetId);
+}
+
+function stDragEnd() {
+  ST_DRAG_ID = null;
+  document.querySelectorAll(".st-drop-target").forEach(el => el.classList.remove("st-drop-target"));
+}
+
+function stResizeSec(id, delta) {
+  if (!ST_LAYOUT || !STATUS) return;
+  const defs = stSectionDefs(STATUS.snap, STATUS.charts, STATUS.reach);
+  const def = defs.find(d => d.id === id);
+  if (!def) return;
+  const cur = ST_LAYOUT.spans[id] || def.defaultSpan;
+  ST_LAYOUT.spans[id] = Math.max(1, Math.min(3, cur + delta));
+  saveStatusLayout();
+  drawStatus();
+}
+
+function stHideSec(id) {
+  if (!ST_LAYOUT) return;
+  if (!ST_LAYOUT.hidden.includes(id)) ST_LAYOUT.hidden = [...ST_LAYOUT.hidden, id];
+  saveStatusLayout();
+  drawStatus();
+}
+
+function stToggleRestoreBar() {
+  ST_RESTORE_OPEN = !ST_RESTORE_OPEN;
+  drawStatus();
+}
+
+function stRestoreSec(id) {
+  if (!ST_LAYOUT) return;
+  ST_LAYOUT.hidden = ST_LAYOUT.hidden.filter(x => x !== id);
+  if (!ST_LAYOUT.hidden.length) ST_RESTORE_OPEN = false;
+  saveStatusLayout();
+  drawStatus();
+}
+
+function stRestoreAll() {
+  if (!ST_LAYOUT) return;
+  ST_LAYOUT.hidden = [];
+  ST_RESTORE_OPEN = false;
+  saveStatusLayout();
+  drawStatus();
+}
+
+function stResetLayout() {
+  if (!confirm("Reset Status page layout (order, column widths, collapsed and hidden sections) to defaults?")) return;
+  try { localStorage.removeItem(ST_LAYOUT_KEY); } catch {}
+  ST_LAYOUT = null;
+  ST_RESTORE_OPEN = false;
+  drawStatus();
+}
+
+function stReachBody(r) {
   const batch = Math.min(r.with_original, r.rebuild_max || 400);
   const btn = r.with_original > 0
     ? `<button class="btn primary" ${ST_REBUILD ? "disabled" : ""} onclick="stRebuildReach()">${ST_REBUILD ? "Rebuilding..." : `Rebuild reached (${batch})`} <code>rewrite rebuild</code></button>`
@@ -2145,9 +2587,8 @@ function stReach(reach) {
     esc((it.decision_ids || []).join(", ")),
     stv(it.earliest_listed_at),
   ]);
-  return `<div class="st-card"><h3>Reach (${r.count})</h3>
-    <div class="st-ctl"><span class="st-note" style="margin:0">${r.with_original} with retained original (rebuild) · ${r.without_original} without original (reworked by export)</span>${btn}</div>
-    ${stTable(["File ID", "Series", "Path", "Mode", "Decisions", "Listed"], rows)}</div>`;
+  return `<div class="st-ctl"><span class="st-note" style="margin:0">${r.with_original} with retained original (rebuild) · ${r.without_original} without original (reworked by export)</span>${btn}</div>
+    ${stTable(["File ID", "Series", "Path", "Mode", "Decisions", "Listed"], rows)}`;
 }
 
 async function stRebuildReach() {
@@ -2177,12 +2618,10 @@ function stControls(now) {
     ? `<span class="st-pill st-grey">paused</span> since ${esc(now.paused)}; ${now.waiting} scheduled run(s) still running (Refresh to see it fall to 0)`
     : `<span class="st-pill st-green">running</span> ${now.waiting} scheduled run(s) running now`;
   const button = (action, label, line, cls = "") => `<button class="btn ${cls}" onclick="stPause('${action}')">${label} <code>${line}</code></button>`;
-  return `<div class="st-card"><h3>Controls</h3>
-    <div class="st-ctl">Automation: ${state}</div>
+  return `<div class="st-ctl">Automation: ${state}</div>
     <div class="st-ctl">${button("pause", "Pause", "state pause", "retire")}${button("stop", "Stop runs", "state pause --stop-runs", "flip")}${button("resume", "Resume", "state resume", "ok")}</div>
     <div class="st-ctl"><input type="text" id="stRebuildIds" placeholder="file ids (e.g. 12, 34)" style="width:220px;" />
-      <button class="btn primary" ${ST_REBUILD ? "disabled" : ""} onclick="stRebuild()">${ST_REBUILD ? "Rebuilding..." : "Rebuild"} <code>rewrite rebuild ID...</code></button></div>
-    <div id="stBar" class="st-note"></div></div>`;
+      <button class="btn primary" ${ST_REBUILD ? "disabled" : ""} onclick="stRebuild()">${ST_REBUILD ? "Rebuilding..." : "Rebuild"} <code>rewrite rebuild ID...</code></button></div>`;
 }
 
 async function stPost(action, body = {}) {
@@ -2238,7 +2677,10 @@ async function stRebuild() {
   let out = null, err = null;
   try { out = await stPost("rebuild", { ids }); } catch (e) { err = e; }
   ST_REBUILD = false;
-  if (UI.view === "status") drawStatus();
+  if (UI.view === "status") {
+    if (!err && out.res.ok) await renderStatus();
+    else drawStatus();
+  }
   if (err || !out.res.ok) {
     const again = document.getElementById("stRebuildIds");
     if (again) again.value = raw;
@@ -2249,19 +2691,21 @@ async function stRebuild() {
     + (out.json.output ? `<pre class="st-line">${esc(out.json.output.trimEnd())}</pre>` : ""));
 }
 
-function stChart(name, c, buckets) {
-  const head = `<h3>${esc(c.title)}</h3><p class="st-note">${esc(c.note)}</p>`;
-  if (c.error) return `<div class="st-card">${head}<p class="st-err">${esc(c.error)}</p></div>`;
+function stChartContent(name, c, buckets) {
+  const note = `<p class="st-note">${esc(c.note)}</p>`;
+  if (c.error) return { summary: `<span class="st-pill st-red">error</span>`, body: `${note}<p class="st-err">${esc(c.error)}</p>` };
   const dims = c.dims;
   const split = dims.includes(ST_SPLIT[name]) ? ST_SPLIT[name] : dims[0];
   const at = dims.indexOf(split);
   const stacks = {};  // bucket -> {series: n}
   const totals = {};  // series -> n
+  let grand = 0;
   for (const row of c.rows) {
     const n = row[row.length - 1];
     const s = at < 0 ? "count" : row[1 + at];
     (stacks[row[0]] ||= {})[s] = (stacks[row[0]][s] || 0) + n;
     totals[s] = (totals[s] || 0) + n;
+    grand += n;
   }
   const series = Object.keys(totals).sort((a, b) => totals[b] - totals[a]);
   const colour = s => ST_COLOURS[series.indexOf(s) % ST_COLOURS.length];
@@ -2279,14 +2723,22 @@ function stChart(name, c, buckets) {
     }
   });
   const labels = [0, Math.floor(buckets.length / 2), buckets.length - 1].filter((v, i, a) => buckets.length && a.indexOf(v) === i)
-    .map(i => `<text x="${(L + i * bw).toFixed(1)}" y="${H - 4}" fill="#9aa3b2" font-size="10">${esc(buckets[i])}</text>`).join("");
+    .map(i => {
+      if (buckets.length > 1 && i === buckets.length - 1) {
+        return `<text x="${W}" y="${H - 4}" text-anchor="end" fill="#9aa3b2" font-size="10">${esc(buckets[i])}</text>`;
+      }
+      if (buckets.length > 1 && i > 0) {
+        return `<text x="${(L + i * bw).toFixed(1)}" y="${H - 4}" text-anchor="middle" fill="#9aa3b2" font-size="10">${esc(buckets[i])}</text>`;
+      }
+      return `<text x="${(L + i * bw).toFixed(1)}" y="${H - 4}" fill="#9aa3b2" font-size="10">${esc(buckets[i])}</text>`;
+    }).join("");
   const svg = `<svg viewBox="0 0 ${W} ${H}" width="100%" role="img" aria-label="${esc(c.title)}">
     <line x1="${L}" y1="${H - B}" x2="${W}" y2="${H - B}" stroke="#2a303c"/>
     <text x="0" y="12" fill="#9aa3b2" font-size="10">${max}</text><text x="0" y="${H - B}" fill="#9aa3b2" font-size="10">0</text>
     ${bars}${labels}</svg>`;
   const pick = dims.length > 1 ? `<select data-chart="${name}" title="Stack by">${dims.map(d => `<option value="${d}" ${d === split ? "selected" : ""}>by ${d}</option>`).join("")}</select>` : "";
   const legend = `<div class="st-legend">${series.map(s => `<span><i style="background:${colour(s)}"></i>${esc(s)} ${totals[s]}</span>`).join("") || "no rows in this range"}</div>`;
-  return `<div class="st-card">${head}${pick}${svg}${legend}</div>`;
+  return { summary: `${grand}`, body: `${note}${pick}${svg}${legend}` };
 }
 
 // A batch link: #view=gallery&ids=1,2,3&title=T shows only those decisions' units, in
@@ -2419,10 +2871,23 @@ function render() {
   updatePageTone();
   document.body.classList.toggle("queue-view", UI.view === "queue");
   document.body.classList.toggle("tab-other", ["worklist", "audit", "status"].includes(UI.view));
+  if (UI.view !== "queue") JUMP_QID = null;
   if (UI.view === "focus") renderFocus();
-  else if (UI.view === "queue") renderQueue();
-  else if (UI.view === "worklist") renderWorklist();
-  else if (UI.view === "audit") renderAudit();
+  else if (UI.view === "queue") {
+    const entering = LAST_VIEW !== "queue" && QDATA !== null;
+    renderQueue();
+    if (entering) loadQueue({ background: true });
+  }
+  else if (UI.view === "worklist") {
+    const entering = LAST_VIEW !== "worklist" && WDATA !== null;
+    renderWorklist();
+    if (entering) loadWorklist({ background: true });
+  }
+  else if (UI.view === "audit") {
+    const entering = LAST_VIEW !== "audit" && ADATA !== null;
+    renderAudit();
+    if (entering) loadAudit({ background: true });
+  }
   else if (UI.view === "status") {
     // fetched on entering the tab, a range change and Refresh only; a dataset reload redraws
     if (STATUS && LAST_VIEW === "status" && STATUS.charts.range === UI.range) drawStatus();
@@ -2512,10 +2977,6 @@ function act(action) {
   stageMark(ids, action, note, action !== "clear");
 }
 
-function cardAct(ids, action) {
-  stageMark(ids, action, "", false);
-}
-
 function openLightbox(src) {
   document.getElementById("lightboxImg").src = src;
   document.getElementById("lightbox").classList.add("open");
@@ -2542,28 +3003,44 @@ async function triggerRecover(unit, suwayomi) {
 
 // Recover the next 20 imageless items of this view in the background (1 at a time), then reload.
 async function precacheNext() {
+  const startIdx = UI.view === "gallery" ? PAGE * PAGE_SIZE : IDX;
   const units = [];
-  for (let i = IDX; i < FILTERED.length && units.length < 20; i++) {
+  for (let i = startIdx; i < FILTERED.length && units.length < 20; i++) {
     const rep = repDecision(FILTERED[i]);
     if (rep.img_source === "none") units.push(rep.unit);
   }
   if (!units.length) { alert("No imageless items left in this view."); return; }
   const btn = document.getElementById("precacheBtn");
-  const res = await fetch("/api/precache", {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ units }),
-  });
-  const j = await res.json();
-  if (!res.ok) { alert("Not started: " + (j.error || res.status)); return; }
-  if (!j.ok) alert("A recovery run is already going; showing its progress.");
+  const resetBtn = () => { btn.disabled = false; btn.textContent = "Recover next 20"; };
   btn.disabled = true;
+  let res, j;
+  try {
+    res = await fetch("/api/precache", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ units }),
+    });
+    j = await res.json();
+  } catch (e) {
+    resetBtn();
+    document.getElementById("actBar").textContent = "Could not start recovery: " + (e.message || e);
+    return;
+  }
+  if (!res.ok) { resetBtn(); alert("Not started: " + (j.error || res.status)); return; }
+  if (!j.ok) alert("A recovery run is already going; showing its progress.");
   const timer = setInterval(async () => {
-    const s = await (await fetch("/api/precache/status")).json();
-    btn.textContent = `Recovering ${s.done}/${s.total} (${s.fail} not found)...`;
-    if (!s.running) {
+    try {
+      const sr = await fetch("/api/precache/status");
+      const s = await sr.json();
+      if (!sr.ok) throw new Error(s.error || sr.status);
+      btn.textContent = `Recovering ${s.done}/${s.total} (${s.fail} not found)...`;
+      if (!s.running) {
+        clearInterval(timer);
+        resetBtn();
+        await reloadDataset();
+      }
+    } catch (e) {
       clearInterval(timer);
-      btn.disabled = false;
-      btn.textContent = "Recover next 20";
-      await reloadDataset();
+      resetBtn();
+      document.getElementById("actBar").textContent = "Recovery status poll failed: " + (e.message || e);
     }
   }, 1500);
 }
@@ -2648,7 +3125,7 @@ function adapt(raw) {
     const d = {
       id: it.id, unit: it.u, cluster_id: it.cl ?? it.id, verdict: it.v, kind: it.k, decider: it.d,
       series_key: it.s, decided_at: it.at, decided_ms: decidedMs(it.at), source: it.src,
-      has_chain: false, credit: false, bundle: false, no_train: it.tg.includes("no-train"), tags: it.tg, written_by: it.wb,
+      no_train: it.tg.includes("no-train"), tags: it.tg, written_by: it.wb,
       direct_chapters: it.dc || 0, agreed_chapters: it.ac || 0,
       total_chapters: it.tc || 0, total_series: it.ts || 0, cluster_chapters: it.cc || it.tc || 0,
       cluster_series: it.cs || it.ts || 0, top_series: (it.top || []).map(s => ({ series: s, chapters: "" })),
@@ -2707,6 +3184,7 @@ async function reloadDataset() {
   ITEM_CACHE = {};
   KAVITA_CACHE = {};
   document.getElementById("scopePill").title = DATA.scope_note;
+  updateBandStrictLabel();
   applyFilters(true);
   // while the first refresh or the first scoring pass runs, the list reloads itself so counts and scores appear
   clearTimeout(RELOAD_TIMER);
@@ -2724,18 +3202,79 @@ function autoReload() {
 // The Queue view: the open junk candidates (open_rows order) and the junk-stage needs_human
 // chapters, read live from /api/queue. A decision is junk decide's, as a person: all or none.
 let QDATA = null;  // /api/queue's reply
+let Q_RAW = null;
+let Q_SEQ = 0;
+let JUMP_QID = null;
 const QSEL = new Map();  // selected candidate id -> its marked verdict (junk, keep or null)
 const QSTATES = { held: "held", offered: "offered", review: "in Claude's review", queued: "queued" };
 
-async function loadQueue() {
-  const res = await fetch("/api/queue");
-  const raw = await res.json();
-  if (!res.ok) { document.getElementById("app").textContent = "Could not load the queue: " + (raw.error || res.status); return; }
+function captureUnstagedQueueDrafts() {
+  const drafts = new Map();
+  document.querySelectorAll(".g-card[data-q]").forEach(card => {
+    if (card.classList.contains("staged")) return;
+    const id = String(card.dataset.q || "");
+    if (!id) return;
+    const subject = card.querySelector(".q-subj")?.value || "";
+    const origin = card.querySelector(".q-orig")?.value || "";
+    const tags = [...card.querySelectorAll("input[data-qtag]")].filter(cb => cb.checked).map(cb => cb.dataset.qtag);
+    if (subject || origin || tags.length) drafts.set(id, { subject, origin, tags });
+  });
+  return drafts;
+}
+
+function restoreUnstagedQueueDrafts(drafts) {
+  if (!drafts.size) return;
+  document.querySelectorAll(".g-card[data-q]").forEach(card => {
+    const id = String(card.dataset.q || "");
+    const d = drafts.get(id);
+    if (!d || STAGED.queue[id]) return;
+    const subjEl = card.querySelector(".q-subj");
+    const origEl = card.querySelector(".q-orig");
+    if (subjEl) subjEl.value = d.subject;
+    if (origEl) origEl.value = d.origin;
+    const tagSet = new Set(d.tags);
+    card.querySelectorAll("input[data-qtag]").forEach(cb => { cb.checked = tagSet.has(cb.dataset.qtag); });
+  });
+}
+
+async function loadQueue({ background = false } = {}) {
+  const seq = ++Q_SEQ;
+  let raw;
+  try {
+    raw = await stFetch("/api/queue");
+  } catch (e) {
+    if (seq !== Q_SEQ) return;
+    JUMP_QID = null;
+    if (background) {
+      document.getElementById("actBar").textContent = "Could not refresh the queue: " + (e.message || e);
+    } else if (UI.view === "queue") {
+      document.getElementById("app").textContent = "Could not load the queue: " + (e.message || e);
+    }
+    return;
+  }
+  if (seq !== Q_SEQ) return;
+  const rawStr = JSON.stringify(raw);
+  if (background && rawStr === Q_RAW) {
+    if (UI.view === "queue" && JUMP_QID !== null) {
+      const el = document.querySelector(`.g-card[data-q="${JUMP_QID}"]`);
+      if (el) el.scrollIntoView({ block: "center" });
+      JUMP_QID = null;
+    }
+    return;
+  }
+  Q_RAW = rawStr;
   QDATA = raw;
   const open = new Set(raw.items.map(c => c.id));
   for (const id of [...QSEL.keys()]) if (!open.has(id)) QSEL.delete(id);
   fillSeriesSel();
-  if (UI.view === "queue") renderQueue();
+  if (UI.view === "queue") {
+    renderQueue();
+    if (JUMP_QID !== null) {
+      const el = document.querySelector(`.g-card[data-q="${JUMP_QID}"]`);
+      if (el) el.scrollIntoView({ block: "center" });
+      JUMP_QID = null;
+    }
+  }
 }
 
 // the series of the open candidates; a series the URL names with none open now is kept as an option of its own
@@ -2755,6 +3294,7 @@ function qMatch(c) {
 function renderQueue() {
   const app = document.getElementById("app");
   if (!QDATA) { app.textContent = "Loading the queue..."; loadQueue(); return; }
+  const drafts = captureUnstagedQueueDrafts();
   const byId = new Map(QDATA.items.map(c => [c.id, c]));
   const shown = QDATA.items.filter(qMatch);
   const head = `<div class="focus-nav" style="margin:0 0 12px;"><span style="color:var(--muted);"><b>${shown.length}</b> of <b>${QDATA.items.length}</b> open questions shown · <b>${QDATA.chapters.length}</b> needs_human junk chapters · review limit ${QDATA.review_limit}</span></div>
@@ -2762,10 +3302,11 @@ function renderQueue() {
   if (UI.qshow === "held") {
     app.innerHTML = head + (QDATA.chapters.map(ch => heldChapterHtml(ch, byId)).join("")
       || `<div class="focus-card" style="padding:40px; text-align:center; color:var(--muted);">No junk chapter needs a person.</div>`);
-    return;
+  } else {
+    app.innerHTML = head + (shown.length ? `<div class="gallery-grid">${shown.map(qCardHtml).join("")}</div>`
+      : `<div class="focus-card" style="padding:40px; text-align:center; color:var(--muted);">No open questions match.</div>`);
   }
-  app.innerHTML = head + (shown.length ? `<div class="gallery-grid">${shown.map(qCardHtml).join("")}</div>`
-    : `<div class="focus-card" style="padding:40px; text-align:center; color:var(--muted);">No open questions match.</div>`);
+  restoreUnstagedQueueDrafts(drafts);
 }
 
 function qCardHtml(c) {
@@ -2812,10 +3353,11 @@ function qCardHtml(c) {
 
 function heldChapterHtml(ch, byId) {
   const cards = ch.open.map(id => byId.get(id)).filter(Boolean);
+  const readyLabel = ch.open.length > 0 ? "No held question it lists is open:" : "No question it lists is open:";
   return `<div class="focus-card q-chapter">
     <div><b>${esc(ch.what)}</b></div>
     <div style="color:var(--muted); font-size:12px; margin-top:4px;">fix: <code>${esc(ch.fix)}</code>${ch.candidate_hold ? "" : " · held for another reason: decide its candidates, if any, in Candidates"}</div>
-    ${ch.ready ? `<div style="margin-top:6px;">No candidate it lists is open: <code>retry ${ch.id}</code> or <button class="btn primary" onclick="qReady(${ch.id})">Ready</button></div>` : ""}
+    ${ch.ready ? `<div style="margin-top:6px;">${readyLabel} <code>retry ${ch.id}</code> or <button class="btn primary" onclick="qReady(${ch.id})">Ready</button></div>` : ""}
     ${cards.length ? `<div class="gallery-grid" style="margin-top:8px;">${cards.map(qCardHtml).join("")}</div>` : ""}
   </div>`;
 }
@@ -2829,6 +3371,7 @@ function qPaint() {
   document.querySelectorAll(".g-card[data-q]").forEach(card => {
     const id = Number(card.dataset.q);
     const st = STAGED.queue[String(id)] || null;
+    const wasStaged = card.classList.contains("staged");
     card.classList.toggle("selected", QSEL.has(id));
     card.classList.toggle("staged", !!st);
     card.querySelector(".g-sel").checked = QSEL.has(id);
@@ -2836,10 +3379,14 @@ function qPaint() {
     card.querySelectorAll("button[data-qv]").forEach(b => b.classList.toggle("staged-active", st?.verdict === b.dataset.qv));
     const subjEl = card.querySelector(".q-subj");
     const origEl = card.querySelector(".q-orig");
-    if (subjEl && st) subjEl.value = st.subject || "";
-    if (origEl && st) origEl.value = st.origin || "";
     if (st) {
+      if (subjEl) subjEl.value = st.subject || "";
+      if (origEl) origEl.value = st.origin || "";
       card.querySelectorAll("input[data-qtag]").forEach(cb => { cb.checked = (st.tags || []).includes(cb.dataset.qtag); });
+    } else if (wasStaged) {
+      if (subjEl) subjEl.value = "";
+      if (origEl) origEl.value = "";
+      card.querySelectorAll("input[data-qtag]").forEach(cb => { cb.checked = false; });
     }
     const errEl = card.querySelector(".q-err");
     if (errEl) errEl.textContent = st?.error || "";
@@ -2930,16 +3477,28 @@ async function qReady(chapter) {
 
 // The Worklist tab (replaces Mixed): kept units from confirmed files' current dossiers with resolver attempt state.
 let WDATA = null;
+let W_RAW = null;
+let W_SEQ = 0;
 let WL_FILTER = "all";
 
-async function loadWorklist() {
+async function loadWorklist({ background = false } = {}) {
+  const seq = ++W_SEQ;
   let raw;
   try {
     raw = await stFetch("/api/worklist");
   } catch (e) {
-    if (UI.view === "worklist") document.getElementById("app").textContent = "Could not load the worklist: " + e.message;
+    if (seq !== W_SEQ) return;
+    if (background) {
+      document.getElementById("actBar").textContent = "Could not refresh the worklist: " + (e.message || e);
+    } else if (UI.view === "worklist") {
+      document.getElementById("app").textContent = "Could not load the worklist: " + (e.message || e);
+    }
     return;
   }
+  if (seq !== W_SEQ) return;
+  const rawStr = JSON.stringify(raw);
+  if (background && rawStr === W_RAW) return;
+  W_RAW = rawStr;
   WDATA = raw;
   if (UI.view === "worklist") renderWorklist();
 }
@@ -3016,15 +3575,27 @@ async function wlRetry(i) {
 
 // The Audit tab: open infill_audit samples from confirmed files' current dossiers.
 let ADATA = null;
+let A_RAW = null;
+let A_SEQ = 0;
 
-async function loadAudit() {
+async function loadAudit({ background = false } = {}) {
+  const seq = ++A_SEQ;
   let raw;
   try {
     raw = await stFetch("/api/audit");
   } catch (e) {
-    if (UI.view === "audit") document.getElementById("app").textContent = "Could not load infill audits: " + e.message;
+    if (seq !== A_SEQ) return;
+    if (background) {
+      document.getElementById("actBar").textContent = "Could not refresh infill audits: " + (e.message || e);
+    } else if (UI.view === "audit") {
+      document.getElementById("app").textContent = "Could not load infill audits: " + (e.message || e);
+    }
     return;
   }
+  if (seq !== A_SEQ) return;
+  const rawStr = JSON.stringify(raw);
+  if (background && rawStr === A_RAW) return;
+  A_RAW = rawStr;
   ADATA = raw;
   if (UI.view === "audit") renderAudit();
 }
@@ -3084,7 +3655,8 @@ async function auditAnswer(dossierId, unitNo, answer, isRule) {
   bar.textContent = res.ok
     ? `Audit dossier #${dossierId} unit ${unitNo} marked ${answer}` + (out.reached_files ? ` (${out.reached_files} file(s) added to reach)` : "")
     : "Refused: " + (out.error || res.status);
-  await loadAudit();
+  if (res.ok && out.new_decision_id != null) await Promise.all([loadAudit(), reloadDataset()]);
+  else await loadAudit();
 }
 
 // Wire controls

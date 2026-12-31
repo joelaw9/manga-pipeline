@@ -11,7 +11,7 @@ import tempfile
 import threading
 import zipfile
 from collections.abc import Sequence
-from contextlib import closing
+from contextlib import closing, suppress
 from pathlib import Path
 from typing import NamedTuple, TypedDict
 
@@ -107,6 +107,22 @@ def _layouts(conn: db.Connection, series_keys: Sequence[str]) -> dict[str, plan.
     return out
 
 
+def _candidate_entries(
+    samples: Sequence[refresh.Chapter],
+    files: dict[refresh.Chapter, list[db.Row]],
+    nature: str,
+) -> list[tuple[refresh.Chapter, str, str | None]]:
+    found: list[tuple[refresh.Chapter, str, str | None]] = []
+    for chapter in samples:
+        for f in files.get(chapter, []):
+            if nature == "content":
+                found.append((chapter, "library", f["library_path"]))
+            found.append((chapter, "original", f["original"]))
+    if nature == "contains junk":
+        found.extend((chapter, "library", f["library_path"]) for chapter in samples for f in files.get(chapter, []))
+    return found
+
+
 def sources(cfg: config.Config, conn: db.Connection, unit: Unit, samples: Sequence[refresh.Chapter]) -> list[Source]:
     """Return candidate chapter files in try order without touching the share."""
     chapters = list(samples)
@@ -116,15 +132,9 @@ def sources(cfg: config.Config, conn: db.Connection, unit: Unit, samples: Sequen
     for r in conn.execute(FILES, ([c[0] for c in chapters], [c[1] for c in chapters])):
         files.setdefault((str(r["rules_key"]), str(r["identity"])), []).append(r)
     layouts = _layouts(conn, sorted({c[0] for c in chapters}))
-    found: list[tuple[refresh.Chapter, str, str | None]] = []
-    for chapter in samples:
-        for f in files.get(chapter, []):
-            if unit.nature == "content":
-                found.append((chapter, "library", f["library_path"]))
-            found.append((chapter, "original", f["original"]))
     out: list[Source] = []
     seen: set[Path] = set()
-    for (series_key, identity), kind, stored in found:
+    for (series_key, identity), kind, stored in _candidate_entries(samples, files, unit.nature):
         if not stored:
             continue
         try:
@@ -356,6 +366,7 @@ class Recoverer:
         old = dest.with_name(f".old-{dest.name}-{os.getpid()}")
         shutil.rmtree(part, ignore_errors=True)
         part.mkdir(parents=True)
+        moved_old = False
         try:
             images.save_png(fitted, part / "unit.png")
             images.save_png(question_store.fit_unit(found.context), part / "context.png")
@@ -364,9 +375,14 @@ class Recoverer:
             if dest.exists():
                 shutil.rmtree(old, ignore_errors=True)
                 dest.rename(old)
+                moved_old = True
             part.rename(dest)
+            moved_old = False
             shutil.rmtree(old, ignore_errors=True)
         except BaseException:
+            if moved_old and not dest.exists() and old.exists():
+                with suppress(OSError):
+                    old.rename(dest)
             shutil.rmtree(part, ignore_errors=True)
             raise
         return meta

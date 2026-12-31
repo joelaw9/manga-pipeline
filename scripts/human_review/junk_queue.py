@@ -155,6 +155,7 @@ def listing(cfg: config.Config, conn: db.Connection) -> Listing:
         what, fix = workflow.human_line("chapter", c, c["last_error"] or "")
         hold = is_question_hold(c["last_error"])
         listed_open = [int(i) for i in c["listed"] if int(i) in states] if hold else []
+        listed_held = [i for i in listed_open if states[i] == "held"]
         chapters.append(
             {
                 "id": int(c["id"]),
@@ -162,7 +163,7 @@ def listing(cfg: config.Config, conn: db.Connection) -> Listing:
                 "fix": fix,
                 "candidate_hold": hold,
                 "open": listed_open,
-                "ready": hold and not listed_open,
+                "ready": hold and not listed_held,
             }
         )
     return {

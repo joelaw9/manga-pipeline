@@ -18,8 +18,8 @@ images (score.py, the 1 writer of <paths.review>/ml_scores.json); a POST recover
 scores it) or translates its text (translate.py); a background run recovers up to PRECACHE_MAX units, 1 at a time.
 The Queue tab (junk_queue.py) lists the open junk candidates and the junk-stage needs_human chapters
 and makes ready again the chapters a decision frees. The
-Status tab reads the pipeline's state, read only (dashboard.py: /api/status and
-/api/status/charts/<range>); its controls (POST /api/status/<pause|stop|resume|rebuild>)
+Status tab reads the pipeline's state, read only (dashboard.py: /api/status, /api/status/ml,
+/api/status/charts/<range>, and /api/reach); its controls (POST /api/status/<pause|stop|resume|rebuild>)
 pause, stop and resume the automation in-process as `state pause [--stop-runs]` and `state resume` do, and rebuild
 chosen files in chunks through `rewrite rebuild` (dashboard.Controls). A batch link
 names decision ids; POST /api/units resolves them, any state, to units, read only.
@@ -128,9 +128,15 @@ UNIT_ROWS = """SELECT d.id, d.nature, d.determiner, d.subject, d.origin, d.decid
     )
     ORDER BY d.id"""
 CHAPTER_FILE = """SELECT s.name, s.kavita_library_id, s.kavita_series_id, pf.library_path
-    FROM series s LEFT JOIN chapter c ON c.series_id = s.id AND c.identity = %s
-    LEFT JOIN published_file pf ON pf.id = c.published_file_id
-    WHERE s.rules_key = %s ORDER BY pf.id DESC NULLS LAST LIMIT 1"""
+    FROM series s
+    LEFT JOIN chapter c ON c.series_id = s.id AND c.identity = %s
+    LEFT JOIN published_file pf
+        ON pf.series_id = s.id
+       AND pf.state = 'confirmed'
+       AND (pf.id = c.published_file_id OR pf.identity = %s)
+    WHERE s.rules_key = %s
+    ORDER BY (pf.id = c.published_file_id) DESC NULLS LAST, pf.id DESC NULLS LAST
+    LIMIT 1"""
 WATCH = """SELECT (SELECT count(*) FROM sighting),
     (SELECT value FROM meta WHERE key = %s),
     (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step),
@@ -143,6 +149,8 @@ CODE = """SELECT (SELECT value FROM meta WHERE key = %s),
     (SELECT string_agg(name, ',' ORDER BY name) FROM schema_step),
     (SELECT md5(json_object_agg(key, value ORDER BY key)::text) FROM setting)"""
 UNITS_MAX = 20000
+MAX_BODY_BYTES = 16 * 1024 * 1024
+STALE_CODE_MESSAGE = "the database holds newer code: the server stops for it; act again once it runs that code"
 
 type Json = bool | int | float | str | list["Json"] | dict[str, "Json"] | None
 
@@ -288,6 +296,7 @@ class Refresher:
         self.cfg = cfg
         self._stop = stop
         self.stale = False
+        self._stale_lock = threading.Lock()
         self._root = config.abs_path(cfg["paths"]["candidates"])
         self.steps = ",".join(sorted(p.stem for p in db.SCHEMA.glob("*.sql")))
         with db.read_only_snapshot(cfg) as conn:
@@ -303,21 +312,34 @@ class Refresher:
         self._watch: tuple[object, ...] = ()
         self._twins: dict[int, str] = {}
 
+    def stop_stale(self, reason: str) -> None:
+        """Mark the refresher stale once, log the reason, and call `_stop()` outside the lock."""
+        with self._stale_lock:
+            if self.stale:
+                return
+            self.stale = True
+        log.error("stopping for newer code, schema steps or settings: %s", reason)
+        self._stop()
+
     def _guard(self, fleet_version: object, steps: object, stored: object) -> bool:
         if (fleet_version, steps, stored) == (self.fleet, self.steps, self.settings):
             return False
-        log.error("the fleet version, schema steps or shared settings changed since start: stopping for the new ones")
-        self.stale = True
-        self._stop()
+        self.stop_stale("the fleet version, schema steps or shared settings changed since start")
         return True
 
     def current(self, conn: db.Connection) -> bool:
         """Return whether the database still holds the fleet version, schema steps and settings recorded at start."""
         fleet_version, steps, stored = db.one_row(conn, CODE, (fleet.META_KEY,))
-        return not self._guard(fleet_version, steps, stored)
+        return (fleet_version, steps, stored) == (self.fleet, self.steps, self.settings)
 
     def once(self) -> None:
         """Refresh: a full pass with no map or a stale one, else a tick; skipped when nothing moved since."""
+        try:
+            self._once()
+        except db.SchemaError as e:
+            self.stop_stale(str(e))
+
+    def _once(self) -> None:
         with db.read_only_snapshot(self.cfg) as conn:
             seen, fleet_version, steps, stored, max_dec, max_act, pf_cnt, pf_sum, pf_max = db.one_row(
                 conn, WATCH, (fleet.META_KEY,)
@@ -394,6 +416,8 @@ class Refresher:
                     self.result.at,
                     f"{type(e).__name__}: {e}",
                 )
+            if self.stale:
+                break
             time.sleep(REFRESH_MIN * 60)
 
 
@@ -774,7 +798,7 @@ class App:
             return {"error": "a global decision seen in no series"}
         identity = next((i for sk, i in s.samples if sk == series_key), "") if s else ""
         with db.read_only_snapshot(self.cfg) as conn:
-            row = conn.execute(CHAPTER_FILE, (identity, series_key)).fetchone()
+            row = conn.execute(CHAPTER_FILE, (identity, identity, series_key)).fetchone()
         if row is None or row["kavita_series_id"] is None or row["kavita_library_id"] is None:
             return {"error": "series not linked in Kavita"}
         client = kavita.from_config(self.cfg)
@@ -854,8 +878,7 @@ class App:
         conn = db.open_database(self.cfg, builds=False)
         if not self.refresher.current(conn):
             conn.close()
-            msg = "the database holds newer code: the server stops for it; act again once it runs that code"
-            raise StaleCodeError(msg)
+            raise StaleCodeError(STALE_CODE_MESSAGE)
         return conn
 
     def queue_ready(self, body: dict[object, object]) -> dict[str, Json]:
@@ -1057,7 +1080,11 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(raw)
 
     def _file(self, path: Path, content_type: str, *, cache_control: str = "no-store") -> None:
-        data = path.read_bytes()
+        try:
+            data = path.read_bytes()
+        except FileNotFoundError:
+            self._json({"error": "not found"}, 404)
+            return
         self.send_response(HTTPStatus.OK)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
@@ -1118,6 +1145,9 @@ class Handler(BaseHTTPRequestHandler):
         parts = url.path.strip("/").split("/")
         try:
             self._get(parts)
+        except db.SchemaError as e:
+            self._json({"error": STALE_CODE_MESSAGE}, 503)
+            self.app.refresher.stop_stale(str(e))
         except (db.Error, OSError, RuntimeError, ValueError) as e:  # RuntimeError: the db module's own errors
             log.exception("GET %s failed", "/".join(parts))
             self._json({"error": f"{type(e).__name__}: {e}"}, 500)
@@ -1172,10 +1202,12 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "not found"}, 404)
 
     def _status(self, rest: list[str]) -> None:
-        """Serve the Status tab: the snapshot, or a range's charts (an unknown range: 404)."""
+        """Serve the Status tab: the snapshot, ML model status, or a range's charts (an unknown range: 404)."""
         match rest:
             case []:
                 self._json(cast("Json", dashboard.snapshot(self.app.cfg)))
+            case ["ml"]:
+                self._json(cast("Json", dashboard.ml_status(self.app.cfg)))
             case ["charts", range_name] if range_name in dashboard.RANGES:
                 self._json(cast("Json", dashboard.charts(self.app.cfg, range_name)))
             case _:
@@ -1192,20 +1224,24 @@ class Handler(BaseHTTPRequestHandler):
                 self._json({"error": "not found"}, 404)
 
     def _body(self) -> bytes:
-        """Return the request's body; ValueError for a Content-Length that is no count of bytes."""
+        """Return the request's body up to MAX_BODY_BYTES; ValueError on negative or oversized Content-Length."""
         length = int(self.headers.get("Content-Length", "0"))
         if length < 0:
             msg = "Content-Length below 0"
+            raise ValueError(msg)
+        if length > MAX_BODY_BYTES:
+            msg = f"request body exceeds {MAX_BODY_BYTES} bytes"
             raise ValueError(msg)
         return self.rfile.read(length)
 
     def do_POST(self) -> None:
         """Set marks, recover, precache or translate: same-host, same-origin JSON POSTs only."""
         origin = self.headers.get("Origin")
+        host = (self.headers.get("Host") or "").lower()
         if (
             not self._same_host()
             or self.headers.get_content_type() != "application/json"
-            or (origin is not None and urlparse(origin).netloc != self.headers.get("Host"))
+            or (origin is not None and urlparse(origin).netloc.lower() != host)
         ):
             self._json({"error": "forbidden: same-origin JSON POST only"}, 403)
             return
@@ -1220,8 +1256,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json({"error": str(e), "blockers": list(e.blockers)}, 409)
         except errors.Refused as e:  # a Refused is shown as is
             self._json({"error": str(e)}, 409)
-        except StaleCodeError as e:
-            self._json({"error": str(e)}, 503)
+        except (StaleCodeError, db.SchemaError) as e:
+            self._json({"error": str(e) if isinstance(e, StaleCodeError) else STALE_CODE_MESSAGE}, 503)
+            self.app.refresher.stop_stale(str(e))
         except (ValueError, TypeError) as e:
             self._json({"error": str(e)}, 400)
         except (

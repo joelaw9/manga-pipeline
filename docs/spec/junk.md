@@ -133,7 +133,7 @@ The bulk converter's decisions and sightings were imported once and stay in the 
 - Stages Queue decisions (`content`, `junk`, `contains junk`, optional `subject`, `origin`, and feedback tags), Decisions acts (`retire`, `flip`, `labels`, feedback `tags`, `no_train`), and unit marks (`ok`, `later`, `clear` + `note`) in browser `localStorage` keyed by `review_staged_v1:<database_id>` until the user clicks **Apply (N)** (`POST /api/apply`: HTTP 400 on malformed/empty/over-`APPLY_MAX`, HTTP 503 on fleet/schema mismatch, HTTP 200 with per-item results). `Undo` (`POST /api/undo`) and `Ready` (`POST /api/queue/ready`) run immediately.
 - **Worklist tab** (`/api/worklist`): shows `kept` worklist items with a **Retry with resolver** action (`resolver_store.clear_attempt`).
 - **Audit tab** (`/api/audit`, `/api/audit/answer`): lists open `infill_audit` rows joined via `published_file.junk_dossier` and records `ok` / `bad` answers (`reach.answer_infill_audit`).
-- **Status tab** (`/api/reach`): shows open `reach` count and entries alongside dossier and worklist counts.
+- **Status tab** (`/api/status`, `/api/status/ml`, `/api/status/charts/<range>`, `/api/reach`): shows open `reach` count and entries, ML model freshness, missing embeddings, and audit precision (loaded independently via `/api/status/ml`), controls, workers, stages, and charts in a modular grid whose layout (order, column spans 1–3, collapsed state, and hidden/restored sections) persists in browser `localStorage` under `review_status_layout_v1` using native `<details>` cards.
 - **Decisions tab**: shows per-decision `judged_unit` resolution counts alongside nature, determiner, labels, tags, and images.
 
 ### The chapter edit

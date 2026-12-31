@@ -257,3 +257,18 @@ def test_queue_list_joins_stored_ml_prediction_for_configured_model(site):
     by_id = {c["id"]: c["ml"] for c in data["items"]}
     assert by_id[q1] == {"prob": 0.992, "verdict": "junk", "outcome": "shadow"}
     assert by_id[q2] is None
+
+
+@budget(load="db", seconds=10)
+def test_queue_listing_ready_matches_freed_when_only_non_held_question_open(site):
+    """`listing()` marks a held chapter `ready: True` when only non-held open questions remain."""
+    _cfg, conn, app, sid = site
+    q_queued = _question(conn, "S", 0x9999999999999999, flags=(False, False, 0, 0))
+    ch = _chapter(conn, sid, [q_queued], reason=HOLD)
+    status, data = _get(app, "/api/queue")
+    assert status == 200
+    (hc,) = [c for c in data["chapters"] if c["id"] == ch]
+    assert hc["open"] == [q_queued]
+    assert hc["ready"] is True
+    r_st, r_out = _post(app, "/api/queue/ready", {"chapter": ch})
+    assert (r_st, r_out["ready"]) == (200, [ch])

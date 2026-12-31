@@ -14,9 +14,9 @@ from html.parser import HTMLParser
 import numpy as np
 import pytest
 
-from manga_pipeline import cli, config, db, errors, lock, pause
+from manga_pipeline import cli, config, db, errors, lock, pause, settings
 from manga_pipeline.junk import badges, decision_store, dossier_store, resolver_store
-from scripts.human_review import dashboard, refresh, score, server
+from scripts.human_review import commands, dashboard, refresh, score, server
 
 from tests.builders import add_chapter, add_series, adopted, one
 from tests.test_human_review_server import HOST, request
@@ -439,6 +439,26 @@ def test_audit_api_lists_rule_infill_with_null_decision_and_answers_bad(site):
     st, ans = _post_json(app, "/api/audit/answer", {"dossier_id": d_id, "unit_no": 0, "answer": "bad"})
     assert st == 200, ans
     assert (ans["act_id"], ans["new_decision_id"], ans["reached_files"]) == (None, None, 0)
+
+
+@budget(load="db", seconds=10)
+def test_status_ml_endpoint_returns_null_when_off_and_object_when_on(site, monkeypatch):
+    _, _, app, _ = site
+    st_off, body_off = _get_json(app, "/api/status/ml")
+    assert (st_off, body_off) == (200, None)
+
+    sample = {
+        "model_id": "clip_x",
+        "auto_junk": True,
+        "trained_at": "2026-12-10T00:00:00+00:00",
+        "error": None,
+        "decisions_since": 4,
+        "missing_embeddings": 2,
+        "audit": [],
+    }
+    monkeypatch.setattr(dashboard, "ml_status", lambda _cfg: sample)
+    st_on, body_on = _get_json(app, "/api/status/ml")
+    assert (st_on, body_on) == (200, sample)
 
 
 @budget(load="db", seconds=10)
@@ -1419,3 +1439,787 @@ console.log(JSON.stringify(out));
     assert got["hashAscUi"] == "decided_asc"
     assert "sort=decided_asc" in str(got["hashAscOut"])
     assert got["hashBogusUi"] == "total_chapters"
+
+
+def _run_index_dom_js(driver_js: str) -> dict[str, object]:
+    """Execute `index.html` inline script with richer DOM, timer, storage, and fetch hooks."""
+    script_src = _index_script()
+    boot = "readHash();\nreloadDataset();"
+    assert boot in script_src, "expected boot tail in index.html script"
+    body_src = script_src.replace(boot, "")
+    harness = r"""
+const vm = require("vm");
+const fs = require("fs");
+const src = fs.readFileSync(0, "utf8");
+const elements = new Map();
+function makeClassList(initial = []) {
+  const s = new Set(initial);
+  return {
+    toggle(k, force) {
+      if (force === undefined) { if (s.has(k)) { s.delete(k); return false; } s.add(k); return true; }
+      if (force) s.add(k); else s.delete(k);
+      return !!force;
+    },
+    add(...ks) { for (const k of ks) s.add(k); },
+    remove(...ks) { for (const k of ks) s.delete(k); },
+    contains(k) { return s.has(k); },
+    toArray() { return [...s]; },
+  };
+}
+function makeEl(id, extra = {}) {
+  return {
+    id,
+    value: "",
+    innerHTML: "",
+    textContent: "",
+    disabled: false,
+    title: "",
+    open: true,
+    checked: false,
+    dataset: {},
+    classList: makeClassList(),
+    querySelectorAll: () => [],
+    querySelector: () => null,
+    closest: () => null,
+    scrollIntoView: () => {},
+    ...extra,
+  };
+}
+const storage = new Map();
+let storageThrows = false;
+let queryAllHook = () => [];
+let queryHook = () => null;
+let fetchHook = () => Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve({}) });
+const confirms = [];
+const alerts = [];
+const intervals = new Map();
+let nextIntervalId = 1;
+const clearedIntervals = [];
+const sandbox = {
+  console, JSON, Set, Map, Array, Object, Number, String, Boolean, Math, Date, Promise, Error,
+  URLSearchParams,
+  setTimeout: (fn) => { return 0; },
+  clearTimeout: () => {},
+  setInterval: (fn, ms) => { const id = nextIntervalId++; intervals.set(id, { fn, ms }); return id; },
+  clearInterval: (id) => { if (intervals.delete(id)) clearedIntervals.push(id); },
+  confirm: (msg) => { confirms.push(msg); return true; },
+  alert: (msg) => { alerts.push(msg); },
+  fetch: (...args) => fetchHook(...args),
+  localStorage: {
+    getItem: (k) => {
+      if (storageThrows) throw new Error("storage blocked");
+      return storage.has(k) ? storage.get(k) : null;
+    },
+    setItem: (k, v) => {
+      if (storageThrows) throw new Error("storage blocked");
+      storage.set(k, String(v));
+    },
+    removeItem: (k) => {
+      if (storageThrows) throw new Error("storage blocked");
+      storage.delete(k);
+    },
+  },
+  location: { hash: "" },
+  history: { pushState() {}, replaceState() {} },
+  window: { addEventListener() {}, scrollTo() {} },
+  document: {
+    body: { classList: makeClassList() },
+    activeElement: null,
+    getElementById: (id) => {
+      if (!elements.has(id)) elements.set(id, makeEl(id));
+      return elements.get(id);
+    },
+    querySelectorAll: (sel) => queryAllHook(sel),
+    querySelector: (sel) => queryHook(sel),
+    addEventListener() {},
+  },
+  Image: function () {},
+  __storage: storage,
+  __setStorageThrows: (v) => { storageThrows = v; },
+  __setQueryAll: (fn) => { queryAllHook = fn; },
+  __setQuery: (fn) => { queryHook = fn; },
+  __setFetch: (fn) => { fetchHook = fn; },
+  __confirms: confirms,
+  __alerts: alerts,
+  __elements: elements,
+  __intervals: intervals,
+  __clearedIntervals: clearedIntervals,
+  __makeEl: makeEl,
+  __makeClassList: makeClassList,
+};
+vm.createContext(sandbox);
+vm.runInContext(src, sandbox);
+"""
+    node = shutil.which("node")
+    assert node is not None, "Node.js binary not found on PATH"
+    proc = subprocess.run(
+        [node, "-e", harness],
+        input=body_src
+        + "\n(async () => {\n"
+        + driver_js
+        + "\n})().catch(e => { console.error(e); process.exit(1); });\n",
+        text=True,
+        encoding="utf-8",
+        capture_output=True,
+        check=False,
+        timeout=15,
+    )
+    assert proc.returncode == 0, f"node failed (exit {proc.returncode}):\n{proc.stderr}\n{proc.stdout}"
+    return json.loads(proc.stdout)
+
+
+@budget(load="subprocess", seconds=10)
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_modular_status_layout_collapse_move_resize_hide_restore_and_ml_card():
+    driver = r"""
+const sampleSnap = {
+  at: "2026-12-30T12:00:00+00:00",
+  now: { paused: null, waiting: 0, chapters: [["junk", "ready", 2]], runs: {}, claims: [], waits: [], needs_human: [] },
+  workers: [{
+    owner: "intake", running: false, last_start: null, last_end: null, last_result: null,
+    last_success: null, success_age_min: null, claims: 0, oldest_claim_min: null, colour: "grey", label: "idle",
+  }],
+  stages: [{ stage: "junk", status: { ready: 2 }, waiting: {}, tried: 0, oldest: "2026-12-30" }],
+};
+const sampleCharts = {
+  range: "7d", bucket: "day", buckets: ["2026-12-29", "2026-12-30"],
+  charts: {
+    downloads: { title: "Downloads", note: "n", dims: [], rows: [["2026-12-29", 3]] },
+    broken: { title: "Broken", note: "n", dims: [], error: "db boom" },
+  },
+  active: [{ decider: "claude", verdict: "junk", n: 5, no_train: 1, reviewed: 2 }],
+};
+const sampleReach = { count: 1, with_original: 1, without_original: 0, rebuild_max: 400, items: [
+  { published_file_id: 7, series_id: 1, series_key: "S", series_name: "Alpha", library_path: "a.cbz",
+    has_original: true, decision_ids: [1], earliest_listed_at: "2026-12-30" },
+] };
+STATUS = { snap: sampleSnap, charts: sampleCharts, reach: sampleReach };
+UI.view = "status";
+
+// Corrupt storage + unknown id + invalid span self-heal to defaults with new ids appended.
+__storage.set(ST_LAYOUT_KEY, "{not json");
+ST_LAYOUT = null;
+drawStatus();
+const defaultHtml = document.getElementById("app").innerHTML;
+const initialOrder = [...ST_LAYOUT.order];
+
+// Normalization drops unknown ids, validates spans, appends missing ids.
+const norm = normalizeStatusLayout(
+  {
+    v: 1,
+    order: ["ghost", "workers", "workers"],
+    spans: { workers: 2, ghost: 1, stages: 9 },
+    collapsed: ["ghost", "stages"],
+    hidden: ["ghost", "claims"],
+  },
+  stSectionDefs(sampleSnap, sampleCharts, sampleReach),
+);
+
+// stOnToggle no-op when state matches ST_LAYOUT.collapsed (does not write storage on initial draw).
+__storage.delete(ST_LAYOUT_KEY);
+const elOpen = __makeEl("x", { open: true, dataset: { stSec: "workers" } });
+stOnToggle(elOpen);
+const wroteOnNoop = __storage.has(ST_LAYOUT_KEY);
+elOpen.open = false;
+stOnToggle(elOpen);
+const collapsedAfterToggle = [...ST_LAYOUT.collapsed];
+const wroteOnRealToggle = __storage.has(ST_LAYOUT_KEY);
+
+// Collapse all / Expand all drive visible <details> elements.
+const detailsEls = ST_LAYOUT.order.map(id => __makeEl(id, { open: true, dataset: { stSec: id } }));
+__setQueryAll((sel) => sel === "details.st-card[data-st-sec]" ? detailsEls : []);
+stSetAllCollapsed(true);
+const allClosed = detailsEls.every(e => !e.open);
+stSetAllCollapsed(false);
+const allOpen = detailsEls.every(e => e.open);
+
+// stMoveSec skips hidden neighbors.
+ST_LAYOUT.order = ["controls", "workers", "stages"];
+ST_LAYOUT.hidden = ["workers"];
+stMoveSec("stages", -1);
+const orderAfterMoveOverHidden = [...ST_LAYOUT.order];
+
+// stMoveSecTo downward drag moves first card to the very end (targetIdx captured BEFORE splice).
+ST_LAYOUT.order = ["controls", "workers", "stages"];
+ST_LAYOUT.hidden = [];
+stMoveSecTo("controls", "stages");
+const orderAfterDragDown = [...ST_LAYOUT.order];
+stMoveSecTo("controls", "workers");
+const orderAfterDragUp = [...ST_LAYOUT.order];
+
+// Resize clamps to [1, 3].
+stResizeSec("chapters", 1);
+stResizeSec("chapters", 5);
+const spanMax = ST_LAYOUT.spans["chapters"];
+stResizeSec("chapters", -5);
+const spanMin = ST_LAYOUT.spans["chapters"];
+
+// Hide, Restore bar open state persists across single restore until empty, then auto-closes.
+stHideSec("controls");
+stHideSec("workers");
+stToggleRestoreBar();
+const restoreOpenWithTwo = ST_RESTORE_OPEN;
+stRestoreSec("controls");
+const restoreOpenWithOne = ST_RESTORE_OPEN;
+// #stBar stays outside Controls and survives drawStatus(); cleared only on freshBar: true.
+stSay("rebuild ok");
+const barAfterLayoutRedraw = (drawStatus(), document.getElementById("stBar").innerHTML);
+const barAfterFresh = (drawStatus({ freshBar: true }), document.getElementById("stBar").innerHTML);
+stRestoreSec("workers");
+const restoreOpenWhenEmpty = ST_RESTORE_OPEN;
+
+// ML card states: loading, off, error, active + audit table.
+STATUS_ML = { loading: true, data: null, error: null };
+const mlLoading = stMlModel();
+STATUS_ML = { loading: false, data: null, error: "nfs stalled" };
+const mlError = stMlModel();
+STATUS_ML = { loading: false, data: null, error: null };
+const mlOff = stMlModel();
+STATUS_ML = {
+  loading: false,
+  data: {
+    model_id: "clip_v3", auto_junk: true, trained_at: "2026-12-10T00:00:00+00:00", error: null,
+    decisions_since: 12, missing_embeddings: 3,
+    audit: [{ outcome: "audit", nature: "junk", agreed: 2, decided: 3, undecided: 1, per_kind: { signature: [2, 3] },
+              precision_low: 0.5, precision_high: 0.67, wilson_low: 0.21 }],
+  },
+  error: null,
+};
+const mlActive = stMlModel();
+STATUS_ML = {
+  loading: false,
+  data: {
+    model_id: "clip_v3", auto_junk: false, trained_at: null, error: null,
+    decisions_since: 0, missing_embeddings: 0, audit: [],
+  },
+  error: null,
+};
+const mlUnknownTrained = stMlModel();
+
+// Collapsed chart with error still shows error pill in summary.
+const chartErr = stChartContent("broken", sampleCharts.charts.broken, sampleCharts.buckets);
+
+// Independent ML fetch does not block renderStatus(), and patches only the ML card in place.
+let rejectMl;
+const mlSummaryEl = __makeEl("mlSum");
+const mlBodyEl = __makeEl("mlBody");
+const mlCardEl = __makeEl("mlCard", {
+  querySelector: (sel) => sel === ".st-summary" ? mlSummaryEl : (sel === ".st-card-body" ? mlBodyEl : null),
+});
+__setQuery((sel) => sel === 'details.st-card[data-st-sec="ml_model"]' ? mlCardEl : null);
+__setFetch((url) => {
+  if (url === "/api/status/ml") return new Promise((_res, rej) => { rejectMl = rej; });
+  if (url === "/api/status") return Promise.resolve({ ok: true, json: () => Promise.resolve(sampleSnap) });
+  if (url.startsWith("/api/status/charts/")) {
+    return Promise.resolve({ ok: true, json: () => Promise.resolve(sampleCharts) });
+  }
+  if (url === "/api/reach") return Promise.resolve({ ok: true, json: () => Promise.resolve(sampleReach) });
+  return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+});
+await renderStatus({ freshBar: true });
+const htmlBeforeMlSettled = document.getElementById("app").innerHTML;
+const appSentinel = "sentinel-no-redraw";
+document.getElementById("app").innerHTML = appSentinel;
+rejectMl(new Error("ml down"));
+await Promise.resolve();
+await Promise.resolve();
+const appUnchangedByMl = document.getElementById("app").innerHTML === appSentinel;
+const mlCardErrAfterReject = mlBodyEl.innerHTML;
+__setQuery(() => null);
+
+// Out-of-order range switches ignore stale replies via ST_SEQ.
+const chartResolvers = [];
+__setFetch((url) => {
+  if (url === "/api/status/ml") return Promise.resolve({ ok: true, json: () => Promise.resolve(null) });
+  if (url === "/api/status") return Promise.resolve({ ok: true, json: () => Promise.resolve(sampleSnap) });
+  if (url === "/api/reach") return Promise.resolve({ ok: true, json: () => Promise.resolve(sampleReach) });
+  if (url.startsWith("/api/status/charts/")) {
+    return new Promise((res) => chartResolvers.push({ url, res }));
+  }
+  return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+});
+UI.range = "all";
+const stP1 = renderStatus();
+UI.range = "24h";
+const stP2 = renderStatus();
+const charts24h = { ...sampleCharts, range: "24h", bucket: "hour" };
+const chartsAll = { ...sampleCharts, range: "all", bucket: "week" };
+chartResolvers[1].res({ ok: true, json: () => Promise.resolve(charts24h) });
+await stP2;
+chartResolvers[0].res({ ok: true, json: () => Promise.resolve(chartsAll) });
+await stP1;
+const rangeKeptAfterStale = STATUS.charts.range;
+
+// Cached 7d -> all -> 7d through render() drops the abandoned 'all' reply and error.
+const charts7d = { ...sampleCharts, range: "7d", bucket: "day" };
+const cachedResolvers = [];
+__setFetch((url) => {
+  if (url === "/api/status/ml") return Promise.resolve({ ok: true, json: () => Promise.resolve(null) });
+  if (url === "/api/status") return Promise.resolve({ ok: true, json: () => Promise.resolve(sampleSnap) });
+  if (url === "/api/reach") return Promise.resolve({ ok: true, json: () => Promise.resolve(sampleReach) });
+  if (url.startsWith("/api/status/charts/")) {
+    return new Promise((res) => cachedResolvers.push({ url, res }));
+  }
+  return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+});
+DATA = { decisions: {}, marks: {} };
+STATUS = { snap: sampleSnap, charts: charts7d, reach: sampleReach };
+UI.view = "status"; LAST_VIEW = "status"; UI.range = "all";
+const allPromise = renderStatus();
+UI.range = "7d";
+render(); // cached branch: calls drawStatus() without bumping ST_SEQ
+cachedResolvers[0].res({ ok: true, json: () => Promise.resolve(chartsAll) });
+await allPromise;
+const rangeKeptAfterCachedBack = STATUS.charts.range;
+// Also drop an abandoned failure so valid 7d page is not replaced with an error.
+UI.range = "all";
+const allFailPromise = renderStatus();
+UI.range = "7d";
+render();
+const sentinel7d = document.getElementById("app").innerHTML;
+cachedResolvers[1].res({ ok: false, status: 500, json: () => Promise.resolve({ error: "abandoned fail" }) });
+await allFailPromise;
+const pageKeptAfterAbandonedErr = document.getElementById("app").innerHTML === sentinel7d;
+
+// Detached <details> toggle is ignored; stDragLeave ignores child transitions.
+stResetLayout();
+stOnToggle(__makeEl("det", { isConnected: false, open: false, dataset: { stSec: "workers" } }));
+const detachedIgnored = !ST_LAYOUT.collapsed.includes("workers");
+const dragChild = { id: "child" };
+const dragCard = __makeEl("card", { contains: (n) => n === dragChild });
+dragCard.classList.add("st-drop-target");
+stDragLeave({ relatedTarget: dragChild }, dragCard);
+const keptOnChildLeave = dragCard.classList.contains("st-drop-target");
+stDragLeave({ relatedTarget: { id: "outside" } }, dragCard);
+const clearedOnOutsideLeave = !dragCard.classList.contains("st-drop-target");
+
+// Storage throws -> in-memory still works cleanly.
+__setStorageThrows(true);
+stHideSec("claims");
+const hidDespiteStorageErr = ST_LAYOUT.hidden.includes("claims");
+__setStorageThrows(false);
+
+// Reset layout clears key and restores defaults.
+stResetLayout();
+const resetCleared = !__storage.has(ST_LAYOUT_KEY) && JSON.stringify(ST_LAYOUT.order) === JSON.stringify(initialOrder);
+
+console.log(JSON.stringify({
+  hasBoard: defaultHtml.includes('class="st-board"'),
+  hasDetails: defaultHtml.includes('<details class="st-card '),
+  hasControls: defaultHtml.includes('data-st-sec="controls"'),
+  hasMlCard: defaultHtml.includes('data-st-sec="ml_model"'),
+  hasBarAboveBoard: defaultHtml.indexOf('id="stBar"') < defaultHtml.indexOf('class="st-board"'),
+  normOrderHead: norm.order[0],
+  normHasGhost: norm.order.includes("ghost"),
+  normSpans: norm.spans,
+  normCollapsed: norm.collapsed,
+  normHidden: norm.hidden,
+  wroteOnNoop,
+  collapsedAfterToggle,
+  wroteOnRealToggle,
+  allClosed,
+  allOpen,
+  orderAfterMoveOverHidden: orderAfterMoveOverHidden.slice(0, 3),
+  orderAfterDragDown: orderAfterDragDown.slice(0, 3),
+  orderAfterDragUp: orderAfterDragUp.slice(0, 3),
+  spanMax,
+  spanMin,
+  restoreOpenWithTwo,
+  restoreOpenWithOne,
+  restoreOpenWhenEmpty,
+  barAfterLayoutRedraw,
+  barAfterFresh,
+  mlLoading: mlLoading.summary,
+  mlError: mlError.body,
+  mlOff: mlOff.body,
+  mlActiveBody: mlActive.body,
+  mlUnknownBody: mlUnknownTrained.body,
+  chartErrSummary: chartErr.summary,
+  htmlWithMlErrHasControls: htmlBeforeMlSettled.includes('data-st-sec="controls"'),
+  appUnchangedByMl,
+  htmlWithMlErrHasMsg: mlCardErrAfterReject.includes("ml down"),
+  rangeKeptAfterStale,
+  rangeKeptAfterCachedBack,
+  pageKeptAfterAbandonedErr,
+  detachedIgnored,
+  keptOnChildLeave,
+  clearedOnOutsideLeave,
+  hidDespiteStorageErr,
+  resetCleared,
+}));
+"""
+    got = _run_index_dom_js(driver)
+    assert got["hasBoard"] is True
+    assert got["hasDetails"] is True
+    assert got["hasControls"] is True
+    assert got["hasMlCard"] is True
+    assert got["hasBarAboveBoard"] is True
+    assert got["normOrderHead"] == "workers"
+    assert got["normHasGhost"] is False
+    assert got["normSpans"] == {"workers": 2}
+    assert got["normCollapsed"] == ["stages"]
+    assert got["normHidden"] == ["claims"]
+    assert got["wroteOnNoop"] is False
+    assert got["collapsedAfterToggle"] == ["workers"]
+    assert got["wroteOnRealToggle"] is True
+    assert got["allClosed"] is True
+    assert got["allOpen"] is True
+    assert got["orderAfterMoveOverHidden"] == ["stages", "workers", "controls"]
+    assert got["orderAfterDragDown"] == ["workers", "stages", "controls"]
+    assert got["orderAfterDragUp"] == ["controls", "workers", "stages"]
+    assert got["spanMax"] == 3
+    assert got["spanMin"] == 1
+    assert got["restoreOpenWithTwo"] is True
+    assert got["restoreOpenWithOne"] is True
+    assert got["restoreOpenWhenEmpty"] is False
+    assert got["barAfterLayoutRedraw"] == "rebuild ok"
+    assert got["barAfterFresh"] == ""
+    assert "loading" in str(got["mlLoading"])
+    assert "nfs stalled" in str(got["mlError"])
+    assert "off" in str(got["mlOff"])
+    assert "clip_v3" in str(got["mlActiveBody"])
+    assert "0.50-0.67" in str(got["mlActiveBody"])
+    assert "0.21" in str(got["mlActiveBody"])
+    assert "trained unknown" in str(got["mlUnknownBody"])
+    assert "trained trained" not in str(got["mlUnknownBody"])
+    assert "error" in str(got["chartErrSummary"])
+    assert got["htmlWithMlErrHasControls"] is True
+    assert got["appUnchangedByMl"] is True
+    assert got["htmlWithMlErrHasMsg"] is True
+    assert got["rangeKeptAfterStale"] == "24h"
+    assert got["rangeKeptAfterCachedBack"] == "7d"
+    assert got["pageKeptAfterAbandonedErr"] is True
+    assert got["detachedIgnored"] is True
+    assert got["keptOnChildLeave"] is True
+    assert got["clearedOnOutsideLeave"] is True
+    assert got["hidDespiteStorageErr"] is True
+    assert got["resetCleared"] is True
+
+
+@budget(load="db", seconds=10)
+def test_controls_rebuild_refuses_stale_code_before_running(tmp_path, monkeypatch):
+    monkeypatch.setattr(server.Handler, "hosts", frozenset({HOST}), raising=False)
+    monkeypatch.setattr(server.Handler, "token", None, raising=False)
+    cfg = adopted(tmp_path)
+    stopped: list[bool] = []
+    fake = Fake()
+    monkeypatch.setattr(commands, "run_command", fake)
+    refresher = server.Refresher(cfg, lambda: stopped.append(True))
+    review = server.check_folder(cfg)
+    review.mkdir()
+    scorer = score.Scorer(cfg, review, lambda: refresher.result.twins)
+    app = server.App(cfg, refresher, scorer, review, CONFIG)
+    with closing(db.connect(cfg)) as conn:
+        settings.change(conn, cfg, {"export.rewrites_open": 1})
+    status, reply = control(app, "rebuild", {"ids": [1]})
+    assert status == 503
+    assert "newer code" in reply["error"]
+    assert fake.argv == []
+    assert stopped == [True]
+
+
+@budget(load="subprocess", seconds=10)
+@pytest.mark.skipif(shutil.which("node") is None, reason="Node.js not installed")
+def test_frontend_audit_fixes_badges_sort_band_chart_qpaint_precache_and_tabs():
+    driver = r"""
+// 1. Focus content badge uses keep class and escapes; disagreeStrength returns -1 for contains junk.
+const dC = { id: 1, unit: "u1", verdict: "content", kind: "signature", decider: "claude", series_key: "S",
+             decided_at: "2026-12-01", source: null, no_train: false, tags: [], written_by: null,
+             direct_chapters: 1, agreed_chapters: 0, total_chapters: 1, total_series: 1,
+             img_source: "own", ocr_text: "", pending: false, ml: { status: "disagrees", prob: 0.9 },
+             subject: null, origin: null, subject_disagrees: false, found_by: null, resolutions: {} };
+const dCJ = { ...dC, id: 2, unit: "u2", verdict: "contains junk", ml: { status: "undecided", prob: 0.01 } };
+DATA = { database_id: "db1", decisions: { "1": dC, "2": dCJ }, clusters: [], marks: {},
+         refresh: { done: true }, ml_meta: { junk_threshold: 0.955, keep_threshold: 0.088, done: true },
+         subjects: [], origins: [], tags: [] };
+UI.mode = "individual"; UI.view = "focus"; FILTERED = [dC]; IDX = 0;
+renderFocus();
+const focusHtml = document.getElementById("app").innerHTML;
+const focusContentBadgeOk = focusHtml.includes('<span class="badge keep">content</span>');
+const cjDisagree = disagreeStrength(dCJ);
+const cDisagree = disagreeStrength(dC);
+
+// 2. Dynamic bandSel strict label.
+const strictOpt = __makeEl("strictOpt", { textContent: "old" });
+__setQuery((sel) => sel === '#bandSel option[value="strict"]' ? strictOpt : null);
+updateBandStrictLabel();
+const strictLabel = strictOpt.textContent;
+
+// 2b. updateBandStrictLabel resets label when ML thresholds are absent.
+DATA = { ...DATA, ml_meta: { off: true } };
+updateBandStrictLabel();
+const strictLabelOff = strictOpt.textContent;
+
+// 3. stChartContent anchors right label with text-anchor="end" even for 2 buckets.
+const chart2 = stChartContent("c", { title: "T", note: "n", dims: [], rows: [["b1", 1], ["b2", 2]] }, ["b1", "b2"]);
+const chart2EndAnchored = chart2.body.includes('x="600" y="156" text-anchor="end"');
+
+// 4. qPaint preserves unstaged card's picks while resetting staged -> unstaged cards.
+const unstagedSubj = __makeEl("us", { value: "credit" });
+const unstagedOrig = __makeEl("uo", { value: "scanlator" });
+const unstagedTag = __makeEl("ut", { checked: true, dataset: { qtag: "hard" } });
+const unstagedCard = __makeEl("uc", {
+  dataset: { q: "10" },
+  classList: __makeClassList([]),
+  querySelector: (sel) => sel === ".g-sel" ? __makeEl("gs") : sel === ".q-mark" ? __makeEl("qm")
+    : sel === ".q-subj" ? unstagedSubj : sel === ".q-orig" ? unstagedOrig : sel === ".q-err" ? __makeEl("qe") : null,
+  querySelectorAll: (sel) => sel === "input[data-qtag]" ? [unstagedTag] : [],
+});
+const clearedSubj = __makeEl("cs", { value: "ad" });
+const clearedOrig = __makeEl("co", { value: "aggregator" });
+const clearedTag = __makeEl("ct", { checked: true, dataset: { qtag: "hard" } });
+const clearedCard = __makeEl("cc", {
+  dataset: { q: "11" },
+  classList: __makeClassList(["staged"]),
+  querySelector: (sel) => sel === ".g-sel" ? __makeEl("gs") : sel === ".q-mark" ? __makeEl("qm")
+    : sel === ".q-subj" ? clearedSubj : sel === ".q-orig" ? clearedOrig : sel === ".q-err" ? __makeEl("qe") : null,
+  querySelectorAll: (sel) => sel === "input[data-qtag]" ? [clearedTag] : [],
+});
+STAGED = emptyStaged();
+__setQueryAll((sel) => sel === ".g-card[data-q]" ? [unstagedCard, clearedCard] : []);
+qPaint();
+
+// 5. heldChapterHtml copy distinguishes non-held open questions from none open.
+const heldWithOpen = heldChapterHtml(
+  { id: 5, what: "ch 5", fix: "retry 5", candidate_hold: true, open: [1], ready: true },
+  new Map(),
+);
+const heldNoOpen = heldChapterHtml(
+  { id: 6, what: "ch 6", fix: "retry 6", candidate_hold: true, open: [], ready: true },
+  new Map(),
+);
+
+// 6. precacheNext uses Gallery PAGE offset, disables button before fetch, and recovers on poll error.
+UI.view = "gallery"; PAGE = 1; IDX = 0;
+FILTERED = Array.from(
+  { length: 26 },
+  (_, i) => ({ ...dC, id: i + 1, unit: "gu" + (i + 1), img_source: i === 24 ? "none" : "own" }),
+);
+let precacheSent = null;
+const pcBtn = document.getElementById("precacheBtn");
+let disabledDuringPost = false;
+__setFetch((url, opts) => {
+  if (url === "/api/precache") {
+    disabledDuringPost = pcBtn.disabled;
+    precacheSent = JSON.parse(opts.body).units;
+    const reply = { ok: true, status: { running: true, done: 0, total: 1, fail: 0 } };
+    return Promise.resolve({ ok: true, json: () => Promise.resolve(reply) });
+  }
+  if (url === "/api/precache/status") {
+    return Promise.resolve({ ok: false, status: 500, json: () => Promise.resolve({ error: "boom" }) });
+  }
+  return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+});
+await precacheNext();
+const pollEntry = [...__intervals.values()][0];
+await pollEntry.fn();
+const pcBtnAfterErr = {
+  disabled: pcBtn.disabled,
+  text: pcBtn.textContent,
+  actBar: document.getElementById("actBar").textContent,
+};
+
+// 7. Tab re-entry refetches once when cached, ignores stale seq, skips unchanged JSON,
+// preserves unstaged picks on change, clears JUMP_QID on error, and guards switch-away.
+let qCalls = 0;
+const qPayload = {
+  items: [{
+    id: 1, series_key: "S", series: "S", kind: "block", reason: "r",
+    reviews: 0, unsure: false, state: "queued", chapters: [1], ml: null, seams: null,
+  }],
+  chapters: [], review_limit: 3, subjects: [], origins: [], tags: [],
+};
+const qPayloadChanged = {
+  ...qPayload,
+  items: [{ ...qPayload.items[0], reason: "updated" }],
+};
+const resolvers = [];
+__setFetch((url) => {
+  if (url === "/api/queue") {
+    qCalls += 1;
+    return new Promise((resolve) => resolvers.push(resolve));
+  }
+  return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+});
+QDATA = qPayload; Q_RAW = JSON.stringify(qPayload);
+UI.view = "queue"; LAST_VIEW = "focus";
+let scrolled = [];
+__setQuery((sel) => sel === '.g-card[data-q="1"]' ? { scrollIntoView: () => scrolled.push(1) } : null);
+JUMP_QID = 1;
+render(); // fires 1 background fetch (seq 1, resolvers[0])
+const qCallsAfterEnter = qCalls;
+// Start older load (seq 2, resolvers[1]) and newer load (seq 3, resolvers[2]).
+const qSentinel = "queue-unchanged-sentinel";
+document.getElementById("app").innerHTML = qSentinel;
+const pStale = loadQueue({ background: true });
+const pNew = loadQueue({ background: true });
+resolvers[2]({ ok: true, json: () => Promise.resolve(qPayload) });
+await pNew;
+const unchangedSkipped = document.getElementById("app").innerHTML === qSentinel;
+resolvers[1]({ ok: false, status: 500, json: () => Promise.resolve({ error: "stale err" }) });
+await pStale;
+resolvers[0]({ ok: false, status: 500, json: () => Promise.resolve({ error: "stale err" }) });
+for (let i = 0; i < 6; i++) await Promise.resolve();
+const actBarAfterStale = document.getElementById("actBar").textContent;
+
+// Background failure clears JUMP_QID.
+JUMP_QID = 1;
+const pErr = loadQueue({ background: true });
+resolvers[3]({ ok: false, status: 500, json: () => Promise.resolve({ error: "q down" }) });
+await pErr;
+const jumpClearedOnErr = JUMP_QID === null;
+
+// Switch away before background queue reply resolves -> does not overwrite active view.
+UI.view = "queue";
+const otherSentinel = "other-tab-sentinel";
+const pSwitch = loadQueue({ background: true });
+UI.view = "gallery";
+document.getElementById("app").innerHTML = otherSentinel;
+resolvers[4]({ ok: true, json: () => Promise.resolve(qPayloadChanged) });
+await pSwitch;
+const switchAwayGuarded = document.getElementById("app").innerHTML === otherSentinel;
+
+// Changed background queue payload preserves unstaged card subject/origin/tags across renderQueue().
+UI.view = "queue";
+const draftSubj = __makeEl("ds", { value: "credit" });
+const draftOrig = __makeEl("do", { value: "scanlator" });
+const draftTag = __makeEl("dt", { checked: true, dataset: { qtag: "blur" } });
+const liveCardBefore = __makeEl("lc", {
+  dataset: { q: "1" },
+  classList: __makeClassList([]),
+  querySelector: (sel) => sel === ".q-subj" ? draftSubj : (sel === ".q-orig" ? draftOrig : null),
+  querySelectorAll: (sel) => sel === "input[data-qtag]" ? [draftTag] : [],
+});
+const freshSubj = __makeEl("fs", { value: "" });
+const freshOrig = __makeEl("fo", { value: "" });
+const freshTag = __makeEl("ft", { checked: false, dataset: { qtag: "blur" } });
+const liveCardAfter = __makeEl("la", {
+  dataset: { q: "1" },
+  classList: __makeClassList([]),
+  querySelector: (sel) => sel === ".q-subj" ? freshSubj : (sel === ".q-orig" ? freshOrig : null),
+  querySelectorAll: (sel) => sel === "input[data-qtag]" ? [freshTag] : [],
+});
+let draftPhase = 0;
+__setQueryAll((sel) => {
+  if (sel === ".g-card[data-q]") {
+    draftPhase += 1;
+    return draftPhase === 1 ? [liveCardBefore] : [liveCardAfter];
+  }
+  return [];
+});
+const pDraft = loadQueue({ background: true });
+const qPayloadDraft = { ...qPayloadChanged, items: [{ ...qPayloadChanged.items[0], reason: "updated2" }] };
+resolvers[5]({ ok: true, json: () => Promise.resolve(qPayloadDraft) });
+await pDraft;
+const restoredDraft = [freshSubj.value, freshOrig.value, freshTag.checked];
+__setQueryAll(() => []);
+
+// 8. stRebuild refreshes status only when on Status tab and does not wait for pending /api/status/ml.
+let statusFetches = 0;
+STATUS = {
+  snap: {
+    at: "t",
+    now: { paused: null, waiting: 0, chapters: [], runs: {}, claims: [], waits: [], needs_human: [] },
+    workers: [],
+    stages: [],
+  },
+  charts: { range: "7d", bucket: "day", buckets: [], charts: {}, active: [] },
+  reach: { count: 0, with_original: 0, without_original: 0, rebuild_max: 400, items: [] },
+};
+document.getElementById("stRebuildIds").value = "12";
+__setFetch((url) => {
+  if (url === "/api/status/rebuild") {
+    const rb = { exit: 0, output: "", rebuilt: [12], opened: { open: 1, cap: 5 } };
+    return Promise.resolve({ ok: true, json: () => Promise.resolve(rb) });
+  }
+  if (url === "/api/status") {
+    statusFetches += 1;
+    return Promise.resolve({ ok: true, json: () => Promise.resolve(STATUS.snap) });
+  }
+  if (url.startsWith("/api/status/charts/")) {
+    return Promise.resolve({ ok: true, json: () => Promise.resolve(STATUS.charts) });
+  }
+  if (url === "/api/reach") return Promise.resolve({ ok: true, json: () => Promise.resolve(STATUS.reach) });
+  if (url === "/api/status/ml") return new Promise(() => {});
+  return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+});
+UI.view = "status";
+await stRebuild();
+const statusFetchesOnTab = statusFetches;
+const rebuildBannerShownWhileMlPending = document.getElementById("stBar").innerHTML.includes("rewrite rebuild exit 0");
+
+// 9. auditAnswer reloads /api/dataset when new_decision_id is returned.
+UI.view = "audit";
+let datasetReloads = 0;
+const emptyDs = {
+  items: [], marks: {}, refresh: { done: true }, ml_meta: { off: true, done: true },
+  subjects: [], origins: [], tags: [],
+};
+__setFetch((url) => {
+  if (url === "/api/audit/answer") {
+    const ans = { ok: true, new_decision_id: 99, reached_files: 1 };
+    return Promise.resolve({ ok: true, json: () => Promise.resolve(ans) });
+  }
+  if (url === "/api/audit") return Promise.resolve({ ok: true, json: () => Promise.resolve({ items: [] }) });
+  if (url === "/api/dataset") {
+    datasetReloads += 1;
+    return Promise.resolve({ ok: true, json: () => Promise.resolve(emptyDs) });
+  }
+  return Promise.resolve({ ok: true, json: () => Promise.resolve({}) });
+});
+await auditAnswer(1, 0, "bad", false);
+
+console.log(JSON.stringify({
+  focusContentBadgeOk,
+  cjDisagree,
+  cDisagree,
+  strictLabel,
+  strictLabelOff,
+  chart2EndAnchored,
+  unstagedPreserved: [unstagedSubj.value, unstagedOrig.value, unstagedTag.checked],
+  clearedReset: [clearedSubj.value, clearedOrig.value, clearedTag.checked],
+  heldWithOpenHasText: heldWithOpen.includes("No held question it lists is open:"),
+  heldNoOpenHasText: heldNoOpen.includes("No question it lists is open:"),
+  disabledDuringPost,
+  precacheSent,
+  pcBtnAfterErr,
+  qCallsAfterEnter,
+  scrolled,
+  unchangedSkipped,
+  staleIgnored: !actBarAfterStale.includes("stale err"),
+  jumpClearedOnErr,
+  switchAwayGuarded,
+  restoredDraft,
+  statusFetchesOnTab,
+  rebuildBannerShownWhileMlPending,
+  datasetReloads,
+}));
+"""
+    got = _run_index_dom_js(driver)
+    assert got["focusContentBadgeOk"] is True
+    assert got["cjDisagree"] == -1
+    assert got["cDisagree"] == pytest.approx(0.9)
+    assert got["strictLabel"] == "Band: Strict Gate (≥0.955 / ≤0.088)"
+    assert got["strictLabelOff"] == "Band: Strict Gate"
+    assert got["chart2EndAnchored"] is True
+    assert got["unstagedPreserved"] == ["credit", "scanlator", True]
+    assert got["clearedReset"] == ["", "", False]
+    assert got["heldWithOpenHasText"] is True
+    assert got["heldNoOpenHasText"] is True
+    assert got["disabledDuringPost"] is True
+    assert got["precacheSent"] == ["gu25"]
+    pc_btn = got["pcBtnAfterErr"]
+    assert isinstance(pc_btn, dict)
+    assert pc_btn["disabled"] is False
+    assert pc_btn["text"] == "Recover next 20"
+    assert "boom" in str(pc_btn["actBar"])
+    assert got["qCallsAfterEnter"] == 1
+    assert got["scrolled"] == [1]
+    assert got["unchangedSkipped"] is True
+    assert got["staleIgnored"] is True
+    assert got["jumpClearedOnErr"] is True
+    assert got["switchAwayGuarded"] is True
+    assert got["restoredDraft"] == ["credit", "scanlator", True]
+    assert got["statusFetchesOnTab"] == 1
+    assert got["rebuildBannerShownWhileMlPending"] is True
+    assert got["datasetReloads"] == 1

@@ -1,16 +1,18 @@
 """The review tool's Status tab: status's output, charts, colours."""
 
+import json
 from contextlib import closing
 from datetime import datetime, timedelta
 
 import pytest
 
-from manga_pipeline import db, status
-from manga_pipeline.junk import decision_store, dossier_store, redecide, resolver_store
+from manga_pipeline import config, db, status
+from manga_pipeline.junk import decision_store, dossier_store, ml_scorer, redecide, resolver_store
 from scripts.human_review import dashboard
 
 from tests import base_cfg
 from tests.builders import TILES, add_chapter, add_series, one, present, running, site_cfg
+from tests.test_junk_ml import CLIP_SHA, _make_bundle
 from tests.timing import budget
 
 # status's report of the seeded database below.
@@ -462,3 +464,116 @@ def test_status_junk_dossiers_aggregates_current_confirmed_files_only(tmp_path):
         "  stamps found but not painted: 2 in 1 files",
         "  worklist: 0 unattempted (1 total), reach: 1, open infill audits: 1",
     ]
+
+
+@budget(load="db")
+def test_ml_status_disabled_freshness_error_and_zero_decided(tmp_path, monkeypatch):
+    """`dashboard.ml_status` mirrors `status.py` across off, active, shadow, unreadable, and 0-decided groups."""
+    base = site_cfg(tmp_path)
+    cfg_off: config.Config = {**base, "junk": {**base["junk"], "ml_model": ""}}
+    assert dashboard.ml_status(cfg_off) is None
+
+    models_dir = tmp_path / "ml-models"
+    folder = _make_bundle(models_dir, model_id="clip_dash")
+    manifest_path = folder / ml_scorer.MANIFEST_NAME
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest["trained_at"] = "2026-12-10T00:00:00+00:00"
+    manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    cfg_on: config.Config = {
+        **base,
+        "paths": {**base["paths"], "ml_models": str(models_dir)},
+        "junk": {**base["junk"], "ml_model": "clip_dash", "ml_auto_junk": True},
+    }
+    with closing(db.connect(cfg_on)) as conn, db.transaction(conn):
+        decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="S",
+                nature="junk",
+                determiner="claude",
+                decided_at="2026-12-09T00:00:00+00:00",
+                keys=(decision_store.KeySpec("signature", f"{TILES[0]}|0.7"),),
+                images="old-1",
+            ),
+        )
+        decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="S",
+                nature="content",
+                determiner="claude",
+                decided_at="2026-12-11T00:00:00+00:00",
+                keys=(decision_store.KeySpec("signature", f"{TILES[1]}|0.7"),),
+                images="new-1",
+            ),
+        )
+        conn.execute(
+            "INSERT INTO embedding (images, model_sha, embedding) VALUES (%s, %s, %s)",
+            ("old-1", CLIP_SHA, b"\x00" * 8),
+        )
+        ml_scorer.record_predictions(
+            conn,
+            [
+                ml_scorer.PredictionRow(
+                    "S", "signature", f"{TILES[2]}|0.7", "clip_dash", 0.9, "junk", "audit", 1, "2026-12-11T10:00:00Z"
+                )
+            ],
+        )
+
+    got = dashboard.ml_status(cfg_on)
+    assert got is not None
+    assert got["model_id"] == "clip_dash"
+    assert got["auto_junk"] is True
+    assert got["trained_at"] == "2026-12-10T00:00:00+00:00"
+    assert got["error"] is None
+    assert got["decisions_since"] == 1
+    assert got["missing_embeddings"] == 1
+    # Empty audit content is kept; 0-decided audit junk has None precision bounds; empty shadow junk is omitted.
+    assert got["audit"] == [
+        {
+            "outcome": "audit",
+            "nature": "content",
+            "agreed": 0,
+            "decided": 0,
+            "undecided": 0,
+            "per_kind": {},
+            "precision_low": None,
+            "precision_high": None,
+            "wilson_low": None,
+        },
+        {
+            "outcome": "audit",
+            "nature": "junk",
+            "agreed": 0,
+            "decided": 0,
+            "undecided": 1,
+            "per_kind": {},
+            "precision_low": None,
+            "precision_high": None,
+            "wilson_low": None,
+        },
+    ]
+    cli_lines = status.run(cfg_on)
+    idx = cli_lines.index("ML junk model:")
+    assert cli_lines[idx + 2 : idx + 4] == [
+        "  audit content: 0/0 agreed, 0 undecided",
+        "  audit junk: 0/0 agreed, 1 undecided",
+    ]
+
+    # Shadow mode + missing clip_sha256 without meta.error still surfaces explicit error and no missing count.
+    cfg_shadow: config.Config = {**cfg_on, "junk": {**cfg_on["junk"], "ml_auto_junk": False}}
+    monkeypatch.setattr(ml_scorer, "read_meta", lambda _cfg: ml_scorer.Meta(None, None, None))
+    err_info = dashboard.ml_status(cfg_shadow)
+    assert err_info is not None
+    assert err_info["auto_junk"] is False
+    assert err_info["error"] == "missing clip_sha256"
+    assert err_info["missing_embeddings"] is None
+    assert err_info["decisions_since"] is None
+
+    # Unreadable manifest preserves its error text.
+    monkeypatch.setattr(ml_scorer, "read_meta", lambda _cfg: ml_scorer.Meta(None, None, "bad manifest"))
+    bad_info = dashboard.ml_status(cfg_shadow)
+    assert bad_info is not None
+    assert bad_info["error"] == "bad manifest"
+    assert bad_info["missing_embeddings"] is None
