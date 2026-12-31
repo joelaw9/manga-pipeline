@@ -24,7 +24,7 @@ from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.errors import Unreachable
 from manga_pipeline.metadata import sources
 
-from tests import TEST_SETTINGS, base_cfg, pg
+from tests import TEST_CONFIG, TEST_SETTINGS, base_cfg, pg
 from tests.builders import add_chapter, add_series, config_file, one, running
 from tests.fakes.kavita import FakeKavita
 from tests.fakes.sources import fake_sources
@@ -1057,7 +1057,7 @@ def test_junk_resolve_retry_holds_only_junk_resolve_lock_and_runs_no_preflight(t
 
 
 @budget(load="fs")
-def test_ocr_device_skipped_only_when_both_resolver_env_vars_set(site, monkeypatch):
+def test_ocr_device_skipped_only_when_both_resolver_env_vars_set(site, monkeypatch, capsys):
     """`junk cut` and `junk seams` skip OCR_DEVICE inside an active resolve; half-set env does not crash --set."""
     seen: list[list[str]] = []
     monkeypatch.setattr(preflight, "run", lambda _cfg, checks: seen.append([c.name for c in checks]))
@@ -1071,10 +1071,12 @@ def test_ocr_device_skipped_only_when_both_resolver_env_vars_set(site, monkeypat
     assert "OCR device" in seen[-1]
 
     monkeypatch.setenv("MANGA_JUNK_RESOLVE_ID", "rid")
+    monkeypatch.setenv("MANGA_JUNK_CHILD_CONFIG", str(TEST_CONFIG))
     monkeypatch.delenv("MANGA_JUNK_RESOLVE_DIR", raising=False)
     with pytest.raises(SystemExit) as exc:
         cli.main([*prefix, "--set", "export.rewrites_open=1", "junk", "cut", "1:0", "0:10"])
     assert exc.value.code == 2
+    assert "MANGA_JUNK_CHILD_CONFIG" not in capsys.readouterr().err
     assert cli.main([*prefix, "junk", "seams", "1"]) == 0
     assert "OCR device" in seen[-1], "half-set resolver env keeps OCR device check and does not crash"
 

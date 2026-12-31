@@ -46,6 +46,7 @@ INFILL_PREVIEW_PAD = 48  # px surrounding page context around infill previews
 INFILL_PREVIEW_MAX = 6  # max CPU LaMa infill tiles rendered on preview sheets
 RESOLVE_WEAK_GRAD = 0.32  # cross-file edge-correlation floor flagging weak solid matches inside `junk resolve`
 PAINT_LOOKS_MAX = 6  # max flagged cross-file hits rendered on Call 2 inside `junk resolve`
+PAINT_OUTLIER_MIN_HITS = 3  # min flagged hits for an overflow file to replace a non-edge-ink slot 6
 SOURCE = "junk blank"
 
 type Points = tuple[tuple[int, int], ...]
@@ -313,6 +314,18 @@ class _Plan(NamedTuple):
     summary: geometry_cmd.CheckSummary | None = None
 
 
+def _check_infill_own(args: BlankArgs, rgb: np.ndarray, badge: badges.Badge, m: badges.Match) -> badges.Match:
+    label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
+    if not outcome.paint_mask_covers_search(m.mask, m.box, badge.mask, m.tight):
+        msg = f"{label}: --infill refused (paint mask does not cover search mask)"
+        raise workflow.Refused(msg)
+    ok, why = outcome.infill_safety(rgb, m.box, m.mask)
+    if not ok:
+        msg = f"{label}: --infill refused ({why})"
+        raise workflow.Refused(msg)
+    return m
+
+
 def _pick_own_match(
     args: BlankArgs,
     rgb: np.ndarray,
@@ -322,19 +335,11 @@ def _pick_own_match(
 ) -> badges.Match:
     own = [m for m in finds.matches if badges.overlaps(m.tight, box)]
     if own:
-        return own[0]
+        return _check_infill_own(args, rgb, badge, own[0]) if args.infill else own[0]
     skipped_own = [m for m in finds.skipped if badges.overlaps(m.tight, box)]
     if skipped_own:
         if args.infill:
-            m = skipped_own[0]
-            if not outcome.paint_mask_covers_search(m.mask, m.box, badge.mask, m.tight):
-                msg = f"chapter {args.chapter}: --infill refused (paint mask does not cover search mask)"
-                raise workflow.Refused(msg)
-            ok, why = outcome.infill_safety(rgb, m.box, m.mask)
-            if not ok:
-                msg = f"chapter {args.chapter}: --infill refused ({why})"
-                raise workflow.Refused(msg)
-            return m
+            return _check_infill_own(args, rgb, badge, skipped_own[0])
         give = "or give --infill" if resolver_store.active_resolve() is not None else "or give --fill or --infill"
         msg = (
             f"chapter {args.chapter}: the mark lies on art here (ring under {round(100 * badges.RING_MIN)}%):"
@@ -582,6 +587,16 @@ def _run_resolve_paint_check(
             flagged_looks,
             key=lambda lk: (*_paint_hit_key(lk.match, lk.page, edge_ink=lk.edge_ink), lk.label),
         )
+        if len(looks) > PAINT_LOOKS_MAX and not looks[PAINT_LOOKS_MAX - 1].edge_ink:
+            shown_max = max(lk.flagged_count for lk in looks[:PAINT_LOOKS_MAX])
+            outlier_idx = max(
+                range(PAINT_LOOKS_MAX, len(looks)),
+                key=lambda i: (looks[i].flagged_count, -i),
+            )
+            outlier_hits = looks[outlier_idx].flagged_count
+            if outlier_hits >= PAINT_OUTLIER_MIN_HITS and outlier_hits > shown_max:
+                slot = PAINT_LOOKS_MAX - 1
+                looks[slot], looks[outlier_idx] = looks[outlier_idx], looks[slot]
     else:
         unflagged = sorted(
             looks_by_label.values(),

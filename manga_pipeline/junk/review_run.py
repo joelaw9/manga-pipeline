@@ -3,9 +3,10 @@
 It exits at once when none is, or when fewer than `junk.review_min` are and the oldest has waited less than
 `junk.review_max_wait_minutes`.
 
-Claude's environment is built from nothing: OS variables, `CLAUDE_CODE_OAUTH_TOKEN`, and `review.REVIEW_ID_VARIABLE`.
-Claude's `junk` commands read a copy of this machine's settings with every secret set to null and every path absolute,
-written to `<paths.scratch>/junk-review/<id>.yaml`, and the shared settings from the database. Claude is a determiner
+Claude's environment is built from nothing: OS variables, `CLAUDE_CODE_OAUTH_TOKEN`, `review.REVIEW_ID_VARIABLE`, and
+`CHILD_CONFIG_VARIABLE`. Claude's `junk` commands read that redacted copy of this machine's settings (every secret set
+to null and every path absolute, written to `<paths.scratch>/junk-review/<id>.yaml`; `--config` is refused when
+`CHILD_CONFIG_VARIABLE` is set), and the shared settings from the database. Claude is a determiner
 only: it may read the candidates folder and run `decide` and `inspect` — nothing else (no `cut`, no `settle`).
 """
 
@@ -36,6 +37,7 @@ type Json = dict[str, Json] | list[Json] | str | int | float | bool | None
 TIMEOUT_S = 15 * 60  # the Claude process is killed after this
 STDERR_TAIL = 500  # max characters of Claude's stderr appended to an error result
 PROMPT = Path(__file__).with_name("review_prompt.md")
+CHILD_CONFIG_VARIABLE = "MANGA_JUNK_CHILD_CONFIG"
 OS_VARIABLES = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE")
 WINDOWS_VARIABLES = ("USERPROFILE", "SYSTEMROOT", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "COMSPEC", "PATHEXT")
 PATH_KEYS: tuple[tuple[Literal["logging"], Literal["dir"]], ...] = (("logging", "dir"),)
@@ -129,9 +131,21 @@ def base_env(
     return env
 
 
-def child_env(token: str | None, review_id: str, environ: Mapping[str, str] | None = None) -> dict[str, str]:
-    """Return Claude's environment: the OS variables present, PYTHONPATH, the token, and the review id."""
-    return base_env(token, {review.REVIEW_ID_VARIABLE: review_id}, environ)
+def child_env(
+    token: str | None,
+    review_id: str,
+    child_config_path: Path,
+    environ: Mapping[str, str] | None = None,
+) -> dict[str, str]:
+    """Return Claude's environment: OS variables, PYTHONPATH, token, review id, and child config path."""
+    return base_env(
+        token,
+        {
+            review.REVIEW_ID_VARIABLE: review_id,
+            CHILD_CONFIG_VARIABLE: str(child_config_path),
+        },
+        environ,
+    )
 
 
 def join_command(parts: Iterable[str]) -> str:
@@ -218,12 +232,13 @@ def record_session_end(conn: db.Connection, owner: str, result: str, *, ok: bool
     return is_ok
 
 
-def prepare_child_cli(cfg: config.Config, folder: Path, session_id: str) -> str:
-    """Create `folder`, write redacted child config YAML `<session_id>.yaml`, and return the CLI prefix."""
+def prepare_child_cli(cfg: config.Config, folder: Path, session_id: str) -> tuple[str, Path]:
+    """Create `folder`, write redacted child config YAML `<session_id>.yaml`, and return `(cli_prefix, child_path)`."""
     folder.mkdir(parents=True, exist_ok=True)
     child = folder / f"{session_id}.yaml"
     child.write_bytes(yaml.safe_dump(child_config(cfg), sort_keys=False).encode("utf-8"))
-    return join_command([sys.executable, "-m", "manga_pipeline.cli", "--config", str(child), "junk"])
+    prefix = join_command([sys.executable, "-m", "manga_pipeline.cli", "junk"])
+    return prefix, child
 
 
 class Call(NamedTuple):
@@ -268,10 +283,10 @@ def _build_manifest(
 
 def _run_session(cfg: config.Config, conn: db.Connection, folder: Path, review_id: str) -> tuple[str, bool, bool]:
     """Build config, list questions, build manifest, and invoke Claude; returns `(result, ran, unreachable)`."""
-    prefix = prepare_child_cli(cfg, folder, review_id)
+    prefix, child_cfg = prepare_child_cli(cfg, folder, review_id)
     try:
         cmd = command(cfg, prefix)
-        env = child_env(cfg["junk"]["claude_token"], review_id)
+        env = child_env(cfg["junk"]["claude_token"], review_id, child_cfg)
     except ReviewError as e:
         return f"error: {e}", False, False
     rows = review.listing(conn, cfg, review_id)

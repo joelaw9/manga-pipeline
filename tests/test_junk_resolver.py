@@ -616,7 +616,9 @@ def test_resolve_run_end_to_end_and_failure_never_sets_needs_human(site, tmp_pat
             "prefix = cut_rule[len('Bash(') : -len(' cut *)')]",
             "env = dict(os.environ)",
             "assert env.get('MANGA_JUNK_RESOLVE_ID') and env.get('MANGA_JUNK_RESOLVE_DIR')",
+            "assert env.get('MANGA_JUNK_CHILD_CONFIG')",
             "assert 'MANGA_JUNK_REVIEW_ID' not in env",
+            "assert '--config' not in prefix",
             "base = shlex.split(prefix)",
             "boot = (",
             "    'import runpy, sys; from tests.fakes import convert; '",
@@ -1005,7 +1007,9 @@ def test_resolve_manifest_includes_target_hint_and_handles_legacy_decided_missin
 def test_resolver_refuses_fill_omits_fill_hint_sets_timeout_env_and_skips_templates(site, tmp_path, monkeypatch):
     """Resolver refuses --fill before scanning, omits --fill from hint, sets 30m env, skips template items."""
     resolve_dir = tmp_path / "r1"
-    env = resolve_run.child_env("tok", "r1", resolve_dir, {})
+    child_cfg = tmp_path / "r1.yaml"
+    env = resolve_run.child_env("tok", "r1", resolve_dir, child_cfg, {})
+    assert env[review_run.CHILD_CONFIG_VARIABLE] == str(child_cfg)
     assert env["BASH_DEFAULT_TIMEOUT_MS"] == "1800000"
     assert env["BASH_MAX_TIMEOUT_MS"] == "1800000"
     assert env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
@@ -1106,9 +1110,15 @@ def test_resolve_prompt_contract():
         "batching ALL `Read` calls",
         "resolve-record ITEM_ID",
         "page_size=WxH",
-        "check picture",
+        "non-plain OCR ring; plain blank refuses <98%",
+        "box_size=WxH",
+        "exceeds single-box --infill",
         "max_infill_box=MWxMH",
         "strip_unit_rows=A:B",
+        "all site lines are already removed",
+        "decided_unit",
+        "multi-line watermarks",
+        "flagged hits",
     ):
         assert required in flat, f"resolve_prompt.md missing {required!r}"
     assert "at the bottom of this prompt" not in flat

@@ -325,9 +325,20 @@ def test_an_item_without_a_place_leaves_the_others_theirs(site, tmp_path, monkey
         ("EXAMPLE.COM", 1),  # .com is a weak word: it counts here although the unit is taller than ocr.MAX_WEAK_PX
         ("WHAT ARE YOU DOING", 0),
         ("ASURA, LOCALIZATION PRODUCED BY TAPAS MEDIA", 0),
+        ("VISIT OUR SITE, LOCALIZATION PRODUCED BY TAPAS MEDIA", 0),
+        ("READ ON OUR WEBSITE", 1),
+        ("LIKEMANGA,IO", 1),
         ("JOIN US", 0),
     ],
-    ids=["weak-on-a-tall-unit", "story", "suppressed", "paired-alone"],
+    ids=[
+        "weak-on-a-tall-unit",
+        "story",
+        "suppressed",
+        "suppressed-promo",
+        "promo-phrase",
+        "ocr-stamp",
+        "paired-alone",
+    ],
 )
 def test_only_a_line_naming_a_site_is_a_place(site, tmp_path, monkeypatch, line, places):
     read_red(monkeypatch, line)
@@ -784,21 +795,57 @@ def test_place_lines_emits_enriched_cues_and_omits_defaults():
     art_p = locate.Place(
         3, (10, 20, 30, 40), (920, 940), Path("p-2.png"), (400, 1200), 0.976, (240, 140, 19200), (100, 300)
     )
+    # 225x20 interior box -> +8 px per side = 241x36 > 240x140 (exceeds single-box --infill).
+    oversized_p = locate.Place(
+        5, (20, 20, 245, 40), (0, 20), Path("p-4.png"), (400, 1200), 0.99, (240, 140, 19200), None
+    )
+    # 180x100 interior box -> +8 px per side = 196x116 (fits w/h individually, padded area 22736 > 19200).
+    over_area_p = locate.Place(
+        7, (20, 20, 200, 120), (0, 100), Path("p-6.png"), (400, 1200), 0.99, (240, 140, 19200), None
+    )
+    # 232x20 box touching x0=0 -> clamped left pad gives 240x36 <= 240x140 (does not exceed).
+    edge_clamped_p = locate.Place(
+        6, (0, 20, 232, 40), (0, 20), Path("p-5.png"), (400, 1200), 0.99, (240, 140, 19200), None
+    )
     partial_p = locate.Place(4, (10, 20, 30, 40), (0, 20), Path("p-3.png"), (30, 100), 0.5, None, None)
     assert resolve_run.place_lines(locate.Found((plain_p,), 1, is_strip=False, reason=None)) == [
         (
             "  place: page=2 box=10,20,30,40 page_size=400x1200 ring=99% (plain)"
-            " max_infill_box=240x140 (padded_area<=19200) unit_rows=0:200 picture=p-1.png"
+            " box_size=20x20 max_infill_box=240x140 (padded_area<=19200) unit_rows=0:200 picture=p-1.png"
         )
     ]
     assert resolve_run.place_lines(locate.Found((art_p,), 1, is_strip=True, reason=None)) == [
         (
-            "  place: page=3 box=10,20,30,40 strip_rows=920:940 page_size=400x1200 ring=97% (check picture)"
-            " max_infill_box=240x140 (padded_area<=19200) strip_unit_rows=100:300 picture=p-2.png"
+            "  place: page=3 box=10,20,30,40 strip_rows=920:940 page_size=400x1200"
+            " ring=97% (non-plain OCR ring; plain blank refuses <98%)"
+            " box_size=20x20 max_infill_box=240x140 (padded_area<=19200) strip_unit_rows=100:300 picture=p-2.png"
+        )
+    ]
+    assert resolve_run.place_lines(locate.Found((oversized_p,), 1, is_strip=False, reason=None)) == [
+        (
+            "  place: page=5 box=20,20,245,40 page_size=400x1200 ring=99% (plain)"
+            " box_size=225x20 (exceeds single-box --infill) max_infill_box=240x140 (padded_area<=19200)"
+            " picture=p-4.png"
+        )
+    ]
+    assert resolve_run.place_lines(locate.Found((over_area_p,), 1, is_strip=False, reason=None)) == [
+        (
+            "  place: page=7 box=20,20,200,120 page_size=400x1200 ring=99% (plain)"
+            " box_size=180x100 (exceeds single-box --infill) max_infill_box=240x140 (padded_area<=19200)"
+            " picture=p-6.png"
+        )
+    ]
+    assert resolve_run.place_lines(locate.Found((edge_clamped_p,), 1, is_strip=False, reason=None)) == [
+        (
+            "  place: page=6 box=0,20,232,40 page_size=400x1200 ring=99% (plain)"
+            " box_size=232x20 max_infill_box=240x140 (padded_area<=19200) picture=p-5.png"
         )
     ]
     assert resolve_run.place_lines(locate.Found((partial_p,), 1, is_strip=False, reason=None)) == [
-        "  place: page=4 box=10,20,30,40 page_size=30x100 ring=50% (check picture) picture=p-3.png"
+        (
+            "  place: page=4 box=10,20,30,40 page_size=30x100"
+            " ring=50% (non-plain OCR ring; plain blank refuses <98%) picture=p-3.png"
+        )
     ]
 
 

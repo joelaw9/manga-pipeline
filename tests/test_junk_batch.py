@@ -968,3 +968,140 @@ def test_junk_show_reads_index_once(site, tmp_path, capsys, monkeypatch):
     out = capsys.readouterr().out
     assert f"question {q1}:" in out
     assert f"question {q2}:" in out
+
+
+@budget(load="db")
+def test_decide_batch_under_review_skips_closed_listed_questions_and_preserves_guards(
+    site, tmp_path, monkeypatch, capsys
+):
+    """Under `review_id`, closed/unwaited listed questions skip; human, duplicate, unlisted, missing still refuse."""
+    cfg, conn = site
+    ser = Series(cfg, conn, "SkipTest")
+    q_open = ser.question(FAR[0])
+    q_closed = ser.question(FAR[1])
+    q_unwaited = ser.question(FAR[2])
+    q_unlisted = Series(cfg, conn, "Other").question(FAR[0])
+    review.listing(conn, cfg, "r-skip")
+    # Re-pin q_unlisted outside r-skip.
+    with db.transaction(conn):
+        conn.execute("UPDATE question SET review_id = NULL, review_open = 0 WHERE id = %s", (q_unlisted,))
+        conn.execute("UPDATE question SET closed_at = %s WHERE id = %s", (AT, q_closed))
+        conn.execute(
+            "UPDATE scan SET questions = (SELECT coalesce(jsonb_agg(e), '[]'::jsonb)::text"
+            " FROM jsonb_array_elements(questions::jsonb) e WHERE e::bigint <> %s)",
+            (q_unwaited,),
+        )
+
+    # Human CLI (review_id=None) still refuses closed/unwaited questions atomically.
+    with pytest.raises(errors.Refused, match="not open"):
+        review.decide_batch(conn, [review.BatchItem(q_open, "junk"), review.BatchItem(q_closed, "content")], None, AT)
+    with pytest.raises(errors.Refused, match="not open"):
+        review.decide(conn, [q_open, q_unwaited], "junk", None, AT)
+
+    # Duplicates refuse even when one entry is closed.
+    with pytest.raises(errors.Refused, match="named twice"):
+        review.decide_batch(
+            conn, [review.BatchItem(q_closed, "junk"), review.BatchItem(q_closed, "content")], "r-skip", AT
+        )
+    # Missing and unlisted IDs still refuse.
+    with pytest.raises(errors.Refused, match="no such question"):
+        review.decide_batch(conn, [review.BatchItem(q_open, "junk"), review.BatchItem(999999, "content")], "r-skip", AT)
+    with pytest.raises(errors.Refused, match="not listed by this review"):
+        review.decide_batch(
+            conn, [review.BatchItem(q_open, "junk"), review.BatchItem(q_unlisted, "content")], "r-skip", AT
+        )
+    assert one(conn, "SELECT count(*) FROM decision") == 0
+
+    # CLI --batch under review_id skips q_closed and q_unwaited, commits q_open, and prints skipped IDs.
+    path = str(config_file(tmp_path, cfg))
+    monkeypatch.setenv(review.REVIEW_ID_VARIABLE, "r-skip")
+    code = cli.main(
+        [
+            "--config",
+            path,
+            "junk",
+            "decide",
+            "--batch",
+            f"{q_closed}:content",
+            f"{q_open}:junk",
+            f"{q_unwaited}:content",
+        ]
+    )
+    assert code == 0
+    out = capsys.readouterr().out
+    assert f"skipped 2 question(s): {q_closed} (closed at {AT}), {q_unwaited} (no chapter waits on it)" in out
+    assert one(conn, "SELECT count(*) FROM decision WHERE series_key = 'SkipTest' AND nature = 'junk'") == 1
+
+    # All-skipped batch under review_id returns [] cleanly with no error.
+    skipped_only: list[tuple[int, str]] = []
+    assert review.decide_batch(conn, [review.BatchItem(q_closed, "content")], "r-skip", AT, skipped=skipped_only) == []
+    assert skipped_only == [(q_closed, f"closed at {AT}")]
+
+    # Positional CLI `junk decide ID NATURE --subject` and plain `junk decide ID NATURE` also skip under review_id.
+    q_pos = Series(cfg, conn, "PosSkip").question(FAR[0])
+    q_pos_closed = Series(cfg, conn, "PosSkip").question(FAR[1])
+    with db.transaction(conn):
+        conn.execute(
+            "UPDATE question SET review_id = 'r-skip', review_open = 1 WHERE id = ANY(%s)", ([q_pos, q_pos_closed],)
+        )
+        conn.execute("UPDATE question SET closed_at = %s WHERE id = %s", (AT, q_pos_closed))
+    code_subj = cli.main(
+        ["--config", path, "junk", "decide", str(q_pos_closed), str(q_pos), "junk", "--subject", "credit"]
+    )
+    assert code_subj == 0
+    assert f"skipped 1 question(s): {q_pos_closed} (closed at {AT})" in capsys.readouterr().out
+
+    code_pos = cli.main(["--config", path, "junk", "decide", str(q_pos_closed), "content"])
+    assert code_pos == 0
+    assert f"skipped 1 question(s): {q_pos_closed} (closed at {AT})" in capsys.readouterr().out
+    assert review.decide(conn, [q_pos_closed], "content", "r-skip", AT) == []
+
+
+@budget(load="db")
+def test_decide_batch_under_review_handles_answered_reclosed_conflict_and_empty_env(
+    site, tmp_path, monkeypatch, capsys
+):
+    """Answered questions report decision reason; review_open=0 and conflicts refuse; empty env acts as human."""
+    cfg, conn = site
+    path = str(config_file(tmp_path, cfg))
+    monkeypatch.setenv(review.REVIEW_ID_VARIABLE, "r-edge")
+    # Already-answered question (still open in DB and waited on) skips with the covering decision reason.
+    q_ans = Series(cfg, conn, "AnsSkip").question(FAR[0])
+    q_ans_dup = Series(cfg, conn, "AnsSkip").question(FAR[0] ^ 1)
+    q_closed = Series(cfg, conn, "AnsSkip").question(FAR[1])
+    q_reclosed = Series(cfg, conn, "Reclosed").question(FAR[0])
+    q_c1 = Series(cfg, conn, "ConflictSkip").question(FAR[0])
+    q_c2 = Series(cfg, conn, "ConflictSkip").question(FAR[0] ^ 1)
+    with db.transaction(conn):
+        conn.execute(
+            "UPDATE question SET review_id = 'r-edge', review_open = 1 WHERE id = ANY(%s)",
+            ([q_ans, q_ans_dup, q_closed, q_c1, q_c2],),
+        )
+        conn.execute("UPDATE question SET closed_at = %s WHERE id = %s", (AT, q_closed))
+        conn.execute("UPDATE question SET review_id = 'r-edge', review_open = 0 WHERE id = %s", (q_reclosed,))
+
+    ans_dids = review.decide_batch(conn, [review.BatchItem(q_ans, "junk")], "r-edge", AT)
+    assert len(ans_dids) == 1
+    assert cli.main(["--config", path, "junk", "decide", str(q_ans_dup), "content"]) == 0
+    assert f"skipped 1 question(s): {q_ans_dup} (decided by decision {ans_dids[0]} (junk))" in capsys.readouterr().out
+
+    with pytest.raises(errors.Refused, match="not listed by this review"):
+        review.decide_batch(conn, [review.BatchItem(q_reclosed, "content")], "r-edge", AT)
+
+    with pytest.raises(errors.Refused, match="conflicts with another verdict"):
+        review.decide_batch(
+            conn,
+            [
+                review.BatchItem(q_closed, "content"),
+                review.BatchItem(q_c1, "junk"),
+                review.BatchItem(q_c2, "content"),
+            ],
+            "r-edge",
+            AT,
+        )
+    assert one(conn, "SELECT count(*) FROM decision WHERE series_key = 'ConflictSkip'") == 0
+
+    # Empty MANGA_JUNK_REVIEW_ID="" is normalized to None (human path).
+    monkeypatch.setenv(review.REVIEW_ID_VARIABLE, "")
+    assert cli.main(["--config", path, "junk", "decide", str(q_closed), "content"]) == 2
+    assert f"junk question {q_closed} is not open: closed at {AT}" in capsys.readouterr().err

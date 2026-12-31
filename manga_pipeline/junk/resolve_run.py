@@ -6,7 +6,8 @@ starting another session when the worklist is empty, when a `--scheduled` run se
 `RUN_BUDGET_S` have elapsed since the run started, or immediately after a session with stale-skipped covered items,
 `unreachable`, or an error.
 
-Environment sets `MANGA_JUNK_RESOLVE_ID` and `MANGA_JUNK_RESOLVE_DIR` (never `MANGA_JUNK_REVIEW_ID`).
+Environment sets `MANGA_JUNK_RESOLVE_ID`, `MANGA_JUNK_RESOLVE_DIR`, and `MANGA_JUNK_CHILD_CONFIG` (never
+`MANGA_JUNK_REVIEW_ID`).
 Allowed tools are strictly:
 - `Read(<resolve_dir>/**)` and `Read(<candidates>/decided/**)`
 - `Bash(<prefix> seams *)`, `Bash(<prefix> cut *)`, `Bash(<prefix> blank *)`,
@@ -47,14 +48,16 @@ def child_env(
     token: str | None,
     resolve_id: str,
     resolve_dir: Path,
+    child_config_path: Path,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Return Claude's minimal environment with `MANGA_JUNK_RESOLVE_ID` and `MANGA_JUNK_RESOLVE_DIR`."""
+    """Return Claude's minimal environment with resolve ids and `MANGA_JUNK_CHILD_CONFIG`."""
     return review_run.base_env(
         token,
         {
             resolver_store.RESOLVE_ID_VARIABLE: resolve_id,
             resolver_store.RESOLVE_DIR_VARIABLE: str(resolve_dir),
+            review_run.CHILD_CONFIG_VARIABLE: str(child_config_path),
             "BASH_DEFAULT_TIMEOUT_MS": BASH_TIMEOUT_MS,
             "BASH_MAX_TIMEOUT_MS": BASH_TIMEOUT_MS,
             "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
@@ -167,10 +170,24 @@ def place_lines(found: locate.Found) -> list[str]:
         if p.page_size is not None:
             parts.append(f"page_size={p.page_size[0]}x{p.page_size[1]}")
         if p.ring_frac is not None:
-            note = "plain" if p.ring_frac >= badges.RING_MIN else "check picture"
+            note = (
+                "plain"
+                if p.ring_frac >= badges.RING_MIN
+                else f"non-plain OCR ring; plain blank refuses <{round(100 * badges.RING_MIN)}%"
+            )
             parts.append(f"ring={math.floor(100 * p.ring_frac)}% ({note})")
         if p.infill_limits is not None:
+            x0, y0, x1, y1 = p.box
+            bw, bh = x1 - x0, y1 - y0
             mw, mh, area = p.infill_limits
+            exceeds = False
+            if p.page_size is not None:
+                pw, ph = p.page_size
+                px0, py0 = max(0, x0 - badges.SOLID_PAD), max(0, y0 - badges.SOLID_PAD)
+                px1, py1 = min(pw, x1 + badges.SOLID_PAD), min(ph, y1 + badges.SOLID_PAD)
+                exceeds = (px1 - px0) > mw or (py1 - py0) > mh or (px1 - px0) * (py1 - py0) > area
+            size_note = " (exceeds single-box --infill)" if exceeds else ""
+            parts.append(f"box_size={bw}x{bh}{size_note}")
             parts.append(f"max_infill_box={mw}x{mh} (padded_area<={area})")
         if p.unit_rows is not None:
             key = "strip_unit_rows" if found.is_strip else "unit_rows"
@@ -325,10 +342,10 @@ def _run_session(cfg: config.Config, conn: db.Connection, session: _SessionCtx) 
     items, folder, resolve_id, resolve_dir = session
     resolve_dir.mkdir(parents=True, exist_ok=True)
     # Keep redacted child YAML in parent `folder` so Read(<resolve_dir>/**) sees only sheets, pictures & scope.json.
-    prefix = review_run.prepare_child_cli(cfg, folder, resolve_id)
+    prefix, child_cfg = review_run.prepare_child_cli(cfg, folder, resolve_id)
     try:
         cmd = command(cfg, prefix, resolve_dir)
-        env = child_env(cfg["junk"]["claude_token"], resolve_id, resolve_dir)
+        env = child_env(cfg["junk"]["claude_token"], resolve_id, resolve_dir, child_cfg)
     except review_run.ReviewError as e:
         return _SessionResult(f"error: {e}", unreachable=False, scope_items=())
     try:
