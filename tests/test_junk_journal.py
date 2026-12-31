@@ -569,3 +569,105 @@ def test_filter_delta_keeps_only_decide_entries_since_cutoff() -> None:
     assert isinstance(entries, list)
     assert len(entries) == 1
     assert entries[0] == {"op": "decide", "decided_at": "2026-12-21T00:00:00Z", "series_key": "S"}
+
+
+@budget(load="db")
+def test_journal_skips_unsignable_slivers_on_export_and_replay(tmp_path: Path) -> None:
+    src_cfg = adopted(tmp_path / "src")
+    dst_cfg = adopted(tmp_path / "dst")
+    sliver_sig = "0f0f0f0f0f0f0f0f|0.01"
+
+    with closing(db.connect(src_cfg)) as src, closing(db.connect(dst_cfg)) as dst:
+        normal_id = _upsert(
+            src,
+            decision_store.DecisionWrite(
+                series_key="S",
+                nature="junk",
+                determiner="claude",
+                decided_at=AT,
+                keys=(decision_store.KeySpec("signature", SIG_A),),
+            ),
+        )
+        # Insert a historical active sliver and a retired sliver directly (bypassing upsert's guard).
+        with db.transaction(src):
+            act = decision_store.new_act(src, "historical", AT)
+            ret_act = decision_store.new_act(src, "retire-sliver", AT)
+            sliver_id = int(
+                db.one_row(
+                    src,
+                    """INSERT INTO decision
+                        (series_key, nature, determiner, tags, decided_at, written_by)
+                    VALUES ('S', 'junk', 'claude', '{}', %s, %s)
+                    RETURNING id""",
+                    (AT, act),
+                )[0]
+            )
+            src.execute(
+                """INSERT INTO decision_key (decision_id, series_key, active, key_kind, key_value, unit_height)
+                VALUES (%s, 'S', TRUE, 'signature', %s, NULL)""",
+                (sliver_id, sliver_sig),
+            )
+            ret_sliver_sig = "f0f0f0f0f0f0f0f0|0.008"
+            ret_sliver_id = int(
+                db.one_row(
+                    src,
+                    """INSERT INTO decision
+                        (series_key, nature, determiner, tags, decided_at, written_by, retired_by, active)
+                    VALUES ('S', 'junk', 'claude', '{}', %s, %s, %s, FALSE)
+                    RETURNING id""",
+                    (AT, act, ret_act),
+                )[0]
+            )
+            src.execute(
+                """INSERT INTO decision_key (decision_id, series_key, active, key_kind, key_value, unit_height)
+                VALUES (%s, 'S', FALSE, 'signature', %s, NULL)""",
+                (ret_sliver_id, ret_sliver_sig),
+            )
+        assert normal_id != sliver_id
+
+        exported = junk_journal.export_journal(src)
+        entries = exported["entries"]
+        assert isinstance(entries, list)
+        assert len(entries) == 1, "export_journal must skip active and retired unsignable slivers"
+        first = entries[0]
+        assert isinstance(first, dict)
+        assert first["keys"] == [{"key_kind": "signature", "key_value": SIG_A, "unit_height": None}]
+
+        hand_journal = {
+            "version": junk_journal.JOURNAL_VERSION,
+            "exported_at": AT,
+            "entries": [
+                {
+                    "op": "decide",
+                    "series_key": "S",
+                    "nature": "junk",
+                    "determiner": "claude",
+                    "subject": None,
+                    "origin": None,
+                    "tags": [],
+                    "command": None,
+                    "found_by": None,
+                    "geometry": None,
+                    "keys": [{"key_kind": "signature", "key_value": sliver_sig, "unit_height": None}],
+                    "resolves_key": None,
+                    "images": "missing-sliver",
+                    "decided_at": AT,
+                },
+                {
+                    "op": "retire",
+                    "series_key": "S",
+                    "keys": [{"key_kind": "signature", "key_value": ret_sliver_sig, "unit_height": None}],
+                },
+                *entries,
+            ],
+        }
+        report = junk_journal.replay_journal(
+            dst,
+            hand_journal,
+            options=junk_journal.ReplayOptions(require_images=True, decided_src=tmp_path / "no-src"),
+        )
+        assert report.skipped == 2
+        assert report.applied == 1
+        assert report.retired == 0
+        assert decision_store.active_on(dst, "S", "signature", SIG_A) is not None
+        assert decision_store.active_on(dst, "S", "signature", sliver_sig) is None

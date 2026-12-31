@@ -485,6 +485,7 @@ NEAR_ASPECT_TOLERANCE = 0.10
 # Near caps: NEAR_THRESHOLD for a decision of the unit's series, NEAR_OTHER_SERIES for another series'.
 NEAR_OTHER_SERIES = 6
 UNIFORM_TOLERANCE = 10  # a page whose every channel's range is at most this is uniform: no signature
+MIN_SIGNABLE_ASPECT = 0.010  # slivers <= 10 px tall at 1000 px wide carry no usable visual signal
 
 type Signature = tuple[tuple[int, ...], float]  # (tile pHashes from top to bottom, aspect h / w)
 
@@ -544,10 +545,12 @@ def uniform_tiles() -> frozenset[int]:
 
 
 def unsignable(sig: Signature) -> bool:
-    """Return whether every tile of a signature is within PHASH_THRESHOLD of a uniform image's.
+    """Return whether a signature is too thin (aspect <= MIN_SIGNABLE_ASPECT) or near-uniform.
 
-    Such a signature would match blank or flat rows under the live match rule.
+    A sliver carries no usable visual signal, and a near-uniform signature would match blank or flat rows.
     """
+    if sig[1] <= MIN_SIGNABLE_ASPECT:
+        return True
     uniform = uniform_tiles()
     return all(any((t ^ u).bit_count() <= PHASH_THRESHOLD for u in uniform) for t in sig[0])
 

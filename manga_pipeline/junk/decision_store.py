@@ -1480,7 +1480,9 @@ def ml_retired_matching(conn: db.Connection, series_key: str, sig: images.Signat
           AND k.key_kind = 'signature'""",
         (series_key, ML),
     )
-    return any(images.matches(images.sig_from_str(str(r[0])), sig) for r in rows)
+    return any(
+        not images.unsignable(stored := images.sig_from_str(str(r[0]))) and images.matches(stored, sig) for r in rows
+    )
 
 
 def search_templates(conn: db.Connection, series_key: str) -> dict[str, SearchTemplate]:

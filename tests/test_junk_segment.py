@@ -99,7 +99,7 @@ def test_segment_chapter_tags_page_end_blocks_in_canvas_rows(tmp_path):
 def test_segment_chapter_respects_short_blocks_and_resegment_range_assigns_new_ids(tmp_path):
     rng = np.random.default_rng(4)
     # 200 px wide -> void_min = 10 px.
-    # Include a 6 px block with 2-row texture (a block has no minimum height).
+    # Include a 6 px block with 2-row texture (aspect 0.030, above MIN_SIGNABLE_ASPECT).
     p = tmp_path / "001.png"
     arr = np.full((220, 200, 3), 255, dtype=np.uint8)
     arr[0:80] = _textured(rng, 80, 200, 15)
@@ -115,7 +115,7 @@ def test_segment_chapter_respects_short_blocks_and_resegment_range_assigns_new_i
     res = segment.segment_chapter([p], [p.name], [size], layout="pages", aspects=[1.1])
     blocks = sorted((u for u in res.units if u["kind"] == "block"), key=lambda u: u["rows"])
     assert len(blocks) == 3
-    assert blocks[1]["rows"] == (100, 106), "short block must not be dropped for height"
+    assert blocks[1]["rows"] == (100, 106), "short signable block must not be dropped"
     assert not images.unsignable(images.sig_from_str(blocks[1]["signature"]))
 
     # Re-segment [0, 80) after taking [0, 30) -> returns remaining [30, 80) block with next_id >= 100.
@@ -124,6 +124,40 @@ def test_segment_chapter_respects_short_blocks_and_resegment_range_assigns_new_i
     assert new_units[0]["id"] == 100
     assert new_units[0]["rows"] == (30, 80)
     assert new_units[0]["parent"] == 0, "re-segmented block inside leaf 0 links to leaf parent"
+
+
+@budget(load="fs")
+def test_segment_and_resegment_drop_thin_slivers(tmp_path):
+    rng = np.random.default_rng(404)
+    # 200 px wide -> void_min = 10 px, 2 px block has aspect 0.010 (dropped), 3 px has aspect 0.015 (kept).
+    p = tmp_path / "001.png"
+    arr = np.full((220, 200, 3), 255, dtype=np.uint8)
+    arr[0:60] = _textured(rng, 60, 200, 10)
+    sliver = np.zeros((2, 200, 3), dtype=np.uint8)
+    for x in range(0, 200, 8):
+        val = int(rng.integers(20, 235))
+        sliver[0, x : x + 8] = (val, (val + 90) % 256, 255 - val)
+        sliver[1, x : x + 8] = (255 - val, val, (val + 40) % 256)
+    arr[80:82] = sliver
+    thin_ok = np.zeros((3, 200, 3), dtype=np.uint8)
+    for x in range(0, 200, 8):
+        val = int(rng.integers(20, 235))
+        thin_ok[0:2, x : x + 8] = (val, (val + 80) % 256, 255 - val)
+        thin_ok[2, x : x + 8] = (255 - val, val, (val + 40) % 256)
+    arr[110:113] = thin_ok
+    arr[140:220] = _textured(rng, 80, 200, 120)
+    size = _save(p, arr)
+
+    res = segment.segment_chapter([p], [p.name], [size], layout="pages", aspects=[1.1])
+    blocks = sorted((u for u in res.units if u["kind"] == "block"), key=lambda u: u["rows"])
+    assert [b["rows"] for b in blocks] == [(0, 60), (110, 113), (140, 220)], (
+        "2 px sliver (aspect 0.010) is dropped while 3 px block (aspect 0.015) is kept"
+    )
+    assert not images.unsignable(images.sig_from_str(blocks[1]["signature"]))
+
+    # Re-segmenting [0, 60) after taking [0, 58) leaves a 2 px remainder (aspect 0.010), which is dropped.
+    rem = segment.resegment_range(res, (0, 60), next_id=100, taken=[(0, 58)])
+    assert rem == [], "resegment_range must drop a 2 px sliver remainder (aspect 0.010)"
 
 
 @budget(load="fs")

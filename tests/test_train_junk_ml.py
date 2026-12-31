@@ -1016,9 +1016,25 @@ def test_load_rows_excludes_no_train_and_dedups_dual_key(tmp_path):
                     images=img,
                 ),
             )
+        # Historical unsignable sliver without no-train, inserted directly past upsert's guard.
+        sliver_id = int(
+            db.one_row(
+                conn,
+                """INSERT INTO decision
+                    (series_key, nature, determiner, tags, images, decided_at)
+                VALUES ('S7', 'junk', 'claude', '{}', 'sliver-img', '2026-11-01T00:00:00+00:00')
+                RETURNING id""",
+                (),
+            )[0]
+        )
+        conn.execute(
+            """INSERT INTO decision_key (decision_id, series_key, active, key_kind, key_value, unit_height)
+            VALUES (%s, 'S7', TRUE, 'signature', '0f0f0f0f0f0f0f0f|0.01', NULL)""",
+            (sliver_id,),
+        )
     loaded = tr.load_rows(cfg)
-    assert len(loaded.rows) == 6, "DISTINCT ON (d.id) keeps 1 row per decision"
+    assert len(loaded.rows) == 7, "DISTINCT ON (d.id) keeps 1 row per decision"
     assert [r["images"] for r in loaded.train_rows] == ["own", "cj"], (
-        "contains junk trains; rows without an image or sharing a no-train image do not"
+        "contains junk trains; no-image, no-train, and unsignable sliver rows do not"
     )
-    assert len(loaded.index_data.decisions) == 6, "index keeps all active non-ML decisions"
+    assert len(loaded.index_data.decisions) == 7, "index keeps all active non-ML decisions"

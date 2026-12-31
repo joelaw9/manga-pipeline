@@ -224,10 +224,27 @@ def test_is_uniform_reads_each_channels_range_in_every_page_mode(mode):
     ],
 )
 def test_unsignable_rejects_tiles_within_phash_threshold_of_uniform(tiles, want):
-    """A signature is unsignable iff every tile lies within PHASH_THRESHOLD (6) bits of a uniform tile."""
-    assert images.unsignable((tiles, 0.002)) is want, (
+    """At a signable aspect, unsignable is True iff every tile is within PHASH_THRESHOLD (6) bits of uniform."""
+    assert images.unsignable((tiles, 0.1)) is want, (
         "every tile within PHASH_THRESHOLD of a uniform tile is unsignable; PHASH_THRESHOLD + 1 is signable"
     )
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("aspect", "want"),
+    [
+        (0.002, True),
+        (0.010, True),
+        (0.0101, False),
+        (0.011, False),
+        (1.0, False),
+    ],
+)
+def test_unsignable_rejects_thin_slivers_at_or_below_min_aspect(aspect, want):
+    """Thin slivers with aspect <= MIN_SIGNABLE_ASPECT (0.010) are unsignable regardless of tile hash."""
+    non_uniform_tile = (0x0F0F0F0F0F0F0F0F,)
+    assert images.unsignable((non_uniform_tile, aspect)) is want
 
 
 # ---------------------------------------------------------------- chroma
