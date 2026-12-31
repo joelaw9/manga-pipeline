@@ -1,14 +1,14 @@
 """Archive immutable pre-conversion originals, frozen metadata, and frozen junk knowledge for E2E regression packs.
 
 Reads everything from 1 read-only snapshot (`db.read_only_snapshot`) so `manifest.json`,
-`knowledge/oracle.json`, `knowledge/<table>.copy` (`LEGACY_TABLES` in `columns.txt`), and
-`knowledge/junk_decision_embedding.copy` (`embedding_columns.txt`) come from the exact same database
+`knowledge/oracle.json`, `knowledge/<table>.copy` (`backup.TABLES` in `columns.txt`), and
+`knowledge/embedding.copy` (`embedding_columns.txt`) come from the exact same database
 snapshot. Copies each pre-conversion CBZ via `archive.stream_copy` and verifies size, SHA-256, and
 `archive.pages_digest`. Never modifies production `paths.retention`, `paths.library`, or the database.
 
 Usage, from the project root:
     python -m scripts.archive_regression_packs --out PATH [--config PATH] [--ml-model ID] [--chapters FILE]
-        [--copy-decided] [--verify-only]
+        [--carry-expected-new-from PATH] [--verify-only]
 """
 
 import argparse
@@ -26,16 +26,14 @@ import yaml
 from manga_pipeline import archive, config, db, names, settings
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.db import sql
-from manga_pipeline.junk import ml_scorer
-from scripts import convert_decisions
+from manga_pipeline.junk import backup, ml_scorer
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 MANIFEST_FILE = "manifest.json"
 ORACLE_FILE = "oracle.json"
-DECIDED_DIR = "decided"
-EMBEDDING_TABLE = "junk_decision_embedding"
+EMBEDDING_TABLE = "embedding"
 EMBEDDING_COLUMNS_FILE = "embedding_columns.txt"
-EMBEDDING_COPY_FILE = "junk_decision_embedding.copy"
+EMBEDDING_COPY_FILE = "embedding.copy"
 DEFAULT_OUT = Path(r"\\192.168.210.107\media\Manga\.pipeline-regression")
 _HASH_CHUNK = 1024 * 1024
 _PGCOPY_HEADER = b"PGCOPY\n\xff\r\n\x00"
@@ -127,7 +125,6 @@ class Manifest(TypedDict):
     archived_at: str
     ml_model_id: str
     clip_sha256: str
-    decided_archived: NotRequired[bool]
     packs: dict[str, list[int]]
     series: list[SeriesEntry]
 
@@ -135,16 +132,11 @@ class Manifest(TypedDict):
 class OracleDecision(TypedDict):
     """1 frozen verdict entry stored in `knowledge/oracle.json`."""
 
-    kind: str
+    key_kind: str
     key: str
-    resigned_key: NotRequired[str]
-    verdict: str
-    key_kind: NotRequired[str]
-    nature: NotRequired[str]
-    decider: str
-    chain: str | None
-    credit: bool
-    bundle: bool
+    nature: str
+    determiner: str
+    images: NotRequired[str | None]
     note: NotRequired[str]
 
 
@@ -391,11 +383,9 @@ def _copy_table(
         raise
 
 
-# The legacy junk_* tables a pack's `knowledge/` holds, each as `<table>.copy`.
-LEGACY_TABLES = ("junk_act", "junk_decision", "junk_act_row", "junk_seen", "junk_watermark")
-COLUMNS_FILE = "columns.txt"
+COLUMNS_FILE = backup.COLUMNS_FILE
 
-_LEGACY_KEY_KIND: dict[str, str] = {
+_V1_KEY_KIND: dict[str, str] = {
     "page": "signature",
     "block": "signature",
     "band": "signature",
@@ -406,64 +396,11 @@ _LEGACY_KEY_KIND: dict[str, str] = {
 }
 
 
-def _legacy_nature(verdict: str, mixed_note: object) -> str:
-    if mixed_note is not None:
-        return "contains junk"
-    return "content" if verdict == "keep" else "junk"
-
-
-def _export_decided_folders(cfg: config.Config, knowledge_dir: Path, folders: Sequence[str]) -> tuple[int, list[str]]:
-    """Copy existing `candidates/decided/<folder>` dirs referenced by legacy decisions into `knowledge/decided/`."""
-    src_root = config.abs_path(cfg["paths"]["candidates"]) / DECIDED_DIR
-    if folders and not src_root.is_dir():
-        msg = f"decided source folder missing: {src_root}"
-        raise FileNotFoundError(msg)
-    dst_root = knowledge_dir / DECIDED_DIR
-    dst_root.mkdir(parents=True, exist_ok=True)
-    copied = 0
-    missing: list[str] = []
-    for folder in folders:
-        src = src_root / folder
-        if not src.is_dir():
-            missing.append(folder)
-            continue
-        shutil.copytree(src, dst_root / folder, dirs_exist_ok=True)
-        copied += 1
-    return copied, missing
-
-
-def _resign_oracle_bands(
-    decided_root: Path,
-    band_images: Sequence[tuple[OracleDecision, str]],
-) -> tuple[int, int]:
-    """Re-sign `kind='band'` oracle entries into `resigned_key` (the legacy `key` stays beside it)."""
-    if any(folder for _, folder in band_images) and not decided_root.is_dir():
-        msg = f"decided source folder missing: {decided_root}"
-        raise FileNotFoundError(msg)
-    resigned = 0
-    unresigned: list[str] = []
-    for entry, folder in band_images:
-        if not folder:
-            unresigned.append(f"{entry['key']} (no images folder)")
-            continue
-        sig, drop, _ = convert_decisions.read_band_sig(decided_root / folder / "unit.png")
-        if drop is None and sig is not None:
-            entry["resigned_key"] = sig
-            resigned += 1
-        else:
-            unresigned.append(f"{entry['key']} ({drop or 'unsignable'}, {folder})")
-    if unresigned:
-        sys.stderr.write(f"Warning: {len(unresigned)} band oracle entry(s) could not be re-signed: {unresigned[:10]}\n")
-    return resigned, len(unresigned)
-
-
-def _export_knowledge(
-    conn: db.Connection, knowledge_dir: Path, clip_sha256: str, *, need_decided_folders: bool
-) -> list[str]:
-    """Export LEGACY_TABLES (`columns.txt`) and filtered `junk_decision_embedding`; return `images` folder names."""
+def _export_knowledge(conn: db.Connection, knowledge_dir: Path, clip_sha256: str) -> None:
+    """Export `backup.TABLES` (`columns.txt`) and filtered `embedding` (`embedding_columns.txt`)."""
     knowledge_dir.mkdir(parents=True, exist_ok=True)
     lines: list[str] = []
-    for table in LEGACY_TABLES:
+    for table in backup.TABLES:
         cols = _table_columns(conn, table)
         lines.append(f"{table}: {', '.join(cols)}")
         _copy_table(conn, table, cols, knowledge_dir / f"{table}.copy")
@@ -472,67 +409,74 @@ def _export_knowledge(
     col_part.replace(knowledge_dir / COLUMNS_FILE)
 
     emb_cols = _table_columns(conn, EMBEDDING_TABLE)
-    emb_where = sql.SQL("clip_sha256 = {}").format(sql.Literal(clip_sha256)) if clip_sha256 else sql.SQL("false")
+    emb_where = sql.SQL("model_sha = {}").format(sql.Literal(clip_sha256)) if clip_sha256 else sql.SQL("false")
     _copy_table(conn, EMBEDDING_TABLE, emb_cols, knowledge_dir / EMBEDDING_COPY_FILE, emb_where)
     emb_part = knowledge_dir / f"{EMBEDDING_COLUMNS_FILE}.part"
     emb_part.write_bytes(f"{EMBEDDING_TABLE}: {', '.join(emb_cols)}\n".encode())
     emb_part.replace(knowledge_dir / EMBEDDING_COLUMNS_FILE)
 
-    if not need_decided_folders:
-        return []
-    rows = conn.execute("SELECT DISTINCT images FROM junk_decision WHERE images IS NOT NULL ORDER BY images").fetchall()
-    return [str(r[0]) for r in rows]
+
+_V2_KEY_KINDS = frozenset(("signature", "wording", "template"))
+_V1_UNCONVERTIBLE_KINDS = frozenset(("frame", "cut"))
 
 
-def _parse_expected_new_item(item: object, oracle_path: Path, key: str, idx: int) -> OracleDecision:
+def _parse_expected_new_item(
+    item: object, oracle_path: Path, key: str, idx: int
+) -> tuple[OracleDecision | None, str | None]:
     if not _is_dict(item):
         msg = f"malformed {oracle_path}: series {key!r} expected_new[{idx}] is not an object"
         raise ValueError(msg)
-    has_legacy = "kind" in item and "key" in item and "verdict" in item
-    has_new = "key_kind" in item and "key" in item and "nature" in item
-    if not (has_legacy or has_new):
+    if "key_kind" in item and "key" in item and "nature" in item:
+        kk = str(item["key_kind"])
+        if kk in _V1_UNCONVERTIBLE_KINDS:
+            note = f" ({item['note']})" if isinstance(item.get("note"), str) else ""
+            return None, f"s{key}: {kk}{note}"
+        if kk not in _V2_KEY_KINDS:
+            msg = f"malformed {oracle_path}: series {key!r} expected_new[{idx}] invalid key_kind {kk!r}"
+            raise ValueError(msg)
+        entry: OracleDecision = {
+            "key_kind": kk,
+            "key": str(item.get("resigned_key") or item["key"]),
+            "nature": str(item["nature"]),
+            "determiner": str(item.get("determiner") or item.get("decider") or "human"),
+        }
+    elif "kind" in item and "key" in item and "verdict" in item:
+        raw_kind = str(item["kind"])
+        mapped = _V1_KEY_KIND.get(raw_kind)
+        if mapped is None:
+            note = f" ({item['note']})" if isinstance(item.get("note"), str) else ""
+            return None, f"s{key}: {raw_kind}{note}"
+        verdict = str(item["verdict"])
+        entry = {
+            "key_kind": mapped,
+            "key": str(item.get("resigned_key") or item["key"]),
+            "nature": "content" if verdict == "keep" else "junk",
+            "determiner": str(item.get("determiner") or item.get("decider") or "human"),
+        }
+    else:
         msg = (
             f"malformed {oracle_path}: series {key!r} expected_new[{idx}] "
-            "missing kind/key/verdict or key_kind/key/nature"
+            "missing key_kind/key/nature or legacy kind/key/verdict"
         )
         raise ValueError(msg)
-    raw_kind = str(item["kind"]) if "kind" in item else str(item["key_kind"])
-    default_verdict = "keep" if item.get("nature") == "content" else "junk"
-    raw_verdict = str(item["verdict"]) if "verdict" in item else default_verdict
-    entry: OracleDecision = {
-        "kind": raw_kind,
-        "key": str(item["key"]),
-        "verdict": raw_verdict,
-        "decider": str(item.get("decider", "human")),
-        "chain": None if item.get("chain") is None else str(item["chain"]),
-        "credit": bool(item.get("credit", False)),
-        "bundle": bool(item.get("bundle", False)),
-    }
-    if isinstance(item.get("key_kind"), str):
-        entry["key_kind"] = str(item["key_kind"])
-    elif raw_kind in _LEGACY_KEY_KIND:
-        entry["key_kind"] = _LEGACY_KEY_KIND[raw_kind]
-    if isinstance(item.get("nature"), str):
-        entry["nature"] = str(item["nature"])
-    else:
-        entry["nature"] = _legacy_nature(raw_verdict, None)
-    if isinstance(item.get("resigned_key"), str):
-        entry["resigned_key"] = str(item["resigned_key"])
+    if isinstance(item.get("images"), str):
+        entry["images"] = str(item["images"])
     if isinstance(item.get("note"), str):
         entry["note"] = str(item["note"])
-    return entry
+    return entry, None
 
 
-def _existing_expected_new(oracle_path: Path) -> dict[str, list[OracleDecision]]:
-    """Read preserved `expected_new` entries from an existing oracle.json, if present; fail fast if malformed."""
+def _existing_expected_new(oracle_path: Path) -> tuple[dict[str, list[OracleDecision]], list[str]]:
+    """Read preserved `expected_new` entries from an existing oracle.json; return `(by_series, dropped_labels)`."""
     if not oracle_path.is_file():
-        return {}
+        return {}, []
     raw: object = json.loads(oracle_path.read_text(encoding="utf-8"))
     series_raw = raw.get("series") if _is_dict(raw) else None
     if not _is_dict(series_raw):
         msg = f"malformed {oracle_path}: expected JSON object with 'series' mapping"
         raise ValueError(msg)
     preserved: dict[str, list[OracleDecision]] = {}
+    dropped: list[str] = []
     for key, val in series_raw.items():
         if not isinstance(key, str) or not _is_dict(val):
             msg = f"malformed {oracle_path}: invalid series entry {key!r}"
@@ -541,8 +485,16 @@ def _existing_expected_new(oracle_path: Path) -> dict[str, list[OracleDecision]]
         if not _is_list(new_raw):
             msg = f"malformed {oracle_path}: series {key!r} expected_new is not a list"
             raise ValueError(msg)
-        preserved[key] = [_parse_expected_new_item(item, oracle_path, key, idx) for idx, item in enumerate(new_raw)]
-    return preserved
+        entries: list[OracleDecision] = []
+        for idx, item in enumerate(new_raw):
+            parsed, dropped_label = _parse_expected_new_item(item, oracle_path, key, idx)
+            if parsed is None:
+                if dropped_label is not None:
+                    dropped.append(dropped_label)
+            else:
+                entries.append(parsed)
+        preserved[key] = entries
+    return preserved, dropped
 
 
 def _resolve_clip_sha(cfg: config.Config, ml_model: str | None) -> tuple[str, str]:
@@ -602,7 +554,6 @@ def _load_series_rows(
     dict[int, list[FetchedEntry]],
     dict[int, list[db.Row]],
     dict[str, tuple[list[OracleDecision], list[OracleDecision]]],
-    list[tuple[OracleDecision, str]],
 ]:
     """Load all DB state for `specs` inside the caller's single read-only snapshot."""
     sids = [s.prod_series_id for s in specs]
@@ -677,43 +628,36 @@ def _load_series_rows(
         files_by_series[spec.prod_series_id] = rows
 
     rules_keys = [str(series_rows[sid]["rules_key"]) for sid in sids]
-    decisions, band_images = _load_oracle_decisions(conn, rules_keys)
-    return series_rows, source_ids, fetched, files_by_series, decisions, band_images
+    decisions = _load_oracle_decisions(conn, rules_keys)
+    return series_rows, source_ids, fetched, files_by_series, decisions
 
 
 def _load_oracle_decisions(
     conn: db.Connection, rules_keys: Sequence[str]
-) -> tuple[dict[str, tuple[list[OracleDecision], list[OracleDecision]]], list[tuple[OracleDecision, str]]]:
+) -> dict[str, tuple[list[OracleDecision], list[OracleDecision]]]:
     decisions: dict[str, tuple[list[OracleDecision], list[OracleDecision]]] = {rk: ([], []) for rk in rules_keys}
-    band_images: list[tuple[OracleDecision, str]] = []
     for r in conn.execute(
-        """SELECT series_key, kind, key, verdict, decider, chain, credit, bundle, mixed_note, images
-        FROM junk_decision
-        WHERE series_key = ANY(%s) AND superseded_by IS NULL AND retired_by IS NULL
-        ORDER BY id""",
+        """SELECT d.series_key, dk.key_kind, dk.key_value, d.nature, d.determiner, d.images
+        FROM decision d
+        JOIN decision_key dk ON dk.decision_id = d.id
+        WHERE d.series_key = ANY(%s) AND d.active
+        ORDER BY d.id, dk.key_kind, dk.key_value""",
         (list(rules_keys),),
     ):
-        kind = str(r["kind"])
-        verdict = str(r["verdict"])
         entry: OracleDecision = {
-            "kind": kind,
-            "key": str(r["key"]),
-            "verdict": verdict,
-            "key_kind": _LEGACY_KEY_KIND.get(kind, kind),
-            "nature": _legacy_nature(verdict, r["mixed_note"]),
-            "decider": str(r["decider"]),
-            "chain": None if r["chain"] is None else str(r["chain"]),
-            "credit": bool(r["credit"]),
-            "bundle": bool(r["bundle"]),
+            "key_kind": str(r["key_kind"]),
+            "key": str(r["key_value"]),
+            "nature": str(r["nature"]),
+            "determiner": str(r["determiner"]),
         }
-        if kind == "band":
-            band_images.append((entry, "" if r["images"] is None else str(r["images"])))
+        if r["images"] is not None:
+            entry["images"] = str(r["images"])
         non_ml, ml_list = decisions[str(r["series_key"])]
-        if entry["decider"] == "ml":
+        if entry["determiner"] == "ml":
             ml_list.append(entry)
         else:
             non_ml.append(entry)
-    return decisions, band_images
+    return decisions
 
 
 def _build_series_entry(
@@ -786,39 +730,67 @@ def _build_series_entry(
     }
 
 
+def _load_carried_expected_new(
+    out_dir: Path,
+    specs: Sequence[SeriesSpec],
+    carry_expected_new_from: Path | None,
+) -> dict[str, list[OracleDecision]]:
+    """Validate `out_dir` version/carry guards and load carried `expected_new` verdicts."""
+    manifest_path = out_dir / MANIFEST_FILE
+    if manifest_path.is_file():
+        existing_manifest: object = json.loads(manifest_path.read_text(encoding="utf-8"))
+        existing_ver = existing_manifest.get("schema_version") if _is_dict(existing_manifest) else None
+        if existing_ver != SCHEMA_VERSION:
+            msg = (
+                f"refusing to overwrite {out_dir} in place: existing {MANIFEST_FILE} has "
+                f"schema_version={existing_ver!r} (expected {SCHEMA_VERSION}); archive to a new --out folder"
+            )
+            raise ValueError(msg)
+    out_oracle = out_dir / "knowledge" / ORACLE_FILE
+    if carry_expected_new_from is not None:
+        if not carry_expected_new_from.is_file():
+            msg = f"missing --carry-expected-new-from file: {carry_expected_new_from}"
+            raise FileNotFoundError(msg)
+        if out_oracle.exists():
+            msg = (
+                f"refusing --carry-expected-new-from when {out_oracle} already exists "
+                "(re-archiving without the flag preserves existing expected_new entries)"
+            )
+            raise ValueError(msg)
+    carry_path = carry_expected_new_from if carry_expected_new_from is not None else out_oracle
+    preserved_new, dropped_labels = _existing_expected_new(carry_path)
+    selected_keys = {str(s.prod_series_id) for s in specs}
+    kept_new = sum(len(preserved_new.get(k, [])) for k in selected_keys)
+    skipped_series = sorted(k for k, v in preserved_new.items() if v and k not in selected_keys)
+    if kept_new or dropped_labels or skipped_series:
+        sys.stdout.write(
+            f"Carried expected_new entries: {kept_new} kept, {len(dropped_labels)} legacy unconvertible dropped\n"
+        )
+        for label in dropped_labels:
+            sys.stdout.write(f"  dropped expected_new: {label}\n")
+        if skipped_series:
+            sys.stdout.write(f"  note: expected_new in unselected series omitted: {', '.join(skipped_series)}\n")
+    return preserved_new
+
+
 def archive_packs(
     cfg: config.Config,
     out_dir: Path,
     *,
     ml_model: str | None = None,
     specs: Sequence[SeriesSpec] = SERIES_SPECS,
-    copy_decided: bool = False,
+    carry_expected_new_from: Path | None = None,
 ) -> Manifest:
     """Archive originals, frozen metadata, frozen knowledge, and oracle.json into `out_dir` from 1 DB snapshot."""
     model_id, clip_sha = _resolve_clip_sha(cfg, ml_model)
+    preserved_new = _load_carried_expected_new(out_dir, specs, carry_expected_new_from)
     out_dir.mkdir(parents=True, exist_ok=True)
     knowledge_dir = out_dir / "knowledge"
-    preserved_new = _existing_expected_new(knowledge_dir / ORACLE_FILE)
 
     with db.read_only_snapshot(cfg) as conn:
         archived_at = db.now(conn)
-        series_rows, source_ids, fetched, files_by_series, decisions, band_images = _load_series_rows(conn, specs)
-        decided_folders = _export_knowledge(conn, knowledge_dir, clip_sha, need_decided_folders=copy_decided)
-    dst_decided = knowledge_dir / DECIDED_DIR
-    if dst_decided.exists():
-        shutil.rmtree(dst_decided)
-    if copy_decided:
-        _, missing_folders = _export_decided_folders(cfg, knowledge_dir, decided_folders)
-        if missing_folders:
-            sys.stderr.write(
-                f"Warning: {len(missing_folders)} referenced decided/ folder(s) missing: {missing_folders[:10]}\n"
-            )
-        decided_root = dst_decided
-    else:
-        decided_root = config.abs_path(cfg["paths"]["candidates"]) / DECIDED_DIR
-    resigned, unresigned = _resign_oracle_bands(decided_root, band_images)
-    if band_images:
-        sys.stdout.write(f"Band oracle entries: {resigned} re-signed, {unresigned} un-re-signed\n")
+        series_rows, source_ids, fetched, files_by_series, decisions = _load_series_rows(conn, specs)
+        _export_knowledge(conn, knowledge_dir, clip_sha)
 
     series_entries: list[SeriesEntry] = []
     packs_map: dict[str, list[int]] = {}
@@ -855,7 +827,6 @@ def archive_packs(
         "archived_at": archived_at,
         "ml_model_id": model_id,
         "clip_sha256": clip_sha,
-        "decided_archived": copy_decided,
         "packs": packs_map,
         "series": series_entries,
     }
@@ -874,18 +845,18 @@ def _check_copy_file(path: Path) -> str | None:
     return None
 
 
-def _verify_knowledge(knowledge_dir: Path, *, decided_archived: bool) -> list[str]:
-    """Verify `columns.txt` (strictly `LEGACY_TABLES`), `embedding_columns.txt`, `.copy` headers, and `oracle.json`."""
+def _verify_knowledge(knowledge_dir: Path) -> list[str]:
+    """Verify `columns.txt` (strictly `backup.TABLES`), `embedding_columns.txt`, `.copy` headers, and `oracle.json`."""
     problems: list[str] = []
     col_path = knowledge_dir / COLUMNS_FILE
     if not col_path.is_file():
         problems.append(f"missing {col_path}")
     else:
         tables = [line.partition(": ")[0] for line in col_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-        if sorted(tables) != sorted(LEGACY_TABLES):
-            problems.append(f"{col_path} tables {tables} != {list(LEGACY_TABLES)}")
+        if sorted(tables) != sorted(backup.TABLES):
+            problems.append(f"{col_path} tables {tables} != {list(backup.TABLES)}")
         problems.extend(
-            err for table in LEGACY_TABLES if (err := _check_copy_file(knowledge_dir / f"{table}.copy")) is not None
+            err for table in backup.TABLES if (err := _check_copy_file(knowledge_dir / f"{table}.copy")) is not None
         )
 
     emb_col = knowledge_dir / EMBEDDING_COLUMNS_FILE
@@ -899,10 +870,6 @@ def _verify_knowledge(knowledge_dir: Path, *, decided_archived: bool) -> list[st
             problems.append(f"invalid {emb_col}: {emb_line!r}")
     if err := _check_copy_file(emb_copy):
         problems.append(err)
-
-    decided_dir = knowledge_dir / DECIDED_DIR
-    if decided_archived and not decided_dir.is_dir():
-        problems.append(f"missing {decided_dir}")
 
     oracle_path = knowledge_dir / ORACLE_FILE
     if not oracle_path.is_file():
@@ -958,11 +925,7 @@ def verify(out_dir: Path) -> list[str]:
     raw: object = json.loads(manifest_path.read_text(encoding="utf-8"))
     if not _is_dict(raw) or raw.get("schema_version") != SCHEMA_VERSION:
         return [f"invalid manifest schema in {manifest_path}"]
-    raw_da = raw.get("decided_archived")
-    problems: list[str] = []
-    if "decided_archived" in raw and type(raw_da) is not bool:
-        problems.append(f"{manifest_path}: decided_archived must be a boolean")
-    problems.extend(_verify_knowledge(out_dir / "knowledge", decided_archived=raw_da is True))
+    problems: list[str] = _verify_knowledge(out_dir / "knowledge")
     series = raw.get("series")
     if not _is_list(series) or not series:
         return [*problems, f"{manifest_path}: empty or invalid series list"]
@@ -1055,9 +1018,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ml-model", default=None, help="override junk.ml_model for embedding export")
     parser.add_argument("--chapters", type=Path, default=None, help="JSON/YAML file of custom SeriesSpec entries")
     parser.add_argument(
-        "--copy-decided",
-        action="store_true",
-        help="also copy all referenced candidates/decided/<folder> directories into knowledge/decided/",
+        "--carry-expected-new-from",
+        type=Path,
+        default=None,
+        help="carry forward expected_new entries from an existing v1 or v2 oracle.json into the new archive",
     )
     parser.add_argument("--verify-only", action="store_true", help="only verify an existing archive")
     args = parser.parse_args(argv)
@@ -1072,7 +1036,13 @@ def main(argv: list[str] | None = None) -> int:
 
     cfg = settings.load(config.load_machine(args.config))
     specs = SERIES_SPECS if args.chapters is None else load_chapter_specs(args.chapters)
-    manifest = archive_packs(cfg, args.out, ml_model=args.ml_model, specs=specs, copy_decided=args.copy_decided)
+    manifest = archive_packs(
+        cfg,
+        args.out,
+        ml_model=args.ml_model,
+        specs=specs,
+        carry_expected_new_from=args.carry_expected_new_from,
+    )
     n_series = len(manifest["series"])
     n_chapters = sum(len(s["chapters"]) for s in manifest["series"])
     total_mb = sum(c["size_bytes"] for s in manifest["series"] for c in s["chapters"]) / 1e6

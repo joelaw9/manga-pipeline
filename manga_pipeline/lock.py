@@ -65,7 +65,9 @@ def held(
             if not conn.closed:
                 fn = "pg_advisory_unlock_shared" if shared else "pg_advisory_unlock"
                 try:
-                    conn.execute(f"SELECT {fn}(%s, hashtext(%s))", (NAMESPACE, name))
+                    conn.execute(
+                        sql.SQL("SELECT {fn}(%s, hashtext(%s))").format(fn=sql.Identifier(fn)), (NAMESPACE, name)
+                    )
                 except db.Error:
                     conn.close()
                     break

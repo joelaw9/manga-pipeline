@@ -366,16 +366,26 @@ def load_infill_audits(conn: db.Connection, dossier_id: int) -> list[InfillAudit
 
 def open_infill_audits(conn: db.Connection) -> list[tuple[int, InfillAuditRow]]:
     """Return `(published_file_id, audit)` for unanswered `infill_audit` rows on confirmed files' current dossiers."""
-    files = conn.execute(
-        """SELECT pf.id, pf.junk_dossier FROM published_file pf
-        WHERE pf.state = 'confirmed' AND pf.junk_dossier IS NOT NULL
-          AND EXISTS (SELECT 1 FROM infill_audit a WHERE a.dossier_id = pf.junk_dossier AND a.answer IS NULL)
-        ORDER BY pf.id"""
+    rows = conn.execute(
+        """SELECT pf.id, a.dossier_id, a.unit_no, a.decision_id, a.images, a.answer
+        FROM published_file pf
+        JOIN infill_audit a ON a.dossier_id = pf.junk_dossier
+        WHERE pf.state = 'confirmed' AND a.answer IS NULL
+        ORDER BY pf.id, a.unit_no"""
     ).fetchall()
-    out: list[tuple[int, InfillAuditRow]] = []
-    for pf_id, dossier_id in files:
-        out.extend((int(pf_id), row) for row in load_infill_audits(conn, int(dossier_id)) if row.answer is None)
-    return out
+    return [
+        (
+            int(r[0]),
+            InfillAuditRow(
+                dossier_id=int(r[1]),
+                unit_no=int(r[2]),
+                decision_id=None if r[3] is None else int(r[3]),
+                images=str(r[4]),
+                answer=None if r[5] is None else str(r[5]),
+            ),
+        )
+        for r in rows
+    ]
 
 
 def load_unanswered_audit(conn: db.Connection, dossier_id: int, unit_no: int) -> tuple[int | None, str]:

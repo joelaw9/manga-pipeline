@@ -14,6 +14,7 @@ from collections.abc import Collection, Mapping, Sequence
 from typing import NamedTuple
 
 from manga_pipeline import config, db, errors, images, names, workflow
+from manga_pipeline.db import sql
 from manga_pipeline.junk import decision_store, dossier_store, keys, marks
 
 _MD5_HEX = 32
@@ -350,26 +351,21 @@ def clear_files(conn: db.Connection, file_ids: Sequence[int]) -> int:
 
 def list_open(conn: db.Connection, *, series_id: int | None = None) -> list[ReachEntry]:
     """Return open `reach` entries grouped by confirmed published file, oldest `listed_at` first."""
-    base = """SELECT pf.id, pf.series_id, coalesce(s.rules_key, ''), pf.library_path,
+    extra = sql.SQL(" AND pf.series_id = %s") if series_id is not None else sql.SQL("")
+    params: tuple[int, ...] = (series_id,) if series_id is not None else ()
+    rows = conn.execute(
+        sql.SQL("""SELECT pf.id, pf.series_id, coalesce(s.rules_key, ''), pf.library_path,
                      pf.original IS NOT NULL,
                      array_agg(r.decision_id ORDER BY r.decision_id),
                      min(r.listed_at)
               FROM reach r
               JOIN published_file pf ON pf.id = r.published_file_id
-              JOIN series s ON s.id = pf.series_id"""
-    if series_id is not None:
-        rows = conn.execute(
-            base + " WHERE pf.state = 'confirmed' AND pf.series_id = %s"
-            " GROUP BY pf.id, pf.series_id, s.rules_key, pf.library_path, pf.original"
-            " ORDER BY min(r.listed_at), pf.id",
-            (series_id,),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            base + " WHERE pf.state = 'confirmed'"
-            " GROUP BY pf.id, pf.series_id, s.rules_key, pf.library_path, pf.original"
-            " ORDER BY min(r.listed_at), pf.id"
-        ).fetchall()
+              JOIN series s ON s.id = pf.series_id
+              WHERE pf.state = 'confirmed'{extra}
+              GROUP BY pf.id, pf.series_id, s.rules_key, pf.library_path, pf.original
+              ORDER BY min(r.listed_at), pf.id""").format(extra=extra),
+        params,
+    ).fetchall()
     return [
         ReachEntry(
             published_file_id=int(r[0]),
@@ -397,12 +393,15 @@ def _candidate_original_files(
     )
     candidate_ids = {pf_id for pf_id, _ in pairs}
     dossier_rows = conn.execute(
-        """SELECT DISTINCT pf.id
+        """SELECT pf.id
         FROM published_file pf
-        LEFT JOIN judged_unit ju ON ju.dossier_id = pf.junk_dossier AND ju.decision_id = %s
-        WHERE pf.state = 'confirmed' AND pf.original IS NOT NULL
-          AND (pf.junk_dossier = %s OR ju.dossier_id IS NOT NULL)""",
-        (dec.id, dossier_id),
+        WHERE pf.state = 'confirmed' AND pf.original IS NOT NULL AND pf.junk_dossier = %s
+        UNION
+        SELECT pf.id
+        FROM published_file pf
+        JOIN judged_unit ju ON ju.dossier_id = pf.junk_dossier
+        WHERE pf.state = 'confirmed' AND pf.original IS NOT NULL AND ju.decision_id = %s""",
+        (dossier_id, dec.id),
     ).fetchall()
     candidate_ids.update(int(r[0]) for r in dossier_rows)
     return {pf_id: files.with_original[pf_id] for pf_id in sorted(candidate_ids) if pf_id in files.with_original}
