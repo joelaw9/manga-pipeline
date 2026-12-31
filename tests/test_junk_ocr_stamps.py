@@ -640,46 +640,77 @@ _VIOLET_LINE = "READ THIS SERIES ONLY AT:"
 
 @budget(load="fs")
 @pytest.mark.parametrize(
-    ("size", "boxes", "mark"),
+    ("size", "boxes", "mark", "op_box"),
     [
         (
             (800, 900),
             [((145, 430, 322, 472), "luacomic.net")],
             [(73, 451), (111, 417), (140, 451), (111, 484), (361, 451)],
+            (62, 406, 374, 497),
         ),
         (
             (720, 894),
             [((110, 426, 303, 465), "luascans.com")],
             [(63, 446), (86, 421), (106, 446), (86, 472), (331, 447)],
+            (47, 409, 341, 483),
         ),
         (
             (800, 939),
             [((113, 464, 328, 494), "violetscans.org"), ((120, 451, 326, 468), _VIOLET_LINE)],
             [(1, 470), (50, 422), (100, 470), (50, 519), (386, 471)],
+            (0, 410, 401, 530),
         ),
         (
             (800, 730),
             [((74, 437, 229, 470), "rinkocomics.com")],
             [(6, 452), (63, 412), (68, 430), (37, 485), (243, 454)],
+            (0, 400, 253, 495),
         ),
         (
             (900, 1279),
             [((495, 553, 639, 584), "violetscans.org"), ((500, 544, 638, 569), _VIOLET_LINE)],
             [(426, 570), (458, 539), (490, 570), (458, 601), (672, 557)],
+            (413, 509, 691, 617),
         ),
         (
             (800, 685),
             [((102, 462, 306, 499), "violetscans.com"), ((110, 447, 299, 479), _VIOLET_LINE)],
             [(2, 459), (47, 417), (92, 459), (47, 506), (351, 484)],
+            (0, 406, 376, 538),
+        ),
+        (
+            (300, 925),
+            [((28, 387, 108, 412), "luacomic.net")],
+            [],
+            (0, 371, 136, 429),
+        ),
+        (
+            (800, 900),
+            [((622, 357, 787, 397), "rinkocomics.com")],
+            [],
+            (537, 317, 800, 425),
         ),
     ],
-    ids=["lua", "luascans", "violet", "rinkocomics", "violet-org-tilted", "violet-com-tilted"],
+    ids=[
+        "lua",
+        "luascans",
+        "violet",
+        "rinkocomics",
+        "violet-org-tilted",
+        "violet-com-tilted",
+        "lua-small",
+        "rinkocomics-tall",
+    ],
 )
 def test_shape_mask_holds_the_mark_and_spares_the_corner_beside_its_logo(
-    tmp_path: Path, size: tuple[int, int], boxes: list[ocr.TextBox], mark: list[tuple[int, int]]
+    tmp_path: Path, size: tuple[int, int], boxes: list[ocr.TextBox], mark: list[tuple[int, int]], op_box: images.Box
 ):
-    """The mask of a real stamp holds its logo's left, top, right and bottom and its arrow tip, 4 px clear."""
+    """The mask of a real stamp holds its logo's left, top, right and bottom and its arrow tip, 4 px clear.
+
+    Its box follows from the site's level line height and clearance, 8 px at least.
+    """
     m, painted = _shape_paint(tmp_path, size, boxes)
+    assert m.box == op_box, "the outline, its clearance and its growth for a tall address"
     for x, y in mark:
         around = [(x, y), (max(0, x - 4), y), (x + 4, y), (x, y - 4), (x, y + 4)]
         assert all(painted[py, px] for px, py in around), f"the mark's point {(x, y)} is not 4 px inside the mask"
@@ -688,10 +719,21 @@ def test_shape_mask_holds_the_mark_and_spares_the_corner_beside_its_logo(
 
 
 @budget(load="fs")
+def test_shape_cut_by_the_page_side_has_its_box_cut_to_the_mask(tmp_path: Path):
+    """A logo whose middle lies off the page leaves no unpainted rows in the op's box."""
+    m, painted = _shape_paint(tmp_path, (800, 900), [((10, 430, 187, 472), "luacomic.net")])
+    assert m.box == (0, 415, 239, 487)
+    assert painted[m.box[1]].any(), "the box's first row"
+    assert painted[m.box[3] - 1].any(), "the box's last row"
+
+
+@budget(load="fs")
 def test_shape_is_placed_by_the_site_name_and_holds_the_whole_address(tmp_path: Path):
     """After `https://www.` the logo's place is left of the site's name, and the letters before it are painted too."""
     m, painted = _shape_paint(tmp_path, (800, 1200), [((300, 200, 540, 226), "https://www.luascans.com")])
     assert painted[200:226, 300:540].all(), "the whole address"
+    assert painted[192:234, 292:300].all(), "8 px beside the address"
+    assert not painted[:, 291].any(), "no more than 8 px beside the address"
     logo_top = np.flatnonzero(painted[m.box[1]])
     assert abs(logo_top.mean() - 404) <= 1, "the logo's middle, 1.6 character widths left of the site's name at 420"
 
