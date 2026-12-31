@@ -7,6 +7,7 @@ import zipfile
 from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
+from typing import NamedTuple
 
 import numpy as np
 import pytest
@@ -252,6 +253,71 @@ def test_a_place_is_the_page_and_box_blank_takes(site, tmp_path):
     assert max(picture.size) <= groups.SHEET_LONG_EDGE
     assert picture.width * picture.height <= groups.SHEET_PIXELS
     assert not (work / "x").exists(), "the file's pages are removed"
+
+
+BANNER_TOP, BANNER_END = (150, 700, 250, 720), (150, 760, 250, 780)
+BLUE = (0, 0, 255)
+
+
+class Banner(NamedTuple):
+    """1 page's site lines (red), its other line (blue) with that line's text, and the place's box."""
+
+    site_lines: tuple[tuple[int, int, int, int], ...]
+    other: tuple[int, int, int, int]
+    text: str
+    expected: tuple[int, int, int, int]
+
+
+WIDE_LINE = "BY READING THE SERIES ON OUR"
+BANNER = (150, 700, 250, 780)
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        Banner((BANNER_TOP, BANNER_END), (100, 730, 300, 750), WIDE_LINE, (100, 700, 300, 780)),
+        Banner((BANNER_TOP, BANNER_END), (100, 660, 300, 680), WIDE_LINE, BANNER),
+        Banner((BANNER_TOP, BANNER_END), (100, 800, 300, 820), WIDE_LINE, BANNER),
+        Banner((BANNER_TOP, BANNER_END), (300, 730, 380, 750), "AND COME", BANNER),
+        Banner((BANNER_TOP, BANNER_END), (100, 730, 300, 750), "ORIGINAL WORK BY SOMEONE", BANNER),
+        Banner(((150, 700, 239, 740),), (240, 710, 350, 730), "AND COME", (150, 700, 239, 740)),
+    ],
+    ids=["between", "above", "below", "other columns", "suppressed", "beside a 1-line stamp"],
+)
+@budget(load="db")
+def test_a_place_grows_only_over_a_line_between_2_site_lines(site, tmp_path, monkeypatch, case: Banner):
+    page = marked(3)
+    x0, y0, x1, y1 = case.other
+    page[y0:y1, x0:x1] = BLUE
+    for x0, y0, x1, y1 in case.site_lines:
+        page[y0:y1, x0:x1] = RED
+    cbz = config.abs_path(site.cfg["paths"]["library"]) / "Alpha" / "Alpha.cbz"
+    write_cbz(cbz, [("001.png", art(2)), ("002.png", page), ("003.png", art(4))])
+
+    def read(arr):
+        lines = []
+        for channel, line in ((0, SITE_LINE), (2, case.text)):
+            off = [c for c in range(3) if c != channel]
+            hit = (arr[..., channel] > 200) & (arr[..., off] < 60).all(axis=-1)
+            rows = np.flatnonzero(hit.any(axis=1))
+            for r in np.split(rows, np.flatnonzero(np.diff(rows) > 1) + 1):
+                if len(r):
+                    xs = np.flatnonzero(hit[r].any(axis=0))
+                    lines.append(((int(xs[0]), int(r[0]), int(xs[-1]) + 1, int(r[-1]) + 1), line))
+        return lines
+
+    monkeypatch.setattr(ocr, "_new_reader", lambda _device, _model_dir: read)
+    real = ocr.is_suppressed
+    monkeypatch.setattr(ocr, "is_suppressed", lambda line, words: line.startswith("ORIGINAL") or real(line, words))
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with closing(db.connect(site.cfg)) as conn:
+        fid = publish(conn, site.cfg, cbz)
+        key = key_of_red(cbz, tmp_path, "pages")
+        (found,) = locate.locate(site.cfg, conn, [item(fid, key)], tmp_path / "work", dest)
+    (place,) = found.places
+    assert np.abs(np.subtract(place.box, case.expected)).max() <= 3
+    assert not found.covered_by
 
 
 @budget(load="db")
@@ -828,6 +894,14 @@ def test_place_lines_emits_enriched_cues_and_omits_defaults():
             " picture=p-4.png"
         )
     ]
+    read_original = locate.Found((oversized_p,), 1, is_strip=False, reason=None, from_original=True)
+    (wide,) = resolve_run.place_lines(read_original, one_file=True)
+    assert "max_infill_box=240x140 (padded_area<=19200) wide_infill_box=360x140 (padded_area<=40000) picture" in wide
+    for lines in (
+        resolve_run.place_lines(read_original),
+        resolve_run.place_lines(read_original._replace(from_original=False), one_file=True),
+    ):
+        assert "wide_infill_box" not in lines[0], "only for a mark in 1 file that has its original"
     assert resolve_run.place_lines(locate.Found((over_area_p,), 1, is_strip=False, reason=None)) == [
         (
             "  place: page=7 box=20,20,200,120 page_size=400x1200 ring=99% (plain)"

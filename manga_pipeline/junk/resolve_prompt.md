@@ -60,6 +60,10 @@ This is a non-interactive headless run: never ask whether to continue, and proce
      `--shape`, else `cut`, plain `blank` on plain ground, or `no_safe_geometry`.
    - `max_infill_box=MWxMH (padded_area<=A)`: maximum padded infill box width, height, and masked pixel area on that page
      (`blank --infill` pads +8 px per side, so keep the named box <= `(MW-16)x(MH-16)` away from page edges).
+   - `wide_infill_box=MWxMH (padded_area<=A)`: shown only for a mark in 1 file. `blank --infill` accepts a box up to this
+     size, but paints ONLY the page it is cut from: give `FILE_ID:PAGE` and `--resolves`. Box the whole banner, all
+     its lines. LaMa redraws much more art here: judge the preview harder, and on any smear, ghost letter, or lost
+     face, speech or line art record `no_safe_geometry`.
    - `strip_unit_rows=A:B` / `unit_rows=A:B`: enclosing unit's row span (`strip_unit_rows` in strip rows, `unit_rows` in
      native page rows on `pages` series).
    Rows come in 2 kinds, and mixing them up cuts story art:

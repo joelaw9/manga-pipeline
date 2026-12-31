@@ -36,6 +36,9 @@ INFILL_MIN_PAGE_DIM = 32
 INFILL_MAX_W_FRAC = 0.60
 INFILL_MAX_H_FRAC = 0.35
 INFILL_MAX_AREA_FRAC = 0.12
+# An exact template (badges.Badge.exact) paints only a page whose preview was judged:
+EXACT_MAX_W_FRAC = 0.90
+EXACT_MAX_AREA_FRAC = 0.25
 CUT_BLANK_TOL = badges.MASK_TOL  # JPEG ringing tolerance outside remembered-cut search mask
 BLANK_STD = 3
 BLANK_INK = 40
@@ -122,25 +125,29 @@ def _infill_bounds_error(w_img: int, h_img: int, paint_box: tuple[int, int, int,
     return None
 
 
-def infill_limits(w_img: int, h_img: int) -> tuple[int, int, int] | None:
-    """Return `(max_w, max_h, max_area)` px limits for LaMa infill on a `w_img x h_img` page, or None if too small."""
+def infill_limits(w_img: int, h_img: int, *, exact: bool = False) -> tuple[int, int, int] | None:
+    """Return `(max_w, max_h, max_area)` px limits for LaMa infill on a `w_img x h_img` page, or None if too small.
+
+    exact: the limits of an exact template.
+    """
     if h_img < INFILL_MIN_PAGE_DIM or w_img < INFILL_MIN_PAGE_DIM:
         return None
-    max_w = math.floor(INFILL_MAX_W_FRAC * w_img)
+    max_w = math.floor((EXACT_MAX_W_FRAC if exact else INFILL_MAX_W_FRAC) * w_img)
     max_h = math.floor(min(INFILL_MAX_H_FRAC * w_img, h_img - 1))
-    max_area = math.floor(INFILL_MAX_AREA_FRAC * min(w_img * w_img, w_img * h_img))
+    max_area = math.floor((EXACT_MAX_AREA_FRAC if exact else INFILL_MAX_AREA_FRAC) * min(w_img * w_img, w_img * h_img))
     return max_w, max_h, max_area
 
 
-def _infill_size_error(w_img: int, h_img: int, bw: int, bh: int, mask_px: int) -> str | None:
+def _infill_size_error(page: tuple[int, int], bw: int, bh: int, mask_px: int, *, exact: bool) -> str | None:
     if mask_px == 0:
         return "empty infill mask"
-    limits = infill_limits(w_img, h_img)
+    limits = infill_limits(*page, exact=exact)
     if limits is None:
-        return f"page too small for infill ({w_img}x{h_img} < {INFILL_MIN_PAGE_DIM})"
+        return f"page too small for infill ({page[0]}x{page[1]} < {INFILL_MIN_PAGE_DIM})"
     max_w, max_h, max_area = limits
     if bw > max_w:
-        return f"infill width {bw}px exceeds {INFILL_MAX_W_FRAC:.0%} of page width ({max_w}px)"
+        share = EXACT_MAX_W_FRAC if exact else INFILL_MAX_W_FRAC
+        return f"infill width {bw}px exceeds {share:.0%} of page width ({max_w}px)"
     if bh > max_h:
         return f"infill height {bh}px exceeds limit ({max_h}px)"
     if mask_px > max_area:
@@ -153,6 +160,8 @@ def infill_safety_for_size(
     h_img: int,
     paint_box: tuple[int, int, int, int],
     paint_mask_str: str,
+    *,
+    exact: bool = False,
 ) -> tuple[bool, str | None]:
     """Validate LaMa geometry bounds and exterior contour presence from page dimensions alone.
 
@@ -164,7 +173,7 @@ def infill_safety_for_size(
         return False, bounds_err
     x0, y0, x1, y1 = paint_box
     paint_mask = images.mask_of(paint_mask_str, paint_box)
-    size_err = _infill_size_error(w_img, h_img, x1 - x0, y1 - y0, int(paint_mask.sum()))
+    size_err = _infill_size_error((w_img, h_img), x1 - x0, y1 - y0, int(paint_mask.sum()), exact=exact)
     if size_err is not None:
         return False, size_err
 
@@ -219,10 +228,12 @@ def infill_safety(
     rgb: NDArray[np.uint8],
     paint_box: tuple[int, int, int, int],
     paint_mask_str: str,
+    *,
+    exact: bool = False,
 ) -> tuple[bool, str | None]:
     """Validate LaMa geometry bounds and exterior contour presence for an `infill` overlay."""
     h_img, w_img = rgb.shape[:2]
-    return infill_safety_for_size(w_img, h_img, paint_box, paint_mask_str)
+    return infill_safety_for_size(w_img, h_img, paint_box, paint_mask_str, exact=exact)
 
 
 def cut_rows_blank_outside_mask(
@@ -339,7 +350,7 @@ def _art_paint_rejection(
         return "paint mask does not cover search mask"
     if determiner == decision_store.ML:
         return "infill is disallowed for ML decisions"
-    ok, why = infill_safety(rgb, p["box"], p["mask"])
+    ok, why = infill_safety(rgb, p["box"], p["mask"], exact=tpl.badge.exact)
     if not ok:
         return why or "infill safety check failed"
     return None

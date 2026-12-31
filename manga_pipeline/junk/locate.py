@@ -3,8 +3,9 @@
 A worklist item holds a key and a published file, not a position. Each item's sample file is cut into units again,
 every unit matching the item is read with the primary OCR, and the lines naming a site are checked against the series'
 active search templates (filtering out lines already covered); remaining lines become places: a page, a box in that
-page's own pixels and a picture. When every matching unit has site lines and all are covered, no pictures are drawn and
-`covered_by` lists the covering decision IDs. `locate.py` changes no decision.
+page's own pixels, grown over the banner's other lines between them, and a picture. When every matching unit has site
+lines and all are covered, no pictures are drawn and `covered_by` lists the covering decision IDs. `locate.py` changes
+no decision.
 """
 
 import logging
@@ -83,6 +84,21 @@ class _File(NamedTuple):
     removed_by_page: Mapping[int, Sequence[tuple[int, int]]]
 
 
+class _UnitLine(NamedTuple):
+    """1 text line projected onto a page, and the canvas rows of the unit it was read in."""
+
+    span: canvas.PageBox
+    unit_rows: strip.Rows
+
+
+class _UnitText(NamedTuple):
+    """The unsuppressed text lines of an item's units: those naming a site, the others, and if any unit had no site."""
+
+    site: list[_UnitLine]
+    other: list[_UnitLine]
+    missing_site: bool
+
+
 class _Region(NamedTuple):
     """1 applicable search-template region on a native page (`mask=None` covers the full `box`)."""
 
@@ -119,6 +135,38 @@ def join_spans(cv: canvas.Canvas, spans: Sequence[canvas.PageBox]) -> list[canva
         (ax0, ay0, ax1, ay1), (bx0, by0, bx1, by1) = out[near].box, span.box
         out[near] = canvas.PageBox(span.pos, span.page, (min(ax0, bx0), min(ay0, by0), max(ax1, bx1), max(ay1, by1)))
     return out
+
+
+def _grown(span: canvas.PageBox, site: Sequence[_UnitLine], other: Sequence[_UnitLine]) -> canvas.PageBox:
+    """Return a place grown over the text lines that name no site but lie between 2 of its site lines.
+
+    A banner's widest line often names no site. Such a line shares columns with the place, and site lines of its own
+    unit end above its middle and start below it, so dialogue beside a 1-line stamp never joins.
+    """
+    x0, y0, x1, y1 = span.box
+    own = [
+        s
+        for s in site
+        if s.span.pos == span.pos
+        and x0 <= s.span.box[0]
+        and s.span.box[2] <= x1
+        and y0 <= s.span.box[1]
+        and s.span.box[3] <= y1
+    ]
+    boxes = [span.box]
+    for line in other:
+        lx0, ly0, lx1, ly1 = line.span.box
+        if line.span.pos != span.pos or min(lx1, x1) <= max(lx0, x0):
+            continue
+        mid = (ly0 + ly1) / 2
+        unit = [s.span.box for s in own if s.unit_rows == line.unit_rows]
+        if any(b[3] <= mid for b in unit) and any(b[1] >= mid for b in unit):
+            boxes.append(line.span.box)
+    return canvas.PageBox(
+        span.pos,
+        span.page,
+        (min(b[0] for b in boxes), min(b[1] for b in boxes), max(b[2] for b in boxes), max(b[3] for b in boxes)),
+    )
 
 
 def _page_regions(cv: canvas.Canvas, pos: int, series_key: str, cov_ctx: _CoverageCtx) -> tuple[_Region, ...]:
@@ -257,29 +305,27 @@ def _open(cfg: config.Config, conn: db.Connection, file_id: int, work: Path) -> 
     return _File(seg, pages.indexes, from_original, removed_by_page)
 
 
-def _projected_site_lines(
-    cfg: config.Config,
-    cv: canvas.Canvas,
-    units: Sequence[segment.Unit],
-) -> tuple[list[tuple[canvas.PageBox, strip.Rows]], bool]:
-    """Read OCR site lines across `units`, returning `(projected_box, unit_rows)` pairs and if any unit had none."""
-    projected: list[tuple[canvas.PageBox, strip.Rows]] = []
+def _projected_lines(cfg: config.Config, cv: canvas.Canvas, units: Sequence[segment.Unit]) -> _UnitText:
+    """Read the units' unsuppressed text lines, projected onto their pages."""
+    words = cfg["junk"]
+    site: list[_UnitLine] = []
+    other: list[_UnitLine] = []
     missing_site = False
     for unit in units:
         top, end = unit["rows"]
-        read = ocr.boxes(canvas.render_rows(cv, top, end), cfg["junk"]["ocr_device"], ocr.models_dir(cfg))
-        hits = [(x0, y0 + top, x1, y1 + top) for (x0, y0, x1, y1), line in read if _names_site(line, cfg["junk"])]
-        unit_proj = [s for line in hits for s in canvas.box_to_pages(cv, line, min_share=SLIVER_SHARE)]
-        if not unit_proj:
-            missing_site = True
-            continue
-        projected.extend((s, (top, end)) for s in unit_proj)
-    return projected, missing_site
+        found = len(site)
+        for (x0, y0, x1, y1), line in ocr.boxes(
+            canvas.render_rows(cv, top, end), words["ocr_device"], ocr.models_dir(cfg)
+        ):
+            if ocr.is_suppressed(line, words):
+                continue
+            spans = canvas.box_to_pages(cv, (x0, y0 + top, x1, y1 + top), min_share=SLIVER_SHARE)
+            (site if _names_site(line, words) else other).extend(_UnitLine(s, (top, end)) for s in spans)
+        missing_site = missing_site or len(site) == found
+    return _UnitText(site, other, missing_site)
 
 
-def _span_unit_rows(
-    cv: canvas.Canvas, span: canvas.PageBox, items: Sequence[tuple[canvas.PageBox, strip.Rows]]
-) -> strip.Rows | None:
+def _span_unit_rows(cv: canvas.Canvas, span: canvas.PageBox, items: Sequence[_UnitLine]) -> strip.Rows | None:
     sx0, sy0, sx1, sy1 = span.box
     rows = [
         ur
@@ -308,16 +354,16 @@ def _place_ring_frac(rgb: NDArray[np.uint8], box: Box) -> float:
 
 
 def _filter_dossier_removed(
-    projected: Sequence[tuple[canvas.PageBox, strip.Rows]],
+    projected: Sequence[_UnitLine],
     file: _File,
-) -> list[tuple[canvas.PageBox, strip.Rows]]:
+) -> list[_UnitLine]:
     if not file.removed_by_page:
         return list(projected)
     return [
         entry
         for entry in projected
         if not cut.range_covered(
-            entry[0].box[1], entry[0].box[3], file.removed_by_page.get(file.indexes[entry[0].page], ())
+            entry.span.box[1], entry.span.box[3], file.removed_by_page.get(file.indexes[entry.span.page], ())
         )
     ]
 
@@ -325,19 +371,19 @@ def _filter_dossier_removed(
 def _filter_template_covered(
     cv: canvas.Canvas,
     series_key: str,
-    projected: Sequence[tuple[canvas.PageBox, strip.Rows]],
+    projected: Sequence[_UnitLine],
     cov_ctx: _CoverageCtx,
-) -> tuple[list[tuple[canvas.PageBox, strip.Rows]], tuple[int, ...]]:
+) -> tuple[list[_UnitLine], tuple[int, ...]]:
     if not cov_ctx.templates_by_key.get(series_key):
         return list(projected), ()
-    uncovered: list[tuple[canvas.PageBox, strip.Rows]] = []
+    uncovered: list[_UnitLine] = []
     covering_ids: set[int] = set()
-    for s, ur in projected:
-        ids = _covering_ids(s.box, _page_regions(cv, s.pos, series_key, cov_ctx))
+    for line in projected:
+        ids = _covering_ids(line.span.box, _page_regions(cv, line.span.pos, series_key, cov_ctx))
         if ids:
             covering_ids.update(ids)
         else:
-            uncovered.append((s, ur))
+            uncovered.append(line)
     return uncovered, tuple(sorted(covering_ids))
 
 
@@ -353,20 +399,20 @@ def _find(
     if not units:
         return _not_found("no unit of its file matches its key")
     cv = file.seg.cv
-    projected, missing_site = _projected_site_lines(cfg, cv, units)
-    if not projected:
+    text = _projected_lines(cfg, cv, units)
+    if not text.site:
         return _not_found("no text line of its unit names a site")
-    projected = _filter_dossier_removed(projected, file)
+    projected = _filter_dossier_removed(text.site, file)
     if not projected:
         reason = (
             "no text line of another matching unit names a site"
-            if missing_site
+            if text.missing_site
             else "all site lines are already removed in its file's current dossier"
         )
         return _not_found(reason)
     uncovered, covering_ids = _filter_template_covered(cv, item.series_key, projected, cov_ctx)
     if not uncovered:
-        if missing_site:
+        if text.missing_site:
             return _not_found("no text line of another matching unit names a site")
         return Found(
             (),
@@ -376,9 +422,10 @@ def _find(
             covered_by=covering_ids,
             from_original=file.from_original,
         )
-    spans = join_spans(cv, [s for s, _ in uncovered])
+    spans = join_spans(cv, [line.span for line in uncovered])
     out: list[Place] = []
-    for n, span in enumerate(spans[:MAX_PLACES], 1):
+    for n, joined in enumerate(spans[:MAX_PLACES], 1):
+        span = _grown(joined, uncovered, text.other)
         p = cv.pages[span.pos]
         sy = p["th"] / p["h"]
         rows = (p["top"] + math.floor(span.box[1] * sy), p["top"] + min(p["th"], math.ceil(span.box[3] * sy)))
@@ -395,7 +442,7 @@ def _find(
                 page_size=(p["w"], p["h"]),
                 ring_frac=_place_ring_frac(rgb, span.box),
                 infill_limits=outcome.infill_limits(p["w"], p["h"]),
-                unit_rows=_span_unit_rows(cv, span, uncovered),
+                unit_rows=_span_unit_rows(cv, joined, uncovered),
             )
         )
     return Found(tuple(out), len(spans), cv.layout == "strip", None, from_original=file.from_original)

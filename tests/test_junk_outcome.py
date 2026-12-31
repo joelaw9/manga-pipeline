@@ -182,6 +182,27 @@ def test_mask_edge_ink_detects_plain_crossing_and_ignores_clean_art_and_empty_ri
 
 
 @budget(load="pure")
+def test_exact_limits_are_wider_in_width_and_area_only():
+    w, h = 1000, 3000
+    assert outcome.infill_limits(w, h) == (600, 350, 120_000)
+    assert outcome.infill_limits(w, h, exact=True) == (900, 350, 250_000)
+
+    def safe(bw: int, bh: int, *, exact: bool) -> tuple[bool, str | None]:
+        return outcome.infill_safety_for_size(
+            w, h, (10, 10, 10 + bw, 10 + bh), images.mask_text(np.ones((bh, bw), bool)), exact=exact
+        )
+
+    assert safe(900, 200, exact=True) == (True, None)
+    assert not safe(900, 200, exact=False)[0]
+    ok, why = safe(901, 200, exact=True)
+    assert not ok
+    assert why is not None
+    assert "90%" in why, "the refusal names the limit used"
+    assert not safe(900, 300, exact=True)[0], "over the area"
+    assert not safe(300, 351, exact=True)[0], "over the height"
+
+
+@budget(load="pure")
 def test_infill_limits_matches_infill_safety_for_size_boundaries():
     """`infill_limits` returns None under 32 px and exact floor boundaries matching `infill_safety_for_size`."""
     assert outcome.infill_limits(31, 100) is None

@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 from manga_pipeline import config, db, errors, pause, workflow
-from manga_pipeline.junk import badges, locate, question_store, reach, resolver_store, review_run
+from manga_pipeline.junk import badges, locate, outcome, question_store, reach, resolver_store, review_run
 
 log = logging.getLogger(__name__)
 
@@ -158,8 +158,33 @@ def _read_target_hint(dec_dir: Path, sample_chapter_id: int | None, sample_file_
     return _format_hint(hint, sample_chapter_id, sample_file_id)
 
 
-def place_lines(found: locate.Found) -> list[str]:
-    """Return an item's manifest lines on where its mark lies."""
+def _exceeds(p: locate.Place, limits: tuple[int, int, int]) -> bool:
+    """Return whether the place's box, padded as `blank --infill` pads it, passes `limits`."""
+    if p.page_size is None:
+        return False
+    x0, y0, x1, y1 = p.box
+    w = min(p.page_size[0], x1 + badges.SOLID_PAD) - max(0, x0 - badges.SOLID_PAD)
+    h = min(p.page_size[1], y1 + badges.SOLID_PAD) - max(0, y0 - badges.SOLID_PAD)
+    return w > limits[0] or h > limits[1] or w * h > limits[2]
+
+
+def _infill_parts(p: locate.Place, limits: tuple[int, int, int], *, wide: bool) -> list[str]:
+    """Return a place's size and infill limits; wide: also those of a paint its previewed page alone may get."""
+    x0, y0, x1, y1 = p.box
+    size_note = " (exceeds single-box --infill)" if _exceeds(p, limits) else ""
+    out = [
+        f"box_size={x1 - x0}x{y1 - y0}{size_note}",
+        f"max_infill_box={limits[0]}x{limits[1]} (padded_area<={limits[2]})",
+    ]
+    exact = None if p.page_size is None or not wide else outcome.infill_limits(*p.page_size, exact=True)
+    if exact is not None:
+        too_big = " (box exceeds it)" if _exceeds(p, exact) else ""
+        out.append(f"wide_infill_box={exact[0]}x{exact[1]} (padded_area<={exact[2]}){too_big}")
+    return out
+
+
+def place_lines(found: locate.Found, *, one_file: bool = False) -> list[str]:
+    """Return an item's manifest lines on where its mark lies; one_file: no other file holds the mark."""
     if found.reason is not None:
         return [f"  place: not found ({found.reason})"]
     out: list[str] = []
@@ -177,18 +202,7 @@ def place_lines(found: locate.Found) -> list[str]:
             )
             parts.append(f"ring={math.floor(100 * p.ring_frac)}% ({note})")
         if p.infill_limits is not None:
-            x0, y0, x1, y1 = p.box
-            bw, bh = x1 - x0, y1 - y0
-            mw, mh, area = p.infill_limits
-            exceeds = False
-            if p.page_size is not None:
-                pw, ph = p.page_size
-                px0, py0 = max(0, x0 - badges.SOLID_PAD), max(0, y0 - badges.SOLID_PAD)
-                px1, py1 = min(pw, x1 + badges.SOLID_PAD), min(ph, y1 + badges.SOLID_PAD)
-                exceeds = (px1 - px0) > mw or (py1 - py0) > mh or (px1 - px0) * (py1 - py0) > area
-            size_note = " (exceeds single-box --infill)" if exceeds else ""
-            parts.append(f"box_size={bw}x{bh}{size_note}")
-            parts.append(f"max_infill_box={mw}x{mh} (padded_area<={area})")
+            parts += _infill_parts(p, p.infill_limits, wide=one_file and found.from_original)
         if p.unit_rows is not None:
             key = "strip_unit_rows" if found.is_strip else "unit_rows"
             parts.append(f"{key}={p.unit_rows[0]}:{p.unit_rows[1]}")
@@ -221,7 +235,7 @@ def build_manifest(
                 lines.append(f"  decided_context: {dec_dir / 'context.png'}")
                 if (target := _read_target_hint(dec_dir, it.sample_chapter_id, it.sample_file_id)) is not None:
                     lines.append(f"  target: {target}")
-            lines += place_lines(found)
+            lines += place_lines(found, one_file=len(it.file_ids) == 1)
     return "\n".join(lines)
 
 
@@ -370,7 +384,7 @@ def _run_session(cfg: config.Config, conn: db.Connection, session: _SessionCtx) 
         status = f"ok: {recorded} already covered" + (f" ({skipped_stale} stale skipped)" if skipped_stale else "")
         return _SessionResult(status, unreachable=False, scope_items=(), had_stale=had_stale)
     scope_items = tuple(
-        resolver_store.ScopeItem(idx, it.series_key, it.key_kind, it.key_value, it.decision_id)
+        resolver_store.ScopeItem(idx, it.series_key, it.key_kind, it.key_value, it.decision_id, len(it.file_ids))
         for idx, (it, _) in enumerate(remaining, 1)
     )
     resolver_store.write_scope(resolve_dir, resolve_id, [it.series_key for it, _ in remaining], scope_items)
