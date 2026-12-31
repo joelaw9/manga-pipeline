@@ -57,6 +57,7 @@ from manga_pipeline.convert import tools as convert_tools
 from manga_pipeline.convert import vship as convert_vship
 from manga_pipeline.db import sql
 from manga_pipeline.junk import (
+    backup,
     decision_store,
     dossier_store,
     marks,
@@ -68,7 +69,7 @@ from manga_pipeline.junk import (
 from manga_pipeline.metadata import human as metadata_human
 from manga_pipeline.metadata import ids as metadata_ids
 from scripts import archive_regression_packs as archiver
-from scripts import convert_decisions, junk_journal
+from scripts import junk_journal
 
 from tests import real_load_machine
 from tests.builders import settle as settle_mtime
@@ -92,16 +93,6 @@ MAX_EXPORT_ROUNDS = 3
 MIN_STRIP_HEIGHT_PX = 1500
 DEFAULT_REPORT_DIR = config.ROOT / "state" / "e2e-reports"
 STATE_FILE = "e2e_state.json"
-
-_LEGACY_KEY_KIND: dict[str, str] = {
-    "page": "signature",
-    "block": "signature",
-    "band": "signature",
-    "piece": "signature",
-    "probe": "signature",
-    "logo": "template",
-    "badge": "template",
-}
 
 
 class E2EAssertionError(AssertionError):
@@ -136,7 +127,6 @@ class RunOptions:
     resume_dir: Path | None = None
     journal_path: Path | None = None
     export_journal_path: Path | None = None
-    decided_dir: Path | None = None
     db_name: str | None = None
     enforce_network_guard: bool = True
     max_process_rounds: int = MAX_PROCESS_ROUNDS
@@ -330,54 +320,27 @@ def drop_database(cfg: config.MachineConfig) -> None:
         conn.execute(sql.SQL("DROP DATABASE IF EXISTS {}").format(sql.Identifier(db_name)))
 
 
-def restore_legacy(conn: db.Connection, folder: Path) -> dict[str, int]:
-    """Copy a pack's legacy junk_* tables into the empty tables; return each table's row count."""
-    tables = archiver.LEGACY_TABLES
-    col_path = folder / archiver.COLUMNS_FILE
-    if not col_path.is_file():
-        msg = f"{folder} is no legacy junk backup: it holds no {archiver.COLUMNS_FILE}"
-        raise errors.Refused(msg)
-    wanted: dict[str, list[str]] = {}
-    for line in col_path.read_text(encoding="utf-8").splitlines():
-        table, _, names = line.partition(": ")
-        wanted[table] = names.split(", ")
-    if sorted(wanted) != sorted(tables) or any(not (folder / f"{t}.copy").is_file() for t in tables):
-        msg = f"{folder} is no legacy junk backup of {', '.join(tables)}"
-        raise errors.Refused(msg)
-    with db.transaction(conn):
-        for table in tables:
-            if conn.execute(sql.SQL("SELECT 1 FROM {} LIMIT 1").format(sql.Identifier(table))).fetchone():
-                msg = f"{table} holds rows: legacy backup restores only into empty tables"
-                raise errors.Refused(msg)
-        counts: dict[str, int] = {}
-        for table in tables:
-            query = sql.SQL("COPY {} ({}) FROM STDIN (FORMAT binary)").format(
-                sql.Identifier(table), sql.SQL(", ").join(map(sql.Identifier, wanted[table]))
-            )
-            with (folder / f"{table}.copy").open("rb") as src, conn.cursor().copy(query) as copy:
-                while data := src.read(1 << 20):
-                    copy.write(data)
-            counts[table] = db.one_row(conn, sql.SQL("SELECT count(*) FROM {}").format(sql.Identifier(table)), ())[0]
-        for table in ("junk_act", "junk_decision"):
-            conn.execute(
-                sql.SQL("SELECT setval(pg_get_serial_sequence(%s, 'id'), max(id)) FROM {} HAVING count(*) > 0").format(
-                    sql.Identifier(table)
-                ),
-                (table,),
-            )
-    return counts
+def check_manifest_version(manifest: Mapping[str, Any], path: Path) -> None:
+    """Raise ValueError when `manifest` is not at `archiver.SCHEMA_VERSION`."""
+    got = manifest.get("schema_version")
+    if got != archiver.SCHEMA_VERSION:
+        msg = (
+            f"{path}: unsupported schema_version {got!r} (expected {archiver.SCHEMA_VERSION}); "
+            "re-archive with `python -m scripts.archive_regression_packs --out <new_folder> "
+            "--carry-expected-new-from <old_folder>/knowledge/oracle.json`"
+        )
+        raise ValueError(msg)
 
 
-def restore_and_convert(
+def restore_knowledge(
     conn: db.Connection,
     knowledge_dir: Path,
-    decided_read_root: Path,
     strip_rules_keys: Sequence[str],
     *,
     keep_series_decisions: bool = False,
 ) -> dict[str, int]:
-    """Restore legacy tables + embeddings, run `convert_decisions.convert` reading `decided_read_root`, and strip."""
-    counts = restore_legacy(conn, knowledge_dir)
+    """Restore v2 knowledge tables via `backup.restore` plus `embedding.copy`, then strip target series."""
+    counts = backup.restore(conn, knowledge_dir)
 
     emb_col_path = knowledge_dir / archiver.EMBEDDING_COLUMNS_FILE
     emb_copy_path = knowledge_dir / archiver.EMBEDDING_COPY_FILE
@@ -395,8 +358,6 @@ def restore_and_convert(
         with emb_copy_path.open("rb") as src, conn.cursor().copy(query) as copy:
             while chunk := src.read(1 << 20):
                 copy.write(chunk)
-
-    conv_report = convert_decisions.convert(conn, decided_read_root)
 
     keys = list(strip_rules_keys)
     with db.transaction(conn):
@@ -423,7 +384,6 @@ def restore_and_convert(
             conn.execute("DELETE FROM sighting WHERE series_key = ANY(%s)", (keys,))
             conn.execute("DELETE FROM repeating_key WHERE series_key = ANY(%s)", (keys,))
 
-        counts["converted_decisions"] = conv_report.converted_decisions
         counts["embedding"] = int(db.one_row(conn, "SELECT count(*) FROM embedding", ())[0])
         counts["decision"] = int(db.one_row(conn, "SELECT count(*) FROM decision", ())[0])
     return counts
@@ -745,19 +705,11 @@ def _run_part(cfg: config.Config, part_module: Any, fakes: _Fakes) -> None:
 
 
 def _oracle_key_kind(dec: Mapping[str, Any]) -> str:
-    if isinstance(dec.get("key_kind"), str):
-        return str(dec["key_kind"])
-    raw = str(dec.get("kind", ""))
-    return _LEGACY_KEY_KIND.get(raw, raw)
+    return str(dec.get("key_kind", ""))
 
 
 def _oracle_nature(dec: Mapping[str, Any]) -> str:
-    if isinstance(dec.get("nature"), str):
-        return str(dec["nature"])
-    raw = str(dec.get("verdict", ""))
-    if raw == "keep":
-        return "content"
-    return raw
+    return str(dec.get("nature", ""))
 
 
 def keys_match(key_kind: str, a: str, b: str) -> bool:
@@ -803,7 +755,7 @@ def match_oracle_question(
     for bucket in ("expected_new", "series_decisions", "series_ml_decisions"):
         for dec in ser_oracle.get(bucket, []):
             d_kk = _oracle_key_kind(dec)
-            d_kv = str(dec.get("resigned_key") or dec.get("key", ""))
+            d_kv = str(dec.get("key", ""))
             if any(kk == d_kk and keys_match(kk, d_kv, kv) for kk, kv in qkeys):
                 return dict(dec)
     return None
@@ -2291,29 +2243,9 @@ def _run_export_phase(cfg: config.Config, fakes: _Fakes, timings: StageTimings) 
     _log(f"Stage export complete in {timings.export:.1f}s")
 
 
-def resolve_decided_read_root(
-    regression_dir: Path,
-    manifest: Mapping[str, Any],
-    machine_cfg: config.MachineConfig,
-    opts: RunOptions,
-) -> Path:
-    """Resolve the `decided/` directory to read from (explicit option, archived pack, or machine config)."""
-    if opts.decided_dir is not None:
-        root = opts.decided_dir
-    elif manifest.get("decided_archived") is True:
-        root = regression_dir / "knowledge" / archiver.DECIDED_DIR
-    else:
-        root = config.abs_path(machine_cfg["paths"]["candidates"]) / archiver.DECIDED_DIR
-    if not root.is_dir():
-        msg = f"decided folder missing: {root}"
-        raise FileNotFoundError(msg)
-    return root
-
-
 def _init_scratch_db(
     cfg: config.Config,
     knowledge_dir: Path,
-    decided_read_root: Path,
     meta: _RunMeta,
 ) -> None:
     opts = meta.opts
@@ -2326,10 +2258,9 @@ def _init_scratch_db(
         with db.transaction(conn):
             fleet.store(conn, cfg)  # before any fast-convert patch so real FLEET_VERSION is stored
         strip_keys = [str(s["prod_rules_key"]) for s in meta.prep.selected]
-        restored = restore_and_convert(
+        restored = restore_knowledge(
             conn,
             knowledge_dir,
-            decided_read_root,
             strip_keys,
             keep_series_decisions=opts.keep_series_decisions,
         )
@@ -2338,7 +2269,7 @@ def _init_scratch_db(
             jrep = junk_journal.replay_journal(
                 conn,
                 jdata,
-                decided_src=opts.journal_path.parent / archiver.DECIDED_DIR,
+                decided_src=opts.journal_path.parent / question_store.DECIDED,
                 decided_dst=decided_dst,
             )
             _log(
@@ -2358,7 +2289,6 @@ def _init_scratch_db(
     _log(
         f"Seeded scratch DB in {time.monotonic() - meta.t0:.1f}s: "
         f"decisions={restored.get('decision', 0)}, "
-        f"converted={restored.get('converted_decisions', 0)}, "
         f"embeddings={restored.get('embedding', 0)} "
         f"(stripped {0 if opts.keep_series_decisions else len(strip_keys)} target series)"
     )
@@ -2394,7 +2324,7 @@ def _export_run_journal(cfg: config.Config, export_path: Path, series_keys: Sequ
             junk_journal.ExportOptions(
                 series_keys=list(series_keys),
                 decided_src=decided_src,
-                decided_dst=export_path.parent / archiver.DECIDED_DIR,
+                decided_dst=export_path.parent / question_store.DECIDED,
             ),
         )
     junk_journal.write_journal(export_path, jdata)
@@ -2558,6 +2488,7 @@ def _prepare_run(regression_dir: Path, opts: RunOptions) -> _PreparedRun:
     manifest_path = regression_dir / archiver.MANIFEST_FILE
     oracle_path = regression_dir / "knowledge" / archiver.ORACLE_FILE
     manifest = _load_json(manifest_path)
+    check_manifest_version(manifest, manifest_path)
     oracle_data = _load_json(oracle_path)
     selected = select_series(manifest, pack=opts.pack, series_tokens=opts.series_tokens)
     if not selected:
@@ -2586,7 +2517,9 @@ def _load_resume_prep(scratch_dir: Path) -> tuple[Path, _PreparedRun, dict[str, 
         msg = f"oracle.json changed since --stop-for-human (saved={saved_oracle_sha}, live={live_oracle_sha})"
         raise ValueError(msg)
     oracle_data = _load_json(oracle_path)
-    manifest = _load_json(regression_dir / archiver.MANIFEST_FILE)
+    manifest_path = regression_dir / archiver.MANIFEST_FILE
+    manifest = _load_json(manifest_path)
+    check_manifest_version(manifest, manifest_path)
     prep = _PreparedRun(
         manifest=manifest,
         oracle_data=oracle_data,
@@ -2648,7 +2581,6 @@ def _setup_e2e_env(
         s2p = {str(k): int(v) for k, v in saved["scratch_to_prod"].items()}
         p2s = {int(k): int(v) for k, v in saved["prod_to_scratch_sid"].items()}
         return cfg, cfg_path, clip_sha, fakes, s2p, p2s
-    decided_read_root = resolve_decided_read_root(regression_dir, prep.manifest, machine_cfg, meta.opts)
     cfg, cfg_path = e2e_scratch_config(
         machine_cfg,
         scratch_dir,
@@ -2658,7 +2590,7 @@ def _setup_e2e_env(
     )
     cfg["junk"]["claude_model"] = meta.opts.claude_model
     clip_sha = verify_clip_sha(cfg, prep.manifest, prep.eff_ml_model)
-    _init_scratch_db(cfg, regression_dir / "knowledge", decided_read_root, meta)
+    _init_scratch_db(cfg, regression_dir / "knowledge", meta)
     fakes = populate_fakes(cfg, prep.selected, regression_dir)
     return cfg, cfg_path, clip_sha, fakes, {}, {}
 
@@ -2708,9 +2640,7 @@ def _validate_run_opts(opts: RunOptions) -> None:
     if opts.use_claude and not opts.claude_token:
         msg = "--claude requires a Claude token (config junk.claude_token or --claude-token-env)"
         raise ValueError(msg)
-    if opts.resume_dir is not None and (
-        opts.journal_path is not None or opts.keep_series_decisions or opts.decided_dir is not None
-    ):
+    if opts.resume_dir is not None and (opts.journal_path is not None or opts.keep_series_decisions):
         msg = "--resume cannot be combined with --journal, --keep-series-decisions, or --decided-dir"
         raise ValueError(msg)
 
@@ -2815,7 +2745,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--keep-series-decisions",
         action="store_true",
-        help="do not strip target series' converted decisions after restore_and_convert",
+        help="do not strip target series' decisions after restore_knowledge",
     )
     parser.add_argument(
         "--stop-for-human",
@@ -2825,12 +2755,6 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--resume", type=Path, default=None, help="resume a paused scratch directory")
     parser.add_argument("--journal", type=Path, default=None, help="replay a junk_journal JSON after restore")
     parser.add_argument("--export-journal", type=Path, default=None, help="export target-series decisions journal")
-    parser.add_argument(
-        "--decided-dir",
-        type=Path,
-        default=None,
-        help="read-only decided/ folder for legacy conversion (overrides manifest/config)",
-    )
     parser.add_argument(
         "--report",
         type=Path,
@@ -2868,7 +2792,6 @@ def main(argv: list[str] | None = None) -> int:
         resume_dir=args.resume,
         journal_path=args.journal,
         export_journal_path=args.export_journal,
-        decided_dir=args.decided_dir,
         max_process_rounds=args.max_process_rounds,
     )
     label = _selection_label(opts)

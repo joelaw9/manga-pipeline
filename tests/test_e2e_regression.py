@@ -93,15 +93,23 @@ def _seed_source_series(
         override.write_text("source_titles: false\n", encoding="utf-8")
 
     with db.transaction(conn):
-        for series_key, kind, key, verdict, decider, source, images_dir in (
-            (rules_key, oracle[0], oracle[1], "junk", "claude", "review", None),
-            (rules_key, "page", "f0f0f0f0f0f0f0f0|0.7", "junk", "ml", "ml:clip_b32_v2", None),
-            ("Unrelated Series", "page", "aaaa5555aaaa5555|0.7", "keep", "claude", "review", None),
+        for series_key, key_kind, key_value, nature, determiner, images_dir in (
+            (rules_key, "signature" if oracle[0] == "page" else oracle[0], oracle[1], "junk", "claude", None),
+            (rules_key, "signature", "f0f0f0f0f0f0f0f0|0.7", "junk", "ml", None),
+            ("Unrelated Series", "signature", "aaaa5555aaaa5555|0.7", "content", "claude", None),
         ):
+            did = int(
+                db.one_row(
+                    conn,
+                    """INSERT INTO decision (series_key, nature, determiner, decided_at, images)
+                    VALUES (%s, %s, %s, '2026-01-01T00:00:00Z', %s) RETURNING id""",
+                    (series_key, nature, determiner, images_dir),
+                )[0]
+            )
             conn.execute(
-                """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, source, images)
-                VALUES (%s, %s, %s, %s, %s, '2026-01-01T00:00:00Z', %s, %s)""",
-                (series_key, kind, key, verdict, decider, source, images_dir),
+                """INSERT INTO decision_key (decision_id, series_key, active, key_kind, key_value)
+                VALUES (%s, %s, TRUE, %s, %s)""",
+                (did, series_key, key_kind, key_value),
             )
     return sid, pf_id, ret_file
 
@@ -128,7 +136,7 @@ def _archive_synthetic_credit_pack(
     )
     spec = archiver.SeriesSpec(sid, ("diverse",), "pages", (pf_id,), mc)
     reg_dir = tmp_path / "regression"
-    archiver.archive_packs(src_cfg, reg_dir, ml_model="", specs=(spec,), copy_decided=True)
+    archiver.archive_packs(src_cfg, reg_dir, ml_model="", specs=(spec,))
     if clear_oracle:
         oracle_path = reg_dir / "knowledge" / archiver.ORACLE_FILE
         oracle = json.loads(oracle_path.read_text(encoding="utf-8"))
@@ -159,7 +167,7 @@ def test_clean_suwayomi_name_strips_extension_and_dedup_suffix(filename, expecte
 
 @budget(3.0, load="db")
 def test_archive_packs_writes_manifest_originals_override_and_restorable_knowledge(tmp_path):
-    """Archives 1 synthetic series from PG and proves originals, override, oracle, and restore_legacy work."""
+    """Archives 1 synthetic series from PG and proves originals, override, oracle, and restore_knowledge work."""
     src_cfg = builders.site_cfg(tmp_path / "src")
     with closing(db.connect(src_cfg)) as conn:
         sid, pf_id, ret_file = _seed_source_series(src_cfg, conn)
@@ -193,38 +201,66 @@ def test_archive_packs_writes_manifest_originals_override_and_restorable_knowled
     assert len(entry["source_ids"]) == 1
     assert len(entry["fetched"]) == 1
 
-    # knowledge/columns.txt holds strictly archiver.LEGACY_TABLES and restores cleanly into a fresh DB
+    # knowledge/columns.txt holds strictly backup.TABLES and restores cleanly into a fresh DB
     dst_cfg = builders.site_cfg(tmp_path / "dst")
     with closing(db.connect(dst_cfg)) as dst_conn:
-        restored = e2e_regression.restore_legacy(dst_conn, out_dir / "knowledge")
-    assert restored["junk_decision"] == 3
+        restored = e2e_regression.restore_knowledge(dst_conn, out_dir / "knowledge", [], keep_series_decisions=True)
+    assert restored["decision"] == 3
     assert (out_dir / "knowledge" / archiver.EMBEDDING_COLUMNS_FILE).is_file()
     assert (out_dir / "knowledge" / archiver.EMBEDDING_COPY_FILE).is_file()
-    assert manifest.get("decided_archived") is False
-    assert not (out_dir / "knowledge" / archiver.DECIDED_DIR).exists()
 
     oracle = json.loads((out_dir / "knowledge" / archiver.ORACLE_FILE).read_text(encoding="utf-8"))
     ser_oracle = oracle["series"][str(sid)]
-    assert [d["decider"] for d in ser_oracle["series_decisions"]] == ["claude"]
+    assert [d["determiner"] for d in ser_oracle["series_decisions"]] == ["claude"]
     assert ser_oracle["series_decisions"][0]["key_kind"] == "signature"
     assert ser_oracle["series_decisions"][0]["nature"] == "junk"
-    assert [d["decider"] for d in ser_oracle["series_ml_decisions"]] == ["ml"]
+    assert [d["determiner"] for d in ser_oracle["series_ml_decisions"]] == ["ml"]
     assert ser_oracle["expected_new"] == []
 
     assert archiver.verify(out_dir) == []
 
 
 @budget(load="db")
-def test_archive_packs_exports_decided_dir_and_loads_chapters_file(tmp_path):
-    """Archiver copies referenced `candidates/decided/<folder>` dirs and `--chapters` parses JSON specs."""
+def test_archive_packs_loads_chapters_file_and_carries_v1_expected_new(tmp_path, capsys):
+    """`--chapters` parses JSON specs and `--carry-expected-new-from` converts v1 entries while dropping frames."""
     src_cfg = builders.site_cfg(tmp_path / "src")
-    decided_dir = Path(src_cfg["paths"]["candidates"]) / archiver.DECIDED_DIR / "d1"
-    decided_dir.mkdir(parents=True)
-    (decided_dir / "unit.png").write_bytes(b"png")
     with closing(db.connect(src_cfg)) as conn:
         sid, pf_id, _ = _seed_source_series(src_cfg, conn, with_override=False)
-        with db.transaction(conn):
-            conn.execute("UPDATE junk_decision SET images = 'd1' WHERE series_key = 'Old Rules Key'")
+
+    v1_oracle = tmp_path / "old_oracle.json"
+    v1_oracle.write_text(
+        json.dumps(
+            {
+                "schema_version": 1,
+                "archived_at": "2026-01-01T00:00:00Z",
+                "series": {
+                    str(sid): {
+                        "prod_series_id": sid,
+                        "prod_rules_key": "Old Rules Key",
+                        "series_decisions": [],
+                        "series_ml_decisions": [],
+                        "expected_new": [
+                            {
+                                "kind": "band",
+                                "key": "old-band-key",
+                                "resigned_key": "2222222222222222|0.7",
+                                "verdict": "junk",
+                                "decider": "human",
+                                "note": "kept band",
+                            },
+                            {
+                                "kind": "frame",
+                                "key": "frame-key",
+                                "verdict": "junk",
+                                "decider": "human",
+                            },
+                        ],
+                    }
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
 
     chapters_file = tmp_path / "chapters.json"
     chapters_file.write_text(
@@ -233,11 +269,20 @@ def test_archive_packs_exports_decided_dir_and_loads_chapters_file(tmp_path):
     )
     specs = archiver.load_chapter_specs(chapters_file)
     out_dir = tmp_path / "regression"
-    manifest = archiver.archive_packs(src_cfg, out_dir, ml_model="", specs=specs, copy_decided=True)
+    manifest = archiver.archive_packs(src_cfg, out_dir, ml_model="", specs=specs, carry_expected_new_from=v1_oracle)
     assert manifest["packs"] == {"custom": [sid]}
-    assert manifest.get("decided_archived") is True
-    assert (out_dir / "knowledge" / archiver.DECIDED_DIR / "d1" / "unit.png").read_bytes() == b"png"
     assert archiver.verify(out_dir) == []
+    oracle = json.loads((out_dir / "knowledge" / archiver.ORACLE_FILE).read_text(encoding="utf-8"))
+    assert oracle["series"][str(sid)]["expected_new"] == [
+        {
+            "key_kind": "signature",
+            "key": "2222222222222222|0.7",
+            "nature": "junk",
+            "determiner": "human",
+            "note": "kept band",
+        }
+    ]
+    assert "1 kept, 1 legacy unconvertible dropped" in capsys.readouterr().out
 
 
 @budget(load="db")
@@ -254,13 +299,10 @@ def test_archive_packs_preserves_existing_expected_new_on_rearchive(tmp_path):
     oracle_path = out_dir / "knowledge" / archiver.ORACLE_FILE
     oracle = json.loads(oracle_path.read_text(encoding="utf-8"))
     curated = {
-        "kind": "page",
+        "key_kind": "signature",
         "key": "1111111111111111|0.7",
-        "verdict": "junk",
-        "decider": "human",
-        "chain": None,
-        "credit": False,
-        "bundle": False,
+        "nature": "junk",
+        "determiner": "human",
         "note": "PR271 new hit",
     }
     oracle["series"][str(sid)]["expected_new"].append(curated)
@@ -268,7 +310,7 @@ def test_archive_packs_preserves_existing_expected_new_on_rearchive(tmp_path):
 
     archiver.archive_packs(src_cfg, out_dir, ml_model="", specs=(spec,))
     after = json.loads(oracle_path.read_text(encoding="utf-8"))
-    assert after["series"][str(sid)]["expected_new"] == [{**curated, "key_kind": "signature", "nature": "junk"}]
+    assert after["series"][str(sid)]["expected_new"] == [curated]
 
 
 @budget(load="db")
@@ -489,10 +531,18 @@ def _seed_strip_series(
     pf_id = int(pf_row["id"])
     with db.transaction(conn):
         for series_key in (rules_key, "Other Strip Series"):
+            did = int(
+                db.one_row(
+                    conn,
+                    """INSERT INTO decision (series_key, nature, determiner, decided_at)
+                    VALUES (%s, 'junk', 'claude', '2026-01-01T00:00:00Z') RETURNING id""",
+                    (series_key,),
+                )[0]
+            )
             conn.execute(
-                """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, source)
-                VALUES (%s, 'block', %s, 'junk', 'claude', '2026-01-01T00:00:00Z', 'review')""",
-                (series_key, banner_sig),
+                """INSERT INTO decision_key (decision_id, series_key, active, key_kind, key_value)
+                VALUES (%s, %s, TRUE, 'signature', %s)""",
+                (did, series_key, banner_sig),
             )
     return sid, pf_id
 
@@ -517,7 +567,7 @@ def test_e2e_runs_strip_series_with_block_oracle_and_row_span_must_catch(tmp_pat
     )
     spec = archiver.SeriesSpec(sid, ("diverse",), "strip", (pf_id,), mc)
     reg_dir = tmp_path / "regression"
-    archiver.archive_packs(src_cfg, reg_dir, ml_model="", specs=(spec,), copy_decided=True)
+    archiver.archive_packs(src_cfg, reg_dir, ml_model="", specs=(spec,))
 
     opts = e2e_regression.RunOptions(
         pack="diverse",
@@ -672,7 +722,7 @@ def test_verify_detects_invalid_pgcopy_header(tmp_path):
     out_dir = tmp_path / "regression"
     spec = archiver.SeriesSpec(sid, ("diverse",), "pages", (pf_id,), ())
     archiver.archive_packs(src_cfg, out_dir, ml_model="", specs=(spec,))
-    (out_dir / "knowledge" / "junk_decision.copy").write_bytes(b"not-a-pgcopy-file")
+    (out_dir / "knowledge" / "decision.copy").write_bytes(b"not-a-pgcopy-file")
     problems = archiver.verify(out_dir)
     assert any("invalid PGCOPY binary header" in p for p in problems), f"unexpected problems: {problems}"
 
@@ -1194,65 +1244,54 @@ def test_e2e_stop_for_human_resume_and_journal_replay(tmp_path):
 
 
 @budget(load="db")
-def test_archive_resigns_band_oracle_and_resume_validates_flags(tmp_path):
-    """Band oracle entries are re-signed from unit.png, and --resume rejects conflicting flags / missing token."""
+def test_restore_knowledge_strips_target_series_and_resume_validates_flags(tmp_path):
+    """restore_knowledge strips target series' active + superseded decisions, and --resume validates flags."""
     src_cfg = builders.site_cfg(tmp_path / "src")
-    band_png = credit_page()
-    expected_sig = images.sig_to_str(images.signature(Image.open(io.BytesIO(band_png))))
-    band_dir = Path(src_cfg["paths"]["candidates"]) / archiver.DECIDED_DIR / "b1"
-    band_dir.mkdir(parents=True, exist_ok=True)
-    (band_dir / "unit.png").write_bytes(band_png)
+    expected_sig = images.sig_to_str(images.signature(Image.open(io.BytesIO(credit_page()))))
 
     with closing(db.connect(src_cfg)) as conn:
         sid, pf_id, _ = _seed_source_series(src_cfg, conn, with_override=False)
         with db.transaction(conn):
-            conn.execute(
-                """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, source, images)
-                VALUES ('Old Rules Key', 'band', '1234567890abcdef|0.5', 'junk', 'human',
-                        '2026-01-01T00:00:00Z', 'review', 'b1')"""
-            )
-            # Also seed a superseded legacy decision on the target series (guards restore_and_convert CHECK).
             new_id = int(
                 db.one_row(
                     conn,
-                    """INSERT INTO junk_decision (series_key, kind, key, verdict, decider, decided_at, source)
-                    VALUES ('Old Rules Key', 'page', '9999000099990000|0.7', 'junk', 'human',
-                            '2026-01-02T00:00:00Z', 'review')
-                    RETURNING id""",
+                    """INSERT INTO decision (series_key, nature, determiner, decided_at)
+                    VALUES ('Old Rules Key', 'junk', 'human', '2026-01-02T00:00:00Z') RETURNING id""",
                 )[0]
             )
             conn.execute(
-                """INSERT INTO junk_decision
-                    (series_key, kind, key, verdict, decider, decided_at, source, superseded_by)
-                VALUES ('Old Rules Key', 'page', '9999000099990000|0.7', 'keep', 'human',
-                        '2026-01-01T00:00:00Z', 'review', %s)""",
-                (new_id,),
+                """INSERT INTO decision_key (decision_id, series_key, active, key_kind, key_value)
+                VALUES (%s, 'Old Rules Key', TRUE, 'signature', %s)""",
+                (new_id, expected_sig),
+            )
+            old_id = int(
+                db.one_row(
+                    conn,
+                    """INSERT INTO decision (series_key, nature, determiner, decided_at, superseded_by, active)
+                    VALUES ('Old Rules Key', 'content', 'human', '2026-01-01T00:00:00Z', %s, FALSE) RETURNING id""",
+                    (new_id,),
+                )[0]
+            )
+            conn.execute(
+                """INSERT INTO decision_key (decision_id, series_key, active, key_kind, key_value)
+                VALUES (%s, 'Old Rules Key', FALSE, 'signature', %s)""",
+                (old_id, expected_sig),
             )
     out_dir = tmp_path / "regression"
-    stale_dir = out_dir / "knowledge" / archiver.DECIDED_DIR / "stale"
-    stale_dir.mkdir(parents=True)
-    (stale_dir / "old.png").write_bytes(b"stale")
-    manifest = archiver.archive_packs(
+    archiver.archive_packs(
         src_cfg,
         out_dir,
         ml_model="",
         specs=(archiver.SeriesSpec(sid, ("diverse",), "pages", (pf_id,), ()),),
     )
-    assert manifest.get("decided_archived") is False
-    assert not (out_dir / "knowledge" / archiver.DECIDED_DIR).exists()
     assert archiver.verify(out_dir) == []
     dst_cfg = builders.site_cfg(tmp_path / "dst")
-    src_decided = Path(src_cfg["paths"]["candidates"]) / archiver.DECIDED_DIR
     with closing(db.connect(dst_cfg)) as dst_conn:
-        e2e_regression.restore_and_convert(dst_conn, out_dir / "knowledge", src_decided, ["Old Rules Key"])
+        e2e_regression.restore_knowledge(dst_conn, out_dir / "knowledge", ["Old Rules Key"])
         left = dst_conn.execute("SELECT count(*) FROM decision WHERE series_key = 'Old Rules Key'").fetchone()
         assert left is not None
         assert int(left[0]) == 0
     oracle = json.loads((out_dir / "knowledge" / archiver.ORACLE_FILE).read_text(encoding="utf-8"))
-    band_entries = [d for d in oracle["series"][str(sid)]["series_decisions"] if d["kind"] == "band"]
-    assert len(band_entries) == 1
-    assert band_entries[0]["key"] == "1234567890abcdef|0.5"
-    assert band_entries[0]["resigned_key"] == expected_sig
 
     qrow = question_store.QuestionRow(
         id=1,
@@ -1271,7 +1310,7 @@ def test_archive_resigns_band_oracle_and_resume_validates_flags(tmp_path):
     )
     matched = e2e_regression.match_oracle_question(qrow, oracle["series"][str(sid)])
     assert matched is not None
-    assert matched["resigned_key"] == expected_sig
+    assert matched["key"] == expected_sig
 
     with pytest.raises(ValueError, match="Claude token"):
         e2e_regression.run_e2e(
@@ -1285,43 +1324,27 @@ def test_archive_resigns_band_oracle_and_resume_validates_flags(tmp_path):
             base_cfg(),
             e2e_regression.RunOptions(resume_dir=tmp_path, journal_path=tmp_path / "j.json"),
         )
-    with pytest.raises(ValueError, match="--resume cannot be combined"):
-        e2e_regression.run_e2e(
-            out_dir,
-            base_cfg(),
-            e2e_regression.RunOptions(resume_dir=tmp_path, decided_dir=src_decided),
-        )
 
 
-@budget(load="db")
-def test_resolve_decided_read_root_precedence(tmp_path):
-    """resolve_decided_read_root picks --decided-dir, else knowledge/decided if archived, else machine candidates."""
-    reg_dir = tmp_path / "reg"
-    archived = reg_dir / "knowledge" / archiver.DECIDED_DIR
-    archived.mkdir(parents=True)
-    explicit = tmp_path / "explicit"
-    explicit.mkdir()
-    machine_cfg = builders.site_cfg(tmp_path / "machine")
-    machine_decided = config.abs_path(machine_cfg["paths"]["candidates"]) / archiver.DECIDED_DIR
-    machine_decided.mkdir(parents=True, exist_ok=True)
+@budget(load="pure")
+def test_check_manifest_version_rejects_v1_pack_before_drop_database(tmp_path, monkeypatch):
+    """A schema_version=1 manifest raises ValueError at load time before drop_database is ever called."""
+    reg_dir = tmp_path / "v1_pack"
+    (reg_dir / "knowledge").mkdir(parents=True)
+    (reg_dir / archiver.MANIFEST_FILE).write_text(json.dumps({"schema_version": 1, "series": []}), encoding="utf-8")
+    (reg_dir / "knowledge" / archiver.ORACLE_FILE).write_text(
+        json.dumps({"schema_version": 1, "series": {}}), encoding="utf-8"
+    )
+    dropped = False
 
-    got_explicit = e2e_regression.resolve_decided_read_root(
-        reg_dir, {"decided_archived": True}, machine_cfg, e2e_regression.RunOptions(decided_dir=explicit)
-    )
-    assert got_explicit == explicit
-    got_archived = e2e_regression.resolve_decided_read_root(
-        reg_dir, {"decided_archived": True}, machine_cfg, e2e_regression.RunOptions()
-    )
-    assert got_archived == archived
-    got_machine = e2e_regression.resolve_decided_read_root(
-        reg_dir, {"decided_archived": False}, machine_cfg, e2e_regression.RunOptions()
-    )
-    assert got_machine == machine_decided
-    missing = tmp_path / "missing"
-    with pytest.raises(FileNotFoundError, match="decided folder missing"):
-        e2e_regression.resolve_decided_read_root(
-            reg_dir, {}, machine_cfg, e2e_regression.RunOptions(decided_dir=missing)
-        )
+    def fail_drop(_cfg):
+        nonlocal dropped
+        dropped = True
+
+    monkeypatch.setattr(e2e_regression, "drop_database", fail_drop)
+    with pytest.raises(ValueError, match=r"unsupported schema_version 1.*archive_regression_packs"):
+        e2e_regression.run_e2e(reg_dir, base_cfg(), e2e_regression.RunOptions(pack="diverse"))
+    assert dropped is False
 
 
 @budget(load="pure")

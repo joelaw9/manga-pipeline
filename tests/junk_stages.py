@@ -794,15 +794,14 @@ def show_stages(chapters: Sequence[Chapter], session: Session, out: Output) -> N
 
 def _run_pack(args: argparse.Namespace, work: Path, out: Output) -> None:
     regression_dir: Path = args.regression_dir
-    manifest = json.loads((regression_dir / archiver.MANIFEST_FILE).read_text(encoding="utf-8"))
+    manifest_path = regression_dir / archiver.MANIFEST_FILE
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    e2e_regression.check_manifest_version(manifest, manifest_path)
     chapters = pack_chapters(regression_dir, manifest, args.pack_chapter)
     if args.stages == ("segment",):
         show_segments(chapters, None, work, out)
         return
     machine = real_load_machine(args.config, env={}, sets=args.set)
-    decided = e2e_regression.resolve_decided_read_root(
-        regression_dir, manifest, machine, e2e_regression.RunOptions(decided_dir=args.decided_dir)
-    )
     scratch, cfg_path = e2e_regression.e2e_scratch_config(
         machine,
         work / "site",
@@ -815,10 +814,9 @@ def _run_pack(args: argparse.Namespace, work: Path, out: Output) -> None:
     e2e_regression.drop_database(cfg)
     try:
         with closing(db.connect(cfg)) as conn:
-            e2e_regression.restore_and_convert(
+            e2e_regression.restore_knowledge(
                 conn,
                 regression_dir / "knowledge",
-                decided,
                 sorted({ch.key for ch in chapters}),
                 keep_series_decisions=args.keep_series_decisions,
             )
@@ -867,14 +865,13 @@ def _arguments(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override a setting")
     parser.add_argument("--ml-model", help="override junk.ml_model (an empty string turns ML off)")
     parser.add_argument("--regression-dir", type=Path, default=archiver.DEFAULT_OUT, help="regression archive folder")
-    parser.add_argument("--decided-dir", type=Path, help="decided/ folder for a pack's decisions (read only)")
     parser.add_argument(
         "--keep-series-decisions", action="store_true", help="keep the pack series' own decisions and sightings"
     )
     parser.add_argument("--out", type=Path, help="report folder (default: state/junk-stages/<time>)")
     args = parser.parse_args(argv)
-    if args.pack_chapter is None and (args.decided_dir is not None or args.keep_series_decisions):
-        parser.error("--decided-dir and --keep-series-decisions go with --pack-chapter")
+    if args.pack_chapter is None and args.keep_series_decisions:
+        parser.error("--keep-series-decisions goes with --pack-chapter")
     return args
 
 
