@@ -7,9 +7,10 @@ Read-only: it never creates, migrates or writes the database.
 """
 
 import math
+from collections.abc import Sequence
 from contextlib import closing
 from datetime import datetime, timedelta
-from typing import NamedTuple
+from typing import NamedTuple, TypedDict
 
 from manga_pipeline import (
     config,
@@ -317,41 +318,42 @@ def _needs_human(conn: db.Connection) -> list[str]:
     return lines + ([_human(line) for line in needs_human(conn)] or ["  none"])
 
 
-def _ml_model(
-    cfg: config.Config,
-    conn: db.Connection,
-    meta: ml_scorer.Meta,
-) -> list[str]:
-    """Return the ML junk model section when `junk.ml_model` is enabled: freshness, then the audit; else empty."""
-    model_id = cfg["junk"]["ml_model"].strip()
-    if not model_id:
-        return []
-    mode = "auto-junk active" if cfg["junk"]["ml_auto_junk"] else "auto-junk shadow"
-    if meta.error is not None or meta.clip_sha256 is None:
-        head = f"  {model_id} ({mode}): manifest unreadable ({meta.error})"
-    elif meta.trained_at is None:
-        missing = ml_embeddings.count_missing(conn, meta.clip_sha256)
-        head = f"  {model_id} (trained unknown, {mode}): {missing:,} missing embedding(s)"
-    else:
-        missing = ml_embeddings.count_missing(conn, meta.clip_sha256)
-        since = ml_embeddings.decisions_since(conn, meta.trained_at)
-        head = (
-            f"  {model_id} (trained {meta.trained_at[:10]}, {mode}): "
-            f"{since:,} new decision(s) since training; {missing:,} missing embedding(s)"
-        )
-    return ["ML junk model:", head, *_ml_audit(conn, model_id)]
+class MlAuditGroup(TypedDict):
+    """1 unacted ML prediction group (`audit content`, `audit junk`, or `shadow junk`)."""
+
+    outcome: str
+    nature: str
+    agreed: int
+    decided: int
+    undecided: int
+    per_kind: dict[str, list[int]]  # key_kind -> [agreed, decided]
+    precision_low: float | None
+    precision_high: float | None
+    wilson_low: float | None
+
+
+class MlModelStatus(TypedDict):
+    """The active ML junk model's freshness, missing embeddings, and audit groups."""
+
+    model_id: str
+    auto_junk: bool
+    trained_at: str | None
+    error: str | None
+    decisions_since: int | None
+    missing_embeddings: int | None
+    audit: list[MlAuditGroup]
 
 
 ML_AUDIT_LINES = (("audit", "content"), ("audit", "junk"), ("shadow", "junk"))  # the unacted predictions status judges
 WILSON_Z = 1.96  # the 95% two-sided normal quantile of the audit's lower bound
 
 
-def _ml_audit(conn: db.Connection, model_id: str) -> list[str]:
-    """Return 1 line per unacted prediction group: how many of its decided units the reviewer's verdict agreed with.
+def ml_audit(conn: db.Connection, model_id: str) -> list[MlAuditGroup]:
+    """Return 1 entry per unacted prediction group: how many decided units the reviewer's verdict agreed with.
 
     A prediction is decided by the active non-`ml` decision on its own key made after it (SPEC "Junk decisions",
     Candidates); one with none is undecided, so the precision is a range: agreed over decided and undecided, to agreed
-    over decided. A shadow line shows only when there are shadow predictions.
+    over decided. A shadow group is included only when there are shadow predictions.
     """
     rows = conn.execute(
         """SELECT p.outcome, p.nature, p.key_kind, dec.nature
@@ -373,7 +375,7 @@ def _ml_audit(conn: db.Connection, model_id: str) -> list[str]:
         WHERE p.model_id = %s AND p.outcome IN ('audit', 'shadow')""",
         (model_id,),
     ).fetchall()
-    lines: list[str] = []
+    groups: list[MlAuditGroup] = []
     for outcome, nature in ML_AUDIT_LINES:
         group = [(kind, got) for o, v, kind, got in rows if (o, v) == (outcome, nature)]
         if outcome == "shadow" and not group:
@@ -381,20 +383,107 @@ def _ml_audit(conn: db.Connection, model_id: str) -> list[str]:
         decided = [(kind, got == nature) for kind, got in group if got is not None]
         undecided = len(group) - len(decided)
         agreed = sum(ok for _, ok in decided)
-        line = f"  {outcome} {nature}: {agreed}/{len(decided)} agreed"
-        if decided:
+        n_decided = len(decided)
+        if n_decided:
             kinds = sorted({kind for kind, _ in decided})
-            per_kind = ", ".join(
-                f"{k} {sum(ok for kk, ok in decided if kk == k)}/{sum(kk == k for kk, _ in decided)}" for k in kinds
-            )
-            low = agreed / (len(decided) + undecided)
-            high = agreed / len(decided)
+            per_kind = {k: [sum(ok for kk, ok in decided if kk == k), sum(kk == k for kk, _ in decided)] for k in kinds}
+            precision_low: float | None = agreed / (n_decided + undecided)
+            precision_high: float | None = agreed / n_decided
+            w_low: float | None = wilson_low(agreed, n_decided)
+        else:
+            per_kind = {}
+            precision_low = None
+            precision_high = None
+            w_low = None
+        groups.append(
+            {
+                "outcome": outcome,
+                "nature": nature,
+                "agreed": agreed,
+                "decided": n_decided,
+                "undecided": undecided,
+                "per_kind": per_kind,
+                "precision_low": precision_low,
+                "precision_high": precision_high,
+                "wilson_low": w_low,
+            }
+        )
+    return groups
+
+
+def ml_model_status(
+    cfg: config.Config,
+    conn: db.Connection,
+    meta: ml_scorer.Meta,
+) -> MlModelStatus | None:
+    """Return the ML junk model's freshness and audit groups, or None when `junk.ml_model` is empty."""
+    model_id = cfg["junk"]["ml_model"].strip()
+    if not model_id:
+        return None
+    auto_junk = bool(cfg["junk"]["ml_auto_junk"])
+    audit = ml_audit(conn, model_id)
+    if meta.error is not None or meta.clip_sha256 is None:
+        return {
+            "model_id": model_id,
+            "auto_junk": auto_junk,
+            "trained_at": None,
+            "error": meta.error or "missing clip_sha256",
+            "decisions_since": None,
+            "missing_embeddings": None,
+            "audit": audit,
+        }
+    missing = ml_embeddings.count_missing(conn, meta.clip_sha256)
+    since = None if meta.trained_at is None else ml_embeddings.decisions_since(conn, meta.trained_at)
+    return {
+        "model_id": model_id,
+        "auto_junk": auto_junk,
+        "trained_at": meta.trained_at,
+        "error": None,
+        "decisions_since": since,
+        "missing_embeddings": missing,
+        "audit": audit,
+    }
+
+
+def _ml_model(
+    cfg: config.Config,
+    conn: db.Connection,
+    meta: ml_scorer.Meta,
+) -> list[str]:
+    """Return the ML junk model section when `junk.ml_model` is enabled: freshness, then the audit; else empty."""
+    info = ml_model_status(cfg, conn, meta)
+    if info is None:
+        return []
+    mode = "auto-junk active" if info["auto_junk"] else "auto-junk shadow"
+    trained_at = info["trained_at"]
+    missing = info["missing_embeddings"]
+    since = info["decisions_since"]
+    if info["error"] is not None or missing is None:
+        head = f"  {info['model_id']} ({mode}): manifest unreadable ({info['error']})"
+    elif trained_at is None or since is None:
+        head = f"  {info['model_id']} (trained unknown, {mode}): {missing:,} missing embedding(s)"
+    else:
+        head = (
+            f"  {info['model_id']} (trained {trained_at[:10]}, {mode}): "
+            f"{since:,} new decision(s) since training; {missing:,} missing embedding(s)"
+        )
+    return ["ML junk model:", head, *_ml_audit(info["audit"])]
+
+
+def _ml_audit(groups: Sequence[MlAuditGroup]) -> list[str]:
+    """Format `ml_audit`'s groups as `status` lines."""
+    lines: list[str] = []
+    for g in groups:
+        line = f"  {g['outcome']} {g['nature']}: {g['agreed']}/{g['decided']} agreed"
+        low, high, w_low = g["precision_low"], g["precision_high"], g["wilson_low"]
+        if g["decided"] and low is not None and high is not None and w_low is not None:
+            per_kind = ", ".join(f"{k} {a}/{n}" for k, (a, n) in g["per_kind"].items())
             line += (
-                f" ({per_kind}), {undecided} undecided, precision {low:.2f}-{high:.2f}, "
-                f"95% lower bound {wilson_low(agreed, len(decided)):.2f}"
+                f" ({per_kind}), {g['undecided']} undecided, "
+                f"precision {low:.2f}-{high:.2f}, 95% lower bound {w_low:.2f}"
             )
         else:
-            line += f", {undecided} undecided"
+            line += f", {g['undecided']} undecided"
         lines.append(line)
     return lines
 

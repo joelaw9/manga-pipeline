@@ -20,7 +20,7 @@ from manga_pipeline import config, db, fleet, settings
 from manga_pipeline.junk import badges, decision_store, ocr, question_store, redecide
 from scripts.human_review import batch_apply, marks, recover, reviewed, score, server, translate
 
-from tests.builders import add_series, adopted
+from tests.builders import add_series, adopted, one
 from tests.timing import budget
 
 AT = "2026-11-25T00:00:00+00:00"
@@ -312,7 +312,10 @@ def test_a_changed_shared_setting_stops_the_tool(site, by):
     if by == "refresh":
         app.refresher.once()
     else:
-        assert not app.refresher.current(conn), "an act is not run"
+        _, data = api(app, "/api/dataset")
+        uid, did = data["items"][0]["u"], data["items"][0]["id"]
+        status, _ = apply(app, {"marks": [{"unit": uid, "decision_id": did, "mark": "ok", "note": ""}]})
+        assert status == 503
     assert (app.refresher.stale, stopped) == (True, [True]), "systemd starts it again with the new settings"
 
 
@@ -1093,3 +1096,132 @@ def test_apply_bulk_mixed_flip_to_contains_junk_and_guards(site):
     rows = [decision_store.get(conn, new_id) for new_id in wrote]
     assert [r.nature for r in rows if r is not None] == ["contains junk", "contains junk"]
     assert [decision_store.REVIEWED in r.tags for r in rows if r is not None] == [True, True]
+
+
+@budget(load="db", seconds=10)
+def test_schema_error_stops_refresher_and_replies_503_before_stop(site, monkeypatch):
+    _, _, app, _ = site
+    events: list[str] = []
+    monkeypatch.setattr(app.refresher, "_stop", lambda: events.append("stop"))
+
+    # 1. Refresher.once() catches SchemaError on any snapshot (1st call or later snapshot).
+    def boom_snapshot(_cfg):
+        msg = "schema steps differ"
+        raise db.SchemaError(msg)
+
+    monkeypatch.setattr(db, "read_only_snapshot", boom_snapshot)
+    app.refresher.once()
+    assert (app.refresher.stale, events) == (True, ["stop"])
+
+    # 2. HTTP GET sends 503 BEFORE calling stop_stale().
+    app.refresher.stale = False
+    events.clear()
+    orig_send = server.Handler.send_response
+
+    def tracking_send(self, code, message=None):
+        events.append(f"status:{code}")
+        return orig_send(self, code, message)
+
+    monkeypatch.setattr(server.Handler, "send_response", tracking_send)
+    st, payload = request(app, "GET", "/api/dataset")
+    assert st == 503
+    assert b"newer code" in payload
+    assert events == ["status:503", "stop"]
+
+    # 3. HTTP POST StaleCodeError also sends 503 BEFORE calling stop_stale().
+    app.refresher.stale = False
+    events.clear()
+
+    def stale_apply(_self, _body):
+        msg = "stale act"
+        raise server.StaleCodeError(msg)
+
+    monkeypatch.setattr(server.App, "apply_batch", stale_apply)
+    st_post, _ = request(app, "POST", "/api/apply", {"marks": []}, Content_Type="application/json")
+    assert st_post == 503
+    assert events == ["status:503", "stop"]
+
+
+@budget(load="db", seconds=10)
+def test_origin_case_insensitive_max_body_and_missing_file_404(site, monkeypatch):
+    _, _, app, _ = site
+    # Mixed-case Origin matching Host is accepted (not 403).
+    st, _ = request(
+        app,
+        "POST",
+        "/api/units",
+        {"ids": [1]},
+        Content_Type="application/json",
+        Origin=f"http://{HOST.upper()}",
+    )
+    assert st == 200
+
+    # Oversized Content-Length returns 400 before reading the body.
+    handler = server.Handler.__new__(server.Handler)
+    server.Handler.app = app
+    oversized = (
+        f"Host: {HOST}\r\nContent-Type: application/json\r\nContent-Length: {server.MAX_BODY_BYTES + 1}\r\n\r\n"
+    ).encode()
+    handler.headers = parse_headers(io.BytesIO(oversized))
+    handler.path, handler.command, handler.request_version = "/api/units", "POST", "HTTP/1.1"
+    handler.requestline, handler.client_address = "POST /api/units HTTP/1.1", ("127.0.0.1", 1)
+    handler.rfile, handler.wfile = io.BytesIO(b""), io.BytesIO()
+    handler.do_POST()
+    head, _, body = handler.wfile.getvalue().partition(b"\r\n\r\n")
+    assert int(head.split(b" ")[1]) == 400
+    assert b"exceeds" in body
+
+    # Missing file race between is_file() and read_bytes() returns 404.
+    monkeypatch.setattr(server.App, "image", lambda _self, _uid, _which: server.Path("/does/not/exist.png"))
+    st_img, body_img = request(app, "GET", "/api/image/abc/unit")
+    assert st_img == 404
+    assert b"not found" in body_img
+
+
+@budget(load="db", seconds=10)
+def test_chapter_file_handles_direct_published_file_joined_split_and_series_isolation(site):
+    """`CHAPTER_FILE` resolves direct files, prefers joined `chapter.published_file_id`, and isolates series."""
+    _, conn, _, _ = site
+    with db.transaction(conn):
+        sid_s = one(conn, "SELECT id FROM series WHERE rules_key = 'S'")
+        sid_t = one(conn, "SELECT id FROM series WHERE rules_key = 'T'")
+        # Direct confirmed published_file with NO chapter row (bulk/adopted/post-reset).
+        one(
+            conn,
+            """INSERT INTO published_file (series_id, library_path, identity, origin, state)
+            VALUES (%s, 'library/S/Ch.5.cbz', 'c5', 'library', 'confirmed') RETURNING id""",
+            (sid_s,),
+        )
+        # Higher-id file with same identity in another series must NOT leak into S.
+        one(
+            conn,
+            """INSERT INTO published_file (series_id, library_path, identity, origin, state)
+            VALUES (%s, 'library/T/Ch.5.cbz', 'c5', 'library', 'confirmed') RETURNING id""",
+            (sid_t,),
+        )
+        # Joined split chapter in S: chapter identity 'c10.1' points to joined file whose identity is 'c10'.
+        joined_pf = one(
+            conn,
+            """INSERT INTO published_file (series_id, library_path, identity, origin, state)
+            VALUES (%s, 'library/S/Ch.10.cbz', 'c10', 'pipeline', 'confirmed') RETURNING id""",
+            (sid_s,),
+        )
+        conn.execute(
+            """INSERT INTO chapter
+                (series_id, kind, identity, number, stage, status, discovered_at, updated_at, published_file_id)
+            VALUES (%s, 'download', 'c10.1', '10.1', 'publish', 'done', %s, %s, %s)""",
+            (sid_s, AT, AT, joined_pf),
+        )
+        # Another file in S with identity 'c10.1' and HIGHER id: chapter.published_file_id must still win.
+        one(
+            conn,
+            """INSERT INTO published_file (series_id, library_path, identity, origin, state)
+            VALUES (%s, 'library/S/Ch.10.1.cbz', 'c10.1', 'pipeline', 'confirmed') RETURNING id""",
+            (sid_s,),
+        )
+    row_direct = conn.execute(server.CHAPTER_FILE, ("c5", "c5", "S")).fetchone()
+    assert row_direct is not None
+    assert row_direct["library_path"] == "library/S/Ch.5.cbz"
+    row_joined = conn.execute(server.CHAPTER_FILE, ("c10.1", "c10.1", "S")).fetchone()
+    assert row_joined is not None
+    assert row_joined["library_path"] == "library/S/Ch.10.cbz"

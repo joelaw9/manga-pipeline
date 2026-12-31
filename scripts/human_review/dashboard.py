@@ -21,7 +21,7 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal, LiteralString, NotRequired, TypedDict
 
 from manga_pipeline import config, conversions, db, errors, lock, pause, process, status, workflow
-from manga_pipeline.junk import decision_store, reach
+from manga_pipeline.junk import decision_store, ml_scorer, reach
 from scripts.human_review import commands
 
 log = logging.getLogger("manga_pipeline.human_review")
@@ -488,6 +488,16 @@ def reach_listing(cfg: config.Config) -> ReachSummary:
     }
 
 
+def ml_status(cfg: config.Config) -> status.MlModelStatus | None:
+    """Return the active ML junk model's freshness and audit groups, or None when disabled.
+
+    Reads the manifest on the share outside the database snapshot.
+    """
+    meta = ml_scorer.read_meta(cfg)
+    with db.read_only_snapshot(cfg) as conn:
+        return status.ml_model_status(cfg, conn, meta)
+
+
 # ---------------------------------------------------------------- the controls
 
 # A chunk of rebuilds: about 2 min at Celestia's 0.3 s a file over SMB (not measured
@@ -565,6 +575,8 @@ class Controls:
         if len(set(ids)) != len(ids):
             msg = "a chunk names a file twice"
             raise errors.Refused(msg)
+        with closing(self._writer()):
+            pass
         if not self._rebuild.acquire(blocking=False):
             msg = "a rebuild runs now: wait for it"
             raise errors.Refused(msg)

@@ -6,6 +6,7 @@ import zipfile
 from contextlib import closing
 
 import numpy as np
+import pytest
 from PIL import Image
 
 from manga_pipeline import config, db, images
@@ -160,3 +161,57 @@ def test_recover_find_recovers_strip_block_and_pages_band_units(tmp_path):
     assert s_found.unit_kind in ("block", "page_end")
     assert s_found.unit.height > 0
     assert s_found.context.height > 0
+
+
+@budget(load="db")
+def test_contains_junk_sources_append_library_files_after_all_originals(tmp_path):
+    cfg = site_cfg(tmp_path)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "S")
+        with db.transaction(conn):
+            conn.execute("UPDATE series SET rules_key = 'S' WHERE id = %s", (sid,))
+            for i in range(1, 6):
+                conn.execute(
+                    """INSERT INTO published_file (library_path, series_id, identity, state, origin, original)
+                    VALUES (%s, %s, %s, 'confirmed', 'pipeline', %s)""",
+                    (f"library/S/c{i}.cbz", sid, f"c{i}", f"retention/S/c{i}.cbz"),
+                )
+        unit = recover.Unit(1, "S", "signature", KEY, "contains junk", "claude")
+        samples = [("S", f"c{i}") for i in range(1, 6)]
+        with closing(db.read_only(cfg)) as ro, ro.transaction():
+            got = recover.sources(cfg, ro, unit, samples)
+    assert [s.kind for s in got[:5]] == ["original"] * 5
+    assert [s.kind for s in got[5:]] == ["library"] * 5
+
+
+@budget(load="fs")
+def test_recover_write_restores_previous_folder_when_second_rename_fails(tmp_path, monkeypatch):
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: "txt")
+    recoverer = recover.Recoverer(site_cfg(tmp_path, built=False), tmp_path / "review")
+    unit = recover.Unit(1, "S", "signature", KEY, "content", "claude")
+    source = recover.Source("S", "c1", "original", tmp_path / "c1.cbz", "strip", None)
+    pos: question_store.QuestionPosition = {"chapter": 0, "page": 0, "rows": [0, 20], "box": None, "height": 20}
+    found = recover.Found(
+        Image.new("RGB", (40, 20), "black"),
+        Image.new("RGB", (40, 60), "white"),
+        pos,
+        "block",
+        "first",
+    )
+    dest = recoverer.folder / "u1"
+    recoverer.write(unit, dest, found, source)
+    orig_bytes = (dest / "meta.json").read_bytes()
+
+    real_rename = recover.Path.rename
+
+    def fail_part_rename(self, target):
+        if self.name.startswith(".part-"):
+            msg = "rename failed"
+            raise OSError(msg)
+        return real_rename(self, target)
+
+    monkeypatch.setattr(recover.Path, "rename", fail_part_rename)
+    with pytest.raises(OSError, match="rename failed"):
+        recoverer.write(unit, dest, found._replace(note="second"), source)
+    assert (dest / "meta.json").read_bytes() == orig_bytes
+    assert [p.name for p in recoverer.folder.iterdir()] == ["u1"]
