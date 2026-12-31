@@ -42,7 +42,7 @@ from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import GroupKFold
 
-from manga_pipeline import config, db, settings, status
+from manga_pipeline import config, db, images, settings, status
 from manga_pipeline.junk import (
     auto_rules,
     decision_store,
@@ -674,10 +674,13 @@ def load_rows(cfg: config.Config) -> LoadedRows:
             for r in conn.execute(_INDEX_KEYS_SQL).fetchall()
         ]
     with_images = [r for r in rows if r["images"] is not None]
-    train_rows = [r for r in with_images if str(r["images"]) not in marked]
+    unmarked = [r for r in with_images if str(r["images"]) not in marked]
+    train_rows = [r for r in unmarked if not images.unsignable(images.sig_from_str(str(r["key_value"])))]
+    no_train_n = len(with_images) - len(unmarked)
+    unsignable_n = len(unmarked) - len(train_rows)
     out(
         f"Loaded {len(rows)} active non-ML rows ({len(with_images)} with images, "
-        f"{len(with_images) - len(train_rows)} of them no-train) in {time.perf_counter() - t0:.1f}s"
+        f"{no_train_n} no-train, {unsignable_n} unsignable) in {time.perf_counter() - t0:.1f}s"
     )
     return LoadedRows(rows, train_rows, IndexData(idx_decisions, idx_keys))
 

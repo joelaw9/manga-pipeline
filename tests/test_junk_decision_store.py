@@ -563,6 +563,33 @@ def test_embeddings_cache_and_ml_retired(tmp_path):
 
 
 @budget(load="db")
+def test_ml_retired_matching_ignores_retired_unsignable_sliver(tmp_path):
+    cfg = site_cfg(tmp_path)
+    with db.connect(cfg) as conn:
+        with db.transaction(conn):
+            act = decision_store.new_act(conn, "historical-ml", "2026-12-20T00:00:00Z")
+            ret_act = decision_store.new_act(conn, "retire-ml", "2026-12-20T00:01:00Z")
+            sliver_id = int(
+                db.one_row(
+                    conn,
+                    """INSERT INTO decision
+                        (series_key, nature, determiner, tags, decided_at, written_by, retired_by, active)
+                    VALUES ('s1', 'junk', 'ml', '{}', '2026-12-20T00:00:00Z', %s, %s, FALSE)
+                    RETURNING id""",
+                    (act, ret_act),
+                )[0]
+            )
+            conn.execute(
+                """INSERT INTO decision_key (decision_id, series_key, active, key_kind, key_value, unit_height)
+                VALUES (%s, 's1', FALSE, 'signature', '0f0f0f0f0f0f0f0f|0.01', NULL)""",
+                (sliver_id,),
+            )
+        near_signable = images.sig_from_str("0f0f0f0f0f0f0f0f|0.0102")
+        assert not images.unsignable(near_signable)
+        assert decision_store.ml_retired_matching(conn, "s1", near_signable) is False
+
+
+@budget(load="db")
 def test_search_templates_reads_what_the_index_holds_for_the_series_alone(tmp_path, monkeypatch):
     cfg = site_cfg(tmp_path)
     ring, ring_geom = _badge_key_and_geom(fill=None)

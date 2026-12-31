@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import NamedTuple, TypeIs
 
-from manga_pipeline import config, db, settings
+from manga_pipeline import config, db, images, settings
 from manga_pipeline.junk import decision_store
 
 JOURNAL_VERSION = 1
@@ -250,6 +250,10 @@ def _resolves_key_json(conn: db.Connection, target_id: int | None) -> dict[str, 
     return {"series_key": target.series_key, "key_kind": pk.key_kind, "key_value": pk.key_value}
 
 
+def _has_unsignable_sig(keys: Sequence[decision_store.KeySpec]) -> bool:
+    return any(k.key_kind == "signature" and images.unsignable(images.sig_from_str(k.key_value)) for k in keys)
+
+
 def export_journal(conn: db.Connection, opts: ExportOptions | None = None) -> dict[str, Json]:
     """Export active decisions (non-geometry first) and explicit retirements as a replayable journal."""
     eff = opts or ExportOptions()
@@ -263,7 +267,7 @@ def export_journal(conn: db.Connection, opts: ExportOptions | None = None) -> di
     for r in active_rows:
         did = int(r["id"])
         keys = decision_store.keys_of(conn, did)
-        if not keys:
+        if not keys or _has_unsignable_sig(keys):
             continue
         raw_geom = r["geometry"]
         geom_obj: Json = None
@@ -297,7 +301,7 @@ def export_journal(conn: db.Connection, opts: ExportOptions | None = None) -> di
         sk = str(r["series_key"])
         keys = decision_store.keys_of(conn, did)
         pk = _primary_unit_key(keys)
-        if pk is None:
+        if pk is None or _has_unsignable_sig((pk,)):
             continue
         ident = (sk, pk.key_kind, pk.key_value)
         if ident in seen_retired:
@@ -644,6 +648,9 @@ def _apply_one_decide(
     if pk is None:
         msg = f"journal decide entry in {entry.series_key!r} has no signature or template key"
         raise ValueError(msg)
+    if _has_unsignable_sig(entry.keys):
+        state.skipped += 1
+        return
     resolves_id = _resolve_target_id(conn, state, entry, pk)
     if _check_pre_replay_guards(conn, state, entry, resolves_id):
         return
@@ -696,14 +703,18 @@ def replay_journal(
     src_root = eff.decided_src if eff.decided_src is not None else decided_src
     dst_root = eff.decided_dst if eff.decided_dst is not None else decided_dst
     decides, retires = _parse_journal(journal)
-    if eff.require_images and src_root is None and any(e.images is not None for e in decides):
+    if (
+        eff.require_images
+        and src_root is None
+        and any(e.images is not None and not _has_unsignable_sig(e.keys) for e in decides)
+    ):
         msg = "require_images=True requires decided_src when journal decide entries carry images"
         raise ValueError(msg)
     if src_root is not None:
         verify_image_folders(
             src_root,
             dst_root,
-            [e.images for e in decides if e.images is not None],
+            [e.images for e in decides if e.images is not None and not _has_unsignable_sig(e.keys)],
             require_src=eff.require_images,
         )
     non_geom = [e for e in decides if e.geometry is None]
@@ -718,6 +729,9 @@ def replay_journal(
         for ret in retires:
             pk = _primary_unit_key(ret.keys)
             if pk is None:
+                continue
+            if _has_unsignable_sig(ret.keys):
+                state.skipped += 1
                 continue
             active = decision_store.active_on(conn, ret.series_key, pk.key_kind, pk.key_value)
             if active is None:

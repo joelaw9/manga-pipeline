@@ -310,7 +310,7 @@ def test_segment_v5_split_round_trip_and_page_cache_cap(tmp_path: Path, monkeypa
     cv = canvas.build_canvas_spec(paths, file_names, sizes, canvas.CanvasSpec("pages", [1.42]), page_cache=cache)
     assert len(cache) <= 3
     seg = segment.segment_canvas(cv, page_cache=cache)
-    assert seg.version == segment.SEGMENT_VERSION == 5
+    assert seg.version == segment.SEGMENT_VERSION == 6
     assert not cache
     assert len(opened) == len(pages)
 

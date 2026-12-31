@@ -2,7 +2,8 @@
 
 Segments a chapter's stacked canvas into non-noise `block` and `leaf` units using voids, agreed junctions, and (for
 non-stitched tall `pages` pages across the whole chapter) closest interior seams within `+-TALL_PAGE_WINDOW` of
-`excess` (no minimum block height). `segment_chapter` runs in 1 streaming pass over `seams.find_seams`, signing
+`excess`. Blocks and leaves whose signature is unsignable (including slivers `<= images.MIN_SIGNABLE_ASPECT`) are
+dropped. `segment_chapter` runs in 1 streaming pass over `seams.find_seams`, signing
 end-zone leaves (`pages` layout with `cv.split is None` only; `strip` emits blocks only) from native pages and blocks
 from scaled page crops without re-decoding pages (flushing at every settled agreed junction and void). Segment
 filters no `page_end` block: Propose and Determination do.
@@ -25,7 +26,7 @@ from manga_pipeline import edit, images, strip
 from manga_pipeline.junk import canvas, seams
 from manga_pipeline.replies import Json
 
-SEGMENT_VERSION = 5
+SEGMENT_VERSION = 6
 BAND_SEARCH = 0.12  # page-end block reach share of canvas page_th
 TALL_PAGE_WINDOW = 0.03  # +-3% of page_th around excess where a seam splits a tall page
 
