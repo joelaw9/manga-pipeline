@@ -923,7 +923,7 @@ def kept_images(cfg: config.Config, name: str | None) -> str:
     root = config.abs_path(cfg["paths"]["candidates"])
     for base in (root / DECIDED, root):
         dest = (base / name).resolve()
-        if dest.is_relative_to(base.resolve()) and (dest / "unit.png").is_file():
+        if dest.is_relative_to(base.resolve()) and errors.exists(dest / "unit.png"):
             return str(dest)
     return "none"
 

@@ -1,7 +1,7 @@
 """Where the mark of a resolver worklist item lies (SPEC "Junk decisions", The resolver: Place).
 
 A worklist item holds a key and a published file, not a position. Each item's sample file is cut into units again,
-every unit matching the item (when none does, the units where its kept picture is found) is read with the primary OCR,
+every unit matching the item (when none does, the rows where its kept picture is found) is read with the primary OCR,
 and the lines naming a site are checked against the series' active search templates (filtering out lines already
 covered); remaining lines become places: a page, a box in that page's own pixels, grown over the banner's other lines
 between them, and a picture. When every matching unit has site lines and all are covered, no pictures are drawn and
@@ -266,7 +266,7 @@ def _grey(im: Image.Image) -> NDArray[np.uint8]:
 def picture_hits(pages: Sequence[NDArray[np.uint8]], picture: NDArray[np.uint8]) -> list[tuple[int, int]]:
     """Return the places (page position, top row) correlating with a picture at PICTURE_MIN, at most 2 per page.
 
-    A page's second place starts at least half the picture's height from its first.
+    A page's second place starts more than half the picture's height from its first.
     """
     if float(picture.std()) <= PICTURE_FLAT_STD:
         return []
@@ -285,37 +285,31 @@ def picture_hits(pages: Sequence[NDArray[np.uint8]], picture: NDArray[np.uint8])
     return out
 
 
-def _picture_units(cfg: config.Config, file: _File, item: resolver_store.WorklistItem) -> list[segment.Unit]:
-    """Return the units where the item's kept picture lies in its file; none when it has no picture or not 1 place."""
+def _picture_rows(cfg: config.Config, file: _File, item: resolver_store.WorklistItem) -> strip.Rows | None:
+    """Return the canvas rows the item's kept picture covers in its file; None with no picture or not exactly 1 hit."""
     with workflow.share_errors():
         kept = question_store.kept_images(cfg, item.decision_images)
         if kept == "none":
-            return []
+            return None
         try:
-            picture = _grey(strip.open_page(Path(kept) / "unit.png"))[:PICTURE_ROWS]
+            picture = _grey(strip.open_page(Path(kept) / "unit.png"))
         except images.DECODE_ERRORS as e:
             if errors.is_share_error(e):
                 raise
             log.warning("junk resolve: the kept picture %s cannot be read: %s", item.decision_images, e)
-            return []
+            return None
     cv = file.seg.cv
     if not file.greys:
         file.greys.extend(_grey(strip.open_page(p["path"])) for p in cv.pages)
-    hits = picture_hits(file.greys, picture)
+    hits = picture_hits(file.greys, picture[:PICTURE_ROWS])
     if len(hits) != 1:
-        return []
+        return None
     ((pos, y),) = hits
     p = cv.pages[pos]
-    scale = p["h"] / len(file.greys[pos])
-    top = min(p["h"] - 1, math.floor(y * scale))
-    end = max(top + 1, min(p["h"], math.ceil((y + len(picture)) * scale)))
-    a, b = canvas.from_page_span(cv, p["page"], top, end)
-    under = [
-        u
-        for u in file.seg.units
-        if 2 * (min(b, u["rows"][1]) - max(a, u["rows"][0])) >= min(b - a, u["rows"][1] - u["rows"][0])
-    ]
-    return [u for u in under if u["kind"] == "block"] or under
+    scale = p["th"] / len(file.greys[pos])
+    top = p["top"] + math.floor(y * scale)
+    last = cv.pages[-1]
+    return top, min(last["top"] + last["th"], top + max(1, math.ceil(len(picture) * scale)))
 
 
 def _draw(page: Image.Image, box: Box, dest: Path) -> None:
@@ -376,14 +370,13 @@ def _open(cfg: config.Config, conn: db.Connection, file_id: int, work: Path) -> 
     return _File(seg, pages.indexes, from_original, undoable, removed_by_page, [])
 
 
-def _projected_lines(cfg: config.Config, cv: canvas.Canvas, units: Sequence[segment.Unit]) -> _UnitText:
-    """Read the units' unsuppressed text lines, projected onto their pages."""
+def _projected_lines(cfg: config.Config, cv: canvas.Canvas, units: Sequence[strip.Rows]) -> _UnitText:
+    """Read the unsuppressed text lines in each unit's canvas rows, projected onto their pages."""
     words = cfg["junk"]
     site: list[_UnitLine] = []
     other: list[_UnitLine] = []
     missing_site = False
-    for unit in units:
-        top, end = unit["rows"]
+    for top, end in units:
         found = len(site)
         for (x0, y0, x1, y1), line in ocr.boxes(
             canvas.render_rows(cv, top, end), words["ocr_device"], ocr.models_dir(cfg)
@@ -465,13 +458,30 @@ def _find(
     stem: Path,
     cov_ctx: _CoverageCtx,
 ) -> Found:
-    """Return an item's uncovered places on its opened file, or `covered_by` when all matching units are covered."""
-    matched = _matches(file.seg, item)
-    units = matched or _picture_units(cfg, file, item)
-    if not units:
-        return _not_found("no unit of its file matches its key")
+    """Return an item's uncovered places in its matching units, else in the rows of its kept picture."""
     cv = file.seg.cv
-    text = _projected_lines(cfg, cv, units)
+    units = _matches(file.seg, item)
+    if units:
+        return _places(file, item, stem, cov_ctx, _projected_lines(cfg, cv, [u["rows"] for u in units]))
+    rows = _picture_rows(cfg, file, item)
+    if rows is None:
+        return _not_found("no unit of its file matches its key")
+    found = _places(file, item, stem, cov_ctx, _projected_lines(cfg, cv, [rows]))
+    if found.places:
+        return found
+    # `covered_by` settles the item with nobody looking: a picture's place is not certain enough for that.
+    reason = found.reason or "every site line of its kept picture is already covered"
+    at = canvas.box_to_pages(cv, (0, rows[0], cv.width, rows[1]))[0]
+    return _not_found(
+        f"{reason}; its kept picture was found on page {file.indexes[at.page]} from page row {at.box[1]} to {at.box[3]}"
+    )
+
+
+def _places(
+    file: _File, item: resolver_store.WorklistItem, stem: Path, cov_ctx: _CoverageCtx, text: _UnitText
+) -> Found:
+    """Return the places of read units' uncovered site lines, or `covered_by` when all their lines are covered."""
+    cv = file.seg.cv
     if not text.site:
         return _not_found("no text line of its unit names a site")
     projected = _filter_dossier_removed(text.site, file)
@@ -484,13 +494,8 @@ def _find(
         return _not_found(reason)
     uncovered, covering_ids = _filter_template_covered(cv, item.series_key, projected, cov_ctx)
     if not uncovered:
-        if text.missing_site or not matched:
-            # `covered_by` settles the item with nobody looking: a picture's place is not certain enough for that.
-            return _not_found(
-                "no text line of another matching unit names a site"
-                if text.missing_site
-                else "every site line where its kept picture was found is already covered"
-            )
+        if text.missing_site:
+            return _not_found("no text line of another matching unit names a site")
         return Found(
             (),
             0,

@@ -1,6 +1,5 @@
 """`junk/locate.py`: the place of a resolver worklist item's mark, in the pixels `cut` and `blank` take."""
 
-import dataclasses
 import errno
 import io
 import json
@@ -1082,25 +1081,28 @@ def test_a_kept_picture_without_exactly_1_place_leaves_the_item_not_found(site, 
 
 
 @budget(load="db")
-@pytest.mark.parametrize("with_block", [True, False])
-def test_a_leaf_under_the_kept_picture_is_read_only_without_a_block(site, tmp_path, monkeypatch, with_block):
-    real_cut = segment.segment_chapter
-    read: list[tuple[int, int]] = []
+def test_only_the_rows_of_the_kept_picture_are_read(site, tmp_path):
+    other = (120, 200, 280, 240)
+    page = marked(3, other, PICTURE_MARK)  # 1 unit holds both marks
+    (found,) = locate_by_picture(site, tmp_path, [art(2), page, art(4)], page[500:900])
+    (place,) = found.places
+    assert np.abs(np.subtract(place.box, PICTURE_MARK)).max() <= 3
 
-    def with_a_leaf(*args, **kwargs):
-        seg = real_cut(*args, **kwargs)
-        hit = next(u for u in seg.units if u["rows"] == (1200, 2400))
-        leaf: segment.Unit = {**hit, "id": 999, "kind": "leaf", "rows": (1850, 1990)}
-        others = [u for u in seg.units if with_block or u is not hit]
-        return dataclasses.replace(seg, units=(*others, leaf))
 
-    monkeypatch.setattr(segment, "segment_chapter", with_a_leaf)
-    real = canvas.render_rows
-    monkeypatch.setattr(canvas, "render_rows", lambda cv, a, b: (read.append((a, b)), real(cv, a, b))[1])
-    page = marked(3, PICTURE_MARK)
-    (found,) = locate_by_picture(site, tmp_path, [art(2), page, art(4)], page[600:850])
-    assert [p.page for p in found.places] == [1]
-    assert set(read) == {(1200, 2400) if with_block else (1850, 1990)}
+@budget(load="db")
+def test_a_kept_picture_without_a_site_line_gives_its_page_and_no_other_mark(site, tmp_path):
+    page = marked(3, (120, 200, 280, 240))
+    (found,) = locate_by_picture(site, tmp_path, [art(2), page, art(4)], page[500:900])
+    assert not found.places
+    assert found.reason is not None
+    assert "names a site; its kept picture was found on page 1 from page row 500 to 900" in found.reason
+
+
+@budget(load="db")
+def test_a_kept_picture_taller_than_the_part_compared_is_read_whole(site, tmp_path):
+    page = marked(3, (120, 1100, 280, 1140))
+    (found,) = locate_by_picture(site, tmp_path, [art(2), page, art(4)], page[100:1180])
+    assert [p.page for p in found.places] == [1], "the mark lies under the compared rows"
 
 
 @budget(load="pure")
@@ -1118,7 +1120,8 @@ def test_a_picture_found_unit_with_every_line_covered_is_not_reported_as_covered
     page = marked(3, PICTURE_MARK)
     (found,) = locate_by_picture(site, tmp_path, [art(2), page], page[500:900])
     assert not found.covered_by, "covered_by would settle the item with nobody looking"
-    assert found.reason == "every site line where its kept picture was found is already covered"
+    assert found.reason is not None
+    assert found.reason.startswith("every site line of its kept picture is already covered; ")
 
 
 @budget(load="db")
