@@ -478,7 +478,7 @@ def _open_for_decide(
     by_id = {r.id: r for r in question_store.open_by_ids(conn, question_ids)}
     d18_ids = [r.id for r in by_id.values() if r.offered and r.unsure]
     d18_offers = question_store.active_d18_offers(conn, d18_ids) if d18_ids else {}
-    opened = []
+    opened: list[question_store.QuestionRow] = []
     kept_indices: list[int] = []
     for pos, qid in enumerate(question_ids):
         row = by_id.get(qid)
