@@ -272,6 +272,24 @@ WIDE_LINE = "BY READING THE SERIES ON OUR"
 BANNER = (150, 700, 250, 780)
 
 
+def read_red_and_blue(monkeypatch: pytest.MonkeyPatch, blue_text: str) -> None:
+    """Make the recognizer read a site line in each red box and `blue_text` in each blue one."""
+
+    def read(arr):
+        lines = []
+        for channel, line in ((0, SITE_LINE), (2, blue_text)):
+            off = [c for c in range(3) if c != channel]
+            hit = (arr[..., channel] > 200) & (arr[..., off] < 60).all(axis=-1)
+            rows = np.flatnonzero(hit.any(axis=1))
+            for r in np.split(rows, np.flatnonzero(np.diff(rows) > 1) + 1):
+                if len(r):
+                    xs = np.flatnonzero(hit[r].any(axis=0))
+                    lines.append(((int(xs[0]), int(r[0]), int(xs[-1]) + 1, int(r[-1]) + 1), line))
+        return lines
+
+    monkeypatch.setattr(ocr, "_new_reader", lambda _device, _model_dir: read)
+
+
 @pytest.mark.parametrize(
     "case",
     [
@@ -294,19 +312,7 @@ def test_a_place_grows_only_over_a_line_between_2_site_lines(site, tmp_path, mon
     cbz = config.abs_path(site.cfg["paths"]["library"]) / "Alpha" / "Alpha.cbz"
     write_cbz(cbz, [("001.png", art(2)), ("002.png", page), ("003.png", art(4))])
 
-    def read(arr):
-        lines = []
-        for channel, line in ((0, SITE_LINE), (2, case.text)):
-            off = [c for c in range(3) if c != channel]
-            hit = (arr[..., channel] > 200) & (arr[..., off] < 60).all(axis=-1)
-            rows = np.flatnonzero(hit.any(axis=1))
-            for r in np.split(rows, np.flatnonzero(np.diff(rows) > 1) + 1):
-                if len(r):
-                    xs = np.flatnonzero(hit[r].any(axis=0))
-                    lines.append(((int(xs[0]), int(r[0]), int(xs[-1]) + 1, int(r[-1]) + 1), line))
-        return lines
-
-    monkeypatch.setattr(ocr, "_new_reader", lambda _device, _model_dir: read)
+    read_red_and_blue(monkeypatch, case.text)
     real = ocr.is_suppressed
     monkeypatch.setattr(ocr, "is_suppressed", lambda line, words: line.startswith("ORIGINAL") or real(line, words))
     dest = tmp_path / "dest"
@@ -318,6 +324,27 @@ def test_a_place_grows_only_over_a_line_between_2_site_lines(site, tmp_path, mon
     (place,) = found.places
     assert np.abs(np.subtract(place.box, case.expected)).max() <= 3
     assert not found.covered_by
+
+
+@budget(load="db")
+def test_a_place_never_grows_over_a_line_of_another_unit(site, tmp_path, monkeypatch):
+    page = marked(3, (150, 660, 250, 680), (150, 880, 250, 900))
+    page[770:790, 100:300] = BLUE
+    page[690:740] = page[820:870] = 255  # 3 units, 1 line in each
+    cbz = config.abs_path(site.cfg["paths"]["library"]) / "Alpha" / "Alpha.cbz"
+    write_cbz(cbz, [("001.png", art(2)), ("002.png", page), ("003.png", art(4))])
+    read_red_and_blue(monkeypatch, WIDE_LINE)
+    monkeypatch.setattr(locate, "JOIN_SHARE", 0.6)  # the 2 site lines are 1 place
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with closing(db.connect(site.cfg)) as conn:
+        fid = publish(conn, site.cfg, cbz)
+        key = key_of_red(cbz, tmp_path, "pages")
+        monkeypatch.setattr(decision_store, "keys_match", lambda _kind, _a, _b: True)  # every unit is read
+        (found,) = locate.locate(site.cfg, conn, [item(fid, key)], tmp_path / "work", dest)
+    (place,) = found.places
+    assert np.abs(np.subtract(place.box, (150, 660, 250, 900))).max() <= 3
+    assert place.unit_rows == (0, 1200), "the rows of the 2 site lines' units"
 
 
 @budget(load="db")
@@ -894,12 +921,12 @@ def test_place_lines_emits_enriched_cues_and_omits_defaults():
             " picture=p-4.png"
         )
     ]
-    read_original = locate.Found((oversized_p,), 1, is_strip=False, reason=None, from_original=True)
+    read_original = locate.Found((oversized_p,), 1, is_strip=False, reason=None, undoable=True)
     (wide,) = resolve_run.place_lines(read_original, one_file=True)
     assert "max_infill_box=240x140 (padded_area<=19200) wide_infill_box=360x140 (padded_area<=40000) picture" in wide
     for lines in (
         resolve_run.place_lines(read_original),
-        resolve_run.place_lines(read_original._replace(from_original=False), one_file=True),
+        resolve_run.place_lines(read_original._replace(undoable=False), one_file=True),
     ):
         assert "wide_infill_box" not in lines[0], "only for a mark in 1 file that has its original"
     assert resolve_run.place_lines(locate.Found((over_area_p,), 1, is_strip=False, reason=None)) == [

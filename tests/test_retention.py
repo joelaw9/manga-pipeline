@@ -1,6 +1,7 @@
 """retention: removed downloads go through the retention folder and leave it after the period (SPEC "Publishing")."""
 
 import io
+import json
 import os
 import time
 import zipfile
@@ -183,6 +184,31 @@ def test_protected_paths_includes_pending_previous_and_purge_preserves_it(tmp_pa
         assert kept in protected
         assert retention.purge(cfg, protected=protected) == 0
     assert kept.exists(), "pending_previous is preserved past retention_days until finish settles"
+
+
+@budget(load="db")
+@pytest.mark.parametrize("exact", [True, False])
+def test_an_original_waiting_for_an_exact_paint_is_not_purged(tmp_path, exact):
+    cfg = with_days(site_cfg(tmp_path), 7)
+    with closing(db.connect(cfg)) as conn:
+        sid = add_series(conn, "Alpha")
+        with db.transaction(conn):
+            fid = db.one_row(
+                conn,
+                """INSERT INTO published_file (library_path, series_id, identity, state, origin, original)
+                VALUES ('library/Alpha/Ch.1.cbz', %s, '["",null,null,1,""]', 'confirmed', 'pipeline',
+                    'retention/Src/Alpha/c1.cbz') RETURNING id""",
+                (sid,),
+            )[0]
+            geometry = {"kind": "paint", "fill": None, "shape": True, "solid": True, "infill": True}
+            decision = db.one_row(
+                conn,
+                """INSERT INTO decision (series_key, nature, determiner, decided_at, found_by, geometry)
+                VALUES ('Alpha', 'junk', 'human', 'now', 'search', %s) RETURNING id""",
+                (json.dumps({**geometry, "exact": True} if exact else geometry),),
+            )[0]
+            conn.execute("INSERT INTO reach VALUES (%s, %s, 'now')", (fid, decision))
+        assert retention.protected_stored(conn) == ({"retention/Src/Alpha/c1.cbz"} if exact else set())
 
 
 @budget(load="fs")

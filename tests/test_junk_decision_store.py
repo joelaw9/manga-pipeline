@@ -871,7 +871,6 @@ def test_set_infill_toggles_via_undoable_act_and_refuses_invalid(tmp_path):
         assert decision_store.infill_enabled(restored)
 
 
-@budget(load="db")
 @pytest.mark.parametrize(
     "geometry",
     [

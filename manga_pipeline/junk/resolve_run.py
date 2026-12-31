@@ -202,7 +202,7 @@ def place_lines(found: locate.Found, *, one_file: bool = False) -> list[str]:
             )
             parts.append(f"ring={math.floor(100 * p.ring_frac)}% ({note})")
         if p.infill_limits is not None:
-            parts += _infill_parts(p, p.infill_limits, wide=one_file and found.from_original)
+            parts += _infill_parts(p, p.infill_limits, wide=one_file and found.undoable)
         if p.unit_rows is not None:
             key = "strip_unit_rows" if found.is_strip else "unit_rows"
             parts.append(f"{key}={p.unit_rows[0]}:{p.unit_rows[1]}")
@@ -384,7 +384,14 @@ def _run_session(cfg: config.Config, conn: db.Connection, session: _SessionCtx) 
         status = f"ok: {recorded} already covered" + (f" ({skipped_stale} stale skipped)" if skipped_stale else "")
         return _SessionResult(status, unreachable=False, scope_items=(), had_stale=had_stale)
     scope_items = tuple(
-        resolver_store.ScopeItem(idx, it.series_key, it.key_kind, it.key_value, it.decision_id, len(it.file_ids))
+        resolver_store.ScopeItem(
+            idx,
+            it.series_key,
+            it.key_kind,
+            it.key_value,
+            it.decision_id,
+            it.file_ids[0] if len(it.file_ids) == 1 else None,
+        )
         for idx, (it, _) in enumerate(remaining, 1)
     )
     resolver_store.write_scope(resolve_dir, resolve_id, [it.series_key for it, _ in remaining], scope_items)

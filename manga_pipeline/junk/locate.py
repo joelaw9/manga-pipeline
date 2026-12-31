@@ -20,7 +20,7 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image, ImageDraw
 
-from manga_pipeline import config, db, errors, images, strip, workflow
+from manga_pipeline import config, db, errors, images, rework, strip, workflow
 from manga_pipeline.convert import plan
 from manga_pipeline.junk import (
     auto_rules,
@@ -73,6 +73,7 @@ class Found(NamedTuple):
     reason: str | None
     covered_by: tuple[int, ...] = ()
     from_original: bool = False
+    undoable: bool = False  # its file has an original a rebuild can start from
 
 
 class _File(NamedTuple):
@@ -81,6 +82,7 @@ class _File(NamedTuple):
     seg: segment.SegmentResult
     indexes: Sequence[int]
     from_original: bool
+    undoable: bool
     removed_by_page: Mapping[int, Sequence[tuple[int, int]]]
 
 
@@ -264,7 +266,7 @@ def _draw(page: Image.Image, box: Box, dest: Path) -> None:
 def _open(cfg: config.Config, conn: db.Connection, file_id: int, work: Path) -> _File | str:
     """Cut a published file into units as the junk stage does; the reason when it cannot be."""
     row = conn.execute(
-        """SELECT series_id, original, library_path, junk_dossier
+        """SELECT id, series_id, original, library_path, junk_dossier, origin, joined_parts, source_name
         FROM published_file WHERE id = %s AND state = 'confirmed'""",
         (file_id,),
     ).fetchone()
@@ -282,6 +284,7 @@ def _open(cfg: config.Config, conn: db.Connection, file_id: int, work: Path) -> 
                 and not workflow.unusable_here(orig)
                 and cbz == config.to_local(cfg, orig)
             )
+            undoable = rework.has_on_disk_original(cfg, row)
         except config.PathError as e:
             return f"its file's path is not usable: {e}"
         if cbz is None:
@@ -302,7 +305,7 @@ def _open(cfg: config.Config, conn: db.Connection, file_id: int, work: Path) -> 
         if errors.is_share_error(e):
             raise
         return f"a page cannot be decoded: {type(e).__name__}"
-    return _File(seg, pages.indexes, from_original, removed_by_page)
+    return _File(seg, pages.indexes, from_original, undoable, removed_by_page)
 
 
 def _projected_lines(cfg: config.Config, cv: canvas.Canvas, units: Sequence[segment.Unit]) -> _UnitText:
@@ -445,7 +448,9 @@ def _find(
                 unit_rows=_span_unit_rows(cv, joined, uncovered),
             )
         )
-    return Found(tuple(out), len(spans), cv.layout == "strip", None, from_original=file.from_original)
+    return Found(
+        tuple(out), len(spans), cv.layout == "strip", None, from_original=file.from_original, undoable=file.undoable
+    )
 
 
 def locate(

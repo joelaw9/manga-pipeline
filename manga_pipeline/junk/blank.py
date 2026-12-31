@@ -328,26 +328,34 @@ def _check_infill_own(args: BlankArgs, rgb: np.ndarray, badge: badges.Badge, m: 
     return m
 
 
-def _needs_exact(rgb: np.ndarray, box: images.Box, finds: badges.Finds) -> bool:
-    """Return whether the named mark's infill passes only the limits of an exact template."""
+def _over_usual_limits(rgb: np.ndarray, box: images.Box, finds: badges.Finds) -> bool:
+    """Return whether the named mark's infill fails the limits of a template that is not exact."""
     own = next((m for m in [*finds.matches, *finds.skipped] if badges.overlaps(m.tight, box)), None)
-    return (
-        own is not None
-        and not outcome.infill_safety(rgb, own.box, own.mask)[0]
-        and outcome.infill_safety(rgb, own.box, own.mask, exact=True)[0]
-    )
+    return own is not None and not outcome.infill_safety(rgb, own.box, own.mask)[0]
 
 
 def _check_undoable(cfg: config.Config, files: Sequence[db.Row]) -> None:
     """Refuse an exact paint in a published file it could not be undone in: one without its original on disk."""
     for file in files:
         if not rework.has_on_disk_original(cfg, file):
-            msg = f"file {file['id']}: a paint this wide needs the file's original on disk, to undo it"
+            msg = f"file {file['id']}: a paint this large needs the file's original on disk, to undo it"
             raise workflow.Refused(msg)
 
 
+def _check_matched_undoable(cfg: config.Config, badge: badges.Badge, matched: Sequence[int]) -> None:
+    """Refuse an exact paint that also matches a published file it could not be undone in."""
+    if not badge.exact or not matched:
+        return
+    with db.read_only_snapshot(cfg) as conn:
+        rows = conn.execute("SELECT * FROM published_file WHERE id = ANY(%s) ORDER BY id", (list(matched),)).fetchall()
+    _check_undoable(cfg, rows)
+
+
 def _check_exact_scope(args: BlankArgs, key: str) -> None:
-    """Refuse an exact paint inside `junk resolve` for an item in 2 or more files: it would clean only 1 of them."""
+    """Refuse an exact paint inside `junk resolve` but for an item whose mark is in the named file alone.
+
+    It paints only the page it is cut from, so the mark's other files would keep theirs.
+    """
     active = resolver_store.active_resolve()
     if active is None:
         return
@@ -357,10 +365,10 @@ def _check_exact_scope(args: BlankArgs, key: str) -> None:
         if it.series_key == key and it.decision_id == args.resolves
     ]
     if not items:
-        msg = "a paint this wide needs --resolves with its item's decision id"
+        msg = "a paint this large needs --resolves with its item's decision id"
         raise workflow.Refused(msg)
-    if any(it.file_count > 1 for it in items):
-        msg = "a paint this wide is refused for a mark in 2 or more files: it paints only the page it is cut from"
+    if not (args.is_file and any(it.only_file == args.chapter for it in items)):
+        msg = "a paint this large is only for --file with an item's file, when no other file holds its mark"
         raise workflow.Refused(msg)
 
 
@@ -707,12 +715,13 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
         msg = f"{label}: {e}"
         raise workflow.Refused(msg) from None
     finds = badges.find(rgb, [badge], pages.width)
-    if args.infill and _needs_exact(rgb, box, finds):
-        _check_exact_scope(args, inp.key)
-        _check_undoable(cfg, [] if inp.pub_fallback is None else [inp.pub_fallback])
+    if args.infill and _over_usual_limits(rgb, box, finds):
         badge = dataclasses.replace(badge, exact=True)
         finds = badges.find(rgb, [badge], pages.width)
     own = _pick_own_match(args, rgb, box, badge, finds)
+    if badge.exact:
+        _check_exact_scope(args, inp.key)
+        _check_undoable(cfg, [] if inp.pub_fallback is None else [inp.pub_fallback])
     new = _proposed(badge, list(inp.paints.values()), infill=args.infill)
     _check_paint_overlap(args, inp, rgb, new, own)
     found = geometry_cmd.in_threads(
@@ -1167,6 +1176,7 @@ def propose(cfg: config.Config, args: BlankArgs) -> list[str]:
     """Propose a paint template, writing only its sheets; return the lines to print with its digest."""
     plan, pages = _plan(cfg, args)
     if plan.summary is not None:
+        _check_matched_undoable(cfg, plan.new.badge, plan.summary.matched_pub_ids)
         geometry_cmd.save_proposal_cache(
             cfg,
             plan.digest,
@@ -1234,9 +1244,7 @@ def _write_blank(
     ctx: _WriteCtx,
 ) -> tuple[int, list[str]]:
     plan, pages, matched = ctx.plan, ctx.pages, ctx.matched
-    if plan.new.badge.exact and matched:
-        rows = conn.execute("SELECT * FROM published_file WHERE id = ANY(%s) ORDER BY id", (list(matched),)).fetchall()
-        _check_undoable(cfg, rows)
+    _check_matched_undoable(cfg, plan.new.badge, matched)
     n = pages.indexes.index(plan.page)
     matched_hit = next((m for m in plan.found[n].matches if badges.overlaps(m.tight, plan.box)), None)
     if matched_hit is not None:
@@ -1408,6 +1416,7 @@ def _apply_previewed(
             open_rows, pub_rows = geometry_cmd.load_series_chapters(ro, plan.inputs.chapter["series_id"])
         own_label = geometry_cmd.scan_label(args.chapter, is_file=args.is_file)
         summary, looks = _run_resolve_paint_check(cfg, open_rows, pub_rows, plan.new, own_label)
+        _check_matched_undoable(cfg, plan.new.badge, summary.matched_pub_ids)
         if looks:
             other_paths = _save_resolve_other_sheets(cfg, args, plan.page, looks)
             geometry_cmd.save_proposal_cache(

@@ -167,13 +167,13 @@ def published_file_for_chapter(conn: db.Connection, chapter: db.Row) -> db.Row |
     pf_id = chapter["published_file_id"]
     if pf_id is not None:
         row = conn.execute(
-            "SELECT id, original, library_path, junk_dossier FROM published_file WHERE id = %s AND state = 'confirmed'",
+            "SELECT * FROM published_file WHERE id = %s AND state = 'confirmed'",
             (pf_id,),
         ).fetchone()
         if row is not None:
             return row
     return conn.execute(
-        """SELECT pf.id, pf.original, pf.library_path, pf.junk_dossier
+        """SELECT pf.*
            FROM published_file pf
            JOIN dossier d ON d.id = pf.junk_dossier
            WHERE pf.state = 'confirmed' AND d.chapter_id = %s
