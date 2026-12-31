@@ -705,11 +705,11 @@ def _run_part(cfg: config.Config, part_module: Any, fakes: _Fakes) -> None:
 
 
 def _oracle_key_kind(dec: Mapping[str, Any]) -> str:
-    return str(dec.get("key_kind", ""))
+    return str(dec["key_kind"])
 
 
 def _oracle_nature(dec: Mapping[str, Any]) -> str:
-    return str(dec.get("nature", ""))
+    return str(dec["nature"])
 
 
 def keys_match(key_kind: str, a: str, b: str) -> bool:
@@ -2641,7 +2641,7 @@ def _validate_run_opts(opts: RunOptions) -> None:
         msg = "--claude requires a Claude token (config junk.claude_token or --claude-token-env)"
         raise ValueError(msg)
     if opts.resume_dir is not None and (opts.journal_path is not None or opts.keep_series_decisions):
-        msg = "--resume cannot be combined with --journal, --keep-series-decisions, or --decided-dir"
+        msg = "--resume cannot be combined with --journal or --keep-series-decisions"
         raise ValueError(msg)
 
 

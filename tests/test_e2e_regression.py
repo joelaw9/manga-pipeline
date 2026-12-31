@@ -1347,6 +1347,28 @@ def test_check_manifest_version_rejects_v1_pack_before_drop_database(tmp_path, m
     assert dropped is False
 
 
+@budget(load="db")
+def test_archive_packs_refuses_carry_over_existing_oracle_and_v1_inplace_overwrite(tmp_path):
+    """Refuses --carry-expected-new-from when out oracle exists, and refuses overwriting a v1 pack in place."""
+    src_cfg = builders.site_cfg(tmp_path / "src")
+    with closing(db.connect(src_cfg)) as conn:
+        sid, pf_id, _ = _seed_source_series(src_cfg, conn, with_override=False)
+    spec = archiver.SeriesSpec(sid, ("diverse",), "pages", (pf_id,), ())
+
+    v1_dir = tmp_path / "v1_pack"
+    v1_dir.mkdir()
+    (v1_dir / archiver.MANIFEST_FILE).write_text(json.dumps({"schema_version": 1, "series": []}), encoding="utf-8")
+    with pytest.raises(ValueError, match=r"refusing to overwrite.*schema_version=1"):
+        archiver.archive_packs(src_cfg, v1_dir, ml_model="", specs=(spec,))
+
+    out_dir = tmp_path / "v2_pack"
+    archiver.archive_packs(src_cfg, out_dir, ml_model="", specs=(spec,))
+    carry = tmp_path / "carry.json"
+    carry.write_text(json.dumps({"schema_version": 1, "series": {}}), encoding="utf-8")
+    with pytest.raises(ValueError, match="refusing --carry-expected-new-from"):
+        archiver.archive_packs(src_cfg, out_dir, ml_model="", specs=(spec,), carry_expected_new_from=carry)
+
+
 @budget(load="pure")
 def test_keys_match_uses_same_variant_for_spot_templates():
     """Spot template keys match perceptually via marks.same_variant, matching question_store."""

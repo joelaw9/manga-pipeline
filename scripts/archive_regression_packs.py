@@ -416,13 +416,26 @@ def _export_knowledge(conn: db.Connection, knowledge_dir: Path, clip_sha256: str
     emb_part.replace(knowledge_dir / EMBEDDING_COLUMNS_FILE)
 
 
-def _parse_expected_new_item(item: object, oracle_path: Path, key: str, idx: int) -> OracleDecision | None:
+_V2_KEY_KINDS = frozenset(("signature", "wording", "template"))
+_V1_UNCONVERTIBLE_KINDS = frozenset(("frame", "cut"))
+
+
+def _parse_expected_new_item(
+    item: object, oracle_path: Path, key: str, idx: int
+) -> tuple[OracleDecision | None, str | None]:
     if not _is_dict(item):
         msg = f"malformed {oracle_path}: series {key!r} expected_new[{idx}] is not an object"
         raise ValueError(msg)
     if "key_kind" in item and "key" in item and "nature" in item:
+        kk = str(item["key_kind"])
+        if kk in _V1_UNCONVERTIBLE_KINDS:
+            note = f" ({item['note']})" if isinstance(item.get("note"), str) else ""
+            return None, f"s{key}: {kk}{note}"
+        if kk not in _V2_KEY_KINDS:
+            msg = f"malformed {oracle_path}: series {key!r} expected_new[{idx}] invalid key_kind {kk!r}"
+            raise ValueError(msg)
         entry: OracleDecision = {
-            "key_kind": str(item["key_kind"]),
+            "key_kind": kk,
             "key": str(item.get("resigned_key") or item["key"]),
             "nature": str(item["nature"]),
             "determiner": str(item.get("determiner") or item.get("decider") or "human"),
@@ -431,7 +444,8 @@ def _parse_expected_new_item(item: object, oracle_path: Path, key: str, idx: int
         raw_kind = str(item["kind"])
         mapped = _V1_KEY_KIND.get(raw_kind)
         if mapped is None:
-            return None
+            note = f" ({item['note']})" if isinstance(item.get("note"), str) else ""
+            return None, f"s{key}: {raw_kind}{note}"
         verdict = str(item["verdict"])
         entry = {
             "key_kind": mapped,
@@ -449,21 +463,20 @@ def _parse_expected_new_item(item: object, oracle_path: Path, key: str, idx: int
         entry["images"] = str(item["images"])
     if isinstance(item.get("note"), str):
         entry["note"] = str(item["note"])
-    return entry
+    return entry, None
 
 
-def _existing_expected_new(oracle_path: Path) -> tuple[dict[str, list[OracleDecision]], int, int]:
-    """Read preserved `expected_new` entries from an existing oracle.json; return `(by_series, kept, dropped)`."""
+def _existing_expected_new(oracle_path: Path) -> tuple[dict[str, list[OracleDecision]], list[str]]:
+    """Read preserved `expected_new` entries from an existing oracle.json; return `(by_series, dropped_labels)`."""
     if not oracle_path.is_file():
-        return {}, 0, 0
+        return {}, []
     raw: object = json.loads(oracle_path.read_text(encoding="utf-8"))
     series_raw = raw.get("series") if _is_dict(raw) else None
     if not _is_dict(series_raw):
         msg = f"malformed {oracle_path}: expected JSON object with 'series' mapping"
         raise ValueError(msg)
     preserved: dict[str, list[OracleDecision]] = {}
-    kept = 0
-    dropped = 0
+    dropped: list[str] = []
     for key, val in series_raw.items():
         if not isinstance(key, str) or not _is_dict(val):
             msg = f"malformed {oracle_path}: invalid series entry {key!r}"
@@ -474,14 +487,14 @@ def _existing_expected_new(oracle_path: Path) -> tuple[dict[str, list[OracleDeci
             raise ValueError(msg)
         entries: list[OracleDecision] = []
         for idx, item in enumerate(new_raw):
-            parsed = _parse_expected_new_item(item, oracle_path, key, idx)
+            parsed, dropped_label = _parse_expected_new_item(item, oracle_path, key, idx)
             if parsed is None:
-                dropped += 1
+                if dropped_label is not None:
+                    dropped.append(dropped_label)
             else:
                 entries.append(parsed)
-                kept += 1
         preserved[key] = entries
-    return preserved, kept, dropped
+    return preserved, dropped
 
 
 def _resolve_clip_sha(cfg: config.Config, ml_model: str | None) -> tuple[str, str]:
@@ -717,6 +730,49 @@ def _build_series_entry(
     }
 
 
+def _load_carried_expected_new(
+    out_dir: Path,
+    specs: Sequence[SeriesSpec],
+    carry_expected_new_from: Path | None,
+) -> dict[str, list[OracleDecision]]:
+    """Validate `out_dir` version/carry guards and load carried `expected_new` verdicts."""
+    manifest_path = out_dir / MANIFEST_FILE
+    if manifest_path.is_file():
+        existing_manifest: object = json.loads(manifest_path.read_text(encoding="utf-8"))
+        existing_ver = existing_manifest.get("schema_version") if _is_dict(existing_manifest) else None
+        if existing_ver != SCHEMA_VERSION:
+            msg = (
+                f"refusing to overwrite {out_dir} in place: existing {MANIFEST_FILE} has "
+                f"schema_version={existing_ver!r} (expected {SCHEMA_VERSION}); archive to a new --out folder"
+            )
+            raise ValueError(msg)
+    out_oracle = out_dir / "knowledge" / ORACLE_FILE
+    if carry_expected_new_from is not None:
+        if not carry_expected_new_from.is_file():
+            msg = f"missing --carry-expected-new-from file: {carry_expected_new_from}"
+            raise FileNotFoundError(msg)
+        if out_oracle.exists():
+            msg = (
+                f"refusing --carry-expected-new-from when {out_oracle} already exists "
+                "(re-archiving without the flag preserves existing expected_new entries)"
+            )
+            raise ValueError(msg)
+    carry_path = carry_expected_new_from if carry_expected_new_from is not None else out_oracle
+    preserved_new, dropped_labels = _existing_expected_new(carry_path)
+    selected_keys = {str(s.prod_series_id) for s in specs}
+    kept_new = sum(len(preserved_new.get(k, [])) for k in selected_keys)
+    skipped_series = sorted(k for k, v in preserved_new.items() if v and k not in selected_keys)
+    if kept_new or dropped_labels or skipped_series:
+        sys.stdout.write(
+            f"Carried expected_new entries: {kept_new} kept, {len(dropped_labels)} legacy unconvertible dropped\n"
+        )
+        for label in dropped_labels:
+            sys.stdout.write(f"  dropped expected_new: {label}\n")
+        if skipped_series:
+            sys.stdout.write(f"  note: expected_new in unselected series omitted: {', '.join(skipped_series)}\n")
+    return preserved_new
+
+
 def archive_packs(
     cfg: config.Config,
     out_dir: Path,
@@ -727,15 +783,9 @@ def archive_packs(
 ) -> Manifest:
     """Archive originals, frozen metadata, frozen knowledge, and oracle.json into `out_dir` from 1 DB snapshot."""
     model_id, clip_sha = _resolve_clip_sha(cfg, ml_model)
+    preserved_new = _load_carried_expected_new(out_dir, specs, carry_expected_new_from)
     out_dir.mkdir(parents=True, exist_ok=True)
     knowledge_dir = out_dir / "knowledge"
-    carry_path = carry_expected_new_from if carry_expected_new_from is not None else knowledge_dir / ORACLE_FILE
-    if carry_expected_new_from is not None and not carry_expected_new_from.is_file():
-        msg = f"missing --carry-expected-new-from file: {carry_expected_new_from}"
-        raise FileNotFoundError(msg)
-    preserved_new, kept_new, dropped_new = _existing_expected_new(carry_path)
-    if kept_new or dropped_new:
-        sys.stdout.write(f"Carried expected_new entries: {kept_new} kept, {dropped_new} legacy unconvertible dropped\n")
 
     with db.read_only_snapshot(cfg) as conn:
         archived_at = db.now(conn)

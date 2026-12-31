@@ -370,7 +370,7 @@ def open_infill_audits(conn: db.Connection) -> list[tuple[int, InfillAuditRow]]:
         """SELECT pf.id, a.dossier_id, a.unit_no, a.decision_id, a.images, a.answer
         FROM published_file pf
         JOIN infill_audit a ON a.dossier_id = pf.junk_dossier
-        WHERE pf.state = 'confirmed' AND pf.junk_dossier IS NOT NULL AND a.answer IS NULL
+        WHERE pf.state = 'confirmed' AND a.answer IS NULL
         ORDER BY pf.id, a.unit_no"""
     ).fetchall()
     return [

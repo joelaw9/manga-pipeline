@@ -543,9 +543,19 @@ def test_offer_file_refuses_original_queues_rework_attaches_and_withdraws(site, 
 
 
 @budget(load="db")
-def test_offer_dry_run_uses_snapshot_on_rw_connection_and_rescan_requires_transaction(site):
-    """offer/withdraw dry_run works via db.snapshot on a read-write conn; rescan requires an open transaction."""
+def test_offer_dry_run_uses_snapshot_on_rw_connection_and_rescan_requires_transaction(site, monkeypatch):
+    """offer/withdraw dry_run uses repeatable-read read-only snapshot on rw conn; rescan requires a transaction."""
     chapter_id = at_junk(site)
+    seen_tx: list[tuple[str, str]] = []
+    real_lookup = offer_mod.chapter_for_offer
+
+    def record_tx(conn, cid, *, withdraw=False):
+        iso = str(db.one_row(conn, "SHOW transaction_isolation")[0])
+        ro = str(db.one_row(conn, "SHOW transaction_read_only")[0])
+        seen_tx.append((iso, ro))
+        return real_lookup(conn, cid, withdraw=withdraw)
+
+    monkeypatch.setattr(offer_mod, "chapter_for_offer", record_tx)
     with closing(db.connect(site.cfg)) as conn:
         lines = offer_mod.offer(conn, chapter_id, 2, offer_mod.OfferOptions(dry_run=True))
         assert any("dry run" in line for line in lines)
@@ -556,3 +566,8 @@ def test_offer_dry_run_uses_snapshot_on_rw_connection_and_rescan_requires_transa
         assert site.rows("SELECT count(*) FROM offer WHERE chapter_id = %s", chapter_id) == [(1,)]
         with pytest.raises(RuntimeError, match="rescan runs inside the caller's transaction"):
             offer_mod.rescan(conn, chapter_id)
+    assert seen_tx == [
+        ("repeatable read", "on"),
+        ("read committed", "off"),
+        ("repeatable read", "on"),
+    ]
