@@ -6,7 +6,6 @@ What Claude's process gets, when Claude is started at all, and how reviews are c
 import copy
 import json
 import os
-import shlex
 import shutil
 import signal
 import sys
@@ -21,7 +20,7 @@ import yaml
 from manga_pipeline import cli, config, db, errors, intake, logs, preflight, process
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
-from manga_pipeline.junk import groups, ml_embeddings, question_store, review, review_run, show
+from manga_pipeline.junk import groups, ml_embeddings, question_store, resolver_store, review, review_run, show
 from manga_pipeline.metadata import sources
 
 from tests import base_cfg
@@ -103,11 +102,14 @@ def test_claude_gets_no_pipeline_variable_and_no_api_key_and_its_commands_work(w
 
 
 @budget(load="pure")
-def test_claudes_environment_needs_the_token():
+def test_claudes_environment_needs_the_token(tmp_path):
     """A run without junk.claude_token (preflight refuses one) fails before Claude starts: it could not log in."""
+    child = tmp_path / "c.yaml"
     with pytest.raises(review_run.ReviewError, match="claude_token"):
-        review_run.child_env(None, "r1", {})
-    assert review_run.child_env("t", "r1", {})["CLAUDE_CODE_OAUTH_TOKEN"] == "t", "the token is passed on"  # noqa: S105  # a fake test token
+        review_run.child_env(None, "r1", child, {})
+    env = review_run.child_env("t", "r1", child, {})
+    assert env["CLAUDE_CODE_OAUTH_TOKEN"] == "t", "the token is passed on"  # noqa: S105  # a fake test token
+    assert env[review_run.CHILD_CONFIG_VARIABLE] == str(child)
 
 
 @budget(load="pure")
@@ -862,11 +864,13 @@ def test_junk_reviews_argv_and_prompt_are_determiner_only(world, tmp_path):
     code, cfg = review_cmd(tmp_path, world.cfg, exe)
     assert code == 0, dumps(tmp_path / "claude", "log")
     (argv,) = dumps(tmp_path / "claude", "argv")
+    (env,) = dumps(tmp_path / "claude", "env")
     decider = next(a for a in argv if a.startswith("Bash(") and a.endswith(" decide *)"))
     prefix = decider[len("Bash(") : -len(" decide *)")]
-    child = config.abs_path(cfg["paths"]["scratch"]) / "junk-review" / PurePosixPath(shlex.split(prefix)[-2]).name
-    expected = review_run.join_command([sys.executable, "-m", "manga_pipeline.cli", "--config", str(child), "junk"])
+    child = Path(env[review_run.CHILD_CONFIG_VARIABLE])
+    expected = review_run.join_command([sys.executable, "-m", "manga_pipeline.cli", "junk"])
     assert prefix == expected
+    assert "--config" not in prefix
     candidates_dir = str(config.abs_path(cfg["paths"]["candidates"]))
     assert argv == [
         "-p",
@@ -917,7 +921,7 @@ def test_launch_runs_a_session_in_its_folders_and_returns_claudes_final_text(tmp
     prompt.write_bytes(b"run {prefix} now")
     work, out = tmp_path / "work", tmp_path / "out"
     cmd = review_run.claude_command(cfg, ["Bash(p preview *)"], [work, tmp_path / "more"])
-    env = review_run.child_env("t", "s1")
+    env = review_run.child_env("t", "s1", scratch / "junk-review" / "x.yaml")
     outcome = review_run.launch(review_run.Call(cmd, env, prompt, "p", "s1", "M", out, work))
     assert outcome == review_run.Outcome(outcome.status, ran=True, text='{"files": []}'), outcome
     assert outcome.status.startswith("ok: 2 turn(s)"), outcome
@@ -1048,3 +1052,31 @@ def test_show_lines_deduplicates_non_empty_removed_lists_only(tmp_path, monkeypa
     assert "removed 0:80 decision 2" in out[2]
     assert not any(line.startswith("removed") for line in out[3])
     assert not any(line.startswith("removed") for line in out[4])
+
+
+@budget(load="pure")
+def test_child_config_env_guards(tmp_path, monkeypatch, capsys):
+    """CLI guards refuse --config with MANGA_JUNK_CHILD_CONFIG, empty value, and bare session IDs."""
+    other = tmp_path / "other.yaml"
+    other.write_bytes(b"{}")
+
+    monkeypatch.setenv(review_run.CHILD_CONFIG_VARIABLE, str(other))
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["--config", str(other), "junk", "list"])
+    assert exc.value.code == 2
+    assert "--config is refused" in capsys.readouterr().err
+
+    monkeypatch.setenv(review_run.CHILD_CONFIG_VARIABLE, "")
+    with pytest.raises(SystemExit) as exc:
+        cli.main(["junk", "list"])
+    assert exc.value.code == 2
+    assert "must not be empty" in capsys.readouterr().err
+
+    monkeypatch.delenv(review_run.CHILD_CONFIG_VARIABLE)
+    for var in (review.REVIEW_ID_VARIABLE, resolver_store.RESOLVE_ID_VARIABLE):
+        monkeypatch.setenv(var, "sess-1")
+        with pytest.raises(SystemExit) as exc:
+            cli.main(["junk", "list"])
+        assert exc.value.code == 2
+        assert review_run.CHILD_CONFIG_VARIABLE in capsys.readouterr().err
+        monkeypatch.delenv(var)

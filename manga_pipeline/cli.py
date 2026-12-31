@@ -1765,8 +1765,20 @@ def _machine_settings(p: argparse.ArgumentParser, command: Command, args: argpar
 
     Refused where the command reads none, or checks the fleet's version: such a run takes what every machine shares.
     """
+    cfg_path: str | Path | None = args.config
+    if review_run.CHILD_CONFIG_VARIABLE in os.environ:
+        if args.config is not None:
+            p.error(f"--config is refused when {review_run.CHILD_CONFIG_VARIABLE} is set")
+        child_cfg = os.environ[review_run.CHILD_CONFIG_VARIABLE].strip()
+        if not child_cfg:
+            p.error(f"{review_run.CHILD_CONFIG_VARIABLE} must not be empty")
+        cfg_path = child_cfg
+    elif (
+        os.environ.get(review.REVIEW_ID_VARIABLE) or os.environ.get(resolver_store.RESOLVE_ID_VARIABLE)
+    ) and args.config is None:
+        p.error(f"{review_run.CHILD_CONFIG_VARIABLE} or --config is required inside a Claude junk session")
     try:
-        cfg = config.load_machine(args.config, sets=args.set)
+        cfg = config.load_machine(cfg_path, sets=args.set)
     except config.ConfigError as e:
         p.error(str(e))
     shared = config.shared_sets(args.set)

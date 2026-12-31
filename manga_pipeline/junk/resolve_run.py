@@ -6,7 +6,8 @@ starting another session when the worklist is empty, when a `--scheduled` run se
 `RUN_BUDGET_S` have elapsed since the run started, or immediately after a session with stale-skipped covered items,
 `unreachable`, or an error.
 
-Environment sets `MANGA_JUNK_RESOLVE_ID` and `MANGA_JUNK_RESOLVE_DIR` (never `MANGA_JUNK_REVIEW_ID`).
+Environment sets `MANGA_JUNK_RESOLVE_ID`, `MANGA_JUNK_RESOLVE_DIR`, and `MANGA_JUNK_CHILD_CONFIG` (never
+`MANGA_JUNK_REVIEW_ID`).
 Allowed tools are strictly:
 - `Read(<resolve_dir>/**)` and `Read(<candidates>/decided/**)`
 - `Bash(<prefix> seams *)`, `Bash(<prefix> cut *)`, `Bash(<prefix> blank *)`,
@@ -47,14 +48,16 @@ def child_env(
     token: str | None,
     resolve_id: str,
     resolve_dir: Path,
+    child_config_path: Path,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    """Return Claude's minimal environment with `MANGA_JUNK_RESOLVE_ID` and `MANGA_JUNK_RESOLVE_DIR`."""
+    """Return Claude's minimal environment with resolve ids and `MANGA_JUNK_CHILD_CONFIG`."""
     return review_run.base_env(
         token,
         {
             resolver_store.RESOLVE_ID_VARIABLE: resolve_id,
             resolver_store.RESOLVE_DIR_VARIABLE: str(resolve_dir),
+            review_run.CHILD_CONFIG_VARIABLE: str(child_config_path),
             "BASH_DEFAULT_TIMEOUT_MS": BASH_TIMEOUT_MS,
             "BASH_MAX_TIMEOUT_MS": BASH_TIMEOUT_MS,
             "CLAUDE_CODE_DISABLE_BACKGROUND_TASKS": "1",
@@ -325,10 +328,10 @@ def _run_session(cfg: config.Config, conn: db.Connection, session: _SessionCtx) 
     items, folder, resolve_id, resolve_dir = session
     resolve_dir.mkdir(parents=True, exist_ok=True)
     # Keep redacted child YAML in parent `folder` so Read(<resolve_dir>/**) sees only sheets, pictures & scope.json.
-    prefix = review_run.prepare_child_cli(cfg, folder, resolve_id)
+    prefix, child_cfg = review_run.prepare_child_cli(cfg, folder, resolve_id)
     try:
         cmd = command(cfg, prefix, resolve_dir)
-        env = child_env(cfg["junk"]["claude_token"], resolve_id, resolve_dir)
+        env = child_env(cfg["junk"]["claude_token"], resolve_id, resolve_dir, child_cfg)
     except review_run.ReviewError as e:
         return _SessionResult(f"error: {e}", unreachable=False, scope_items=())
     try:

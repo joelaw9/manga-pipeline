@@ -25,9 +25,9 @@ HERE = Path(__file__).resolve().parent
 class Junk:
     """Runs junk commands under the child config, as the review's prompt writes them, when the rules allow them."""
 
-    def __init__(self, child_config, argv):
-        """Keep the child config and the Bash rules of argv's --allowedTools."""
-        self.prefix = [sys.executable, "-m", "manga_pipeline.cli", "--config", str(child_config), "junk"]
+    def __init__(self, argv):
+        """Keep the Bash rules of argv's --allowedTools."""
+        self.prefix = [sys.executable, "-m", "manga_pipeline.cli", "junk"]
         allowed = []
         if "--allowedTools" in argv:
             for item in argv[argv.index("--allowedTools") + 1 :]:
@@ -150,9 +150,9 @@ def main():
     prompt_ids = [
         line.split("\t")[0] for line in prompt_text.splitlines() if "\t" in line and line.split("\t")[0].isdecimal()
     ]
-    (child,) = Path(plan["scratch"], "junk-review").glob("*.yaml")
+    child = Path(os.environ["MANGA_JUNK_CHILD_CONFIG"])
     (dump / f"config-{runs}.yaml").write_bytes(child.read_bytes())  # secret-free by design
-    junk = Junk(child, sys.argv[1:])
+    junk = Junk(sys.argv[1:])
     run = Run(junk, prompt_ids)
     for action in plan["actions"]:
         if action == "crash":
