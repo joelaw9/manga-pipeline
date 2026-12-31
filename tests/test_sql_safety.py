@@ -334,10 +334,7 @@ def test_schema_0085_indexes_types_and_constraints(tmp_path):
             "chapter_open_library_path",
             "published_file_pending",
             "published_file_indexed_since",
-            "junk_act_row_decision",
-            "junk_scan_series",
             "series_rules_key",
-            "junk_candidate_review_open",
             "suwayomi_manga_series",
             "download_folder_series",
         }
@@ -358,19 +355,14 @@ def test_schema_0085_indexes_types_and_constraints(tmp_path):
             )[0]
         with pytest.raises(db.Error, match="published_file_pending_whole"), db.transaction(conn):
             conn.execute("UPDATE published_file SET pending_previous = 'retention/a.cbz' WHERE id = %s", (fid,))
-        cid = add_chapter(conn, sid, identity='["",null,null,1,""]', stage="junk", status="ready")
-        with pytest.raises(db.Error, match="junk_scan_series_id_fkey"), db.transaction(conn):
-            conn.execute(
-                """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)
-                VALUES (%s, 999999, 'd', '{}', %s)""",
-                (cid, db.now(conn)),
-            )
 
 
 @budget(3.0, load="db")
 def test_schema_0085_refuses_partial_pending_and_cleans_orphan_junk_scans(tmp_path, monkeypatch):
     pre = tmp_path / "pre_0085"
     shutil.copytree(db.SCHEMA, pre, ignore=lambda _, names: [n for n in names if n >= "0085"])  # the steps before 0085
+    pre_0118 = tmp_path / "pre_0118"
+    shutil.copytree(db.SCHEMA, pre_0118, ignore=lambda _, names: [n for n in names if n >= "0118"])
     cfg = site_cfg(tmp_path, built=False)
     with monkeypatch.context() as m:
         m.setattr(db, "SCHEMA", pre)
@@ -391,19 +383,21 @@ def test_schema_0085_refuses_partial_pending_and_cleans_orphan_junk_scans(tmp_pa
                     VALUES (%s, 999999, 'd', '{}', %s)""",
                     (cid, db.now(conn)),
                 )
-    with closing(db.open_database(cfg, builds=False)) as conn:
-        with pytest.raises(db.SchemaError, match=str(fid)):
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", pre_0118)
+        with closing(db.open_database(cfg, builds=False)) as conn:
+            with pytest.raises(db.SchemaError, match=str(fid)):
+                db.apply_steps(conn)
+            with db.transaction(conn):
+                conn.execute("UPDATE published_file SET pending_previous = NULL WHERE id = %s", (fid,))
             db.apply_steps(conn)
-        with db.transaction(conn):
-            conn.execute("UPDATE published_file SET pending_previous = NULL WHERE id = %s", (fid,))
-        db.apply_steps(conn)
-        assert conn.execute("SELECT 1 FROM junk_scan WHERE chapter_id = %s", (cid,)).fetchone() is None, (
-            "orphan junk_scan rows are cleaned before adding junk_scan_series_id_fkey"
-        )
+            assert conn.execute("SELECT 1 FROM junk_scan WHERE chapter_id = %s", (cid,)).fetchone() is None, (
+                "orphan junk_scan rows are cleaned before adding junk_scan_series_id_fkey"
+            )
 
 
 @budget(load="db")
-def test_series_link_merge_held_and_cascade_clean_up_junk_scan(tmp_path):
+def test_series_link_merge_held_and_cascade_clean_up_scan(tmp_path):
     world = World(tmp_path)
     kseries_id = world.kavita_series("Alpha")
     manga_id = world.suwayomi.add_manga("Alpha", world.source)
@@ -419,15 +413,16 @@ def test_series_link_merge_held_and_cascade_clean_up_junk_scan(tmp_path):
                 (manga_id, str(world.source), held_sid),
             )
             conn.execute(
-                """INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)
-                VALUES (%s, %s, 'd', '{}', %s)""",
+                """INSERT INTO scan (chapter_id, series_id, series_key, layout, content_digest, segment_version,
+                    scanned_at, document)
+                VALUES (%s, %s, 'AlphaHeld', 'strip', 'd', 1, %s, '{}')""",
                 (cid, held_sid, db.now(conn)),
             )
         ctx = world.context(conn, "intake")
         identify.link(world.cfg, conn, ctx.kavita, kseries_id, identify.manga_link_subject(ctx.suwayomi, manga_id))
         assert conn.execute("SELECT 1 FROM series WHERE id = %s", (held_sid,)).fetchone() is None
-        assert conn.execute("SELECT 1 FROM junk_scan WHERE chapter_id = %s", (cid,)).fetchone() is None, (
-            "merging a held series removes its stale junk_scan rows"
+        assert conn.execute("SELECT 1 FROM scan WHERE chapter_id = %s", (cid,)).fetchone() is None, (
+            "merging a held series removes its stale scan rows"
         )
 
 

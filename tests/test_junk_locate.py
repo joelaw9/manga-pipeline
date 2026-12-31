@@ -829,10 +829,10 @@ def test_locate_filters_dossier_removed_lines_with_cover_and_digest_check(site, 
                 db.one_row(
                     conn,
                     """INSERT INTO dossier (
-                        series_key, published_file_id, content_digest, decided_at,
+                        series_key, content_digest, decided_at,
                         rounds, units, proposals, natures, resolutions, segment_version, document
-                    ) VALUES (%s, %s, %s, %s, 1, 2, 0, '{}', '{}', 1, %s) RETURNING id""",
-                    ("DossierFilter", fid, actual_digest, db.now(conn), json.dumps(doc)),
+                    ) VALUES (%s, %s, %s, 1, 2, 0, '{}', '{}', 1, %s) RETURNING id""",
+                    ("DossierFilter", actual_digest, db.now(conn), json.dumps(doc)),
                 )[0]
             )
             conn.execute("UPDATE published_file SET junk_dossier = %s WHERE id = %s", (did, fid))

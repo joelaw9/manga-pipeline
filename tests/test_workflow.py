@@ -1422,20 +1422,12 @@ def test_may_drop_allows_convert_only_without_staged_file_for_plain_downloads(st
 
 
 @budget(load="db")
-def test_dropped_outcome_deletes_junk_scan(ctx):
-    """Recording any Dropped outcome deletes the chapter's junk_scan and scan rows."""
+def test_dropped_outcome_deletes_scan(ctx):
+    """Recording any Dropped outcome deletes the chapter's scan row."""
     row = claimed(ctx)
     with db.transaction(ctx.conn):
-        ctx.conn.execute(
-            "INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)"
-            ' VALUES (%s, %s, \'d1\', \'{"layout": "strip", "marks": [], "short": []}\', %s)',
-            (row["id"], row["series_id"], db.now(ctx.conn)),
-        )
         _save_test_scan(ctx.conn, row["id"], row["series_id"], "d1", layout="strip")
     workflow.work(ctx, row, returns(Dropped("duplicate")))
-    assert one(ctx.conn, "SELECT count(*) FROM junk_scan WHERE chapter_id = %s", (row["id"],)) == 0, (
-        "a Dropped outcome leaves no junk_scan row"
-    )
     assert one(ctx.conn, "SELECT count(*) FROM scan WHERE chapter_id = %s", (row["id"],)) == 0, (
         "a Dropped outcome leaves no scan row"
     )

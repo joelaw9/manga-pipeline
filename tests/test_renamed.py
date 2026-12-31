@@ -136,8 +136,8 @@ def test_retry_closes_a_stranded_chapter_held_at_convert_and_frees_its_new_file(
             (stranded,),
         )
         conn.execute(
-            "INSERT INTO junk_scan (chapter_id, series_id, content_digest, scan, scanned_at)"
-            ' VALUES (%s, %s, %s, \'{"layout": "strip", "marks": [], "short": []}\', %s)',
+            "INSERT INTO scan (chapter_id, series_id, series_key, layout, content_digest, segment_version,"
+            " scanned_at, document) VALUES (%s, %s, 'Alpha', 'strip', %s, 1, %s, '{}')",
             (stranded, ch_row["series_id"], ch_row["content_digest"], db.now(conn)),
         )
     world.run(intake)
@@ -151,8 +151,8 @@ def test_retry_closes_a_stranded_chapter_held_at_convert_and_frees_its_new_file(
     _, stage, status, _, error = by_path(world, old)
     assert (stage, status) == ("convert", "done"), "retry: convert drops the renamed download"
     assert error.startswith("dropped: download renamed: chapter"), "reason names the chapter holding its pages"
-    assert world.rows("SELECT count(*) FROM junk_scan WHERE chapter_id = %s", stranded) == [(0,)], (
-        "convert's Dropped outcome deletes any leftover junk_scan row"
+    assert world.rows("SELECT count(*) FROM scan WHERE chapter_id = %s", stranded) == [(0,)], (
+        "convert's Dropped outcome deletes any leftover scan row"
     )
     assert handled_of(world, stranded) == [(0,)], "nothing is recorded as handled"
     world.run(process)

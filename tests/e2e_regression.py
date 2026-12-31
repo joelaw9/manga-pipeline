@@ -1404,7 +1404,7 @@ class JudgedUnitRow(NamedTuple):
 
 def _load_dossier(conn: db.Connection, dossier_id: int) -> dossier_store.DossierRow | None:
     row = conn.execute(
-        """SELECT id, series_key, chapter_id, published_file_id, content_digest, decided_at, rounds, units,
+        """SELECT id, series_key, chapter_id, content_digest, decided_at, rounds, units,
             proposals, natures, resolutions, segment_version, ocr_version, document
         FROM dossier WHERE id = %s""",
         (dossier_id,),
@@ -1415,7 +1415,6 @@ def _load_dossier(conn: db.Connection, dossier_id: int) -> dossier_store.Dossier
         int(row["id"]),
         str(row["series_key"]),
         None if row["chapter_id"] is None else int(row["chapter_id"]),
-        None if row["published_file_id"] is None else int(row["published_file_id"]),
         str(row["content_digest"]),
         str(row["decided_at"]),
         int(row["rounds"]),

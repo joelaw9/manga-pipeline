@@ -291,12 +291,12 @@ def test_an_imported_decision_closes_the_question_and_its_folder(site):
 def test_state_reset_empties_candidates_and_their_folder(site):
     site.download("Alpha", 2, cbz(credit=True))
     site.parts()
-    with closing(db.connect(site.cfg)) as conn:
-        conn.execute("INSERT INTO junk_watermark (series_key, key) VALUES ('Alpha', 'k')")
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        conn.execute("INSERT INTO repeating_key (series_key, key_kind, key_value) VALUES ('Alpha', 'signature', 'k')")
     with closing(db.connect(site.cfg)) as conn:
         state.reset(site.cfg, conn)
     assert site.rows("SELECT count(*) FROM question") == [(0,)], "questions are workflow state"
-    assert site.rows("SELECT count(*) FROM junk_watermark") == [(1,)], "a series' watermarks are knowledge: kept"
+    assert site.rows("SELECT count(*) FROM repeating_key") == [(1,)], "a series' repeating keys are knowledge: kept"
     assert site.rows("SELECT count(*) FROM scan") == [(0,)], "scans go with their chapters"
     assert list(config.abs_path(site.cfg["paths"]["candidates"]).iterdir()) == [], "the folder is emptied"
 
@@ -1241,7 +1241,6 @@ def test_a_layout_change_sends_a_chapter_at_convert_back_to_junk_and_it_converts
     site.parts()
     ((stage, status, error),) = site.rows("SELECT stage, status, last_error FROM chapter WHERE id = 1")
     assert status != "needs_human", f"the chapter converts with no stale page edit: {error}"
-    assert "chapter_edit" not in (error or ""), f"the chapter converts with no stale page edit: {error}"
     assert stage == "comicinfo", "the chapter passes convert"
     assert [layout for chapter, layout in seen if chapter == 1] == ["strip"], (
         "the chapter at convert is back at junk and decided from a strip scan in the same run"
