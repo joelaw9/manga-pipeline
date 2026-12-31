@@ -205,6 +205,24 @@ def _covered_reason(row: question_store.QuestionRow, decisions: decision_store.D
     return "no chapter waits on it"
 
 
+def _open_state(
+    row: question_store.QuestionRow,
+    review_id: str | None,
+    *,
+    waited: set[int],
+    idx: decision_store.Index,
+    offer_state: question_store.ActiveOfferState | None,
+) -> str | None:
+    """Return the closed/covered reason when `row` is not open, `None` when open; `Refused` when unlisted."""
+    if review_id and (row.review_id != review_id or row.review_open != 1):
+        msg = f"junk question {row.id} was not listed by this review"
+        raise Refused(msg)
+    decisions = decision_store.Decisions.of_index(idx, row.series_key)
+    if row.id not in waited or not question_store.is_open(row, decisions, offer_state=offer_state):
+        return _covered_reason(row, decisions)
+    return None
+
+
 def _get_open(
     conn: db.Connection,
     question_id: int,
@@ -220,12 +238,9 @@ def _get_open(
         raise Refused(msg)
     row = found[0]
     offer_state = question_store.active_d18_offers(conn, [row.id]).get(row.id) if row.offered and row.unsure else None
-    decisions = decision_store.Decisions.of_index(idx, row.series_key)
-    if row.id not in waited or not question_store.is_open(row, decisions, offer_state=offer_state):
-        msg = f"junk question {question_id} is not open: {_covered_reason(row, decisions)}"
-        raise Refused(msg)
-    if review_id and (row.review_id != review_id or row.review_open != 1):
-        msg = f"junk question {question_id} was not listed by this review"
+    reason = _open_state(row, review_id, waited=waited, idx=idx, offer_state=offer_state)
+    if reason is not None:
+        msg = f"junk question {question_id} is not open: {reason}"
         raise Refused(msg)
     return row
 
@@ -464,9 +479,9 @@ def _open_for_decide(
     question_ids: Sequence[int],
     review_id: str | None,
     *,
-    skipped: list[int] | None = None,
+    skipped: list[tuple[int, str]] | None = None,
 ) -> tuple[list[question_store.QuestionRow], list[int], decision_store.Index]:
-    """Open `question_ids` for `decide`/`decide_batch`, skipping closed listed rows only under `review_id`."""
+    """Open `question_ids` for `decide`/`decide_batch`, skipping non-open listed rows only under `review_id`."""
     if len(set(question_ids)) != len(question_ids):
         msg = f"a question is named twice: {list(question_ids)}"
         raise Refused(msg)
@@ -485,14 +500,11 @@ def _open_for_decide(
         if row is None:
             msg = f"junk question {qid} is not open: no such question"
             raise Refused(msg)
-        if row.review_id != review_id or row.review_open != 1:
-            msg = f"junk question {qid} was not listed by this review"
-            raise Refused(msg)
-        decisions = decision_store.Decisions.of_index(idx, row.series_key)
         offer_state = d18_offers.get(row.id) if row.offered and row.unsure else None
-        if row.id not in waited or not question_store.is_open(row, decisions, offer_state=offer_state):
+        reason = _open_state(row, review_id, waited=waited, idx=idx, offer_state=offer_state)
+        if reason is not None:
             if skipped is not None:
-                skipped.append(qid)
+                skipped.append((qid, reason))
             continue
         opened.append(row)
         kept_indices.append(pos)
@@ -576,7 +588,7 @@ def decide_batch(
     review_id: str | None,
     at: str,
     *,
-    skipped: list[int] | None = None,
+    skipped: list[tuple[int, str]] | None = None,
 ) -> list[int]:
     """Record mixed `BatchItem`s in 1 atomic transaction, all or none; return written `decision_id`s."""
     if not items:

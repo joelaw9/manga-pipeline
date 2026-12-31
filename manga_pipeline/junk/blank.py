@@ -315,12 +315,13 @@ class _Plan(NamedTuple):
 
 
 def _check_infill_own(args: BlankArgs, rgb: np.ndarray, badge: badges.Badge, m: badges.Match) -> badges.Match:
+    label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
     if not outcome.paint_mask_covers_search(m.mask, m.box, badge.mask, m.tight):
-        msg = f"chapter {args.chapter}: --infill refused (paint mask does not cover search mask)"
+        msg = f"{label}: --infill refused (paint mask does not cover search mask)"
         raise workflow.Refused(msg)
     ok, why = outcome.infill_safety(rgb, m.box, m.mask)
     if not ok:
-        msg = f"chapter {args.chapter}: --infill refused ({why})"
+        msg = f"{label}: --infill refused ({why})"
         raise workflow.Refused(msg)
     return m
 

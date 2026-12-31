@@ -117,7 +117,8 @@ This is a non-interactive headless run: never ask whether to continue, and proce
      stamp, and re-run the exact same command a 3rd time
      only if every shown hit is safe; if a corner/icon/tail or lettering is clipped, adjust the box/shape once and
      inspect the new preview before confirming (never widen past the mark to evade safety checks).
-     If refused or not clean, record `no_safe_geometry`. Never `cut` a mark on art.
+     If refused on a size/infill-limit check for a place on pure uniform plain ground, fall back to plain `blank`
+     (NO `--infill`); otherwise if refused or not clean, record `no_safe_geometry`. Never `cut` a mark on art.
    - Settled vs not-covered rules (overlap & multi-mark completion):
      - A place is settled when you see `"paint decision <N> recorded"`, `"cut decision <N> recorded"`,
        `"already blanks this mark"`, `"already cuts this anchor"`, or `"are already removed"`.

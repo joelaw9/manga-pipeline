@@ -799,6 +799,10 @@ def test_place_lines_emits_enriched_cues_and_omits_defaults():
     oversized_p = locate.Place(
         5, (20, 20, 245, 40), (0, 20), Path("p-4.png"), (400, 1200), 0.99, (240, 140, 19200), None
     )
+    # 180x100 interior box -> +8 px per side = 196x116 (fits w/h individually, padded area 22736 > 19200).
+    over_area_p = locate.Place(
+        7, (20, 20, 200, 120), (0, 100), Path("p-6.png"), (400, 1200), 0.99, (240, 140, 19200), None
+    )
     # 232x20 box touching x0=0 -> clamped left pad gives 240x36 <= 240x140 (does not exceed).
     edge_clamped_p = locate.Place(
         6, (0, 20, 232, 40), (0, 20), Path("p-5.png"), (400, 1200), 0.99, (240, 140, 19200), None
@@ -822,6 +826,13 @@ def test_place_lines_emits_enriched_cues_and_omits_defaults():
             "  place: page=5 box=20,20,245,40 page_size=400x1200 ring=99% (plain)"
             " box_size=225x20 (exceeds single-box --infill) max_infill_box=240x140 (padded_area<=19200)"
             " picture=p-4.png"
+        )
+    ]
+    assert resolve_run.place_lines(locate.Found((over_area_p,), 1, is_strip=False, reason=None)) == [
+        (
+            "  place: page=7 box=20,20,200,120 page_size=400x1200 ring=99% (plain)"
+            " box_size=180x100 (exceeds single-box --infill) max_infill_box=240x140 (padded_area<=19200)"
+            " picture=p-6.png"
         )
     ]
     assert resolve_run.place_lines(locate.Found((edge_clamped_p,), 1, is_strip=False, reason=None)) == [

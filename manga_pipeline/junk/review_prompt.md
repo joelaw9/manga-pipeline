@@ -14,8 +14,9 @@ text:
   when it shows only that item's own text or recognisable art — NEVER official credits: staff lines (`원작`/`각색`/
   `그림`/`선화`/`채색`/`채색도움`/`후보정`/`담당PD`/`편집`, and English/CJK equivalents), official studio/publisher/
   platform names & logos (such as `MSTORYHUB`, `Terapin`, `Yeondam`, `Redice`, `Kakao`, `Naver`, `Kuaikan`,
-  `Tencent`), official series announcements (season start/end, hiatus, conclusion, bonus/spin-off notices), artist
-  handles, and "to be continued" stay `content` whatever removed banner sat above them;
+  `Tencent`), official series announcements (season start/end, hiatus, conclusion), artist
+  handles, and "to be continued" stay `content` whatever removed banner sat above them (except the covered-head case
+  directly above);
 - "read at <site>" and other site promos, aggregator watermark lines on a plain background, comment-section screenshots;
 - scanlator translator's notes (TL notes);
 - unofficial or scanlator-promo next-chapter preview cards (subject `preview`); official next-chapter preview panels
@@ -48,8 +49,9 @@ Cut-off panel-edge exception: a unit whose only content beside a junk item is a 
 body lies outside the unit (a strip a few dozen rows tall at most, with no dialogue and no figure; never a whole panel)
 is still `junk` whole. This applies ONLY to a standalone junk banner/card beside a thin cut-off sliver of an adjacent
 panel — NEVER to a watermark, URL, or badge stamped/overlaid onto a panel (including near its edge/border or over sky,
-gradient, snow, speed lines, or dark/textured panel art), which is ALWAYS `contains-junk` (because `junk` deletes
-those rows).
+gradient, snow, speed lines, or dark/textured panel art): on a `block`, `leaf`, or `page_end` unit that is ALWAYS
+`contains-junk` (because `junk` deletes those rows), whereas a `spot` unit whose bounds hold only the mark stays
+`junk` (blanked without deleting panel rows).
 
 Verdicts (decision natures):
 - `content`: the whole unit is content (no junk in it). Before choosing `content`, check corners, margins,

@@ -1378,23 +1378,31 @@ def test_flat_blank_propose_paginates_matches_sheets_and_scales_tall_tiles(site,
 
 @budget(load="db", seconds=20)
 def test_infill_refuses_plain_ground_match_failing_infill_safety(site, tmp_path, monkeypatch):
-    """`blank --infill` runs `infill_safety` on plain-ground (`ring >= 98%`) matches too, not only skipped ones."""
+    """`blank --infill` runs coverage and `infill_safety` on plain-ground matches too, using `target_label`."""
     box = (60, 60, 140, 120)
     mask_ok = images.mask_text(np.ones((60, 80), bool))
     pg = np.full((300, 300, 3), 255, np.uint8)
     _draw_mark(pg, box)
-    ch = _write_pages(site, pg)
+    pf_id = _publish_alpha(site, "plain_own.cbz", pg)
     _enter_resolve(tmp_path, monkeypatch)
     monkeypatch.setattr(
         badges,
         "find",
         lambda *_a, **_kw: badges.Finds([_match_for(box, mask_ok, grad=0.90, ring_frac=0.99)], []),
     )
-    monkeypatch.setattr(outcome, "infill_safety", lambda *_a, **_kw: (False, "box too wide"))
-    args = blank.parse(f"{ch}:0", "60,60,140,120", None, None, blank.BlankOptions(infill=True))
+    monkeypatch.setattr(outcome, "paint_mask_covers_search", lambda *_a, **_kw: False)
+    args = blank.parse(f"{pf_id}:0", "60,60,140,120", None, None, blank.BlankOptions(is_file=True, infill=True))
     with (
         closing(db.connect(site.cfg)) as conn,
-        pytest.raises(workflow.Refused, match=r"--infill refused \(box too wide\)"),
+        pytest.raises(workflow.Refused, match=rf"file {pf_id}: --infill refused \(paint mask does not cover"),
+    ):
+        blank.apply_if_clean(site.cfg, conn, args)
+
+    monkeypatch.setattr(outcome, "paint_mask_covers_search", lambda *_a, **_kw: True)
+    monkeypatch.setattr(outcome, "infill_safety", lambda *_a, **_kw: (False, "box too wide"))
+    with (
+        closing(db.connect(site.cfg)) as conn,
+        pytest.raises(workflow.Refused, match=rf"file {pf_id}: --infill refused \(box too wide\)"),
     ):
         blank.apply_if_clean(site.cfg, conn, args)
 

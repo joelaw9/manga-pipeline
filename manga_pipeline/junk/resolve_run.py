@@ -170,7 +170,11 @@ def place_lines(found: locate.Found) -> list[str]:
         if p.page_size is not None:
             parts.append(f"page_size={p.page_size[0]}x{p.page_size[1]}")
         if p.ring_frac is not None:
-            note = "plain" if p.ring_frac >= badges.RING_MIN else "non-plain OCR ring; plain blank refuses <98%"
+            note = (
+                "plain"
+                if p.ring_frac >= badges.RING_MIN
+                else f"non-plain OCR ring; plain blank refuses <{round(100 * badges.RING_MIN)}%"
+            )
             parts.append(f"ring={math.floor(100 * p.ring_frac)}% ({note})")
         if p.infill_limits is not None:
             x0, y0, x1, y1 = p.box

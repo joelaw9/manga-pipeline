@@ -412,6 +412,7 @@ def test_the_junk_command_prefix_is_posix_with_forward_slashes():
 def test_the_prompt_is_version_25_determiner_only():
     """Prompt v25 is determiner-only: picture-read rule, official-credit guard, overlaid-on-panel rule, batching."""
     text = review_run.PROMPT.read_text(encoding="utf-8")
+    flat = " ".join(text.split())
     assert "prompt version 25" in text
     assert "determiner only" in text
     assert "junk cut" not in text
@@ -423,7 +424,10 @@ def test_the_prompt_is_version_25_determiner_only():
     assert "cut-off edge of a panel" in text
     assert "NEVER official credits" in text
     assert "MSTORYHUB" in text
-    assert "ALWAYS `contains-junk`" in text
+    assert "ALWAYS `contains-junk`" in flat
+    assert "whereas a `spot` unit whose bounds hold only the mark stays `junk`" in flat
+    assert "except the covered-head case directly above" in flat
+    assert "bonus/spin-off" not in flat
     assert "ALWAYS read BOTH `unit.png` and `context.png`" in text
     assert "parallel" in text
     assert "contains-junk" in text
@@ -1084,3 +1088,14 @@ def test_child_config_env_guards(tmp_path, monkeypatch, capsys):
         assert exc.value.code == 2
         assert review_run.CHILD_CONFIG_VARIABLE in capsys.readouterr().err
         monkeypatch.delenv(var)
+
+    # Valid MANGA_JUNK_CHILD_CONFIG alone (without --config) passes the guard and is passed to load_machine.
+    seen: list[Path | None] = []
+    real_load = cli.config.load_machine
+    monkeypatch.setattr(
+        cli.config, "load_machine", lambda p, **kw: (seen.append(Path(p) if p else None), real_load(None, **kw))[1]
+    )
+    monkeypatch.setenv(review_run.CHILD_CONFIG_VARIABLE, str(other))
+    assert cli.main(["junk", "list"]) == 4
+    assert seen == [other]
+    assert "no database mp_test_unassigned" in capsys.readouterr().err

@@ -772,6 +772,12 @@ def junk_show(cfg: config.Config, args: argparse.Namespace) -> None:
             print("\n".join(show.lines(cfg, conn, row)))
 
 
+def _print_skipped(skipped: Sequence[tuple[int, str]]) -> None:
+    if skipped:
+        detail = ", ".join(f"{qid} ({reason})" for qid, reason in skipped)
+        print(f"skipped {len(skipped)} question(s): {detail}")
+
+
 def _junk_decide_batch(cfg: config.Config, args: argparse.Namespace, review_id: str | None, decider: str) -> None:
     if args.tokens:
         msg = "--batch takes ID:NATURE[:SUBJECT[:ORIGIN]] items, not positional arguments"
@@ -780,11 +786,10 @@ def _junk_decide_batch(cfg: config.Config, args: argparse.Namespace, review_id: 
         msg = "--subject and --origin go with positional IDs, not --batch (use ID:NATURE:SUBJECT:ORIGIN)"
         raise workflow.Refused(msg)
     items = [review.parse_batch_item(t) for t in args.batch]
-    skipped: list[int] = []
+    skipped: list[tuple[int, str]] = []
     with _junk_db(cfg) as conn:
         written = review.decide_batch(conn, items, review_id, db.now(conn), skipped=skipped)
-    if skipped:
-        print(f"skipped {len(skipped)} already-closed question(s): {', '.join(map(str, skipped))}")
+    _print_skipped(skipped)
     log.info(
         "junk question(s) %s decided in batch by %s (decisions %s, skipped %s)",
         items,
@@ -824,21 +829,20 @@ def _parse_decide_tokens(tokens: Sequence[str]) -> tuple[list[int], str]:
 
 def junk_decide(cfg: config.Config, args: argparse.Namespace) -> None:
     """Record a verdict on junk questions, by claude under a review run, else by a human (`junk decide`)."""
-    review_id = os.environ.get(review.REVIEW_ID_VARIABLE)
+    review_id = os.environ.get(review.REVIEW_ID_VARIABLE) or None
     decider = "claude" if review_id else "human"
     if args.batch:
         _junk_decide_batch(cfg, args, review_id, decider)
         return
     ids, verdict = _parse_decide_tokens(args.tokens)
-    skipped: list[int] = []
+    skipped: list[tuple[int, str]] = []
     with _junk_db(cfg) as conn:
         if args.subject is not None or args.origin is not None or review_id is not None:
             items = [review.BatchItem(i, verdict, args.subject, args.origin) for i in ids]
             written = review.decide_batch(conn, items, review_id, db.now(conn), skipped=skipped)
         else:
             written = review.decide(conn, ids, verdict, review_id, db.now(conn))
-    if skipped:
-        print(f"skipped {len(skipped)} already-closed question(s): {', '.join(map(str, skipped))}")
+    _print_skipped(skipped)
     log.info(
         "junk question(s) %s decided %s by %s (decisions %s, skipped %s)",
         ids,
