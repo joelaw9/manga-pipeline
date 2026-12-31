@@ -1095,7 +1095,13 @@ def test_child_config_env_guards(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(
         cli.config, "load_machine", lambda p, **kw: (seen.append(Path(p) if p else None), real_load(None, **kw))[1]
     )
+
+    def _stub_open(*_args, **_kw):
+        msg = "stub"
+        raise db.NoDatabaseError(msg)
+
+    monkeypatch.setattr(cli.db, "open_database", _stub_open)
     monkeypatch.setenv(review_run.CHILD_CONFIG_VARIABLE, str(other))
     assert cli.main(["junk", "list"]) == 4
     assert seen == [other]
-    assert "no database mp_test_unassigned" in capsys.readouterr().err
+    assert "stub" in capsys.readouterr().err
