@@ -44,15 +44,20 @@ Order:
 
 This is a non-interactive headless run: never ask whether to continue, and process EVERY item in the manifest before stopping (do not stop after 1 series or 1-2 items).
 
-1. Start Turn 1 by batching ALL `Read` calls across every item's `place-*.png` pictures in parallel before running any
+1. Start Turn 1 by batching ALL `Read` calls across every item's `place-*.png` pictures (and `decided_unit` image when
+   listed on a `place: not found (all site lines are already removed...)` item) in parallel before running any
    `cut`, `blank`, or `inspect` command. Each picture shows where the site's text was read:
    the box in red, the rulers and `box` in page `page`'s own pixels. The box covers the text only: when a logo
    stands beside it, choose the larger box before your first try.
    Each `place:` line may include informational cues:
    - `page_size=WxH`: native page dimensions in pixels.
-   - `ring=XX% (plain|check picture)`: ring share around the OCR box (`PAD=3` px). `(plain)` means the box ring is
-     uniform; `(check picture)` is informational only (an adjacent logo or text can lower it) and NEVER overrides what
-     you see in the picture.
+   - `ring=XX% (plain|non-plain OCR ring; plain blank refuses <98%)`: ring share around the OCR box (`PAD=3` px).
+     `(plain)` means the box ring is uniform; when `<98%`, never probe plain `blank` on that OCR box or on
+     art/gradient/panel lines unless the picture shows a pure uniform margin where an adjacent icon/line lowered the
+     OCR ring and a wider box around the full mark clears it (preserving `determiner=ml`).
+   - `box_size=WxH` / `(exceeds single-box --infill)`: native OCR box size; the warning is informational when the
+     edge-clamped `+8` px padded box exceeds `max_infill_box` or `padded_area` — try boxing separate marks or
+     `--shape`, else `cut`, plain `blank` on plain ground, or `no_safe_geometry`.
    - `max_infill_box=MWxMH (padded_area<=A)`: maximum padded infill box width, height, and masked pixel area on that page
      (`blank --infill` pads +8 px per side, so keep the named box <= `(MW-16)x(MH-16)` away from page edges).
    - `strip_unit_rows=A:B` / `unit_rows=A:B`: enclosing unit's row span (`strip_unit_rows` in strip rows, `unit_rows` in
@@ -81,22 +86,25 @@ This is a non-interactive headless run: never ask whether to continue, and proce
      record `no_safe_geometry`.
    - Branch 2 — Mark, URL, or anti-piracy line on a pure uniform single-color margin/gutter (NO art, shading, gradient,
      or panel line within ~15 px of the mark), OR `determiner=ml` -> plain `blank` (NO `--infill`): records in 1 call
-     and keeps auto-ring flat fill. If an `ml` item lies on art (plain `blank` refuses with `ring under 98%`), record
-     `no_safe_geometry`.
+     and keeps auto-ring flat fill, **unless another item in this session or another place of this item shows the same
+     stamp on art** (and `determiner != ml`), in which case go straight to Branch 3 (`blank --infill`). If an `ml` item
+     lies on art (plain `blank` refuses with `ring under 98%`), record `no_safe_geometry`.
    - Branch 3 — Compact mark, logo, or stamp with ANY art, shading, gradient, texture, or panel line touching or
      within ~15 px (and `determiner != ml`; NEVER `--infill` speech bubbles, dialogue text, multi-line credit cards,
      tiny/thin low-feature marks lacking distinct typography or logo edges, or partial/half ads such as removing only
      1 line of a 2-line `READ AT ... / TO SUPPORT US!` promo — cover the whole ad or record `no_safe_geometry`): go
      straight to `blank --infill --apply-if-clean` on your 1st try (do NOT probe with plain `blank` first).
      Draw a tight box or `--shape X,Y ...` polygon enclosing the whole mark (icons, borders, chevrons, halos, mascot
-     ears/tips); use `--shape` for any non-rectangular badge (circles, mascots, angled banners, protruding icons) or
-     whenever a rectangle would clip adjacent faces/bubbles or fail safety checks. Inside `junk resolve`, the
+     ears/tips) and ALL lines of multi-line watermarks (including Korean/CJK lines above/below a URL such as Newtoki);
+     use `--shape` for any non-rectangular badge (circles, mascots, angled banners, protruding icons) or whenever a
+     rectangle would clip adjacent faces/bubbles or fail safety checks. Inside `junk resolve`, the
      1st call writes 1:1 vertical before-over-after `matches:` preview sheet(s) without recording anything (up to 6
      infill hits get full LaMa previews — the named target first, then own-file edge-ink hits, then worst-scoring; any
      remaining infill hits beyond 6 and any ineligible skipped-on-art hits appear on `*-other-matches*.png` as unpainted
      crops with a red mask outline
      for infill or orange outline for skipped on art). `Read` EVERY `matches:` sheet and verify ZERO leftover icon,
-     ear/tip scrap (even 2-3 px of logo border), border, chevron, halo, or ghost-bar residue on the LaMa previews, pay
+     ear/tip scrap (even 2-3 px of logo border), border, chevron, halo, ghost-bar residue, or watermark lines left
+     visible above/below/beside the painted area on the LaMa previews, pay
      extra attention to any `[edge ink!]` tile or warning (drawn ink crossing the mask edge on plain ground, such as
      lettering clipped by the box/shape), and verify every red outline covers only junk and clips no story art or speech
      bubble outline. If spotless, re-run the exact same command with `--apply-if-clean` to check the series and record.
@@ -104,7 +112,9 @@ This is a non-interactive headless run: never ask whether to continue, and proce
      matches (showing the single lowest-`grad` other-file sanity check, preferring infill hits) — it records nothing and
      writes `*-others*.png` `matches:` sheets instead (listing any additional flagged files past 6 with their page;
      check them with `inspect --file FILE_ID PAGE` for `published file ID` or `inspect CHAPTER_ID PAGE` for `chapter ID`,
-     or record `no_safe_geometry` if uninspectable): `Read` every sheet, and re-run the exact same command a 3rd time
+     or record `no_safe_geometry` if uninspectable): `Read` every sheet, treat small/faint marks flagging many files or
+     multiple hits on 1 file (`(N flagged hits)`) as false-positive sprayers unless every shown hit is unmistakably the
+     stamp, and re-run the exact same command a 3rd time
      only if every shown hit is safe; if a corner/icon/tail or lettering is clipped, adjust the box/shape once and
      inspect the new preview before confirming (never widen past the mark to evade safety checks).
      If refused or not clean, record `no_safe_geometry`. Never `cut` a mark on art.
@@ -121,7 +131,10 @@ This is a non-interactive headless run: never ask whether to continue, and proce
        `resolve-record ITEM_ID resolved` ONLY when every distinct mark of the item is settled; if distinct marks
        remain unsettled or uncovered extra places remain, record `failed` (or `no_safe_geometry` when no safe geometry
        exists).
-   - No mark shown, or `place: not found`: run `seams --file` first using the manifest's `target:` line
+   - No mark shown, or `place: not found`: when the reason is `all site lines are already removed`, inspect the
+     `decided_unit` image read in Turn 1 — if it shows no non-text logo or badge, record `no_safe_geometry` directly
+     without running `seams` (fall back to `seams`/`inspect` if `decided_unit` is absent or shows a non-OCR mark).
+     Otherwise run `seams --file` first using the manifest's `target:` line
      (`zone=first`/`zone=last` maps to `head`/`tail`; `page_rows=` are native page rows, not strip rows) and skip any
      rows washed grey / marked `already removed` visually (never cut ranges washed grey or `already removed`).
      When `page=` is missing or `(origin chapter; approximate)`, call `inspect --file FILE_ID` (no `PAGE`) first to

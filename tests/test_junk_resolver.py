@@ -1110,9 +1110,15 @@ def test_resolve_prompt_contract():
         "batching ALL `Read` calls",
         "resolve-record ITEM_ID",
         "page_size=WxH",
-        "check picture",
+        "non-plain OCR ring; plain blank refuses <98%",
+        "box_size=WxH",
+        "exceeds single-box --infill",
         "max_infill_box=MWxMH",
         "strip_unit_rows=A:B",
+        "all site lines are already removed",
+        "decided_unit",
+        "multi-line watermarks",
+        "flagged hits",
     ):
         assert required in flat, f"resolve_prompt.md missing {required!r}"
     assert "at the bottom of this prompt" not in flat
