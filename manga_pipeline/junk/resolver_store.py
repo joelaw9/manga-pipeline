@@ -415,6 +415,27 @@ def record_attempt(
             _write()
 
 
+def clear_resolved_for_series(
+    conn: db.Connection,
+    series_key: str,
+    *,
+    method_version: int = METHOD_VERSION,
+) -> int:
+    """Delete `result = 'resolved'` `resolver_attempt` rows for `series_key` at `method_version`."""
+
+    def _delete() -> int:
+        cur = conn.execute(
+            "DELETE FROM resolver_attempt WHERE series_key = %s AND method_version = %s AND result = 'resolved'",
+            (series_key, method_version),
+        )
+        return max(0, cur.rowcount)
+
+    if db.in_transaction(conn):
+        return _delete()
+    with db.transaction(conn):
+        return _delete()
+
+
 def clear_attempt(
     conn: db.Connection,
     series_key: str,

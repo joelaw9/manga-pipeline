@@ -836,8 +836,8 @@ def test_set_infill_toggles_via_undoable_act_and_refuses_invalid(tmp_path):
                     decision_store.set_infill(conn, bad_id, on=False, act_id=act_bad)
 
         # Undo restores infill=True cleanly.
-        undo_act = redecide.undo(conn, act1, db.now(conn))
-        assert undo_act != act1
+        undo_res = redecide.undo(cfg, conn, act1, db.now(conn))
+        assert undo_res.act_id != act1
         restored = decision_store.get(conn, paint_id)
         assert restored is not None
         assert restored.active

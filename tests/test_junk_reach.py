@@ -346,7 +346,7 @@ def test_redecide_wording_strip_retire_no_train_and_undo(tmp_path):
         # no-train and undo of no-train must not touch reach.
         nt_act = redecide.no_train(conn, [d_id], db.now(conn))
         assert db.one_row(conn, "SELECT count(*) FROM reach")[0] == 0
-        redecide.undo(conn, nt_act, db.now(conn))
+        redecide.undo(cfg, conn, nt_act, db.now(conn))
         assert db.one_row(conn, "SELECT count(*) FROM reach")[0] == 0
 
         # Redecide to contains junk strips wording key, but extra_keys must still reach pf_word.
@@ -354,14 +354,14 @@ def test_redecide_wording_strip_retire_no_train_and_undo(tmp_path):
         assert {int(r[0]) for r in conn.execute("SELECT published_file_id FROM reach")} == {pf_sig, pf_word}
 
         # Undo while undrained clears stale reach rows (0 left).
-        redecide.undo(conn, rd_act, db.now(conn))
+        redecide.undo(cfg, conn, rd_act, db.now(conn))
         assert db.one_row(conn, "SELECT count(*) FROM reach")[0] == 0
 
         # Redecide again, simulate export draining reach, then undo -> reverted reach rows inserted.
         rd_act2 = redecide.redecide(conn, [d_id], "content", db.now(conn))
         assert db.one_row(conn, "SELECT count(*) FROM reach")[0] == 2
         conn.execute("DELETE FROM reach")
-        redecide.undo(conn, rd_act2, db.now(conn))
+        redecide.undo(cfg, conn, rd_act2, db.now(conn))
         assert {int(r[0]) for r in conn.execute("SELECT published_file_id FROM reach")} == {pf_sig, pf_word}
 
         # Retire also populates reach.
@@ -501,7 +501,7 @@ def test_undo_mixed_batch_and_agreement_override(tmp_path, monkeypatch):
         assert {int(r[0]) for r in conn.execute("SELECT published_file_id FROM reach")} == {pf_j, pf_m}
         # Simulate export draining reach, then undo -> BOTH pf_j (unreplaced junk) and pf_m (restored ML) re-enter!
         conn.execute("DELETE FROM reach")
-        redecide.undo(conn, batch_act, db.now(conn))
+        redecide.undo(cfg, conn, batch_act, db.now(conn))
         assert {int(r[0]) for r in conn.execute("SELECT published_file_id FROM reach")} == {pf_j, pf_m}
 
         # Agreement override: content decision overriding Beta+Gamma junk agreement, drained, then undone -> pf_a!
@@ -510,7 +510,7 @@ def test_undo_mixed_batch_and_agreement_override(tmp_path, monkeypatch):
         agree_act = int(db.one_row(conn, "SELECT max(id) FROM act")[0])
         assert {int(r[0]) for r in conn.execute("SELECT published_file_id FROM reach")} == {pf_a}
         conn.execute("DELETE FROM reach")
-        redecide.undo(conn, agree_act, db.now(conn))
+        redecide.undo(cfg, conn, agree_act, db.now(conn))
         assert {int(r[0]) for r in conn.execute("SELECT published_file_id FROM reach")} == {pf_a}
 
 
@@ -796,9 +796,9 @@ def _ml_retired(conn):
     redecide.retire(conn, [_decide(conn, "junk", "ml", BEFORE)], AFTER)
 
 
-def _undo_restores(conn):
+def _undo_restores(cfg, conn):
     did = _decide(conn, "junk", "human", BEFORE)
-    redecide.undo(conn, redecide.retire(conn, [did], BEFORE), AFTER)
+    redecide.undo(cfg, conn, redecide.retire(conn, [did], BEFORE), AFTER)
 
 
 def _review_superseded(conn):
@@ -846,7 +846,10 @@ def test_a_confirmed_file_is_listed_for_the_decisions_changed_since_its_junk_run
             conn.execute("UPDATE published_file SET junk_dossier = %s WHERE id = %s", (_dossier(conn, unit), pf))
             for num in ("1", "2"):
                 _sighting(conn, "Alpha", _ident(num), "signature", SEEN)
-        change(conn)
+        if change is _undo_restores:
+            change(cfg, conn)
+        else:
+            change(conn)
         assert reach.list_open(conn) == [], "fixture: nothing lists an unconfirmed file"
         with db.transaction(conn):
             conn.execute("UPDATE published_file SET state = 'confirmed'")

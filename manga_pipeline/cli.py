@@ -945,9 +945,12 @@ def junk_no_train(cfg: config.Config, args: argparse.Namespace) -> None:
 def junk_undo(cfg: config.Config, args: argparse.Namespace) -> None:
     """Reverse a junk act exactly, in a new act (`junk undo`)."""
     with _junk_db(cfg) as conn:
-        act = redecide.undo(conn, args.act, db.now(conn))
-    print(f"junk act {act} undid act {args.act}")
-    log.info("junk act %s undid act %s", act, args.act)
+        res = redecide.undo(cfg, conn, args.act, db.now(conn))
+    print(f"junk act {res.act_id} undid act {args.act}")
+    if res.unrestorable:
+        ids = " ".join(str(i) for i in res.unrestorable)
+        print(f"excluded {len(res.unrestorable)} un-restorable no-original file(s) from reach: {ids}")
+    log.info("junk act %s undid act %s", res.act_id, args.act)
 
 
 def junk_backup(cfg: config.Config, args: argparse.Namespace) -> None:

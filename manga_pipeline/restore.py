@@ -197,3 +197,13 @@ def _series_why(conn: db.Connection, file: db.Row) -> str | None:
     if publish.path_clash(conn, file["series_id"], target, file["id"]) is not None:
         return f"its previous name {target} is taken"
     return None
+
+
+def can_restore_offline(cfg: config.Config, conn: db.Connection, file_id: int) -> bool:
+    """Return whether `file_id` passes all database and share checks for `rewrite restore` (without Kavita HTTP)."""
+    if cfg["export"]["retention_days"] <= 0:
+        return False
+    file = _read(cfg, conn, file_id)
+    if file is None or _why(conn, file) is not None:
+        return False
+    return not isinstance(_previous_read(cfg, file), str)
