@@ -58,6 +58,7 @@ DOWN = 4  # the candidate search runs on copies this many times smaller
 MIN_SEARCH_PX = 6  # a template is searched at full scale when DOWN would leave it under this many px on a side
 CANDIDATES = 40  # best candidate positions placed again per template and page, none near a better one
 POOL = 20000  # best positions of the small search the candidates are picked from
+BAND_ROWS = 4096  # rows of positions the small search scores at once: the score map of a long page takes much memory
 SEARCH_CORR = 0.3  # a small-search position's correlation with the template (whole tight box) is at least this
 NEAR = DOWN + 2  # px around a candidate searched again at full scale
 KEY_PARTS = 3  # template | width | fill; a shape badge's key adds | SHAPE
@@ -329,8 +330,25 @@ def _small(a: NDArray[np.uint8], f: int) -> NDArray[np.uint8]:
     return np.asarray(cv2.resize(a, (max(1, w // f), max(1, h // f)), interpolation=cv2.INTER_AREA), dtype=np.uint8)
 
 
+def _band_pool(band: NDArray[np.uint8], sb: Badge) -> tuple[NDArray[np.float32], NDArray[np.intp]]:
+    """Return the best POOL scores of at least SEARCH_CORR and their positions in the band, best first."""
+    # a shape is correlated over its mask alone: the rest of its tight box is ground that differs per sighting
+    scores = (
+        cv2.matchTemplate(band, sb.luma, cv2.TM_CCOEFF_NORMED, mask=sb.mask.astype(np.uint8))
+        if sb.shape
+        else cv2.matchTemplate(band, sb.luma, cv2.TM_CCOEFF_NORMED)
+    )
+    flat = np.nan_to_num(np.asarray(scores, dtype=np.float32), nan=-1.0, posinf=-1.0, neginf=-1.0).ravel()
+    at = np.flatnonzero(flat >= SEARCH_CORR)
+    at = at[np.argsort(-flat[at], kind="stable")[:POOL]]
+    return flat[at], at
+
+
 def _candidates(page: NDArray[np.uint8], b: Badge) -> list[tuple[int, int]]:
-    """Return the best CANDIDATES positions (x, y) of the template on the page, full scale, best first."""
+    """Return the best CANDIDATES positions (x, y) of the template on the page, full scale, best first.
+
+    Positions of equal scores come in page order.
+    """
     th, tw = b.luma.shape
     f = DOWN if min(th, tw) // DOWN >= MIN_SEARCH_PX else 1
     sb = (
@@ -341,20 +359,12 @@ def _candidates(page: NDArray[np.uint8], b: Badge) -> list[tuple[int, int]]:
     sp = page if f == 1 else _small(page, f)
     if sb.luma.shape[0] > sp.shape[0] or sb.luma.shape[1] > sp.shape[1] or not sb.mask.any():
         return []
-    # a shape is correlated over its mask alone: the rest of its tight box is ground that differs per sighting
-    scores = (
-        cv2.matchTemplate(sp, sb.luma, cv2.TM_CCOEFF_NORMED, mask=sb.mask.astype(np.uint8))
-        if sb.shape
-        else cv2.matchTemplate(sp, sb.luma, cv2.TM_CCOEFF_NORMED)
-    )
-    res = np.nan_to_num(np.asarray(scores, dtype=np.float32), nan=-1.0, posinf=-1.0, neginf=-1.0)
-    flat = res.ravel()
-    n = min(POOL, flat.size)
-    pool = np.argpartition(-flat, n - 1)[:n]
-    pool = pool[flat[pool] >= SEARCH_CORR]
-    pool = pool[np.argsort(-flat[pool])]
-    width = res.shape[1]
     sh, sw = sb.luma.shape
+    rows, width = sp.shape[0] - sh + 1, sp.shape[1] - sw + 1
+    bands = [_band_pool(sp[y : min(y + BAND_ROWS, rows) + sh - 1], sb) for y in range(0, rows, BAND_ROWS)]
+    scores = np.concatenate([s for s, _ in bands])
+    at = np.concatenate([p + n * BAND_ROWS * width for n, (_, p) in enumerate(bands)])
+    pool = at[np.argsort(-scores, kind="stable")[:POOL]]
     picked: list[tuple[int, int]] = []
     for i in pool:  # best first, none within half a template of a better one
         x, y = int(i % width), int(i // width)

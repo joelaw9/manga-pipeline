@@ -67,11 +67,13 @@ def test_for_model_loads_lazily_and_caches_per_path(tmp_path: Path, monkeypatch)
     model_file = tmp_path / inpaint.MODEL_NAME
     model_file.write_bytes(b"x")
     loads: list[str] = []
+    arenas: list[bool] = []
 
     class _FakeSession:
-        def __init__(self, path: str, _opts: object, providers: Any = None) -> None:
+        def __init__(self, path: str, opts: Any, providers: Any = None) -> None:
             del providers
             loads.append(path)
+            arenas.append(opts.enable_cpu_mem_arena)
 
         def run(self, _names: object, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
             return [feed["image"] * 255.0]
@@ -90,6 +92,7 @@ def test_for_model_loads_lazily_and_caches_per_path(tmp_path: Path, monkeypatch)
     out2 = fn(patch, mask)
     assert len(loads) == 1
     assert severities == [3]
+    assert arenas == [False], "an arena keeps the memory of the largest run until the process ends"
     assert out1.shape == patch.shape
     assert out1.dtype == np.uint8
     assert out2.shape == patch.shape

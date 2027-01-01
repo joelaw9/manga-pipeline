@@ -391,7 +391,7 @@ class _UnsureKey(NamedTuple):
 
 
 class Index:
-    """Every active decision and its parsed keys, plus open unsure questions."""
+    """Every active decision and its parsed keys (search templates at first use), plus open unsure questions."""
 
     def __init__(
         self,
@@ -409,6 +409,7 @@ class Index:
         self._other_wording_entries: list[keys.WordingEntry] = []
         self._other_wording_len: dict[int, int] = {}
         self._own_spots: dict[str, list[tuple[DecisionRow, marks.Template]]] = {}
+        self._search_keys: dict[str, list[tuple[DecisionRow, str]]] = {}
         self._own_search: dict[str, dict[str, SearchTemplate]] = {}
         self._own_sig_tables: dict[str, _SigTable] = {}
         self._own_wording_idx: dict[str, keys.WordingIndex] = {}
@@ -455,8 +456,7 @@ class Index:
                 tpl = marks.Template.from_key(key_value)
                 self._own_spots.setdefault(row.series_key, []).append((row, tpl))
             elif row.found_by == "search" and row.nature == "junk":
-                parsed = parse_search_template(row, key_value)
-                self._own_search.setdefault(row.series_key, {})[parsed.template_id] = parsed
+                self._search_keys.setdefault(row.series_key, []).append((row, key_value))
 
     def _add_unsure(self, u: _UnsureKey) -> None:
         self._unsure_exact.add((u.series_key, u.key_kind, u.key_value))
@@ -505,8 +505,11 @@ class Index:
         return self._own_spots.get(series_key, [])
 
     def search_templates(self, series_key: str) -> dict[str, SearchTemplate]:
-        """Return active own-series `search` templates keyed by `template_id`."""
-        return dict(self._own_search.get(series_key, {}))
+        """Return active own-series `search` templates keyed by `template_id`, parsed at the first call for a series."""
+        if series_key not in self._own_search:
+            parsed = [parse_search_template(row, key) for row, key in self._search_keys.get(series_key, [])]
+            self._own_search[series_key] = {t.template_id: t for t in parsed}
+        return dict(self._own_search[series_key])
 
     def binned_sigs(self, tiles: int, aspect: float) -> list[BinnedSig]:
         """Return binned signature entries matching `tiles` in `aspect`'s bin and neighbours."""
@@ -564,8 +567,12 @@ def _version(conn: db.Connection) -> Version:
 
 def _read_index(conn: db.Connection, *, keep: bool) -> Index:
     now = _version(conn)
-    if _cached and _cached[0][0] == now:
-        return _cached[0][1]
+    held = list(_cached)  # another thread may replace or clear _cached at any time
+    if held and held[0][0] == now:
+        return held[0][1]
+    # The stale index goes before the new one is built: 2 at once would double the memory.
+    held.clear()
+    _cached.clear()
     decisions = [
         _row_from_db(r)
         for r in conn.execute(sql.SQL("SELECT {} FROM decision WHERE {}").format(sql.SQL(_DECISION_COLS), ACTIVE))
@@ -1495,7 +1502,7 @@ def ml_retired_matching(conn: db.Connection, series_key: str, sig: images.Signat
 def search_templates(conn: db.Connection, series_key: str) -> dict[str, SearchTemplate]:
     """Return active `found_by='search'` templates for `series_key` keyed by `template_id`, in decision order.
 
-    Builds an `Index` of this series' template decisions alone; `index` parses every series' decisions.
+    Builds an `Index` of this series' template decisions alone; `index` reads every series' decisions.
     """
     rows = conn.execute(
         sql.SQL("""SELECT d.*, k.key_value
