@@ -136,7 +136,7 @@ def test_stats_and_twins_work_on_redesigned_tables(site):
     with db.read_only_snapshot(cfg) as ro:
         rd = refresh.read(ro, None)
         st = refresh.full(rd)
-        stats = refresh.stats(st, rd.active, rd.keys_by_decision)
+        stats = refresh.stats(st, rd.active)
         tw = refresh.twins(ro, rd.active)
     assert d1 is not None
     assert stats[d1].chapters == 1

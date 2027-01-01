@@ -1,7 +1,9 @@
 """The review tool's ML scores v3 over `decision`, `decision_key`, and `embedding`."""
 
+import gc
 import hashlib
 import json
+import weakref
 from contextlib import closing
 from pathlib import Path
 
@@ -43,6 +45,15 @@ def _write_unit(folder: Path, *, unit_kind: str = "block", command: str | None =
             "semantic_own_series": False,
         }
         (folder / "info.json").write_text(json.dumps(info), encoding="utf-8")
+
+
+class _BatchHead(_FakeHeadSession):
+    def run(self, _outs, feed):
+        arr = feed["input"]
+        self.seen_shape = arr.shape
+        self.inputs.append(arr.copy())
+        n = arr.shape[0]
+        return [np.ones(n, dtype=np.int64), np.tile([1.0 - self.prob, self.prob], (n, 1)).astype(np.float32)]
 
 
 @budget(load="fs")
@@ -129,14 +140,6 @@ def test_scorer_once_and_rescore_with_empty_bank_and_rewrite_context(tmp_path, m
         "paths": {**base["paths"], "ml_models": str(models_dir)},
         "junk": {**base["junk"], "ml_model": "clip_hr"},
     }
-
-    class _BatchHead(_FakeHeadSession):
-        def run(self, _outs, feed):
-            arr = feed["input"]
-            self.seen_shape = arr.shape
-            self.inputs.append(arr.copy())
-            n = arr.shape[0]
-            return [np.ones(n, dtype=np.int64), np.tile([1.0 - self.prob, self.prob], (n, 1)).astype(np.float32)]
 
     head = _BatchHead(0.95)
     monkeypatch.setattr(
@@ -225,3 +228,86 @@ def test_scorer_once_and_rescore_with_empty_bank_and_rewrite_context(tmp_path, m
     before_calls = len(head.inputs)
     assert scorer.rescore(wording_unit) is None
     assert len(head.inputs) == before_calls
+
+
+@budget(load="db", seconds=15)
+def test_the_model_is_loaded_only_to_score_and_held_only_during_a_pass(tmp_path, monkeypatch):
+    base = adopted(tmp_path)
+    models_dir = tmp_path / "ml-models"
+    _make_bundle(models_dir, model_id="clip_hr")
+    cfg: config.Config = {
+        **base,
+        "paths": {**base["paths"], "ml_models": str(models_dir)},
+        "junk": {**base["junk"], "ml_model": "clip_hr"},
+    }
+    sessions = []
+
+    def session(path, _threads):
+        made = _FakeClipSession() if path.name == "clip.onnx" else _BatchHead(0.95)
+        sessions.append(weakref.ref(made))
+        return made
+
+    def held():
+        gc.collect()  # a caught error's traceback holds its frames
+        return [s() for s in sessions if s() is not None]
+
+    monkeypatch.setattr(ml_scorer, "_cpu_session", session)
+    embeddings, loads = decision_store.embeddings, []
+
+    def counted(*args):
+        loads.append(args)
+        return embeddings(*args)
+
+    monkeypatch.setattr(decision_store, "embeddings", counted)
+    review_dir = server.check_folder(cfg)
+    review_dir.mkdir(parents=True, exist_ok=True)
+
+    first = score.Scorer(cfg, review_dir, dict)
+    assert first.once() == 0
+    assert len(loads) == 1, "the first pass loads the model with nothing to score too"
+    meta = first.state().meta
+    assert meta is not None, "the page shows the model's thresholds from the first pass on"
+    assert first.once() == 0
+    assert len(loads) == 1, "a later pass without jobs loads no model"
+    assert held() == [], "no model is held after a pass"
+
+    _write_unit(config.abs_path(cfg["paths"]["candidates"]) / question_store.DECIDED / "d1")
+    with closing(db.connect(cfg)) as conn:
+        add_series(conn, "S")
+        with db.transaction(conn):
+            written = decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key="S",
+                    nature="junk",
+                    determiner="claude",
+                    decided_at=AT,
+                    keys=(decision_store.KeySpec("signature", SIG),),
+                    images="d1",
+                ),
+            )
+    assert written.decision_id is not None
+
+    def broken(*_args):
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    with monkeypatch.context() as m:
+        m.setattr(score, "score_jobs", broken)
+        with pytest.raises(RuntimeError, match="boom"):
+            first.once()
+    assert held() == [], "a failed pass holds no model"
+    with monkeypatch.context() as m:
+        m.setattr(decision_store, "embeddings", broken)
+        with pytest.raises(RuntimeError, match="boom"):
+            first.once()
+    assert first.once() == 1, "the pass after a failed one scores"
+    assert held() == [], "no model is held after a pass that scored"
+
+    unit = refresh.unit_key(
+        "S", "signature", hashlib.md5(SIG.encode(), usedforsecurity=False).hexdigest(), written.decision_id
+    )
+    entry = first.rescore(unit)
+    assert entry is not None, "a recovery after a pass is scored"
+    assert entry.get("prob") == pytest.approx(0.95)
+    assert held() == [], "no model is held after a recovery"

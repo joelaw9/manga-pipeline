@@ -4,6 +4,7 @@
 `{model_id, trained_at, keep_threshold, junk_threshold, scores: {unit id: Entry}}`.
 `Scorer` is its 1 writer: each pass scores every active `signature`-keyed decision whose image (`image_of`) has no score
 from that image yet; a file of another model is dropped whole at start. A recovery scores its unit at once (`rescore`).
+The model takes much memory: it is loaded only to score and held only during a pass.
 
 Reads `decision`, `decision_key`, and `embedding` directly and builds v3 features identically to
 `scripts/train_junk_ml.py` (`ml_features.FEATURE_VERSION == 3`).
@@ -430,21 +431,17 @@ class Scorer:
         """Return the scorer's current state."""
         return State(self._meta, self._off, self._done, self._error)
 
-    def _load(self) -> tuple[Model, Meta]:
-        if self._model is None or self._meta is None:
-            folder = ml_scorer.bundle_dir(self.cfg)
-            if folder is None:
-                msg = "junk.ml_model is empty"
-                raise RuntimeError(msg)
-            bundle = ml_scorer.open_bundle(folder, self.cfg["junk"]["ml_model"].strip())
-            meta = meta_of(bundle)
-        else:
-            bundle, meta = self._model.bundle, self._meta
+    def _load(self) -> Model:
+        folder = ml_scorer.bundle_dir(self.cfg)
+        if folder is None:
+            msg = "junk.ml_model is empty"
+            raise RuntimeError(msg)
+        bundle = ml_scorer.open_bundle(folder, self.cfg["junk"]["ml_model"].strip())
         with db.read_only_snapshot(self.cfg) as conn:
             idx = decision_store.index(conn)
             bank = decision_store.embeddings(conn, bundle.manifest["clip_sha256"])
-        self._model, self._meta = Model(bundle, bank, idx, ocr.word_lists(self.cfg["junk"])), meta
-        return self._model, meta
+        self._meta = meta_of(bundle)
+        return Model(bundle, bank, idx, ocr.word_lists(self.cfg["junk"]))
 
     def _jobs(self, rows: Sequence[db.Row], *, redo: bool) -> list[Job]:
         twins = self._twins()
@@ -460,24 +457,40 @@ class Scorer:
                 jobs.append(Job(uid, r, found))
         return jobs
 
-    def once(self) -> int:
-        """Score every active `signature` decision lacking a fresh score; return count scored."""
-        if self._off:
-            return 0
-        with self._lock:
-            model, meta = self._load()
+    def _due(self) -> list[Job]:
         with db.read_only_snapshot(self.cfg) as conn:
             rows = conn.execute(ROWS).fetchall()
         with self._lock:
-            jobs = self._jobs(rows, redo=False)
+            return self._jobs(rows, redo=False)
+
+    def _score_all(self, jobs: Sequence[Job]) -> Meta:
+        with self._lock:
+            model = self._model = self._load()
+        meta = meta_of(model.bundle)
         written = time.monotonic()
-        for start in range(0, len(jobs), BATCH):
-            done = score_jobs(model, jobs[start : start + BATCH])
+        try:
+            for start in range(0, len(jobs), BATCH):
+                done = score_jobs(model, jobs[start : start + BATCH])
+                with self._lock:
+                    self._scores.update(done)
+                    if time.monotonic() - written >= WRITE_S:
+                        write(self.path, meta, self._scores)
+                        written = time.monotonic()
+        finally:
             with self._lock:
-                self._scores.update(done)
-                if time.monotonic() - written >= WRITE_S:
-                    write(self.path, meta, self._scores)
-                    written = time.monotonic()
+                self._model = None
+        return meta
+
+    def once(self) -> int:
+        """Score every active `signature` decision lacking a fresh score; return count scored.
+
+        Loads no model when there is none to score, except on the first pass: `state` needs its meta.
+        """
+        if self._off:
+            return 0
+        jobs, meta = self._due(), self._meta
+        if jobs or meta is None:
+            meta = self._score_all(jobs)
         with self._lock:
             write(self.path, meta, self._scores)
         return len(jobs)
@@ -489,15 +502,13 @@ class Scorer:
         with db.read_only_snapshot(self.cfg) as conn:
             rows = conn.execute(UNIT_ROW, unit).fetchall()
         with self._lock:
-            model, meta = self._load() if self._model is None else (self._model, self._meta)
-            if meta is None:
-                return None
             jobs = self._jobs(rows, redo=True)
             if not jobs:
                 return None
+            model = self._load() if self._model is None else self._model
             done = score_jobs(model, jobs)
             self._scores.update(done)
-            write(self.path, meta, self._scores)
+            write(self.path, meta_of(model.bundle), self._scores)
             return done[jobs[0].uid]
 
     def run(self) -> None:

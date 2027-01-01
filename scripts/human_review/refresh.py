@@ -39,8 +39,6 @@ ACTIVE_ROWS = """SELECT d.id, d.series_key, d.nature, d.determiner, d.subject, d
         d.found_by, d.resolves, d.images, d.decided_at, d.retired_by, d.superseded_by,
         d.active, d.geometry
     FROM decision d WHERE d.active ORDER BY d.id"""
-ACTIVE_KEYS = """SELECT decision_id, series_key, key_kind, key_value, unit_height
-    FROM decision_key WHERE active ORDER BY decision_id, key_kind, key_value"""
 CHANGED_IDS = (
     "SELECT id FROM decision WHERE id > %(decision)s OR superseded_by > %(decision)s"
     " OR id IN (SELECT decision FROM act_row WHERE act > %(act)s)"
@@ -70,7 +68,6 @@ class Read(NamedTuple):
     max_act: int
     judged_units: int
     active: list[decision_store.DecisionRow]
-    keys_by_decision: dict[int, tuple[decision_store.KeySpec, ...]]
     unsure: list[Unsure]
     sightings: dict[Unit, frozenset[str]]
     keys: dict[Unit, str]
@@ -139,9 +136,6 @@ def read(conn: db.Connection, state: State | None) -> Read:
             int(r[0]) for r in conn.execute(CHANGED_IDS, {"decision": state.max_decision, "act": state.max_act})
         )
     active = [_row_from_db(r) for r in conn.execute(ACTIVE_ROWS)]
-    keys_map: dict[int, list[decision_store.KeySpec]] = defaultdict(list)
-    for did, _sk, kind, val, height in conn.execute(ACTIVE_KEYS):
-        keys_map[int(did)].append(decision_store.KeySpec(str(kind), str(val), None if height is None else int(height)))
     unsure = [(int(i), str(sk), str(k), str(v)) for i, sk, k, v in conn.execute(UNSURE)]
     idx = decision_store.index(conn)
     resolutions: dict[int, dict[str, int]] = defaultdict(dict)
@@ -153,7 +147,6 @@ def read(conn: db.Connection, state: State | None) -> Read:
         max_act=max_act,
         judged_units=judged_units,
         active=active,
-        keys_by_decision={did: tuple(ks) for did, ks in keys_map.items()},
         unsure=unsure,
         sightings={u: frozenset(ids) for u, ids in sightings.items()},
         keys=raw_keys,
@@ -348,7 +341,6 @@ def _clusters(state: State) -> dict[int, int]:
 def stats(
     state: State,
     active: Iterable[decision_store.DecisionRow],
-    keys_by_decision: dict[int, tuple[decision_store.KeySpec, ...]] | None = None,
     resolutions_by_decision: Mapping[int, Mapping[str, int]] | None = None,
 ) -> dict[int, Stats]:
     """Return `{decision_id: Stats}` for each active decision acting in at least 1 chapter."""
@@ -359,7 +351,6 @@ def stats(
     for did, found in impacts.items():
         by_cluster[clusters.get(did, did)].update(found.chapters())
     out: dict[int, Stats] = {}
-    _ = keys_by_decision
     for row in rows:
         found = impacts.get(row.id)
         if found is None:
