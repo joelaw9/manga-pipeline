@@ -104,9 +104,9 @@ _held: dict[tuple[Callable[[int], Executor], int], Executor] = {}  # the page wo
 
 
 def close_pool() -> None:
-    """Stop the kept page workers, if any."""
+    """Stop the kept page workers, if any: their queued jobs are cancelled, the running ones waited for."""
     while _held:
-        _held.popitem()[1].shutdown()
+        _held.popitem()[1].shutdown(cancel_futures=True)
 
 
 def _workers(count: int) -> Executor:
@@ -125,10 +125,15 @@ def encoder(cfg: config.Config) -> Generator[image.Encoder]:
     """Provide the image.Encoder of 1 chapter's (or 1 cover's) encodes.
 
     It holds the configured image tools, the process's loaded scorer and its page workers, both kept on leaving.
+    An error stops the workers, so none still writes into the work folders its caller then deletes.
     """
     tool_paths = {name: str(config.abs_path(cfg["tools"][name])) for name in tools.NAMES}
     scorer = loaded_scorer(vship.Scorer, config.abs_path(cfg["tools"]["vship"]))
-    yield image.Encoder(_workers(cfg["convert"]["workers"]), scorer, tool_paths)
+    try:
+        yield image.Encoder(_workers(cfg["convert"]["workers"]), scorer, tool_paths)
+    except BaseException:
+        close_pool()
+        raise
 
 
 def staged_name(conn: db.Connection, chapter: db.Row) -> str:

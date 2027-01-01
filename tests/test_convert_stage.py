@@ -1922,6 +1922,21 @@ def test_a_worker_that_dies_between_chapters_costs_nothing(site, monkeypatch):
     assert chapter(site.conn, second)["attempts"] == 0
 
 
+@budget(load="pool")
+def test_an_error_leaves_no_page_work_running(site):
+    """The stage deletes the chapter's scratch folder next: a stop signal between 2 submits leaves work running."""
+    jobs = []
+
+    def stopped():
+        with convert.encoder(site.cfg) as enc:
+            jobs.append(enc.pool.submit(time.sleep, 0.5))
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        stopped()
+    assert jobs[0].done()
+
+
 # ---------------------------------------------------------------- an infill's audit pictures
 
 
