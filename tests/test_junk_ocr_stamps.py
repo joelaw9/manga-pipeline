@@ -1207,7 +1207,7 @@ def test_lua_text_mask_holds_the_letters_and_spares_the_art_between_them(tmp_pat
     page_mask = np.zeros(arr.shape[:2], dtype=bool)
     page_mask[m.box[1] : m.box[3], m.box[0] : m.box[2]] = images.mask_of(m.mask, m.box)
     assert page_mask[arr[..., 0] == 20].all(), "every dark pixel of the lines is painted"
-    assert page_mask[225, 60 + 80 + 20 + 6], "the rim beside a letter is painted"
+    assert page_mask[225, 60 + 80 + 20 + 9], "the rim beside a letter is painted, 0.3 character widths (10 px) wide"
     assert not page_mask[225, 60 + 80 + 50], "the art between 2 letters is kept"
 
 
@@ -1219,6 +1219,23 @@ def test_lua_text_with_a_line_of_light_letters_is_refused(tmp_path: Path, light:
     for line in (_LUA_URL, _LUA_SUPPORT):
         x0, y0, x1, y1 = line[0]
         arr[y0:y1, x0:x1:4] = 180 if line is light else 20
+    seg = _make_seg_arr(tmp_path, arr)
+    unit = seg.units[0]
+    unit["rows"] = (0, seg.cv.height)
+    res = ocr_stamps.find_stamps(seg.cv, unit, [_LUA_URL, _LUA_SUPPORT], _ctx())
+    assert res.matches == ()
+    assert res.refused == "lua_text letters are not dark"
+
+
+@budget(load="fs")
+@pytest.mark.parametrize("dark", [(60, 260), (540, 740)], ids=["dark-start", "dark-end"])
+def test_lua_text_with_light_letters_beside_a_dark_part_is_refused(tmp_path: Path, dark: tuple[int, int]):
+    """Dark art or dark words under 1 end of a line do not pass the light letters of the rest."""
+    arr = np.full((1200, 800, 3), 220, dtype=np.uint8)
+    for (x0, y0, x1, y1), _ in (_LUA_URL, _LUA_SUPPORT):
+        arr[y0:y1, x0:x1:4] = 180
+    arr[200:250, dark[0] : dark[1]] = 20
+    arr[262:312, 160:640:4] = 20
     seg = _make_seg_arr(tmp_path, arr)
     unit = seg.units[0]
     unit["rows"] = (0, seg.cv.height)

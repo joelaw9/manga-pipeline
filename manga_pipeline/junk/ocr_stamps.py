@@ -55,7 +55,8 @@ _SEAM_PLAIN_MIN = 0.95
 _LETTER_LUMA_MAX = 130
 _LETTER_RIM_CW = 0.3  # a letter's light rim and its soft edge, in character widths
 _LETTER_RIM_MIN_PX = 7
-_LETTER_SHARE_MIN = 0.10  # of a text box: dark letters fill 0.19 or more
+_LETTER_SLICES = 5
+_LETTER_SHARE_MIN = 0.10  # of each slice of a text box: dark letters fill 0.15 or more
 
 
 class StampShape(NamedTuple):
@@ -815,6 +816,9 @@ def _ink_crosses_edge(page: Image.Image, box: images.Box, mask: str) -> bool:
 def _letter_mask(page: Image.Image, box: images.Box, mask: str, lines: Sequence[_NativeBox]) -> str | None:
     """Return the part of the line mask on dark letters and their light rim, or None when a line's letters are not dark.
 
+    Each of `_LETTER_SLICES` equal slices along a line must hold dark pixels, so dark art or dark words at 1 end do not
+    pass light letters at the other.
+
     `lines` starts with the address line, whose character width scales the rim. Dark art inside the mask is painted
     with the letters: on a dark page the whole line mask stays.
     """
@@ -822,7 +826,7 @@ def _letter_mask(page: Image.Image, box: images.Box, mask: str, lines: Sequence[
     for line in lines:
         x0, y0, x1, y1 = line.box
         on_line = dark[max(0, y0 - box[1]) : y1 - box[1], max(0, x0 - box[0]) : x1 - box[0]]
-        if on_line.mean() < _LETTER_SHARE_MIN:
+        if min(part.mean() for part in np.array_split(on_line, _LETTER_SLICES, axis=1)) < _LETTER_SHARE_MIN:
             return None
     rim = max(_LETTER_RIM_MIN_PX, round(_LETTER_RIM_CW * _char_width(lines[0])))
     line_mask = images.mask_of(mask, box)
