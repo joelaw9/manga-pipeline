@@ -3,7 +3,9 @@
 import gc
 import hashlib
 import json
+import threading
 import weakref
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from pathlib import Path
 
@@ -16,7 +18,7 @@ from manga_pipeline.junk import decision_store, ml_features, ml_scorer, question
 from scripts.human_review import refresh, score, server
 
 from tests import base_cfg
-from tests.builders import AT, add_series, adopted
+from tests.builders import AT, add_series, adopted, present
 from tests.test_junk_ml import _FakeClipSession, _FakeHeadSession, _make_bundle
 from tests.timing import budget
 
@@ -230,8 +232,30 @@ def test_scorer_once_and_rescore_with_empty_bank_and_rewrite_context(tmp_path, m
     assert len(head.inputs) == before_calls
 
 
-@budget(load="db", seconds=15)
-def test_the_model_is_loaded_only_to_score_and_held_only_during_a_pass(tmp_path, monkeypatch):
+class _Models:
+    """The fake models a test's scorers load: how many were in memory at each load, and those still there."""
+
+    def __init__(self):
+        self.at_load = []
+        self._sessions = []
+
+    def held(self):
+        gc.collect()  # a caught error's traceback holds its frames
+        return [s() for s in self._sessions if s() is not None]
+
+    def session(self, path, _threads):
+        if path.name == "clip.onnx":
+            self.at_load.append(len(self.held()))
+            made = _FakeClipSession()
+        else:
+            made = _BatchHead(0.95)
+        self._sessions.append(weakref.ref(made))
+        return made
+
+
+@pytest.fixture
+def scored(tmp_path, monkeypatch):
+    """Return a built site's config with a model bundle, its review folder and the models loaded."""
     base = adopted(tmp_path)
     models_dir = tmp_path / "ml-models"
     _make_bundle(models_dir, model_id="clip_hr")
@@ -240,42 +264,20 @@ def test_the_model_is_loaded_only_to_score_and_held_only_during_a_pass(tmp_path,
         "paths": {**base["paths"], "ml_models": str(models_dir)},
         "junk": {**base["junk"], "ml_model": "clip_hr"},
     }
-    sessions = []
-
-    def session(path, _threads):
-        made = _FakeClipSession() if path.name == "clip.onnx" else _BatchHead(0.95)
-        sessions.append(weakref.ref(made))
-        return made
-
-    def held():
-        gc.collect()  # a caught error's traceback holds its frames
-        return [s() for s in sessions if s() is not None]
-
-    monkeypatch.setattr(ml_scorer, "_cpu_session", session)
-    embeddings, loads = decision_store.embeddings, []
-
-    def counted(*args):
-        loads.append(args)
-        return embeddings(*args)
-
-    monkeypatch.setattr(decision_store, "embeddings", counted)
+    models = _Models()
+    monkeypatch.setattr(ml_scorer, "_cpu_session", models.session)
     review_dir = server.check_folder(cfg)
     review_dir.mkdir(parents=True, exist_ok=True)
+    return cfg, review_dir, models
 
-    first = score.Scorer(cfg, review_dir, dict)
-    assert first.once() == 0
-    assert len(loads) == 1, "the first pass loads the model with nothing to score too"
-    meta = first.state().meta
-    assert meta is not None, "the page shows the model's thresholds from the first pass on"
-    assert first.once() == 0
-    assert len(loads) == 1, "a later pass without jobs loads no model"
-    assert held() == [], "no model is held after a pass"
 
+def _decide(cfg):
+    """Store 1 signature decision with a kept image; return its unit."""
     _write_unit(config.abs_path(cfg["paths"]["candidates"]) / question_store.DECIDED / "d1")
     with closing(db.connect(cfg)) as conn:
         add_series(conn, "S")
         with db.transaction(conn):
-            written = decision_store.upsert(
+            decision_id = decision_store.upsert(
                 conn,
                 decision_store.DecisionWrite(
                     series_key="S",
@@ -285,29 +287,87 @@ def test_the_model_is_loaded_only_to_score_and_held_only_during_a_pass(tmp_path,
                     keys=(decision_store.KeySpec("signature", SIG),),
                     images="d1",
                 ),
-            )
-    assert written.decision_id is not None
+            ).decision_id
+    digest = hashlib.md5(SIG.encode(), usedforsecurity=False).hexdigest()
+    return refresh.unit_key("S", "signature", digest, present(decision_id))
 
-    def broken(*_args):
-        msg = "boom"
-        raise RuntimeError(msg)
 
-    with monkeypatch.context() as m:
-        m.setattr(score, "score_jobs", broken)
-        with pytest.raises(RuntimeError, match="boom"):
-            first.once()
-    assert held() == [], "a failed pass holds no model"
-    with monkeypatch.context() as m:
-        m.setattr(decision_store, "embeddings", broken)
-        with pytest.raises(RuntimeError, match="boom"):
-            first.once()
-    assert first.once() == 1, "the pass after a failed one scores"
-    assert held() == [], "no model is held after a pass that scored"
+def _broken(*_args):
+    msg = "boom"
+    raise RuntimeError(msg)
 
-    unit = refresh.unit_key(
-        "S", "signature", hashlib.md5(SIG.encode(), usedforsecurity=False).hexdigest(), written.decision_id
-    )
-    entry = first.rescore(unit)
+
+@budget(load="db", seconds=15)
+def test_a_pass_with_nothing_to_score_loads_no_model_and_shows_its_meta(scored):
+    cfg, review_dir, models = scored
+    scorer = score.Scorer(cfg, review_dir, dict)
+    assert scorer.once() == 0
+    assert models.at_load == [], "the first pass too"
+    assert present(scorer.state().meta)["model_id"] == "clip_hr", "the page shows the model's thresholds"
+    assert scorer.once() == 0
+    assert models.at_load == []
+
+
+@budget(load="db", seconds=15)
+def test_a_pass_with_nothing_to_score_refuses_the_manifest_of_another_model(scored):
+    cfg, review_dir, models = scored
+    running = score.Scorer(cfg, review_dir, dict)
+    assert running.once() == 0
+    loads = len(models.at_load)
+    path = present(ml_scorer.bundle_dir(cfg)) / ml_scorer.MANIFEST_NAME
+    manifest = json.loads(path.read_text(encoding="utf-8"))
+    path.write_text(json.dumps({**manifest, "model_id": "clip_x"}), encoding="utf-8")
+    started = score.Scorer(cfg, review_dir, dict)
+    for scorer in (started, running):
+        with pytest.raises(ValueError, match=r"'clip_x' != junk\.ml_model 'clip_hr'"):
+            scorer.once()
+    assert started.state().meta is None
+    assert len(models.at_load) == loads, "refused by its manifest alone"
+
+
+@budget(load="db", seconds=15)
+def test_no_model_is_held_after_a_pass_a_failed_pass_or_a_recovery(scored, monkeypatch):
+    cfg, review_dir, models = scored
+    unit = _decide(cfg)
+    scorer = score.Scorer(cfg, review_dir, dict)
+    for module, name in ((score, "score_jobs"), (decision_store, "embeddings")):
+        with monkeypatch.context() as m:
+            m.setattr(module, name, _broken)
+            with pytest.raises(RuntimeError, match="boom"):
+                scorer.once()
+        assert models.held() == [], "a failed pass holds no model"
+    assert scorer.once() == 1, "the pass after a failed one scores"
+    assert models.held() == [], "no model is held after a pass that scored"
+    entry = scorer.rescore(unit)
     assert entry is not None, "a recovery after a pass is scored"
     assert entry.get("prob") == pytest.approx(0.95)
-    assert held() == [], "no model is held after a recovery"
+    assert models.held() == [], "no model is held after a recovery"
+
+
+@budget(load="db", seconds=15)
+@pytest.mark.parametrize("held_open", ["load", "scoring"])
+def test_a_recovery_blocks_no_reader_and_no_2nd_model_is_loaded_beside_its_own(scored, monkeypatch, held_open):
+    cfg, review_dir, models = scored
+    unit = _decide(cfg)
+    scorer = score.Scorer(cfg, review_dir, dict)
+    module, name = (ml_scorer, "open_bundle") if held_open == "load" else (score, "score_jobs")
+    real, entered, release = getattr(module, name), threading.Event(), threading.Event()
+
+    def slow(*args):
+        entered.set()
+        assert release.wait(10)
+        return real(*args)
+
+    monkeypatch.setattr(module, name, slow)
+    with ThreadPoolExecutor(3) as pool:
+        try:
+            recovery = pool.submit(scorer.rescore, unit)
+            assert entered.wait(10)
+            read = pool.submit(lambda: (scorer.scores(), scorer.state().off))
+            assert read.result(timeout=2) == ({}, False), "the page's list does not wait for the model"
+            scoring_pass = pool.submit(scorer.once)
+        finally:
+            release.set()
+        assert recovery.result(timeout=10) is not None
+        assert scoring_pass.result(timeout=10) in {0, 1}, "scored by the recovery, or again by the pass"
+    assert set(models.at_load) == {0}, "never 2 models in memory"
