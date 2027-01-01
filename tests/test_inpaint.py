@@ -1,6 +1,7 @@
 """Tests for local LaMa ONNX inpainting (`manga_pipeline/inpaint.py` and `images.inpaint_patch_bounds`)."""
 
 import threading
+import time
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ import pytest
 from numpy.typing import NDArray
 
 from manga_pipeline import images, inpaint
+from manga_pipeline.convert import image
 
 from tests.builders import site_cfg
 from tests.timing import budget
@@ -93,6 +95,34 @@ def test_for_model_loads_lazily_and_caches_per_path(tmp_path: Path, monkeypatch)
     assert out2.shape == patch.shape
 
 
+@budget(load="fs")
+@pytest.mark.real_inpaint
+def test_pages_painted_at_once_load_1_session_and_run_it_together(tmp_path: Path, monkeypatch):
+    """4 pages ask for the session before it is loaded: 1 load, and their 4 inferences run at the same time."""
+    model_file = tmp_path / inpaint.MODEL_NAME
+    model_file.write_bytes(b"x")
+    loads: list[str] = []
+    together = threading.Barrier(4, timeout=5)
+
+    class _SlowSession:
+        def __init__(self, path: str, _opts: object, providers: Any = None) -> None:
+            del providers
+            loads.append(path)
+            time.sleep(0.05)
+
+        def run(self, _names: object, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            together.wait()
+            return [feed["image"] * 255.0]
+
+    monkeypatch.setattr(inpaint, "_sessions", {})
+    monkeypatch.setattr(inpaint.ort, "set_default_logger_severity", lambda _level: None)
+    monkeypatch.setattr(inpaint.ort, "InferenceSession", _SlowSession)
+    fn = inpaint.for_model(model_file)
+    patch, mask = np.full((64, 64, 3), 80, dtype=np.uint8), np.ones((64, 64), dtype=bool)
+    image.on_pages(lambda _page: fn(patch, mask), range(4))
+    assert len(loads) == 1
+
+
 @budget(load="pure")
 def test_inpaint_patch_pads_non_square_resizes_and_validates_inputs():
     """inpaint_patch reflect-pads non-square inputs to square, feeds [0,1] image and {0,1} mask, and unpads back."""
@@ -113,16 +143,16 @@ def test_inpaint_patch_pads_non_square_resizes_and_validates_inputs():
     patch = np.full((600, 700, 3), 64, dtype=np.uint8)
     mask = np.zeros((600, 700), dtype=bool)
     mask[50:52, 50:52] = True
-    out = inpaint.inpaint_patch(_FakeSession(), threading.Lock(), patch, mask)
+    out = inpaint.inpaint_patch(_FakeSession(), patch, mask)
     assert out.shape == (600, 700, 3)
     assert out.dtype == np.uint8
     assert seen == [((1, 3, 512, 512), (1, 1, 512, 512), pytest.approx(64.0 / 255.0, abs=1e-3), 1.0)]
     assert int(out[0, 0, 0]) == 180
 
     with pytest.raises(ValueError, match="RGB"):
-        inpaint.inpaint_patch(_FakeSession(), threading.Lock(), np.zeros((10, 10), dtype=np.uint8), mask[:10, :10])
+        inpaint.inpaint_patch(_FakeSession(), np.zeros((10, 10), dtype=np.uint8), mask[:10, :10])
     with pytest.raises(ValueError, match="match patch shape"):
-        inpaint.inpaint_patch(_FakeSession(), threading.Lock(), patch[:10, :10], mask[:20, :20])
+        inpaint.inpaint_patch(_FakeSession(), patch[:10, :10], mask[:20, :20])
 
 
 @budget(load="pure")
@@ -145,7 +175,7 @@ def test_inpaint_patch_downscale_mask_never_leaks_and_upscales_small_patch():
     mask_lg = np.zeros((512, 612), dtype=bool)
     mask_lg[100:130, 160:452] = True
     mask_lg[300, 100:200] = True
-    out_lg = inpaint.inpaint_patch(_CaptureSession(), threading.Lock(), patch_lg, mask_lg)
+    out_lg = inpaint.inpaint_patch(_CaptureSession(), patch_lg, mask_lg)
     assert out_lg.shape == patch_lg.shape
     m_down = captured[0][0, 0]
     # Every source masked pixel maps into at least one True cell under conservative INTER_AREA > 0 downscale.
@@ -161,7 +191,7 @@ def test_inpaint_patch_downscale_mask_never_leaks_and_upscales_small_patch():
     patch_sm = np.full((240, 300, 3), 90, dtype=np.uint8)
     mask_sm = np.zeros((240, 300), dtype=bool)
     mask_sm[50:70, 80:120] = True
-    out_sm = inpaint.inpaint_patch(_CaptureSession(), threading.Lock(), patch_sm, mask_sm)
+    out_sm = inpaint.inpaint_patch(_CaptureSession(), patch_sm, mask_sm)
     assert out_sm.shape == patch_sm.shape
     assert out_sm.dtype == np.uint8
 
@@ -185,7 +215,7 @@ def test_inpaint_patch_masks_the_mirrored_copies_of_the_mark(h: int, w: int):
     mark = np.zeros((h, w), dtype=bool)
     mark[h - 60 : h - 20, w - 60 : w - 20] = True
     patch = np.where(mark[..., None], np.uint8(255), np.uint8(0)).repeat(3, axis=2)
-    inpaint.inpaint_patch(_CaptureSession(), threading.Lock(), patch, mark)
+    inpaint.inpaint_patch(_CaptureSession(), patch, mark)
     shown, masked = fed[0]["image"][0, 0] > 0, fed[0]["mask"][0, 0] > 0
     assert shown.sum() > mark.sum() * (512 / max(h, w)) ** 2 * 1.5, "the squared patch holds a mirrored copy"
     assert not (shown & ~masked).any(), "the mask covers the mark and its mirrored copies"

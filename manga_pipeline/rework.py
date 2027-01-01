@@ -47,7 +47,7 @@ from manga_pipeline import (
     strip,
     workflow,
 )
-from manga_pipeline.convert import calibrate, plan
+from manga_pipeline.convert import calibrate, image, plan
 from manga_pipeline.db import sql
 from manga_pipeline.junk import dossier_store, infill_audit, offer
 from manga_pipeline.stages import comicinfo as comicinfo_stage
@@ -416,6 +416,17 @@ def _infills(overlays: Sequence[edit.BlankOp | edit.InfillOp]) -> list[edit.Infi
     return [op for op in overlays if op["op"] == "infill"]
 
 
+def _decode_page(idx: int, name: str, raw: bytes) -> tuple[Image.Image, bool]:
+    """Return images.open_image of the page; errors.CommandError when it cannot be decoded, a share error as it is."""
+    try:
+        return images.open_image(raw)
+    except images.DECODE_ERRORS as e:
+        if errors.is_share_error(e):
+            raise
+        msg = f"page {idx} ({name}) cannot be decoded: {e}"
+        raise errors.CommandError(msg) from e
+
+
 class _RebuiltPages(NamedTuple):
     members: list[rebuild_encode.RebuiltMember]
     formats: dict[int, str]
@@ -428,32 +439,36 @@ def _build_rebuilt_members(
     *,
     inpainter: images.Inpainter | None = None,
 ) -> _RebuiltPages | str:
-    """Return the changed pages with their infills' audit pictures, or why a page cannot be rebuilt."""
-    out = _RebuiltPages([], {}, {})
-    for idx in sorted(plan_edits.modified):
+    """Return the changed pages with their infills' audit pictures, or why a page cannot be rebuilt.
+
+    Every page's format is checked before any page is painted.
+    """
+    formats = {idx: rebuild_encode.detect_format(members[idx][1]) for idx in sorted(plan_edits.modified)}
+
+    def rebuild(idx: int) -> tuple[rebuild_encode.RebuiltMember, dict[int, infill_audit.Pair]]:
         name, raw = members[idx]
-        fmt = rebuild_encode.detect_format(raw)
-        try:
-            rebuild_encode.check_format(idx, name, fmt, allowed=rebuild_encode.PAGE_FORMATS, unit_label="page")
-        except errors.CommandError as e:
-            return str(e)
-        try:
-            decoded, has_alpha = images.open_image(raw)
-        except images.DECODE_ERRORS as e:
-            if errors.is_share_error(e):
-                raise
-            return f"page {idx} ({name}) cannot be decoded: {e}"
+        decoded, has_alpha = _decode_page(idx, name, raw)
         overlays = plan_edits.overlays.get(idx, ())
         painted = _apply_page_ops(
             decoded, has_alpha=has_alpha, page_overlays=overlays, page_rows=(), inpainter=inpainter
         )
-        out.audits.update(infill_audit.crop(_infills(overlays), decoded, painted))
+        audits = infill_audit.crop(_infills(overlays), decoded, painted)
         edited = _apply_page_ops(
             painted, has_alpha=has_alpha, page_overlays=(), page_rows=plan_edits.removed_rows.get(idx, ())
         )
-        out.members.append(rebuild_encode.RebuiltMember(idx, name, edited, fmt, raw))
-        out.formats[idx] = fmt
-    return out
+        return rebuild_encode.RebuiltMember(idx, name, edited, formats[idx], raw), audits
+
+    try:
+        for idx, fmt in formats.items():
+            rebuild_encode.check_format(
+                idx, members[idx][0], fmt, allowed=rebuild_encode.PAGE_FORMATS, unit_label="page"
+            )
+        rebuilt = image.on_pages(rebuild, formats)
+    except errors.CommandError as e:
+        return str(e)
+    return _RebuiltPages(
+        [member for member, _ in rebuilt], formats, {unit: pair for _, pairs in rebuilt for unit, pair in pairs.items()}
+    )
 
 
 def _output_pages_and_formats(
@@ -587,30 +602,38 @@ def _write_restitch_inputs(
     flat_names: Sequence[str],
     x_dir: Path,
 ) -> dict[int, infill_audit.Pair] | str:
-    """Write the kept pages, painted, into x_dir; return their infills' audit pictures, or why a page cannot be read."""
+    """Write the kept pages, painted, into x_dir; return their infills' audit pictures, or why a page cannot be read.
+
+    The pages with nothing to paint are written first.
+    """
     x_dir.mkdir(parents=True, exist_ok=True)
-    audits: dict[int, infill_audit.Pair] = {}
+    overlays = inp.plan_edits.overlays
+    to_paint: list[tuple[int, str, bytes, Path]] = []
     for (idx, name, raw), flat_name in zip(kept_content, flat_names, strict=True):
         dest = x_dir / flat_name
-        if idx not in inp.plan_edits.overlays:
+        if idx in overlays:
+            to_paint.append((idx, name, raw, dest))
+        else:
             dest.write_bytes(raw)
-            continue
-        try:
-            decoded, has_alpha = images.open_image(raw)
-        except images.DECODE_ERRORS as e:
-            if errors.is_share_error(e):
-                raise
-            return f"page {idx} ({name}) cannot be decoded: {e}"
+
+    def paint(page: tuple[int, str, bytes, Path]) -> dict[int, infill_audit.Pair]:
+        idx, name, raw, dest = page
+        decoded, has_alpha = _decode_page(idx, name, raw)
         edited = _apply_page_ops(
             decoded,
             has_alpha=has_alpha,
-            page_overlays=inp.plan_edits.overlays[idx],
+            page_overlays=overlays[idx],
             page_rows=(),
             inpainter=inp.inpainter,
         )
-        audits |= infill_audit.crop(_infills(inp.plan_edits.overlays[idx]), decoded, edited)
         images.save_png(edited, dest)
-    return audits
+        return infill_audit.crop(_infills(overlays[idx]), decoded, edited)
+
+    try:
+        painted = image.on_pages(paint, to_paint)
+    except errors.CommandError as e:
+        return str(e)
+    return {unit: pair for pairs in painted for unit, pair in pairs.items()}
 
 
 def _render_and_encode_restitch(
