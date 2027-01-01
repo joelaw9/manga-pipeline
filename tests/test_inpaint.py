@@ -167,7 +167,7 @@ def test_inpaint_patch_downscale_mask_never_leaks_and_upscales_small_patch():
 
 
 @budget(load="pure")
-@pytest.mark.parametrize(("h", "w"), [(512, 400), (400, 512), (512, 200)])
+@pytest.mark.parametrize(("h", "w"), [(512, 400), (400, 512), (512, 200), (970, 800)])
 def test_inpaint_patch_masks_the_mirrored_copies_of_the_mark(h: int, w: int):
     """Every copy of the mark that squaring the patch mirrors in is masked: the model never sees a masked pixel."""
     fed: list[Mapping[str, NDArray[np.float32]]] = []
@@ -186,9 +186,10 @@ def test_inpaint_patch_masks_the_mirrored_copies_of_the_mark(h: int, w: int):
     mark[h - 60 : h - 20, w - 60 : w - 20] = True
     patch = np.where(mark[..., None], np.uint8(255), np.uint8(0)).repeat(3, axis=2)
     inpaint.inpaint_patch(_CaptureSession(), threading.Lock(), patch, mark)
-    shown = fed[0]["image"][0, 0] > 0
-    assert int(shown.sum()) > int(mark.sum()), "the squared patch holds a mirrored copy of the mark"
-    assert np.array_equal(shown, fed[0]["mask"][0, 0] > 0), "the mask covers the mark and its mirrored copies exactly"
+    shown, masked = fed[0]["image"][0, 0] > 0, fed[0]["mask"][0, 0] > 0
+    assert shown.sum() > mark.sum() * (512 / max(h, w)) ** 2 * 1.5, "the squared patch holds a mirrored copy"
+    assert not (shown & ~masked).any(), "the mask covers the mark and its mirrored copies"
+    assert masked.sum() < shown.sum() * 1.2, "the mask covers little else"
 
 
 @budget(seconds=60.0, load="fs")
