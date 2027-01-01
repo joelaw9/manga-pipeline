@@ -30,7 +30,7 @@ from manga_pipeline.junk import (
     staff_credits,
 )
 
-from tests.builders import config_file
+from tests.builders import add_junk_scans, config_file
 from tests.test_junk_stage import Site
 from tests.timing import budget
 
@@ -246,10 +246,11 @@ def test_seams_strip_window_and_question_id(site):
 
 
 @budget(load="db", seconds=30)
-def test_cut_strip_propose_record_writes_decision_images_and_clears_scans(site, run):
+def test_cut_strip_propose_record_writes_decision_images_and_clears_held_scans(site, run):
     p0 = _banner_page(height=1800, y=100, banner_h=80, seed=20)
     ch = _download_chapter(site, _cbz([p0]), series="Long", layout="strip")
     paint_id = _seed_paint_decision(site, "Long", p0, (80, 90, 320, 190))
+    ready, _, _ = add_junk_scans(site.cfg, "Long")
 
     code, out, err = run("junk", "cut", str(ch), "100:180", "--resolves", str(paint_id))
     assert code == 0, err
@@ -269,7 +270,7 @@ def test_cut_strip_propose_record_writes_decision_images_and_clears_scans(site, 
     with closing(db.connect(site.cfg)) as conn:
         row = db.one_row(conn, "SELECT * FROM decision WHERE id <> %s", (paint_id,))
         k = db.one_row(conn, "SELECT key_kind, key_value FROM decision_key WHERE decision_id = %s", (row["id"],))
-        scans = db.one_row(conn, "SELECT count(*) FROM scan")[0]
+        scans = [r[0] for r in conn.execute("SELECT chapter_id FROM scan")]
     assert (row["nature"], row["determiner"], row["found_by"], row["resolves"]) == (
         "junk",
         "human",
@@ -282,7 +283,7 @@ def test_cut_strip_propose_record_writes_decision_images_and_clears_scans(site, 
     assert geom["kind"] == "cut"
     assert geom["pad_top"] >= 0
     assert geom["pad_bottom"] >= 0
-    assert scans == 0
+    assert scans == [ready], "only the chapters held at junk are scanned again"
     folder = config.abs_path(site.cfg["paths"]["candidates"]) / question_store.DECIDED / row["images"]
     assert {p.name for p in folder.iterdir()} >= {"unit.png", "context.png", "info.json"}
 

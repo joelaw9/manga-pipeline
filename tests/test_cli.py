@@ -171,7 +171,7 @@ SPEC = {
     "junk check": (
         set(),
         None,
-        ["workflow settings", "share folders", "scratch space", "junk word lists", "naming overrides"],
+        ["workflow settings", "share folders", "scratch space", "OCR device", "junk word lists", "naming overrides"],
     ),
     "junk sweep": (set(), None, ["workflow settings", "share folders", "scratch space"]),
     "junk reach": (set(), None, []),

@@ -1,5 +1,6 @@
 """Fixture builders: a config with its own folders and its file, series and chapter rows, fake downloads."""
 
+import json
 import os
 import time
 from contextlib import closing, contextmanager
@@ -297,6 +298,27 @@ def add_chapter(conn, series_id, identity, stage="discover", discovered_at=None,
                 sql.SQL("UPDATE chapter SET {} WHERE id = %s").format(assignments), (*columns.values(), chapter_id)
             )
     return chapter_id
+
+
+def add_junk_scans(cfg, series_key):
+    """Add 3 chapters at junk with a scan row each; return the ids as (ready, waiting on junk_decision, needs_human)."""
+    with closing(db.connect(cfg)) as conn:
+        series_id = one(conn, "SELECT id FROM series WHERE rules_key = %s", (series_key,))
+        ids = tuple(
+            add_chapter(
+                conn, series_id, json.dumps(["", None, "", str(n), ""]), stage="junk", status=status, waiting_on=on
+            )
+            for n, status, on in ((101, "ready", None), (102, "waiting", "junk_decision"), (103, "needs_human", None))
+        )
+        with db.transaction(conn):
+            conn.execute(
+                """INSERT INTO scan
+                    (chapter_id, series_id, series_key, layout, content_digest, segment_version, scanned_at,
+                     questions, document)
+                SELECT id, series_id, %s, 'strip', 'digest', 1, %s, '[]', '{}' FROM chapter WHERE id = ANY(%s)""",
+                (series_key, db.now(conn), list(ids)),
+            )
+    return ids
 
 
 def identity_number(identity):
