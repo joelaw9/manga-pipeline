@@ -36,6 +36,7 @@ from concurrent.futures import (
     Executor,
     Future,
     ProcessPoolExecutor,
+    ThreadPoolExecutor,
     wait,
 )
 from dataclasses import dataclass
@@ -54,6 +55,7 @@ SPEED = 6
 SCORE_FLOOR = 80  # SSIMULACRA2, rounded to 2 decimals
 MAX_SIZE_RATIO = 0.90  # page route: AVIF total bytes at most this share of the source pages' bytes
 RENDERED_FMT = "RENDERED"  # task format of a rendered PNG page
+PAGE_THREADS = 4  # pages painted at once: each holds its decoded page and an infill's inference
 LOSSLESS_GRAY = (images.GRAY, images.GRAY_MARK)  # the lossless path drops their colour channels (kept pages only)
 
 
@@ -220,16 +222,25 @@ def pool(workers: int) -> ProcessPoolExecutor:
 
 
 def results[T](jobs: Sequence[Future[T]]) -> list[T]:
-    """Return the jobs' results in order; on an error, cancel the queued ones, wait for the running ones, raise."""
+    """Return the jobs' results in order; on an error, cancel the queued ones, wait for the running ones, raise.
+
+    Of several errors the first in the jobs' order is raised.
+    """
     try:
-        done = wait(jobs, return_when=FIRST_EXCEPTION).done
-        for j in jobs:
-            if j in done:
-                j.result()
-    except BaseException:
+        wait(jobs, return_when=FIRST_EXCEPTION)
+    finally:
         wait([j for j in jobs if not j.cancel()])  # the running ones (a cancelled one is never waited for)
-        raise
-    return [j.result() for j in jobs]
+    return [j.result() for j in jobs if not j.cancelled()]
+
+
+def on_pages[T, R](fn: Callable[[T], R], items: Iterable[T], /) -> list[R]:
+    """Return fn of each item (1 page's work), in order, run in PAGE_THREADS threads; errors as `results` raises them.
+
+    Threads, not the page workers: an infill's model is loaded once, in this process.
+    """
+    Image.init()  # before the threads: Pillow's plugins register once, and a page opened meanwhile would miss some
+    with ThreadPoolExecutor(PAGE_THREADS) as threads:
+        return results([threads.submit(fn, item) for item in items])
 
 
 def _tmp(tmp: str | Path, src: str | Path, tag: str, ext: str = "png") -> Path:
@@ -566,11 +577,11 @@ def paint_pages(
 ) -> dict[str, Path]:
     """Apply the plan's lifts and blanks: {page name: its painted PNG in out_dir}, alpha kept ({} when it has none).
 
-    A page's lifts, then its blanks in the plan's order, go into 1 PNG.
+    A page's lifts, then its blanks in the plan's order, go into 1 PNG; several pages are painted at once (on_pages).
     """
     lifts, blanks = chapter_plan.edits["lift"], chapter_plan.edits["blank"]
-    out: dict[str, Path] = {}
-    for name in dict.fromkeys([one.page for one in lifts] + [b["page"] for b in blanks]):
+
+    def paint(name: str) -> Path:
         im, alpha = images.open_image(Path(x_dir) / name)
         a = np.asarray(im.convert("RGB"))
         for one in (one for one in lifts if one.page == name):
@@ -590,8 +601,10 @@ def paint_pages(
         Path(out_dir).mkdir(parents=True, exist_ok=True)
         path = Path(out_dir) / (Path(name).stem + ".png")
         images.save_png(painted, path)
-        out[name] = path
-    return out
+        return path
+
+    names = list(dict.fromkeys([one.page for one in lifts] + [b["page"] for b in blanks]))
+    return dict(zip(names, on_pages(paint, names), strict=True))
 
 
 def sources(chapter_plan: plan.ChapterPlan, x_dir: Path, painted: Mapping[str, Path], out_dir: Path) -> Path:

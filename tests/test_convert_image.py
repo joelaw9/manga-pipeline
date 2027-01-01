@@ -870,6 +870,39 @@ def test_2_overlapping_blanks_on_1_page_are_painted_in_order(tmp_path):
 
 
 @budget(load="pool")
+def test_infills_of_several_pages_are_painted_as_1_after_another(tmp_path):
+    """Page 1 has 2 overlapping infills and ends last; every page is the serial painting, in the plan's order."""
+    later_done = threading.Event()
+
+    def fill(patch, _mask):
+        return np.full_like(patch, int(patch.sum()) % 251)  # the 2nd box's fill depends on the 1st's
+
+    def fake_inpaint(patch, mask):
+        if np.array_equal(patch, sources[0]):
+            assert later_done.wait(5), "page 3 is painted while page 1 is"
+        elif np.array_equal(patch, sources[2]):
+            later_done.set()
+        return fill(patch, mask)
+
+    ch = Chapter(tmp_path, [(f"{i:03d}.png", png(colour(seed=i))) for i in range(1, 4)])
+    sources = [np.asarray(colour(seed=i)) for i in range(1, 4)]
+    boxes = [(0, BOX), (0, [20, 20, 50, 40]), (1, BOX), (2, BOX)]
+    masks = [images.mask_text(np.ones((y1 - y0, x1 - x0), bool)) for _, (x0, y0, x1, y1) in boxes]
+    ops = [
+        {"op": "infill", "page": page, "box": box, "mask": mask, "cause": _U}
+        for (page, box), mask in zip(boxes, masks, strict=True)
+    ]
+    painted = image.paint_pages(ch.plan(_ed(*ops)), ch.x, tmp_path / "painted", inpainter=fake_inpaint)
+    want = list(sources)
+    for (page, box), mask in zip(boxes, masks, strict=True):
+        want[page] = images.inpaint_blank(want[page], box, mask, fill)
+    assert list(painted) == ["001.png", "002.png", "003.png"], "the plan's order, whichever page ends first"
+    for path, page in zip(painted.values(), want, strict=True):
+        with Image.open(path) as got:
+            assert np.array_equal(np.asarray(got), page), path.name
+
+
+@budget(load="pool")
 def test_a_masked_blank_is_inpainted_as_paint_blank_paints_it(tmp_path):
     def fake_inpaint(patch_rgb, patch_mask):
         out = patch_rgb.copy()
@@ -1690,6 +1723,67 @@ def test_results_stops_the_queue_though_a_job_before_the_failed_one_still_runs()
         assert last.cancelled(), "the last queued job never starts"
         assert all(j.done() for j in jobs), "the running jobs are waited for"
     assert ran == [], "nothing runs afterwards"
+
+
+@budget(load="pool")
+def test_results_raises_the_first_error_in_the_jobs_order():
+    later_failed = threading.Event()
+
+    def first():
+        later_failed.wait(5)
+        msg = "first"
+        raise ValueError(msg)
+
+    def later():
+        msg = "later"
+        raise OSError(msg)
+
+    with ThreadPoolExecutor(2) as pool:
+        jobs = [pool.submit(first), pool.submit(later)]
+        jobs[1].add_done_callback(lambda _job: later_failed.set())
+        with pytest.raises(ValueError, match="first"):
+            image.results(jobs)
+
+
+@budget(load="pool")
+def test_on_pages_runs_4_pages_at_once_and_returns_them_in_order():
+    lock, four = threading.Lock(), threading.Barrier(4, timeout=5)
+    running: set[int] = set()
+    most, ended = [], []
+
+    def page(i):
+        with lock:
+            running.add(i)
+            most.append(len(running))
+        four.wait()
+        time.sleep(0.02 * (3 - i % 4))  # a later page ends first
+        with lock:
+            running.remove(i)
+            ended.append(i)
+        return i * 10
+
+    assert image.on_pages(page, range(12)) == [i * 10 for i in range(12)], "the pages' order"
+    assert max(most) == 4, "4 pages at once, never more"
+    assert ended != sorted(ended), "the pages ended in another order"
+
+
+@budget(load="pool")
+def test_on_pages_stops_at_a_later_pages_error():
+    """Page 2 of 12 fails: no queued page starts but those a freed thread took first, and the running ones end."""
+    started, ended = [], []
+
+    def page(i):
+        started.append(i)
+        if i == 1:
+            msg = "inpaint model missing"
+            raise FileNotFoundError(msg)
+        time.sleep(0.5)
+        ended.append(i)
+
+    with pytest.raises(FileNotFoundError, match=r"^inpaint model missing$"):
+        image.on_pages(page, range(12))
+    assert sorted([*ended, 1]) == sorted(started), "every running page ended before the error came out"
+    assert len(started) <= 5, "the queued pages are cancelled; the failed page's thread may take 1 more first"
 
 
 @pytest.mark.parametrize("kind", ["strip", "crop and join", "split"])

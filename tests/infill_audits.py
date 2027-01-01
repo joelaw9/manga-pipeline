@@ -85,15 +85,17 @@ def picture(path):
 def paint_with(monkeypatch, *fills, during=None):
     """Make each inpainting fill its whole patch with the next of the gray values `fills`, the last one repeated.
 
-    during() runs at every inpainting. Returns the list the fills used are appended to.
+    during() runs at every inpainting. Returns the list the fills used are appended to. Several fills need 1 infilled
+    page: infills of different pages run at once, in no fixed order.
     """
     used = []
 
     def fake(patch, _mask):
-        used.append(fills[min(len(used), len(fills) - 1)])
+        fill = fills[min(len(used), len(fills) - 1)]
+        used.append(fill)
         if during is not None:
             during()
-        return np.full_like(patch, used[-1])
+        return np.full_like(patch, fill)
 
     monkeypatch.setattr(inpaint, "for_config", lambda _cfg: fake)
     return used
