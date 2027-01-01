@@ -249,11 +249,13 @@ def test_status_shows_the_pause(paused):
 @budget(load="fs")
 @pytest.mark.parametrize("command", sorted(c.replace(" ", "-") for c in AUTOMATED))
 def test_every_unit_runs_its_command_scheduled(command):
-    unit = configparser.ConfigParser(interpolation=None)
+    unit = configparser.ConfigParser(interpolation=None, strict=False)  # a unit may hold several Environment= lines
     unit.read(UNITS / f"manga-pipeline-{command}.service", encoding="utf-8")
     words = unit["Service"]["ExecStart"].split()
     # beside process, the resolver's OCR models do not fit the LXC's GPU (SPEC "Junk decisions", The resolver)
-    sets = ["--set", "junk.ocr_device=cpu"] if command == "junk-resolve" else []
+    # and each thread of its series checks holds a whole page in the memory process shares
+    resolver = ["--set", "junk.ocr_device=cpu", "--set", "convert.workers=4"]
+    sets = resolver if command == "junk-resolve" else []
     assert words[1:] == ["-m", "manga_pipeline.cli", "--scheduled", *sets, *command.replace("-", " ").split()], (
         "SPEC 'Parts': the timers start each command with --scheduled"
     )
