@@ -212,6 +212,7 @@ ignore_names = [
     "MAX_IMAGE_PIXELS",  # Pillow's module setting (images.py)
     "intra_op_num_threads",  # onnxruntime.SessionOptions attributes the session reads (junk/ocr.py, junk/ml_scorer.py)
     "inter_op_num_threads",
+    "enable_cpu_mem_arena",  # onnxruntime.SessionOptions attribute the session reads (inpaint.py)
     "ready_junk",  # called by scripts/human_review/junk_queue.py
     "set_tags",  # called by scripts/human_review/batch_apply.py, scripts/human_review/reviewed.py, scripts/junk_journal.py
     "set_subject_origin",  # called by scripts/human_review/batch_apply.py, scripts/junk_journal.py

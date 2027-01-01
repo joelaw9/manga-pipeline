@@ -384,7 +384,7 @@ class Refresher:
             time.monotonic() - t_texts,
         )
         self._twins = twins
-        stats = refresh.stats(state, read.active, read.keys_by_decision, read.resolutions)
+        stats = refresh.stats(state, read.active, read.resolutions)
         self.result = Result(
             stats=stats,
             resolutions=read.resolutions,

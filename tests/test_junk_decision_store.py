@@ -1,6 +1,7 @@
 """Tests for `manga_pipeline.junk.decision_store`."""
 
 import json
+import weakref
 from contextlib import closing
 
 import numpy as np
@@ -630,6 +631,91 @@ def test_search_templates_reads_what_the_index_holds_for_the_series_alone(tmp_pa
             k: (t.decision, t.key_value, t.kind, t.pad_top, t.pad_bottom, t.infill) for k, t in found.items()
         } == expected, "the same templates as the index holds"
         assert decision_store.search_templates(conn, "s3") == {}, "a series without templates has none"
+
+
+def _template_row(did: int, series: str) -> decision_store.DecisionRow:
+    """Return an active search decision whose geometry names it (`pad_top`)."""
+    geometry = json.dumps({"kind": "cut", "pad_top": did})
+    return decision_store.DecisionRow(
+        *(did, series, "junk", "human", None, None, (), None, "search", None, None, "2026-12-20T00:00:00Z"),
+        *(None, None, True, geometry),
+    )
+
+
+@budget(load="pure")
+def test_an_index_parses_the_templates_of_an_asked_series_alone_and_once(monkeypatch):
+    key, _ = _badge_key_and_geom()
+    other = key.replace("|800", "|900")
+    parse, parsed = decision_store.parse_search_template, []
+
+    def counted(row, key_value):
+        parsed.append(row.id)
+        return parse(row, key_value)
+
+    monkeypatch.setattr(decision_store, "parse_search_template", counted)
+    rows = [_template_row(n, s) for n, s in ((1, "s1"), (2, "s1"), (3, "s1"), (4, "s2"))]
+    idx = decision_store.index_of(
+        rows, [(n, "template", k, None) for n, k in ((1, key), (2, other), (3, key), (4, key))]
+    )
+    assert parsed == [], "building an index parses no template"
+    found = idx.search_templates("s1")
+    assert parsed == [1, 2, 3], "only the asked series' templates are parsed"
+    assert [(i, t.pad_top) for i, t in found.items()] == [
+        (decision_store.search_template_id(key), 3),
+        (decision_store.search_template_id(other), 2),
+    ], "of 2 decisions with 1 key the later one stands, at the first one's place"
+    expected = dict(found)
+    found.clear()
+    assert idx.search_templates("s1") == expected, "a caller's dict is its own"
+    assert parsed == [1, 2, 3], "a series is parsed once"
+
+
+@budget(load="db")
+@pytest.mark.parametrize("inside", [False, True], ids=["snapshot", "transaction"])
+def test_a_stale_index_is_gone_before_the_new_one_is_built(tmp_path, monkeypatch, inside):
+    def write(conn, sig):
+        decision_store.upsert(
+            conn, DecisionWrite("s1", "junk", "human", "2026-12-20T00:00:00Z", (KeySpec("signature", sig),))
+        )
+
+    build, alive = decision_store.index_of, []
+
+    with closing(db.connect(site_cfg(tmp_path))) as conn:
+        with db.transaction(conn):
+            write(conn, SIG_A)
+        stale = weakref.ref(decision_store.index(conn))
+        assert stale() is not None, "the index is kept for the next caller"
+
+        def watched(*args):
+            alive.append(stale() is not None)
+            return build(*args)
+
+        monkeypatch.setattr(decision_store, "index_of", watched)
+        with db.transaction(conn):
+            write(conn, SIG_B)
+            if inside:
+                assert len(decision_store.index(conn).by_id) == 2
+        if not inside:
+            assert len(decision_store.index(conn).by_id) == 2
+        assert alive == [False], "2 indexes in memory at once"
+
+
+@budget(load="db")
+def test_an_index_another_thread_lets_go_mid_read_is_still_returned(tmp_path, monkeypatch):
+    class Current:
+        """The cached version, still current, whose comparison lets another thread empty the cache first."""
+
+        __hash__ = object.__hash__
+
+        def __eq__(self, _other):
+            cache.clear()
+            return True
+
+    with closing(db.connect(site_cfg(tmp_path))) as conn:
+        kept = decision_store.index(conn)
+        cache = [(Current(), kept)]
+        monkeypatch.setattr(decision_store, "_cached", cache)
+        assert decision_store.index(conn) is kept
 
 
 @budget(load="db")

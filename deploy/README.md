@@ -48,7 +48,7 @@ A command by hand runs from the checkout (the program is not packaged) with the 
 ( cd /opt/manga-pipeline && set -a && . /etc/manga-pipeline/pipeline.env && set +a && .venv/bin/python -m manga_pipeline.cli status )
 ```
 
-`junk resolve` by hand also takes the unit's `--set junk.ocr_device=cpu`: beside `process`, its OCR models do not fit the GPU.
+`junk resolve` by hand also takes the unit's `--set` values, `--set junk.ocr_device=cpu --set convert.workers=4`: beside `process`, its OCR models do not fit the GPU, and each thread of its `junk cut` and `junk blank` checks holds a whole decoded page in the memory `process` shares.
 
 ## Deploy
 

@@ -337,6 +337,78 @@ def shape_badge(fill=None):
     return badges.make_shape(with_mascot((100, 100)), octagon(100, 100), 800, fill)
 
 
+def pale_shape():
+    """Return the pale mark traced as a shape: 22 px tall, so searched at full scale."""
+    return badges.make_shape(pale_page((100, 100)), [(108, 109), (246, 109), (246, 130), (108, 130)], 800, None)
+
+
+def mascot_box():
+    """Return the mascot as a box badge: searched on the page DOWN times smaller."""
+    return badges.make(with_mascot((100, 100)), (90, 90, 230, 230), 800, None)
+
+
+@pytest.mark.parametrize(
+    ("badge", "page", "down"),
+    [
+        (pale_badge, pale_page, 1),
+        (pale_shape, pale_page, 1),
+        (mascot_box, with_mascot, badges.DOWN),
+        (shape_badge, with_mascot, badges.DOWN),
+    ],
+    ids=["box-full", "shape-full", "box-reduced", "shape-reduced"],
+)
+@budget(seconds=2.0, load="pure")
+def test_a_mark_across_a_band_edge_is_found_as_in_1_band(monkeypatch, badge, page, down):
+    b = badge()
+    band = 32
+    edge = 2 * band * down
+    art = page((300, edge - 28))  # the mark starts some 20 px above the 2nd band edge and ends below it
+    monkeypatch.setattr(badges, "BAND_ROWS", 4096)
+    whole = badges.find(art, [b], 800)
+    real, rows = badges.cv2.matchTemplate, []
+
+    def match(image, templ, *args, **kwargs):
+        rows.append(image.shape[0] - templ.shape[0] + 1)
+        return real(image, templ, *args, **kwargs)
+
+    monkeypatch.setattr(badges.cv2, "matchTemplate", match)
+    monkeypatch.setattr(badges, "BAND_ROWS", band)
+    got = badges.find(art, [b], 800)
+    assert max(rows) == band, f"at most BAND_ROWS rows of positions are scored at once: {rows}"
+    assert got == whole, "the same matches as in 1 band"
+    (m,) = got.matches
+    assert m.tight[1] < edge < m.tight[3], f"the match {m.tight} lies across the edge at {edge}"
+
+
+@budget(load="pure")
+def test_a_page_with_no_score_over_the_search_minimum_has_no_match(monkeypatch):
+    monkeypatch.setattr(badges, "BAND_ROWS", 64)
+    blank = np.full((900, 800, 3), 255, np.uint8)
+    assert badges.find(blank, [mascot_box(), shape_badge()], 800) == ([], [])
+
+
+@budget(seconds=2.0, load="pure")
+def test_positions_of_equal_scores_are_tried_in_page_order(monkeypatch):
+    def even(image, templ, *_args, **_kwargs):
+        return np.full((image.shape[0] - templ.shape[0] + 1, image.shape[1] - templ.shape[1] + 1), 0.5, np.float32)
+
+    tried = []
+
+    def refine(_page, _badge, x, y, **_kwargs):
+        tried.append((x, y))
+        return x, y, badges.DELTA_MAX + 1
+
+    monkeypatch.setattr(badges.cv2, "matchTemplate", even)
+    monkeypatch.setattr(badges, "_refine_place", refine)
+    monkeypatch.setattr(badges, "BAND_ROWS", 3)
+    badge = replace(pale_badge(), width=300)
+    h, w = badge.luma.shape
+    half_w, half_h = -(-w // 2), -(-h // 2)
+    badges.find(np.zeros((h + 40, 300, 3), np.uint8), [badge], 300)
+    grid = [(x, y) for y in range(0, 41, half_h) for x in range(0, 300 - w + 1, half_w)]
+    assert tried == grid, "the topmost first, then the leftmost"
+
+
 @budget(load="pure")
 def test_a_shape_key_round_trips_and_a_box_key_keeps_3_parts():
     shape = shape_badge()

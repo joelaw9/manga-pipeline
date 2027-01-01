@@ -80,6 +80,8 @@ def _load_session(path: Path) -> ort.InferenceSession:
         options = ort.SessionOptions()
         options.intra_op_num_threads = THREADS
         options.inter_op_num_threads = _INTER_THREADS
+        # The arena would keep the memory of the most pages painted at once until the process ends.
+        options.enable_cpu_mem_arena = False
         ort.set_default_logger_severity(_ORT_LOG_ERROR)
         session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
         _sessions[key] = session

@@ -294,6 +294,15 @@ def read_manifest(path: Path) -> Manifest:
     return out
 
 
+def manifest_of(folder: Path, want_id: str) -> Manifest:
+    """Return the manifest of the bundle in `folder`; ValueError when it is invalid or of another model_id."""
+    m = read_manifest(folder / MANIFEST_NAME)
+    if m["model_id"] != want_id:
+        msg = f"ML manifest model_id {m['model_id']!r} != junk.ml_model {want_id!r}"
+        raise ValueError(msg)
+    return m
+
+
 class Meta(NamedTuple):
     """The active bundle's manifest as status and the retrain incident read it: no ONNX file opened."""
 
@@ -307,13 +316,10 @@ def read_meta(cfg: config.Config) -> Meta:
     folder = bundle_dir(cfg)
     if folder is None:
         return Meta(None, None, None)
-    want_id = cfg["junk"]["ml_model"].strip()
     try:
-        m = read_manifest(folder / MANIFEST_NAME)
+        m = manifest_of(folder, cfg["junk"]["ml_model"].strip())
     except (OSError, ValueError) as e:
         return Meta(None, None, str(e))
-    if m["model_id"] != want_id:
-        return Meta(None, None, f"ML manifest model_id {m['model_id']!r} != junk.ml_model {want_id!r}")
     return Meta(m.get("trained_at"), m["clip_sha256"], None)
 
 
@@ -331,11 +337,9 @@ def read_semantic_spec(cfg: config.Config) -> SemanticSpec | None:
         b = _loaded[0]
         return SemanticSpec(b.manifest["model_id"], b.manifest["clip_sha256"], b.lin_w, b.lin_b)
     try:
-        m = read_manifest(folder / MANIFEST_NAME)
+        m = manifest_of(folder, want_id)
     except (OSError, ValueError) as e:
         raise errors.Unreachable(SERVICE, str(e)) from e
-    if m["model_id"] != want_id:
-        raise errors.Unreachable(SERVICE, f"ML manifest model_id {m['model_id']!r} != junk.ml_model {want_id!r}")
     return SemanticSpec(
         m["model_id"], m["clip_sha256"], np.asarray(m["linear_weights"], dtype=np.float32), m["linear_bias"]
     )
@@ -488,11 +492,9 @@ def check_bundle(cfg: config.Config) -> str | None:
     if not manifest_path.is_file():
         return f"ML model manifest missing: {manifest_path}"
     try:
-        m = read_manifest(manifest_path)
+        m = manifest_of(folder, cfg["junk"]["ml_model"].strip())
     except (OSError, ValueError) as e:
         return f"invalid ML model manifest: {e}"
-    if m["model_id"] != cfg["junk"]["ml_model"].strip():
-        return f"ML manifest model_id {m['model_id']!r} != junk.ml_model {cfg['junk']['ml_model']!r}"
     for key in ("clip_file", "head_file", "text_file"):
         f = folder / m[key]
         if not f.is_file():
@@ -518,13 +520,10 @@ def _cpu_session(path: Path, threads: int) -> ort.InferenceSession:
 def open_bundle(folder: Path, want_id: str) -> Bundle:
     """Return the bundle in `folder` loaded and probed; ValueError for anything the program would refuse.
 
-    The checks: the manifest (`read_manifest`), its model_id against `want_id`, the files' sha256, the text model
-    (`read_text_model`), both sessions loading and running, the CLIP embedding's width and the head's input width.
+    The checks: the manifest and its model_id (`manifest_of`), the files' sha256, the text model (`read_text_model`),
+    both sessions loading and running, the CLIP embedding's width and the head's input width.
     """
-    m = read_manifest(folder / MANIFEST_NAME)
-    if m["model_id"] != want_id:
-        msg = f"ML manifest model_id {m['model_id']!r} != junk.ml_model {want_id!r}"
-        raise ValueError(msg)
+    m = manifest_of(folder, want_id)
     clip_path = folder / m["clip_file"]
     head_path = folder / m["head_file"]
     text_path = folder / m["text_file"]

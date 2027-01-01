@@ -19,6 +19,7 @@ class NodeArg:
 class SessionOptions:
     intra_op_num_threads: int
     inter_op_num_threads: int
+    enable_cpu_mem_arena: bool
 
 def get_available_providers() -> list[str]: ...
 def set_default_logger_severity(level: int) -> None: ...

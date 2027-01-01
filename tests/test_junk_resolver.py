@@ -16,7 +16,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import cli, config, db, edit, images, pause, workflow
+from manga_pipeline import cli, config, db, edit, images, pause, settings, workflow
 from manga_pipeline.junk import (
     badges,
     blank,
@@ -625,6 +625,15 @@ def test_resolve_command_allows_only_resolver_tools(tmp_path):
     assert "Bash(junk list" not in joined
     assert f"Read({review_run.rule_path(resolve_dir)}/**)" in joined
     assert f"Read({review_run.rule_path(tmp_path / 'candidates' / 'decided')}/**)" in joined
+
+
+@budget(load="db")
+def test_the_config_of_claudes_commands_carries_the_runs_workers_and_ocr_device(site, tmp_path):
+    """Its `junk cut` and `junk blank` calls read the run's `--set` values from the child config."""
+    sets = ("convert.workers=3", "junk.ocr_device=cpu")
+    child = review_run.child_config(settings.load(config.load_machine(config_file(tmp_path, site.cfg), sets=sets)))
+    assert child["convert"]["workers"] == 3
+    assert child["junk"]["ocr_device"] == "cpu"
 
 
 @budget(load="subprocess", seconds=20)
