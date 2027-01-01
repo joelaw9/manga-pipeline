@@ -111,9 +111,9 @@ def inpaint_patch(
     pad_r = side - pw
     if pad_b or pad_r:
         sq_rgb = np.asarray(cv2.copyMakeBorder(patch_rgb, 0, pad_b, 0, pad_r, cv2.BORDER_REFLECT_101), dtype=np.uint8)
+        # Mirrored as the picture is: the model copies the letters of a mirrored mark it can see.
         sq_mask = np.asarray(
-            cv2.copyMakeBorder(patch_mask.astype(np.uint8), 0, pad_b, 0, pad_r, cv2.BORDER_CONSTANT, value=0),
-            dtype=np.uint8,
+            cv2.copyMakeBorder(patch_mask.astype(np.uint8), 0, pad_b, 0, pad_r, cv2.BORDER_REFLECT_101), dtype=np.uint8
         )
     else:
         sq_rgb = patch_rgb
