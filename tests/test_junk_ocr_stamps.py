@@ -68,16 +68,17 @@ def _ctx(
         ("asura", [((4, 100, 180, 134), "ASURACOMIC.NET")], True),
         ("asura", [((400, 100, 580, 134), "asurascans.com")], True),
         ("asura", [((300, 100, 460, 132), "ASURA.GG")], True),
-        ("lua", [((400, 110, 580, 140), "LUACOMIC.NET"), ((420, 82, 510, 104), "READ AT")], True),
+        ("lua", [((400, 110, 580, 140), "LUACOMIC.NET"), ((420, 82, 510, 104), "READ AT")], False),
+        ("luascans", [((400, 110, 580, 140), "LUASCANS.COM"), ((420, 82, 510, 104), "READ AT")], False),
         (
             "violet",
             [((380, 120, 580, 152), "VIOLETSCANS.org"), ((370, 96, 590, 122), "READ THIS SERIES ONLY AT:")],
-            True,
+            False,
         ),
         (
             "violet",
             [((380, 120, 580, 152), "VIOLETSCANS.COM"), ((370, 96, 590, 122), "READ THIS SERIES ONLY AT:")],
-            True,
+            False,
         ),
         ("madara", [((380, 120, 580, 152), "madarascans.com")], True),
         ("madara", [((380, 120, 580, 152), "madarascans.com"), ((395, 96, 550, 114), "READ ONLY AT")], True),
@@ -93,10 +94,10 @@ def _ctx(
         ("likemanga", [((300, 100, 520, 132), "likemanga.io")], True),
         ("likemanga", [((300, 100, 520, 132), "ljkemanga.jo")], True),
         ("likemanga", [((300, 100, 520, 132), "likemanga ink")], True),
-        ("violet", [((380, 120, 580, 152), "wwww.violetscans.org")], True),
+        ("violet", [((380, 120, 580, 152), "wwww.violetscans.org")], False),
         ("drake", [((260, 100, 520, 132), "website drakescans.com")], True),
         ("drake", [((260, 100, 520, 132), "at drakescans,com")], True),
-        ("lua", [((400, 110, 580, 140), "LUACOMIC.ORG")], True),
+        ("lua", [((400, 110, 580, 140), "LUACOMIC.ORG")], False),
         ("mangastic", [((300, 100, 520, 132), "mangastic9.com"), ((320, 72, 410, 94), "READ AT")], False),
         ("mangastic", [((300, 100, 520, 132), "Read at MANGASTIC9COM")], True),
         ("mangastic", [((300, 100, 520, 132), "mangastic9,com")], True),
@@ -116,7 +117,7 @@ def _ctx(
         ("mgread", [((300, 100, 520, 132), "mgread.com")], True),
         ("acloudmerge", [((300, 100, 520, 132), "acloudmerge.com")], True),
         ("artlapsa", [((300, 100, 480, 126), "artlapsa.com")], True),
-        ("rinkocomics", [((300, 100, 480, 126), "rinkocomics.com")], True),
+        ("rinkocomics", [((300, 100, 480, 126), "rinkocomics.com")], False),
         ("asmotoon", [((300, 100, 500, 128), "asmotoon.com"), ((320, 72, 410, 94), "READ AT:")], True),
         ("nightscans", [((300, 100, 500, 128), "from: night-scans.org"), ((320, 72, 410, 94), "READ AT")], True),
         ("bibimanga", [((380, 260, 484, 276), "bibimanga.com"), ((380, 222, 484, 238), "BiBiManga")], True),
@@ -126,6 +127,7 @@ def _ctx(
         "asura-right",
         "asura-gg",
         "lua-companion",
+        "luascans-companion",
         "violet-2px-overlap",
         "violet-com",
         "madara",
@@ -162,7 +164,7 @@ def _ctx(
 def test_every_profile_matches_and_builds_expected_mask(
     tmp_path: Path, profile: str, boxes: list[ocr.TextBox], *, mask_is_full: bool
 ):
-    """Every stamp profile matches anchored lines, joins companions, and produces filled-pill or sparse masks."""
+    """Every stamp profile matches anchored lines, joins companions, and builds a full, shaped or sparse mask."""
     seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
     res = ocr_stamps.find_stamps(seg.cv, seg.units[0], boxes, _ctx())
     assert res.refused is None
@@ -255,8 +257,8 @@ def test_asura_unreadable_page_raises_without_silent_fallback(tmp_path: Path):
 def test_cw_invariance_and_thin_bh_madara_companion(tmp_path: Path):
     """Pill padding stays invariant when OCR bh doubles for equal aw; thin-bh madara still joins READ ONLY AT."""
     seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
-    thin = ocr_stamps.find_stamps(seg.cv, seg.units[0], [((300, 200, 500, 220), "LUACOMIC.NET")], _ctx())
-    tall = ocr_stamps.find_stamps(seg.cv, seg.units[0], [((300, 200, 500, 240), "LUACOMIC.NET")], _ctx())
+    thin = ocr_stamps.find_stamps(seg.cv, seg.units[0], [((300, 200, 500, 220), "MADARASCANS.COM")], _ctx())
+    tall = ocr_stamps.find_stamps(seg.cv, seg.units[0], [((300, 200, 500, 240), "MADARASCANS.COM")], _ctx())
     assert len(thin.matches) == 1
     assert len(tall.matches) == 1
     assert thin.matches[0].box[0] == tall.matches[0].box[0]
@@ -377,9 +379,9 @@ def _thick_stroke(top: int) -> list[tuple[images.Box, int]]:
     return [((400, top, 440, top + 70), 20)]
 
 
-# Each stamp's line, and a stroke start 10 rows above its mask's lower edge.
+# Each stamp's line, and a stroke start 10 rows above its mask's lower edge at the stroke's columns.
 _LIKEMANGA_STROKE = pytest.param("likemanga", ((300, 100, 520, 132), "likemanga.io"), 130, id="likemanga")
-_VIOLET_STROKE = pytest.param("violet", ((380, 120, 580, 152), "violetscans.com"), 185, id="violet")
+_VIOLET_STROKE = pytest.param("violet", ((380, 120, 580, 152), "violetscans.com"), 163, id="violet")
 
 
 @budget(load="fs")
@@ -619,6 +621,145 @@ def test_pill_mask_clears_the_whole_mark(tmp_path: Path, page_w: int, box: image
     assert m.box[1] <= y0 - top - 4, "top"
     assert m.box[2] >= min(page_w, x1 + 4), "right"
     assert m.box[3] >= y1 - top + 4, "bottom"
+
+
+def _shape_paint(
+    tmp_path: Path, size: tuple[int, int], boxes: list[ocr.TextBox]
+) -> tuple[ocr_stamps.StampMatch, np.ndarray]:
+    """Return the 1 stamp found on an art page of `size`, and its mask over the whole page."""
+    seg = _make_seg(tmp_path, [("001.png", size)])
+    (m,) = ocr_stamps.find_stamps(seg.cv, seg.units[0], boxes, _ctx()).matches
+    x0, y0, x1, y1 = m.box
+    painted = np.zeros((size[1], size[0]), dtype=bool)
+    painted[y0:y1, x0:x1] = images.mask_of(m.mask, m.box)
+    return m, painted
+
+
+_VIOLET_LINE = "READ THIS SERIES ONLY AT:"
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("size", "boxes", "mark", "op_box"),
+    [
+        (
+            (800, 900),
+            [((145, 430, 322, 472), "luacomic.net")],
+            [(73, 451), (111, 417), (140, 451), (111, 484), (361, 451)],
+            (62, 406, 374, 497),
+        ),
+        (
+            (720, 894),
+            [((110, 426, 303, 465), "luascans.com")],
+            [(63, 446), (86, 421), (106, 446), (86, 472), (331, 447)],
+            (47, 409, 341, 483),
+        ),
+        (
+            (800, 939),
+            [((113, 464, 328, 494), "violetscans.org"), ((120, 451, 326, 468), _VIOLET_LINE)],
+            [(1, 470), (50, 422), (100, 470), (50, 519), (386, 471)],
+            (0, 410, 401, 530),
+        ),
+        (
+            (800, 730),
+            [((74, 437, 229, 470), "rinkocomics.com")],
+            [(6, 452), (63, 412), (68, 430), (37, 485), (243, 454)],
+            (0, 400, 253, 495),
+        ),
+        (
+            (900, 1279),
+            [((495, 553, 639, 584), "violetscans.org"), ((500, 544, 638, 569), _VIOLET_LINE)],
+            [(426, 570), (458, 539), (490, 570), (458, 601), (672, 557)],
+            (413, 509, 691, 617),
+        ),
+        (
+            (800, 685),
+            [((102, 462, 306, 499), "violetscans.com"), ((110, 447, 299, 479), _VIOLET_LINE)],
+            [(2, 459), (47, 417), (92, 459), (47, 506), (351, 484)],
+            (0, 406, 376, 538),
+        ),
+        (
+            (300, 925),
+            [((28, 387, 108, 412), "luacomic.net")],
+            [],
+            (0, 371, 136, 429),
+        ),
+        (
+            (800, 900),
+            [((622, 357, 787, 397), "rinkocomics.com")],
+            [],
+            (537, 317, 800, 425),
+        ),
+    ],
+    ids=[
+        "lua",
+        "luascans",
+        "violet",
+        "rinkocomics",
+        "violet-org-tilted",
+        "violet-com-tilted",
+        "lua-small",
+        "rinkocomics-tall",
+    ],
+)
+def test_shape_mask_holds_the_mark_and_spares_the_corner_beside_its_logo(
+    tmp_path: Path, size: tuple[int, int], boxes: list[ocr.TextBox], mark: list[tuple[int, int]], op_box: images.Box
+):
+    """The mask of a real stamp holds its logo's left, top, right and bottom and its arrow tip, 4 px clear.
+
+    Its box follows from the site's level line height and clearance, 8 px at least.
+    """
+    m, painted = _shape_paint(tmp_path, size, boxes)
+    assert m.box == op_box, "the outline, its clearance and its growth for a tall address"
+    for x, y in mark:
+        around = [(x, y), (max(0, x - 4), y), (x + 4, y), (x, y - 4), (x, y + 4)]
+        assert all(painted[py, px] for px, py in around), f"the mark's point {(x, y)} is not 4 px inside the mask"
+    ax0, _, ax1, _ = boxes[0][0]
+    assert not painted[m.box[1], (ax0 + ax1) // 2], "art above the bar, beside the logo, is painted"
+
+
+@budget(load="fs")
+def test_shape_cut_by_the_page_side_has_its_box_cut_to_the_mask(tmp_path: Path):
+    """A logo whose middle lies off the page leaves no unpainted rows in the op's box."""
+    m, painted = _shape_paint(tmp_path, (800, 900), [((10, 430, 187, 472), "luacomic.net")])
+    assert m.box == (0, 415, 239, 487)
+    assert painted[m.box[1]].any(), "the box's first row"
+    assert painted[m.box[3] - 1].any(), "the box's last row"
+
+
+@budget(load="fs")
+def test_shape_is_placed_by_the_site_name_and_holds_the_whole_address(tmp_path: Path):
+    """After `https://www.` the logo's place is left of the site's name, and the letters before it are painted too."""
+    m, painted = _shape_paint(tmp_path, (800, 1200), [((300, 200, 540, 226), "https://www.luascans.com")])
+    assert painted[200:226, 300:540].all(), "the whole address"
+    assert painted[192:234, 292:300].all(), "8 px beside the address"
+    assert not painted[:, 291].any(), "no more than 8 px beside the address"
+    logo_top = np.flatnonzero(painted[m.box[1]])
+    assert abs(logo_top.mean() - 404) <= 1, "the logo's middle, 1.6 character widths left of the site's name at 420"
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("profile", "text"),
+    [
+        ("lua", "luacomic.net"),
+        ("luascans", "luascans.com"),
+        ("violet", "violetscans.org"),
+        ("rinkocomics", "rinkocomics.com"),
+    ],
+)
+def test_shape_that_crosses_onto_a_neighbour_page_is_refused(tmp_path: Path, profile: str, text: str):
+    """A logo reaching over a page seam refuses the unit, though its address does not; a free page edge cuts it."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, 500))])
+    unit = seg.units[0]
+    unit["rows"] = (0, 1000)
+    refused = f"{profile} shape crosses page boundary"
+    below = ocr_stamps.find_stamps(seg.cv, unit, [((300, 510, 500, 540), text)], _ctx())
+    assert (below.matches, below.refused) == ((), refused)
+    above = ocr_stamps.find_stamps(seg.cv, unit, [((300, 460, 500, 490), text)], _ctx())
+    assert (above.matches, above.refused) == ((), refused)
+    (free,) = ocr_stamps.find_stamps(seg.cv, unit, [((300, 10, 500, 40), text)], _ctx()).matches
+    assert (free.page, free.box[1]) == (0, 0)
 
 
 @budget(load="fs")
