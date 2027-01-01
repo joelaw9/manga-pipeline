@@ -13,6 +13,7 @@ import pytest
 
 from manga_pipeline import inpaint, library_copy, preflight
 from manga_pipeline.junk import ocr
+from manga_pipeline.stages import convert
 
 from tests import base_cfg, pg, timing
 from tests.fakes import convert as fake_convert
@@ -144,13 +145,15 @@ def test_databases():
 def fake_image_tools(request, monkeypatch):
     """Install fakes of the convert stage's tools and scorer (tests/fakes/convert.py), except in a gpu test.
 
-    A gpu test runs only with --vship and gets the real scorer.
+    A gpu test runs only with --vship and gets the real scorer. The page workers a test started end with it.
     """
     if request.node.get_closest_marker("gpu"):
         if request.config.getoption("--vship") is None:
             pytest.skip("gpu test: run with --vship PATH")
-        return
-    fake_convert.install(monkeypatch.setattr)
+    else:
+        fake_convert.install(monkeypatch.setattr)
+    yield
+    convert.close_pool()
 
 
 @pytest.fixture(autouse=True)

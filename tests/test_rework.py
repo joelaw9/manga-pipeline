@@ -27,12 +27,14 @@ from manga_pipeline import (
     rewrite,
     workflow,
 )
+from manga_pipeline.convert import image
 from manga_pipeline.junk import dossier_store, reach, runner
 from manga_pipeline.junk import offer as offer_mod
 from manga_pipeline.stages import junk
 
 from tests import infill_audits as audits
 from tests.builders import WinFileNotFoundError, add_series
+from tests.fakes import convert as fake_convert
 from tests.test_junk_stage import Site
 from tests.timing import budget
 
@@ -1520,6 +1522,23 @@ def test_a_rework_whose_encode_fails_writes_no_picture(tmp_path: Path, monkeypat
     assert isinstance(out, workflow.NeedsHuman)
     assert out.reason == "forced encode failure"
     assert audits.written(site.cfg) == []
+
+
+@budget(load="pool", seconds=30)
+@pytest.mark.parametrize("extra", [[], [_RESTITCH]], ids=["in place", "restitched"])
+def test_a_rework_whose_page_worker_dies_fails_1_attempt_and_then_converts(tmp_path: Path, monkeypatch, extra):
+    site = Site(tmp_path, monkeypatch)
+    monkeypatch.setattr(image, "pool", fake_convert.spawned_pool)
+    pages = [("001.png", _img_bytes(_noise_page(5))), ("002.png", _img_bytes(_noise_page(6)))]
+    with closing(db.connect(site.cfg)) as conn:
+        ctx, ch, _ = _infill_rework(site, conn, pages, [audits.infill(1, 0, INFILL_BOX), *extra])
+        with monkeypatch.context() as m:
+            m.setattr(image, "lossless_page", fake_convert.die)
+            assert isinstance(workflow.work(ctx, ch, rework.convert_run), workflow.Failed)
+        row = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (ch["id"],))
+        assert (row["status"], row["attempts"]) == ("ready", 1)
+        assert row["last_error"].startswith("BrokenProcessPool")
+        assert isinstance(workflow.work(ctx, _claim_ch(conn, ch["id"], "convert"), rework.convert_run), workflow.Done)
 
 
 @budget(load="pool", seconds=30)

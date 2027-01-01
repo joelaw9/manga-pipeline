@@ -13,6 +13,7 @@ import io
 import shutil
 import uuid
 from collections.abc import Collection, Mapping, Sequence
+from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple
@@ -261,6 +262,8 @@ def _encode_tool_members(
                         data = out_path.read_bytes()
                         replaced[m.name] = data
                         meta[m.archive_index] = (len(data), cw, ch)
+        except BrokenProcessPool:  # a page worker died: not the page's fault
+            raise
         except (tools.ToolError, RuntimeError, *images.DECODE_ERRORS) as e:
             if errors.is_share_error(e):
                 raise

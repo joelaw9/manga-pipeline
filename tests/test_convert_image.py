@@ -7,7 +7,10 @@ the fakes (tests/fakes/convert.py): avifenc writes a real AVIF with Pillow, jpeg
 import dataclasses
 import io
 import subprocess
-from concurrent.futures import ThreadPoolExecutor
+import sys
+import threading
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -653,7 +656,8 @@ def red_rows(path):
 
 def rendered(ch, chapter_plan):
     """Render the plan's pages (image.render) and return their paths."""
-    return image.render(chapter_plan, image.sources(chapter_plan, ch.x, {}, ch.root / "sources"), ch.rendered_dir)
+    src = image.sources(chapter_plan, ch.x, {}, ch.root / "sources")
+    return image.render(chapter_plan, src, ch.rendered_dir, runs=1, each=map)
 
 
 @budget(load="pool")
@@ -1653,3 +1657,111 @@ def test_a_chapter_rendered_by_blanks_alone_names_its_reshape_blank(tmp_path):
     blank = {"op": "blank", "page": 1, "box": [0, 0, 10, 10], "fill": [255, 255, 255], "cause": _U}
     p = Chapter(tmp_path, members).plan(_ed(blank))
     assert image.reshape_kind(p.edits) == "blank", "blanks alone reshape nothing: the reshape says blank, not rejoin"
+
+
+# ---------------------------------------------------------------- the page workers
+
+
+@budget(load="pure")
+def test_results_cancels_the_queued_jobs_when_one_fails():
+    failed, queued = Future(), Future()
+    failed.set_exception(ValueError("broken"))
+    with pytest.raises(ValueError, match="broken"):
+        image.results([failed, queued])
+    assert queued.cancelled(), "the queued job is cancelled, not left to run"
+
+
+@budget(load="pool")
+def test_results_stops_the_queue_though_a_job_before_the_failed_one_still_runs():
+    """The jobs beside the failed one end once the last job is cancelled (or, when it is not, after 2 s)."""
+    cancelled = threading.Event()
+    ran = []
+
+    def broken():
+        msg = "broken"
+        raise ValueError(msg)
+
+    with ThreadPoolExecutor(2) as pool:
+        jobs = [pool.submit(cancelled.wait, 2), pool.submit(broken), pool.submit(cancelled.wait, 2)]
+        last = pool.submit(ran.append, "last")
+        last.add_done_callback(lambda _job: cancelled.set())
+        with pytest.raises(ValueError, match="broken"):
+            image.results([*jobs, last])
+        assert last.cancelled(), "the last queued job never starts"
+        assert all(j.done() for j in jobs), "the running jobs are waited for"
+    assert ran == [], "nothing runs afterwards"
+
+
+@pytest.mark.parametrize("kind", ["strip", "crop and join", "split"])
+@budget(load="pool")
+def test_a_render_in_8_runs_writes_the_files_of_1_run(tmp_path, kind):
+    if kind == "strip":
+        ch = Chapter(tmp_path, [(f"{i:03d}.png", png(colour((200, 1400), seed=i))) for i in range(1, 9)])
+        p = ch.plan(_ed({"op": "remove_rows", "page": 2, "rows": [1100, 1400], "cause": _U}), layout="strip")
+    elif kind == "split":
+        ch = Chapter(tmp_path, [(f"{i:03d}.png", png(colour((100, 280), seed=i))) for i in range(1, 7)])
+        p = ch.plan(_ed(_STITCH), page_aspect=[1.4])
+    else:
+        ch = Chapter(tmp_path, [(f"{i:03d}.png", png(colour(seed=i))) for i in range(1, 12)])
+        p = ch.plan(
+            _ed(
+                {"op": "remove_rows", "page": 0, "rows": [100, 128], "cause": _U},
+                {"op": "merge", "page": 1, "sliver": 2, "cause": _SLICE},
+            )
+        )
+    assert len(p.render) > 2, "enough pages for several runs"
+    with fake.PicklingPool(8) as pool:
+        each = image.Encoder(pool, scorer(), tool_paths()).map
+        one = image.render(p, ch.x, tmp_path / "one", runs=1, each=each)
+        eight = image.render(p, ch.x, tmp_path / "eight", runs=8, each=each)
+    names = [f"{r['name']}.png" for r in p.render]
+    assert [f.name for f in one] == [f.name for f in eight] == names, "the pages' order"
+    assert [f.read_bytes() for f in one] == [f.read_bytes() for f in eight]
+
+
+@budget(load="pool", seconds=20)
+def test_an_undecodable_page_fails_a_render_in_the_workers_as_it_does_here(tmp_path, monkeypatch):
+    ch = Chapter(tmp_path, [(f"{i:03d}.png", png(colour(seed=i))) for i in range(1, 9)])
+    p = ch.plan(_ed({"op": "remove_rows", "page": 0, "rows": [100, 128], "cause": _U}))
+    (ch.x / "003.png").write_bytes(b"not an image")
+    with pytest.raises(OSError, match="cannot identify") as here:
+        image.render(p, ch.x, tmp_path / "here", runs=1, each=map)
+    jobs = []
+    with fake.spawned_pool(2) as pool:
+        submit = pool.submit
+
+        def recorded(*job):
+            jobs.append(submit(*job))
+            return jobs[-1]
+
+        monkeypatch.setattr(pool, "submit", recorded)
+        with pytest.raises(OSError, match="cannot identify") as there:
+            image.render(p, ch.x, tmp_path / "there", runs=8, each=image.Encoder(pool, scorer(), tool_paths()).map)
+        assert len(jobs) == 8
+        assert all(j.done() for j in jobs), "no job is left running"
+    assert type(there.value) is type(here.value)
+
+
+PARENT = """
+import sys
+from manga_pipeline.convert import image
+from tests.fakes import convert as fake
+image.pool(1).submit(fake.beat, sys.argv[1]).result()
+"""
+
+
+@budget(load="subprocess", seconds=20)
+def test_a_page_worker_ends_when_its_parent_is_killed(tmp_path):
+    beats = tmp_path / "beats"
+    with subprocess.Popen([sys.executable, "-c", PARENT, str(beats)]) as parent:
+        try:
+            deadline = time.monotonic() + 15
+            while not beats.exists():
+                assert time.monotonic() < deadline, "the worker started"
+                time.sleep(0.05)
+        finally:
+            parent.kill()
+    time.sleep(0.5)
+    size = beats.stat().st_size
+    time.sleep(0.5)
+    assert beats.stat().st_size == size, "the worker's job stopped with its parent"

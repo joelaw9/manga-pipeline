@@ -16,11 +16,14 @@ process run as a world (tests/world_run.py).
 """
 
 import math
+import multiprocessing
+import os
 import pickle
 import shutil
 import struct
+import time
 from collections.abc import Callable
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import Future, ProcessPoolExecutor, ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
@@ -402,6 +405,28 @@ class PicklingPool(ThreadPoolExecutor):
         """Pickle the job, then run it on a thread and pickle its result."""
         pickle.dumps((fn, args, kwargs))
         return super().submit(_pickled_result, fn, args, kwargs)
+
+
+def _install_in_worker():
+    install(setattr)
+
+
+def spawned_pool(workers):
+    """Return page workers as real spawned processes, the fake tools installed in each."""
+    return ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"), initializer=_install_in_worker)
+
+
+def die(_job):
+    """Stand in for a page job whose worker is killed."""
+    os._exit(1)
+
+
+def beat(path):
+    """Add a byte to the file at path every 50 ms, for 10 s: a page job that shows whether its worker lives."""
+    for _ in range(200):
+        with Path(path).open("ab") as f:
+            f.write(b".")
+        time.sleep(0.05)
 
 
 def install(patch):

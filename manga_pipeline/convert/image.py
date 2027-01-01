@@ -20,12 +20,24 @@ the render.
 Work files go to the work folder the caller gives (inside the chapter's scratch folder), never elsewhere.
 """
 
+import functools
+import itertools
+import math
 import multiprocessing
+import os
 import shutil
+import threading
 import time
 from collections import Counter
-from collections.abc import Collection, Iterable, Mapping, Sequence
-from concurrent.futures import FIRST_COMPLETED, Executor, Future, ProcessPoolExecutor, wait
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from concurrent.futures import (
+    FIRST_COMPLETED,
+    FIRST_EXCEPTION,
+    Executor,
+    Future,
+    ProcessPoolExecutor,
+    wait,
+)
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NotRequired, Self, TypedDict
@@ -186,12 +198,38 @@ class ChapterRecord(TypedDict):
     lossless: dict[str, LosslessSource]
 
 
+def _end_with_parent() -> None:
+    """Wait for this worker's parent process to end, then end the worker."""
+    parent = multiprocessing.parent_process()
+    if parent is not None:
+        parent.join()
+        os._exit(1)
+
+
+def _watch_parent() -> None:
+    """Start the thread that ends this worker with its parent: a killed parent stops no worker itself."""
+    threading.Thread(target=_end_with_parent, daemon=True).start()
+
+
 def pool(workers: int) -> ProcessPoolExecutor:
-    """Return the page workers of 1 chapter: fresh processes.
+    """Return new page workers: processes that end with this one, however it ends.
 
     Spawned: never a fork of a process holding the GPU context and scorer threads.
     """
-    return ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"))
+    return ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"), initializer=_watch_parent)
+
+
+def results[T](jobs: Sequence[Future[T]]) -> list[T]:
+    """Return the jobs' results in order; on an error, cancel the queued ones, wait for the running ones, raise."""
+    try:
+        done = wait(jobs, return_when=FIRST_EXCEPTION).done
+        for j in jobs:
+            if j in done:
+                j.result()
+    except BaseException:
+        wait([j for j in jobs if not j.cancel()])  # the running ones (a cancelled one is never waited for)
+        raise
+    return [j.result() for j in jobs]
 
 
 def _tmp(tmp: str | Path, src: str | Path, tag: str, ext: str = "png") -> Path:
@@ -244,7 +282,6 @@ def _cleanup(task: PageTask) -> None:
 
 type _Scored = tuple[float, float]  # a page's score and the seconds scoring took
 type _JobFuture = Future[Encoded] | Future[_Scored]  # avif_pages' jobs: a page's encode or its score
-type _PageFuture = _JobFuture | Future[LosslessPage]  # any page work in the pool or the scorer's threads
 
 
 @dataclass(frozen=True)
@@ -264,7 +301,7 @@ class _Scoring:
     future: Future[_Scored]
 
 
-def _cancel(jobs: Collection[_PageFuture]) -> None:
+def _cancel(jobs: Collection[_JobFuture]) -> None:
     """Cancel queued work and wait for running work, so no page is still writing into the chapter's folders."""
     for g in jobs:
         g.cancel()
@@ -316,6 +353,10 @@ class Encoder:
     def __init__(self, pool: Executor, scorer: vship.Scorer, tool_paths: dict[str, str]) -> None:
         """Store the run's page workers (pool), the GPU scorer and the image tools' paths."""
         self.pool, self.scorer, self.tool_paths = pool, scorer, tool_paths
+
+    def map[T, R](self, fn: Callable[[T], R], items: Iterable[T], /) -> list[R]:
+        """Return fn of each item, in order, run in the page workers; an error is raised as `results` raises it."""
+        return results([self.pool.submit(fn, item) for item in items])
 
     def _score(self, ref: str, dec: str) -> tuple[float, float]:
         t0 = time.perf_counter()
@@ -426,7 +467,7 @@ class Encoder:
         An exception cancels the rest, waits for what runs and is raised.
         """
         jobs: list[LosslessJob] = [{**t, "tools": self.tool_paths} for t in tasks]
-        return _run_all(self.pool, jobs)
+        return self.map(lossless_page, jobs)
 
 
 def grays_losslessly(cls: str, entry: plan.PlanPage) -> bool:
@@ -499,16 +540,6 @@ def lossless_page(task: LosslessJob) -> LosslessPage:
     }
 
 
-def _run_all(pool: Executor, tasks: Sequence[LosslessJob]) -> list[LosslessPage]:
-    """Run lossless_page on each task in the workers; an exception cancels the rest, waits for what runs, is raised."""
-    futures = [pool.submit(lossless_page, t) for t in tasks]
-    try:
-        return [f.result() for f in futures]
-    except BaseException:
-        _cancel(futures)
-        raise
-
-
 def reshape_kind(edits: plan.PlannedEdits) -> str:
     """Return a rendered chapter's reshape: restitch (a strip), split (stitched, re-sliced), rejoin (crops, joins).
 
@@ -577,10 +608,25 @@ def sources(chapter_plan: plan.ChapterPlan, x_dir: Path, painted: Mapping[str, P
     return Path(out_dir)
 
 
-def render(chapter_plan: plan.ChapterPlan, x_dir: Path, out_dir: Path) -> list[Path]:
-    """Render the plan's pages as PNGs in out_dir (strip.render), in order."""
-    st = chapter_plan.edits["strip"] or chapter_plan.edits["split"]
-    return strip.render(chapter_plan.render, x_dir, out_dir, st)
+def render(
+    chapter_plan: plan.ChapterPlan,
+    x_dir: Path,
+    out_dir: Path,
+    *,
+    runs: int,
+    each: plan.Each[Sequence[strip.RenderOutput], list[Path]],
+) -> list[Path]:
+    """Render the plan's pages as PNGs in out_dir, in order; return their paths.
+
+    The pages are split into at most `runs` runs of neighbours, each given to strip.render through `each`: neighbours
+    share the source pages it holds decoded.
+    """
+    outputs = chapter_plan.render
+    render_run = functools.partial(
+        strip.render, x_dir=x_dir, out_dir=out_dir, strip=chapter_plan.edits["strip"] or chapter_plan.edits["split"]
+    )
+    written = each(render_run, itertools.batched(outputs, math.ceil(len(outputs) / runs), strict=False))
+    return list(itertools.chain.from_iterable(written))
 
 
 @dataclass(frozen=True)
