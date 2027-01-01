@@ -9,10 +9,6 @@ WorkingDirectory=/opt/manga-pipeline
 ExecStart=/opt/manga-pipeline/.venv/bin/python -m manga_pipeline.cli --scheduled process
 EnvironmentFile=/etc/manga-pipeline/pipeline.env
 Environment=HOME=/root
-# The C library keeps freed memory per thread arena: at most 2 arenas, and a block of 1 MiB or more goes back to the
-# system when freed
-Environment=MALLOC_ARENA_MAX=2
-Environment=MALLOC_MMAP_THRESHOLD_=1048576
 SuccessExitStatus=3
 TimeoutStartSec=4h
 Nice=10
