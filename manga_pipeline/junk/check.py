@@ -2,8 +2,8 @@
 
 For each chapter at `junk` that is `needs_human`, `ready`, or waiting on `junk_decision`: checks its series state,
 override layout, current `scan` row, wait-over rule (`stages/junk.junk_decision_over`), and runs
-`runner.run_chapter(..., write_nothing=True)` from cached base-unit evidence against today's decisions. Read only:
-writes nothing and queues nothing.
+`runner.run_chapter(..., write_nothing=True)` from the stored evidence, with the text a template covers
+part of read again, against today's decisions. Read only: writes nothing and queues nothing.
 """
 
 import os

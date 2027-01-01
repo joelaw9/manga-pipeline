@@ -2263,7 +2263,7 @@ def test_text_read_under_a_template_is_read_again_at_the_decide(site, monkeypatc
         with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
             decision_store.retire(conn, [old], decision_store.new_act(conn, "retire", db.now(conn)))
         store_paint(site, page, RIGHT_MARK)
-    monkeypatch.setattr(segment, "segment_chapter", lambda *_a, **_kw: pytest.fail("the chapter is scanned again"))
+    monkeypatch.setattr(segment, "segment_canvas", lambda *_a, **_kw: pytest.fail("the chapter is scanned again"))
     read.clear()
     run_part(site.cfg, process)
     assert bool(read) == swapped, "only text read under a template is read again"
