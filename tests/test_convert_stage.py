@@ -2106,7 +2106,7 @@ def test_a_claim_lost_during_the_encode_writes_no_picture(site, monkeypatch):
 @budget(load="pool")
 def test_a_row_answered_while_the_pages_are_painted_gets_no_pictures(site, monkeypatch):
     """Answers the 1st of 2 rows during the inpainting; only the 2nd gets pictures."""
-    ops = [audits.infill(1, 0, (10, 10, 30, 30)), audits.infill(2, 1, (10, 10, 30, 30))]
+    ops = [audits.infill(1, 0, (10, 10, 30, 30)), audits.infill(2, 0, (10, 40, 30, 60))]
     chapter_id, dossier_id = infill_chapter(site, pages(2), ops)
     answers = [0]
 

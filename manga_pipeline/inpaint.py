@@ -39,10 +39,8 @@ class InpaintSession(Protocol):
         ...
 
 
-type _CachedSession = tuple[ort.InferenceSession, threading.Lock]
-
-_cache_lock = threading.Lock()
-_sessions: dict[Path, _CachedSession] = {}
+_cache_lock = threading.Lock()  # guards the loading only: 1 session runs several inferences at once
+_sessions: dict[Path, ort.InferenceSession] = {}
 
 
 def model_path(cfg: config.MachineConfig) -> Path:
@@ -69,7 +67,7 @@ def check_model(cfg: config.Config) -> str | None:
     return None
 
 
-def _load_session(path: Path) -> _CachedSession:
+def _load_session(path: Path) -> ort.InferenceSession:
     # Lexical normalization avoids an SMB GetFinalPathNameByHandleW round-trip per call.
     key = Path(os.path.normpath(path.absolute()))
     with _cache_lock:
@@ -84,14 +82,12 @@ def _load_session(path: Path) -> _CachedSession:
         options.inter_op_num_threads = _INTER_THREADS
         ort.set_default_logger_severity(_ORT_LOG_ERROR)
         session = ort.InferenceSession(str(path), options, providers=["CPUExecutionProvider"])
-        entry: _CachedSession = (session, threading.Lock())
-        _sessions[key] = entry
-        return entry
+        _sessions[key] = session
+        return session
 
 
 def inpaint_patch(
     session: InpaintSession,
-    lock: threading.Lock,
     patch_rgb: NDArray[np.uint8],
     patch_mask: NDArray[np.bool_],
 ) -> NDArray[np.uint8]:
@@ -138,8 +134,7 @@ def inpaint_patch(
     img_t = (in_rgb.astype(np.float32) / float(images.CHANNEL_MAX)).transpose(2, 0, 1)[None, ...]
     mask_t = (in_mask_u8.astype(np.float32) >= _MASK_HALF).astype(np.float32)[None, None, ...]
 
-    with lock:
-        outputs = session.run(None, {"image": img_t, "mask": mask_t})
+    outputs = session.run(None, {"image": img_t, "mask": mask_t})
     raw = np.asarray(outputs[0], dtype=np.float32)
     out_sq: NDArray[np.uint8] = np.asarray(
         np.clip(raw[0].transpose(1, 2, 0), 0.0, float(images.CHANNEL_MAX)).round(), dtype=np.uint8
@@ -154,8 +149,7 @@ def for_model(path: Path) -> images.Inpainter:
     """Return a lazy `images.Inpainter` backed by `path` (loads and caches the ONNX session on first call)."""
 
     def _run(patch_rgb: NDArray[np.uint8], patch_mask: NDArray[np.bool_]) -> NDArray[np.uint8]:
-        session, lock = _load_session(path)
-        return inpaint_patch(session, lock, patch_rgb, patch_mask)
+        return inpaint_patch(_load_session(path), patch_rgb, patch_mask)
 
     return _run
 

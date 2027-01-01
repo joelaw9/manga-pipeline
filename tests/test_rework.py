@@ -1,8 +1,10 @@
 """Tests for `manga_pipeline/rework.py`, `rewrite.py` rework support, `layout_changed`, and an empty rework."""
 
 import dataclasses
+import errno
 import io
 import json
+import threading
 import zipfile
 from contextlib import closing
 from pathlib import Path
@@ -22,6 +24,7 @@ from manga_pipeline import (
     export,
     handled,
     images,
+    inpaint,
     restore,
     rework,
     rewrite,
@@ -1423,7 +1426,7 @@ def _infill_rework(site: Site, conn: db.Connection, pages: list[tuple[str, bytes
 
 
 def _restitched(cuts: list[int]) -> edit.DivideOp:
-    return {"op": "divide", "pages": 2, "cuts": cuts, "cause": {"kind": "cleanup", "reason": "restitched"}}
+    return {"op": "divide", "pages": len(cuts) - 1, "cuts": cuts, "cause": {"kind": "cleanup", "reason": "restitched"}}
 
 
 _RESTITCH = _restitched([0, 120, 240])
@@ -1488,20 +1491,115 @@ def test_a_reworks_audit_pictures_show_the_page_before_its_rows_go(tmp_path: Pat
 
 
 @budget(load="pool", seconds=30)
-def test_a_rework_with_a_bad_page_after_the_stamp_writes_no_picture(tmp_path: Path, monkeypatch):
-    """Blanks a GIF page after an infilled one: the format is refused once the infill is painted."""
+@pytest.mark.parametrize("extra", [[], [_restitched([0, 120, 240, 360])]], ids=["in place", "restitched"])
+def test_a_reworks_pages_are_painted_as_1_after_another(tmp_path: Path, monkeypatch, extra):
+    """Page 1 has 2 overlapping infills and ends last; the staged pages and the pictures are the serial painting's."""
+    site = Site(tmp_path, monkeypatch)
+    expected = [_noise_page(seed) for seed in (5, 6, 7)]
+    first, last = expected[0].copy(), expected[2].copy()
+    pages = [(f"{i:03d}.png", _img_bytes(page)) for i, page in enumerate(expected, start=1)]
+    last_painted = threading.Event()
+
+    def fill(patch, _mask):
+        return np.full_like(patch, int(patch.sum()) % 251)  # the 2nd box's fill depends on the 1st's
+
+    def fake_inpaint(patch, mask):
+        if np.array_equal(patch, first):
+            assert last_painted.wait(5), "page 3 is painted while page 1 is"
+        elif np.array_equal(patch, last):
+            last_painted.set()
+        return fill(patch, mask)
+
+    monkeypatch.setattr(inpaint, "for_config", lambda _cfg: fake_inpaint)
+    infills = [
+        audits.infill(unit, page, box)
+        for unit, (page, box) in enumerate([(0, INFILL_BOX), (0, (20, 50, 50, 80)), (1, INFILL_BOX), (2, INFILL_BOX)])
+    ]
+    for op in infills:
+        expected[op["page"]] = images.inpaint_blank(expected[op["page"]], op["box"], op["mask"], fill)
+    with closing(db.connect(site.cfg)) as conn:
+        ctx, ch, _ = _infill_rework(site, conn, pages, [*infills, *extra])
+        out = rework.convert_run(ctx, ch)
+        assert isinstance(out, workflow.Done)
+        assert out.record is not None
+        with db.transaction(conn):
+            out.record(conn)
+        ch = _claim_ch(conn, ch["id"], "comicinfo")
+    with zipfile.ZipFile(config.to_local(site.cfg, ch["staged_path"])) as z:
+        staged = [np.asarray(Image.open(io.BytesIO(z.read(n)))) for n in archive.archive_pages(z.namelist())]
+    assert len(staged) == 3
+    for got, page in zip(staged, expected, strict=True):
+        assert np.array_equal(got, page)
+    for k, op in enumerate(infills):
+        after = audits.picture(audits.folder(site.cfg, ch["id"], k) / "after.png")[1]
+        assert np.array_equal(after, expected[op["page"]]), "each infill's picture is its own page's"
+
+
+@budget(load="pool", seconds=30)
+@pytest.mark.parametrize("bad", [0, 1], ids=["first page", "last page"])
+@pytest.mark.parametrize("extra", [[], [_RESTITCH]], ids=["in place", "restitched"])
+def test_a_rework_with_a_bad_format_paints_nothing(tmp_path: Path, monkeypatch, extra, bad):
+    """Blanks a GIF page beside an infilled one: the format is refused before any infill runs."""
     site = Site(tmp_path, monkeypatch)
     used = audits.paint_with(monkeypatch, 90)
-    pages = [("001.png", _img_bytes(_noise_page(5))), ("002.gif", _img_bytes(_noise_page(6), "GIF"))]
+    pages = [("001.png", _img_bytes(_noise_page(5))), ("002.png", _img_bytes(_noise_page(6)))]
+    pages[bad] = (f"00{bad + 1}.gif", _img_bytes(_noise_page(6), "GIF"))
     cause = {"kind": "unit", "unit": 2, "decision": 1, "rule": None}
-    blank = {"op": "blank", "page": 1, "box": [0, 0, 20, 20], "fill": [255, 255, 255], "cause": cause}
+    blank = {"op": "blank", "page": bad, "box": [0, 0, 20, 20], "fill": [255, 255, 255], "cause": cause}
     with closing(db.connect(site.cfg)) as conn:
-        ctx, ch, _ = _infill_rework(site, conn, pages, [audits.infill(1, 0, INFILL_BOX), blank])
+        ctx, ch, _ = _infill_rework(site, conn, pages, [audits.infill(1, 1 - bad, INFILL_BOX), blank, *extra])
         out = rework.convert_run(ctx, ch)
     assert isinstance(out, workflow.NeedsHuman)
-    assert "GIF" in out.reason
-    assert used == [90], "the infill was painted first"
+    assert out.reason == (
+        f"page {bad} (00{bad + 1}.gif) has format GIF: "
+        "only AVIF, PNG, JPEG, WEBP_LOSSY, WEBP_LOSSLESS can be re-encoded"
+    )
+    assert used == []
     assert audits.written(site.cfg) == []
+
+
+@budget(load="pool", seconds=30)
+@pytest.mark.parametrize("extra", [[], [_RESTITCH]], ids=["in place", "restitched"])
+def test_a_rework_with_an_undecodable_page_writes_no_picture(tmp_path: Path, monkeypatch, extra):
+    """Blanks a page cut short after an infilled one: a person is told which page cannot be decoded, and why."""
+    site = Site(tmp_path, monkeypatch)
+    audits.paint_with(monkeypatch, 90)
+    whole = _img_bytes(_noise_page(6))
+    broken = whole[: len(whole) // 2]
+    with pytest.raises(images.DECODE_ERRORS) as why:
+        images.open_image(broken)
+    cause = {"kind": "unit", "unit": 2, "decision": 1, "rule": None}
+    blank = {"op": "blank", "page": 1, "box": [0, 0, 20, 20], "fill": [255, 255, 255], "cause": cause}
+    pages = [("001.png", _img_bytes(_noise_page(5))), ("002.png", broken)]
+    with closing(db.connect(site.cfg)) as conn:
+        ctx, ch, _ = _infill_rework(site, conn, pages, [audits.infill(1, 0, INFILL_BOX), blank, *extra])
+        out = rework.convert_run(ctx, ch)
+    assert isinstance(out, workflow.NeedsHuman)
+    assert out.reason == f"page 1 (002.png) cannot be decoded: {why.value}"
+    assert audits.written(site.cfg) == []
+
+
+@budget(load="pool", seconds=30)
+@pytest.mark.parametrize("failing", ["decode", "inpaint"])
+@pytest.mark.parametrize("extra", [[], [_RESTITCH]], ids=["in place", "restitched"])
+def test_a_share_error_while_a_rework_paints_is_raised(tmp_path: Path, monkeypatch, extra, failing):
+    """A dropped share while a page is decoded, or the model read, is no fault of the page: never `needs_human`."""
+    site = Site(tmp_path, monkeypatch)
+    error = OSError(errno.EIO, "share gone") if failing == "decode" else FileNotFoundError("inpaint model missing")
+
+    def fails(*_args):
+        raise error
+
+    pages = [("001.png", _img_bytes(_noise_page(5))), ("002.png", _img_bytes(_noise_page(6)))]
+    with closing(db.connect(site.cfg)) as conn:
+        ctx, ch, _ = _infill_rework(site, conn, pages, [audits.infill(1, 1, INFILL_BOX), *extra])
+        if failing == "decode":
+            monkeypatch.setattr(images, "open_image", fails)
+        else:
+            monkeypatch.setattr(inpaint, "for_config", lambda _cfg: fails)
+        with pytest.raises(type(error)) as raised:
+            rework.convert_run(ctx, ch)
+    assert raised.value is error
 
 
 @budget(load="pool", seconds=30)
