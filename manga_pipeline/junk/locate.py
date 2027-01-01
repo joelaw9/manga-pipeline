@@ -130,7 +130,7 @@ class _CoverageCtx(NamedTuple):
     """Active search templates per series and per-file cache of applicable page regions."""
 
     templates_by_key: Mapping[str, tuple[decision_store.SearchTemplate, ...]]
-    cache: dict[tuple[str, int], tuple[_Region, ...]]
+    cache: dict[tuple[str, int], tuple[_Region, ...] | None]  # None: the template search failed on the page
 
 
 def _not_found(reason: str) -> Found:
@@ -188,8 +188,8 @@ def _grown(span: canvas.PageBox, site: Sequence[_UnitLine], other: Sequence[_Uni
     )
 
 
-def _page_regions(cv: canvas.Canvas, pos: int, series_key: str, cov_ctx: _CoverageCtx) -> tuple[_Region, ...]:
-    """Return cached applicable search-template regions on `cv.pages[pos]` for `series_key`."""
+def _page_regions(cv: canvas.Canvas, pos: int, series_key: str, cov_ctx: _CoverageCtx) -> tuple[_Region, ...] | None:
+    """Return cached applicable search-template regions on `cv.pages[pos]` for `series_key`, None when unknown."""
     key = (series_key, pos)
     if key in cov_ctx.cache:
         return cov_ctx.cache[key]
@@ -206,8 +206,8 @@ def _page_regions(cv: canvas.Canvas, pos: int, series_key: str, cov_ctx: _Covera
         extras = collector.finish(cv, (), cached_logos=(), cached_text_features={})
     except (ValueError, cv2.error) as e:
         log.warning("junk resolve: skipping template coverage on page %s (%s): %s", lp["page"], series_key, e)
-        cov_ctx.cache[key] = ()
-        return ()
+        cov_ctx.cache[key] = None
+        return None
     by_id = {t.decision.id: t for t in templates}
     regions: list[_Region] = []
     for p in extras.placements:
@@ -475,7 +475,7 @@ def _filter_template_covered(
     uncovered: list[_UnitLine] = []
     covering_ids: set[int] = set()
     for line in projected:
-        ids = _covering_ids(line.span.box, _page_regions(cv, line.span.pos, series_key, cov_ctx))
+        ids = _covering_ids(line.span.box, _page_regions(cv, line.span.pos, series_key, cov_ctx) or ())
         if ids:
             covering_ids.update(ids)
         else:
@@ -484,13 +484,16 @@ def _filter_template_covered(
 
 
 def _untouched(file: _File, series_key: str, rows: strip.Rows, cov_ctx: _CoverageCtx) -> bool:
-    """Return whether neither the current dossier's removals nor a template's paint or cut reach a unit's rows."""
+    """Return whether no removal of the current dossier and no search template's paint or cut reaches a unit's rows.
+
+    False when the template search failed on a page.
+    """
     cv = file.seg.cv
     for pos, page, (_, y0, _, y1) in canvas.box_to_pages(cv, (0, rows[0], cv.width, rows[1]), min_share=0.0):
-        taken = [
-            *file.removed_by_page.get(file.indexes[page], ()),
-            *((r.box[1], r.box[3]) for r in _page_regions(cv, pos, series_key, cov_ctx)),
-        ]
+        regions = _page_regions(cv, pos, series_key, cov_ctx)
+        if regions is None:
+            return False
+        taken = [*file.removed_by_page.get(file.indexes[page], ()), *((r.box[1], r.box[3]) for r in regions)]
         if any(a < y1 and y0 < b for a, b in taken):
             return False
     return True
@@ -503,11 +506,12 @@ def _painted_by_rules(
     units: Sequence[tuple[segment.Unit, _Read]],
     cov_ctx: _CoverageCtx,
 ) -> tuple[str, ...]:
-    """Return the built-in stamp rules that paint every matching unit as the junk stage will, `()` when 1 is left.
+    """Return the built-in stamp rules that paint every matching unit, `()` when 1 is left.
 
     Only for an item of 1 file with an active `contains junk` decision: the junk stage paints no other unit's stamps
-    for a decision, and each file's text and art decide anew whether a rule refuses. Units a removal or a template
-    reaches are left out: the junk stage applies those first, and the rules then read other lines.
+    for a decision, and each file's text and art decide anew whether a rule refuses. Units a removal or a search
+    template reaches are left out: the junk stage applies those first, and the rules then read other lines. Not seen
+    here: a junk QR code in the unit, which makes the junk stage skip it, and a logo's blank over the stamp.
     """
     if item.decision_id is None or item.nature != "contains junk" or len(item.file_ids) != 1:
         return ()

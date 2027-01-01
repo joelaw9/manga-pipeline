@@ -79,7 +79,8 @@ class StampProfile:
     None refuses an anchor whose clearance crosses the seam.
     `shape` (pill mode): the site mark's own outline, painted instead of the padded box; `anchor` then names the group
     `site`, the site's name in the address.
-    `banner`: the other lines of the site's banner, above its address; all of them are painted with it, or nothing is.
+    `banner`: the other lines of the site's banner, their middle above the address's box. All of them are painted with
+    it, or nothing is.
     """
 
     name: str
@@ -491,7 +492,7 @@ def _is_companion(anchor: _NativeBox, cand: _NativeBox, profile: StampProfile) -
         return False
     v_gap = max(ay0 - cy1, cy0 - ay1)
     if in_banner:
-        return cy0 + cy1 < ay0 + ay1 and v_gap <= BANNER_V_GAP * scale
+        return cy0 + cy1 < 2 * ay0 and v_gap <= BANNER_V_GAP * scale
     return v_gap <= profile.companion_v_gap * scale
 
 

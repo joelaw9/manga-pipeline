@@ -1122,3 +1122,15 @@ def test_banner_lines_below_the_address_are_not_its_banner(tmp_path: Path):
     res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [_BANNER_URL, *below], _ctx()._replace(words=words))
     assert res.matches == ()
     assert res.refused == "residual junk keyword: read on"
+
+
+@budget(load="fs")
+def test_banner_line_beside_the_address_is_not_its_banner(tmp_path: Path):
+    """A line whose middle is not above the address's box gets no wider caps."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    beside: list[ocr.TextBox] = [((10, 318, 120, 340), _BANNER_1[1]), ((125, 318, 235, 340), _BANNER_2[1])]
+    url: ocr.TextBox = ((250, 324, 780, 374), "MANHUAPLUS.COM")
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [url, *beside], _ctx())
+    assert res.matches == ()
+    assert res.refused is not None
+    assert "width" in res.refused

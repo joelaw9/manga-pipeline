@@ -524,7 +524,7 @@ def test_1_unit_the_rules_leave_gives_places(site, tmp_path, monkeypatch, second
 
 
 @budget(load="db")
-@pytest.mark.parametrize("touched", ["dossier", "template"])
+@pytest.mark.parametrize("touched", ["dossier", "template", "template-search-failed"])
 def test_a_unit_a_removal_or_a_template_reaches_is_not_settled_by_the_rules(site, tmp_path, monkeypatch, touched):
     """The junk stage applies those first, and the rules may then refuse or find no stamp."""
     read_red(monkeypatch, RULE_LINE)
@@ -532,6 +532,14 @@ def test_a_unit_a_removal_or_a_template_reaches_is_not_settled_by_the_rules(site
     if touched == "template":
         region = SimpleNamespace(decision_id=7, box=(0, rows[0], 400, rows[1]), mask=None)
         monkeypatch.setattr(locate, "_page_regions", lambda *_a: (region,))
+    if touched == "template-search-failed":
+
+        def fail(*_a, **_kw):
+            msg = "no template search"
+            raise ValueError(msg)
+
+        monkeypatch.setattr(decision_store, "search_templates", lambda *_a: {"t": SimpleNamespace(decision=None)})
+        monkeypatch.setattr(propose_lookup, "PageExtrasCollector", fail)
     page = marked(12, (100, 300, 300, 340))
     found = locate_rule_item(site, tmp_path, [page], removed=rows if touched == "dossier" else None)
     assert found.covered_by == ()
