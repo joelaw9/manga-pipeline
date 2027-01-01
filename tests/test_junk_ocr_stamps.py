@@ -1189,3 +1189,39 @@ def test_lua_text_companion_on_the_next_page_is_refused(tmp_path: Path):
     res = ocr_stamps.find_stamps(seg.cv, unit, [_LUA_URL, ((160, 272, 640, 312), _LUA_SUPPORT[1])], _ctx())
     assert res.matches == ()
     assert res.refused == "lua_text companion line not read"
+
+
+@budget(load="fs")
+def test_lua_text_mask_holds_the_letters_and_spares_the_art_between_them(tmp_path: Path):
+    """Each dark letter is painted with its light rim; the rest of the line box keeps the page's art."""
+    arr = np.full((1200, 800, 3), 220, dtype=np.uint8)
+    for (x0, y0, x1, y1), _ in (_LUA_URL, _LUA_SUPPORT):
+        for x in range(x0, x1, 80):
+            arr[y0:y1, x : x + 20] = 20
+    seg = _make_seg_arr(tmp_path, arr)
+    unit = seg.units[0]
+    unit["rows"] = (0, seg.cv.height)
+    res = ocr_stamps.find_stamps(seg.cv, unit, [_LUA_URL, _LUA_SUPPORT], _ctx())
+    assert res.refused is None
+    (m,) = res.matches
+    page_mask = np.zeros(arr.shape[:2], dtype=bool)
+    page_mask[m.box[1] : m.box[3], m.box[0] : m.box[2]] = images.mask_of(m.mask, m.box)
+    assert page_mask[arr[..., 0] == 20].all(), "every dark pixel of the lines is painted"
+    assert page_mask[225, 60 + 80 + 20 + 6], "the rim beside a letter is painted"
+    assert not page_mask[225, 60 + 80 + 50], "the art between 2 letters is kept"
+
+
+@budget(load="fs")
+@pytest.mark.parametrize("light", [_LUA_URL, _LUA_SUPPORT], ids=["address", "companion"])
+def test_lua_text_with_a_line_of_light_letters_is_refused(tmp_path: Path, light: ocr.TextBox):
+    """A line whose letters are not dark would be left on the page, so nothing is painted."""
+    arr = np.full((1200, 800, 3), 220, dtype=np.uint8)
+    for line in (_LUA_URL, _LUA_SUPPORT):
+        x0, y0, x1, y1 = line[0]
+        arr[y0:y1, x0:x1:4] = 180 if line is light else 20
+    seg = _make_seg_arr(tmp_path, arr)
+    unit = seg.units[0]
+    unit["rows"] = (0, seg.cv.height)
+    res = ocr_stamps.find_stamps(seg.cv, unit, [_LUA_URL, _LUA_SUPPORT], _ctx())
+    assert res.matches == ()
+    assert res.refused == "lua_text letters are not dark"
