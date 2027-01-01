@@ -7,13 +7,14 @@ import zipfile
 from collections.abc import Sequence
 from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
 from typing import NamedTuple
 
 import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import archive, config, db, errors, images, workflow
+from manga_pipeline import archive, config, db, errors, images, strip, workflow
 from manga_pipeline.junk import (
     badges,
     canvas,
@@ -448,6 +449,101 @@ def test_only_a_line_naming_a_site_is_a_place(site, tmp_path, monkeypatch, line,
         )
     assert len(found.places) == places
     assert (found.reason is None) == bool(places)
+
+
+RULE_LINE = "LIKEMANGA.IO"
+
+
+def locate_rule_item(
+    site, tmp_path: Path, pages: Sequence[np.ndarray], *, removed: strip.Rows | None = None, **fields: object
+) -> locate.Found:
+    """Locate an item, of decision 41, whose mark is a built-in rule's stamp; `removed`: rows its dossier took out."""
+    cbz = config.abs_path(site.cfg["paths"]["library"]) / "Alpha" / "Alpha.cbz"
+    write_cbz(cbz, [(f"{n:03}.png", p) for n, p in enumerate(pages)])
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with closing(db.connect(site.cfg)) as conn:
+        fid = publish(conn, site.cfg, cbz)
+        if removed is not None:
+            op = {"op": "remove_rows", "page": 0, "rows": list(removed), "cause": {"kind": "cleanup"}}
+            did = db.one_row(
+                conn,
+                """INSERT INTO dossier (
+                    series_key, content_digest, decided_at,
+                    rounds, units, proposals, natures, resolutions, segment_version, document
+                ) VALUES ('Alpha', %s, %s, 1, 1, 0, '{}', '{}', 1, %s) RETURNING id""",
+                (archive.pages_digest(cbz), db.now(conn), json.dumps({"edit": {"version": 1, "ops": [op]}})),
+            )[0]
+            conn.execute("UPDATE published_file SET junk_dossier = %s WHERE id = %s", (did, fid))
+        it = item(fid, key_of_red(cbz, tmp_path, "pages"))._replace(decision_id=41)._replace(**fields)
+        (found,) = locate.locate(site.cfg, conn, [it], tmp_path / "work", dest)
+    return found
+
+
+@budget(load="db")
+def test_an_item_the_stamp_rules_paint_is_covered_by_its_own_decision(site, tmp_path, monkeypatch):
+    """The junk stage will paint the stamp, so the item needs a rebuild and no session."""
+    read_red(monkeypatch, RULE_LINE)
+    found = locate_rule_item(site, tmp_path, [art(11), marked(12, (100, 300, 300, 340))])
+    assert (found.places, found.total, found.reason) == ((), 0, None)
+    assert found.covered_by == (41,)
+    assert list((tmp_path / "dest").iterdir()) == []
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    "fields",
+    [{"decision_id": None}, {"nature": "junk"}, {"file_ids": (1, 2)}],
+    ids=["no-active-decision", "junk", "2-files"],
+)
+def test_the_stamp_rules_settle_only_contains_junk_items_of_1_file(site, tmp_path, monkeypatch, fields):
+    read_red(monkeypatch, RULE_LINE)
+    found = locate_rule_item(site, tmp_path, [marked(12, (100, 300, 300, 340))], **fields)
+    assert found.covered_by == ()
+    assert len(found.places) == 1
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    "second",
+    [
+        [((100, 300, 300, 340), RULE_LINE), ((100, 342, 300, 372), "NOT SO FAST")],
+        [((100, 300, 300, 340), RULE_LINE), ((100, 342, 300, 372), "LOCALIZATION PRODUCED BY TAPAS MEDIA")],
+        [((100, 300, 300, 340), SITE_LINE)],
+    ],
+    ids=["refused-beside-dialogue", "refused-beside-a-suppressed-line", "no-stamp"],
+)
+def test_1_unit_the_rules_leave_gives_places(site, tmp_path, monkeypatch, second):
+    """Every matching unit must be painted, and the rules see suppressed lines as the junk stage shows them."""
+    page = marked(12, (100, 300, 300, 340))
+    reads = iter([[((100, 300, 300, 340), RULE_LINE)], second])
+    monkeypatch.setattr(ocr, "boxes", lambda *_a, **_kw: next(reads))
+    found = locate_rule_item(site, tmp_path, [page, page])
+    assert found.covered_by == ()
+    assert found.places
+
+
+@budget(load="db")
+@pytest.mark.parametrize("touched", ["dossier", "template", "template-search-failed"])
+def test_a_unit_a_removal_or_a_template_reaches_is_not_settled_by_the_rules(site, tmp_path, monkeypatch, touched):
+    """The junk stage applies those first, and the rules may then refuse or find no stamp."""
+    read_red(monkeypatch, RULE_LINE)
+    rows = (900, 950)
+    if touched == "template":
+        region = SimpleNamespace(decision_id=7, box=(0, rows[0], 400, rows[1]), mask=None)
+        monkeypatch.setattr(locate, "_page_regions", lambda *_a: (region,))
+    if touched == "template-search-failed":
+
+        def fail(*_a, **_kw):
+            msg = "no template search"
+            raise ValueError(msg)
+
+        monkeypatch.setattr(decision_store, "search_templates", lambda *_a: {"t": SimpleNamespace(decision=None)})
+        monkeypatch.setattr(propose_lookup, "PageExtrasCollector", fail)
+    page = marked(12, (100, 300, 300, 340))
+    found = locate_rule_item(site, tmp_path, [page], removed=rows if touched == "dossier" else None)
+    assert found.covered_by == ()
+    assert len(found.places) == 1
 
 
 @budget(load="db")
@@ -1150,6 +1246,17 @@ def test_a_picture_found_unit_with_every_line_covered_is_not_reported_as_covered
     assert not found.covered_by, "covered_by would settle the item with nobody looking"
     assert found.reason is not None
     assert found.reason.startswith("every site line of its kept picture is already covered; ")
+
+
+@budget(load="db")
+def test_a_picture_found_stamp_of_a_rule_still_gives_a_place(site, tmp_path, monkeypatch):
+    read_red(monkeypatch, RULE_LINE)
+    page = marked(3, PICTURE_MARK)
+    real = item
+    monkeypatch.setattr(f"{__name__}.item", lambda *a, **kw: real(*a, **kw)._replace(decision_id=41))
+    (found,) = locate_by_picture(site, tmp_path, [art(2), page], page[500:900])
+    assert found.covered_by == ()
+    assert len(found.places) == 1
 
 
 @budget(load="db")

@@ -15,7 +15,8 @@ Allowed tools are strictly:
 (No `junk decide`, no `junk show`, no `junk list`.)
 
 A resolver failure records `resolver_attempt` (on clean session exit for unrecorded items) and NEVER sends a chapter
-to `needs_human`. Items whose `locate.locate` result reports `covered_by` are recorded `resolved` (with `reach`
+to `needs_human`. Items whose `locate.locate` result reports `covered_by` (active templates cover them, or the built-in
+stamp rules paint them) are recorded `resolved` (with `reach`
 safeguarded for unapplied files in the cluster) without invoking Claude when none remain. Idle runs write
 `meta["junk-resolve.last_success"]` so `incidents.queue_stalls` never false-alarms.
 """
