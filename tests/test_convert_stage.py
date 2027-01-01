@@ -13,6 +13,7 @@ import os
 import pathlib
 import time
 import zipfile
+from concurrent.futures import BrokenExecutor
 from contextlib import closing
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -1112,7 +1113,7 @@ def test_a_blanked_rendered_chapter_of_a_fixed_series_is_rendered_once(site, mon
         )
     renders = []
     real = image.render
-    monkeypatch.setattr(image, "render", lambda p, src, out: renders.append(out.name) or real(p, src, out))
+    monkeypatch.setattr(image, "render", lambda p, src, out, **kw: renders.append(out.name) or real(p, src, out, **kw))
     edit = {
         "version": 1,
         "ops": [
@@ -1146,7 +1147,9 @@ def test_a_blanked_rendered_chapter_rendered_twice_stages_the_blanked_render(sit
     monkeypatch.setattr(image, "process_chapter", spy)
     renders = []
     real_render = image.render
-    monkeypatch.setattr(image, "render", lambda p, src, out: renders.append(out.name) or real_render(p, src, out))
+    monkeypatch.setattr(
+        image, "render", lambda p, src, out, **kw: renders.append(out.name) or real_render(p, src, out, **kw)
+    )
     result, _ = staged_result(site, site.chapter(site.series(), pages(2), edit=BLANKED_RENDER_EDIT))
     assert renders == ["render", "render-painted"], "an open group wants samples: the unblanked render is made too"
     assert encoded, "the staged pages are encoded from the blanked render"
@@ -1787,21 +1790,12 @@ def test_plan_build_uses_in_memory_members_without_rereading_files(tmp_path, mon
     monkeypatch.setattr(Path, "read_bytes", fail_on_extracted)
     ch_plan = plan.build_from_members(
         "ch",
-        measured,
-        [(f, raw) for f, (_, raw) in zip(files, members, strict=True)],
+        [(p, f, raw) for p, f, (_, raw) in zip(measured, files, members, strict=True)],
         {"version": 1, "ops": []},
         plan.SeriesLayout("pages", None),
+        each=map,
     )
     assert len(ch_plan.pages) == 2
-
-    with pytest.raises(ValueError, match=r"argument 2 is shorter|lengths"):
-        plan.build_from_members(
-            "ch",
-            measured,
-            [(files[0], members[0][1])],
-            {"version": 1, "ops": []},
-            plan.SeriesLayout("pages", None),
-        )
 
 
 @budget(load="pool", seconds=15)
@@ -1873,6 +1867,74 @@ def test_a_scorer_error_costs_1_chapter_1_attempt_and_skips_convert_for_the_run(
     assert claims == [first] * 3
     assert (chapter(site.conn, first)["status"], chapter(site.conn, first)["attempts"]) == ("needs_human", 3)
     assert chapter(site.conn, second)["attempts"] == 0, "the other chapter is never charged"
+
+
+# ---------------------------------------------------------------- the page workers
+
+
+def counted_pools(monkeypatch, make):
+    """Have image.pool make its pools with `make`; return the list they are added to."""
+    pools = []
+
+    def pool(workers):
+        pools.append(make(workers))
+        return pools[-1]
+
+    monkeypatch.setattr(image, "pool", pool)
+    return pools
+
+
+@budget(load="pool")
+def test_2_chapters_of_a_process_use_1_pool(site, monkeypatch):
+    pools = counted_pools(monkeypatch, fake.PicklingPool)
+    series_id = site.series()
+    for seed in (1, 2):
+        staged_result(site, site.chapter(series_id, pages(2, seed=seed)))
+    assert len(pools) == 1
+
+
+@budget(load="pool", seconds=30)
+def test_a_worker_that_dies_fails_its_chapter_1_attempt_and_the_next_gets_new_workers(site, monkeypatch):
+    pools = counted_pools(monkeypatch, fake.spawned_pool)
+    series_id = site.series()
+    first, second = (site.chapter(series_id, pages(2, seed=s)) for s in (1, 2))
+    with monkeypatch.context() as m:
+        m.setattr(image, "encode_page", fake.die)
+        outcome = workflow.work(site.ctx, claimed(site.conn, site.ctx, first), convert.run)
+    assert isinstance(outcome, workflow.Failed)
+    row = chapter(site.conn, first)
+    assert (row["status"], row["attempts"]) == ("ready", 1)
+    assert row["last_error"].startswith("BrokenProcessPool")
+    staged_result(site, second)
+    assert len(pools) == 2, "new workers once the kept ones are broken"
+
+
+@budget(load="pool", seconds=30)
+def test_a_worker_that_dies_between_chapters_costs_nothing(site, monkeypatch):
+    pools = counted_pools(monkeypatch, fake.spawned_pool)
+    series_id = site.series()
+    first, second = (site.chapter(series_id, pages(2, seed=s)) for s in (1, 2))
+    staged_result(site, first)
+    assert isinstance(pools[0].submit(os._exit, 1).exception(), BrokenExecutor)
+    outcome = workflow.work(site.ctx, claimed(site.conn, site.ctx, second), convert.run)
+    assert isinstance(outcome, workflow.Done)
+    assert len(pools) == 2
+    assert chapter(site.conn, second)["attempts"] == 0
+
+
+@budget(load="pool")
+def test_an_error_leaves_no_page_work_running(site):
+    """The stage deletes the chapter's scratch folder next: a stop signal between 2 submits leaves work running."""
+    jobs = []
+
+    def stopped():
+        with convert.encoder(site.cfg) as enc:
+            jobs.append(enc.pool.submit(time.sleep, 0.5))
+            raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        stopped()
+    assert jobs[0].done()
 
 
 # ---------------------------------------------------------------- an infill's audit pictures

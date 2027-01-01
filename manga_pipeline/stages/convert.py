@@ -15,7 +15,8 @@ import json
 import logging
 import shutil
 from collections import Counter
-from collections.abc import Generator, Mapping, Sequence
+from collections.abc import Callable, Generator, Mapping, Sequence
+from concurrent.futures import BrokenExecutor, Executor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import NamedTuple, NotRequired, TypedDict
@@ -99,16 +100,40 @@ def loaded_scorer(kind: type[vship.Scorer], path: Path) -> vship.Scorer:
     return kind(path)
 
 
+_held: dict[tuple[Callable[[int], Executor], int], Executor] = {}  # the page workers kept, at most 1 pool
+
+
+def close_pool() -> None:
+    """Stop the kept page workers, if any: their queued jobs are cancelled, the running ones waited for."""
+    while _held:
+        _held.popitem()[1].shutdown(cancel_futures=True)
+
+
+def _workers(count: int) -> Executor:
+    """Return the kept page workers, new ones when none are held or a worker has died."""
+    key = (image.pool, count)
+    try:
+        _held[key].submit(int).result()
+    except (KeyError, BrokenExecutor):
+        close_pool()
+        _held[key] = image.pool(count)
+    return _held[key]
+
+
 @contextlib.contextmanager
 def encoder(cfg: config.Config) -> Generator[image.Encoder]:
     """Provide the image.Encoder of 1 chapter's (or 1 cover's) encodes.
 
-    It holds the configured image tools, the process's loaded scorer and fresh page workers, stopped on leaving.
+    It holds the configured image tools, the process's loaded scorer and its page workers, both kept on leaving.
+    An error stops the workers, so none still writes into the work folders its caller then deletes.
     """
     tool_paths = {name: str(config.abs_path(cfg["tools"][name])) for name in tools.NAMES}
     scorer = loaded_scorer(vship.Scorer, config.abs_path(cfg["tools"]["vship"]))
-    with image.pool(cfg["convert"]["workers"]) as workers:
-        yield image.Encoder(workers, scorer, tool_paths)
+    try:
+        yield image.Encoder(_workers(cfg["convert"]["workers"]), scorer, tool_paths)
+    except BaseException:
+        close_pool()
+        raise
 
 
 def staged_name(conn: db.Connection, chapter: db.Row) -> str:
@@ -296,10 +321,9 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
         edit = _edit(ctx.conn, chapter["id"])
     except plan.EditError as e:
         return workflow.NeedsHuman(str(e))
-    layout = plan.series_layout(ctx.conn, chapter["series_id"])
     scratch = config.abs_path(cfg["paths"]["scratch"]) / workflow.claim_name(chapter)
     try:
-        return _convert(ctx, chapter, edit, layout, scratch=scratch)
+        return _convert(ctx, chapter, edit, scratch=scratch)
     finally:
         try:
             shutil.rmtree(scratch)
@@ -310,15 +334,15 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
 
 
 def _convert(
-    ctx: workflow.Context, chapter: db.Row, ch_edit: edit.Edit, layout: plan.SeriesLayout, *, scratch: Path
+    ctx: workflow.Context, chapter: db.Row, ch_edit: edit.Edit, *, scratch: Path
 ) -> workflow.Done | workflow.NeedsHuman:
     x_dir, out_dir = scratch / EXTRACTED, scratch / OUTPUT
-    try:
-        chapter_plan = _plan(ctx, chapter, ch_edit, layout, x_dir)
-    except (plan.NeedsHuman, edit.EditError) as e:
-        return workflow.NeedsHuman(str(e))
-    cover_file = _volume_cover(ctx, chapter, chapter_plan)
-    chapter_plan, rec, cover, calibrated, marks, painted = _encode(ctx, chapter, chapter_plan, cover_file, scratch)
+    with encoder(ctx.cfg) as enc:
+        try:
+            chapter_plan = _plan(ctx, chapter, ch_edit, x_dir, enc)
+        except (plan.NeedsHuman, edit.EditError) as e:
+            return workflow.NeedsHuman(str(e))
+        chapter_plan, rec, cover, calibrated, marks, painted = _encode(ctx, chapter, chapter_plan, enc, scratch)
     audits = _infill_audits(ch_edit, chapter_plan, x_dir, painted)
     workflow.holds_claim(ctx, chapter)
     infill_audit.save(ctx.cfg, audits, infill_audit.targets(ctx.conn, chapter["id"]))
@@ -369,12 +393,16 @@ def _convert(
 
 
 def _plan(
-    ctx: workflow.Context, chapter: db.Row, ch_edit: edit.Edit, layout: plan.SeriesLayout, x_dir: Path
+    ctx: workflow.Context,
+    chapter: db.Row,
+    ch_edit: edit.Edit,
+    x_dir: Path,
+    enc: image.Encoder,
 ) -> plan.ChapterPlan:
     """Return the chapter's plan: its download extracted into x_dir and measured.
 
-    The stored page rows are used where they exist. Raises plan.NeedsHuman (a page that cannot be taken, an edit that
-    drops every page) or edit.EditError / plan.EditError.
+    The stored page rows are used where they exist; a strip's rows are scanned in the page workers. Raises
+    plan.NeedsHuman (a page that cannot be taken, an edit that drops every page) or edit.EditError / plan.EditError.
     """
     cbz = config.to_local(ctx.cfg, chapter["download_path"])
     files, members, problems = pages.extract_members(cbz, x_dir)
@@ -384,10 +412,10 @@ def _plan(
     measured = images.measure_pages(cbz, known=page_store.load(ctx.conn, chapter["id"]), members=members)
     chapter_plan = plan.build_from_members(
         f"chapter {chapter['id']}",
-        measured,
-        [(f, raw) for f, (_, raw) in zip(files, members, strict=True)],
+        [(p, f, raw) for p, f, (_, raw) in zip(measured, files, members, strict=True)],
         ch_edit,
-        layout,
+        plan.series_layout(ctx.conn, chapter["series_id"]),
+        each=enc.map,
     )
     if not chapter_plan.kept():
         raise plan.NeedsHuman(plan.DROPS_EVERY_PAGE)
@@ -455,7 +483,7 @@ def _lift_marks(
     if chapter_plan.layout.kind != "pages":
         return chapter_plan, notes.SiteMarks({}, {}, [])
     names = [q["name"] for q in chapter_plan.kept() if not q["cover"]]
-    found = calibration_spread.results([enc.pool.submit(site_marks.find, x_dir / name) for name in names])
+    found = enc.map(site_marks.find, [x_dir / name for name in names])
     places = [place for page in found for place in page]
     if not places:
         return chapter_plan, notes.SiteMarks({}, {}, [])
@@ -485,10 +513,10 @@ def _encode(
     ctx: workflow.Context,
     chapter: db.Row,
     chapter_plan: plan.ChapterPlan,
-    cover_file: _CoverFile | None,
+    enc: image.Encoder,
     scratch: Path,
 ) -> _Encoded:
-    """Execute the plan with the run's encoder.
+    """Execute the plan with the run's encoder (enc).
 
     Return the plan with the site marks' lifts, image.process_chapter's record, the volume cover encoded, the lines of
     the calibration groups it fixed, the site marks and the painted pages.
@@ -497,24 +525,24 @@ def _encode(
     calibration spread when due, the pages, the calibration samples and the encode.
     """
     work = scratch / "work"
-    with encoder(ctx.cfg) as enc:
-        chapter_plan, marks = _lift_marks(enc, chapter_plan, scratch / EXTRACTED)
-        # before the route: an AVIF cover that passed can make the chapter AVIF
-        cover = None if cover_file is None else _cover(enc, cover_file, work / "cover")
-        routed = _route(chapter, chapter_plan, None if cover is None else cover.cover)
-        spread = _spread(ctx, chapter, routed, enc, work / "spread")
-        sampling = _sampling(calibrate.rows(ctx.conn, chapter["series_id"]), routed, chapter["id"])
-        prepared = _pages(routed, scratch, sampling=sampling, cfg=ctx.cfg)
-        routed.quality, calibrated = _calibrate(ctx, chapter, prepared.units, encoder=enc, work=work)
-        calibrated = list(dict.fromkeys(spread + calibrated))
-        rec = image.process_chapter(
-            image.PageFiles.of(scratch / EXTRACTED, prepared.encoded),
-            scratch / OUTPUT,
-            work_dir=work / "encode",
-            encoder=enc,
-            chapter_plan=routed,
-        )
-        return _Encoded(chapter_plan, rec, cover, calibrated, marks, prepared.painted)
+    cover_file = _volume_cover(ctx, chapter, chapter_plan)
+    chapter_plan, marks = _lift_marks(enc, chapter_plan, scratch / EXTRACTED)
+    # before the route: an AVIF cover that passed can make the chapter AVIF
+    cover = None if cover_file is None else _cover(enc, cover_file, work / "cover")
+    routed = _route(chapter, chapter_plan, None if cover is None else cover.cover)
+    spread = _spread(ctx, chapter, routed, enc, work / "spread")
+    sampling = _sampling(calibrate.rows(ctx.conn, chapter["series_id"]), routed, chapter["id"])
+    prepared = _pages(routed, scratch, enc, sampling=sampling, cfg=ctx.cfg)
+    routed.quality, calibrated = _calibrate(ctx, chapter, prepared.units, encoder=enc, work=work)
+    calibrated = list(dict.fromkeys(spread + calibrated))
+    rec = image.process_chapter(
+        image.PageFiles.of(scratch / EXTRACTED, prepared.encoded),
+        scratch / OUTPUT,
+        work_dir=work / "encode",
+        encoder=enc,
+        chapter_plan=routed,
+    )
+    return _Encoded(chapter_plan, rec, cover, calibrated, marks, prepared.painted)
 
 
 def _cover(enc: image.Encoder, cover_file: _CoverFile, work_dir: Path) -> _EncodedCover:
@@ -551,8 +579,10 @@ class _Pages:
     painted: dict[str, Path]
 
 
-def _pages(chapter_plan: plan.RoutedPlan, scratch: Path, *, sampling: bool, cfg: config.Config) -> _Pages:
-    """Make the pages the encode and the calibration read.
+def _pages(
+    chapter_plan: plan.RoutedPlan, scratch: Path, enc: image.Encoder, *, sampling: bool, cfg: config.Config
+) -> _Pages:
+    """Make the pages the encode and the calibration read, rendered in the page workers.
 
     Blanks and lifts apply to both outcomes of the rendered chapter they make; calibration samples take the unpainted
     pages, so a rendered chapter with either is rendered unpainted too when a group wants its samples (sampling).
@@ -565,12 +595,13 @@ def _pages(chapter_plan: plan.RoutedPlan, scratch: Path, *, sampling: bool, cfg:
     rendered: list[Path]
     encoded: list[Path]
     rendered = encoded = []
+    render = functools.partial(image.render, runs=cfg["convert"]["workers"], each=enc.map)
     if chapter_plan.render:
         if not painted or sampling:
-            rendered = encoded = image.render(chapter_plan, x_dir, scratch / "render")
+            rendered = encoded = render(chapter_plan, x_dir, scratch / "render")
         if painted:
             sources = image.sources(chapter_plan, x_dir, painted, scratch / "sources")
-            encoded = image.render(chapter_plan, sources, scratch / "render-painted")
+            encoded = render(chapter_plan, sources, scratch / "render-painted")
     return _Pages(encoded, calibrate.units(chapter_plan, x_dir, rendered) if sampling else {}, painted)
 
 

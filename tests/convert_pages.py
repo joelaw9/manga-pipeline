@@ -86,7 +86,11 @@ class Chapter:
     def plan(self, edit=None, layout="pages", page_aspect=None, quality=QUALITY):
         """Build the chapter's plan (no edit by default) for the series layout, at `quality`, with its routes."""
         p = plan.build(
-            "test chapter", self.measured, self.files, edit or NO_EDIT, plan.SeriesLayout(layout, page_aspect)
+            "test chapter",
+            zip(self.measured, self.files, strict=True),
+            edit or NO_EDIT,
+            plan.SeriesLayout(layout, page_aspect),
+            each=map,
         )
         p.quality = dict(quality)
         return plan.routes(p)
@@ -98,7 +102,7 @@ class Chapter:
             image.paint_pages(chapter_plan, self.x, self.root / "painted", inpainter=inpainter) if avif_first else {}
         )
         src = image.sources(chapter_plan, self.x, painted, self.root / "sources")
-        rendered = image.render(chapter_plan, src, self.rendered_dir) if chapter_plan.render else []
+        rendered = image.render(chapter_plan, src, self.rendered_dir, runs=1, each=map) if chapter_plan.render else []
         with ThreadPoolExecutor(2) as pool:
             return image.process_chapter(
                 image.PageFiles.of(self.x, rendered),

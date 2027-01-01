@@ -15,7 +15,7 @@ import math
 import os
 import shutil
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Executor, Future, wait
+from concurrent.futures import Executor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -95,15 +95,6 @@ def share[T](per: Sequence[Sequence[T]], total: int = PAGES) -> list[list[T]]:
         chosen[k] = calibrate.spaced(per[k], math.ceil(left / (len(order) - i)))
         left -= len(chosen[k])
     return [chosen[k] for k in range(len(per))]
-
-
-def results[T](jobs: Sequence[Future[T]]) -> list[T]:
-    """Return the jobs' results in order; on an error, cancel the queued ones, wait for the running ones, raise."""
-    try:
-        return [j.result() for j in jobs]
-    except BaseException:
-        wait([j for j in jobs if not j.cancel()])  # the running ones (a cancelled one is never waited for)
-        raise
 
 
 # ---------------------------------------------------------------- 1 file, in a page worker
@@ -213,8 +204,10 @@ def _units(cbz: Path, read: _Read, x_dir: Path, layout: plan.SeriesLayout) -> Un
                         }
                     ],
                 }
-            routed = plan.routes(plan.build(cbz.name, read.measured, read.files, ch_edit, layout))
-            rendered = image.render(routed, x_dir, _render_dir(x_dir)) if routed.render else []
+            routed = plan.routes(
+                plan.build(cbz.name, zip(read.measured, read.files, strict=True), ch_edit, layout, each=map)
+            )
+            rendered = image.render(routed, x_dir, _render_dir(x_dir), runs=1, each=map) if routed.render else []
             got = calibrate.units(routed, x_dir, rendered)
     except UNREADABLE as e:
         return Bad(cbz.name, f"cannot be planned: {_file_fault(e)}")
@@ -272,7 +265,7 @@ def _read_all(fs: _Files, to_read: Sequence[Path], pool: Executor, share_present
 
     share_present is asked here, in the parent: a callable cannot go to a page worker. Not mounted: Unreachable.
     """
-    got_read = results([pool.submit(_read, f, fs.folder(f)) for f in to_read])
+    got_read = image.results([pool.submit(_read, f, fs.folder(f)) for f in to_read])
     for f, got in zip(to_read, got_read, strict=True):
         if isinstance(got, _Missing):
             with workflow.share_errors():
@@ -305,7 +298,7 @@ def _pick(
                 "pages", strip.page_aspect([_content_sizes(fs.read[f].measured) for f in picked])
             )
         to_plan = [f for f in picked if f not in fs.prepared]
-        got_units = results([pool.submit(_units, f, fs.read[f], fs.folder(f), layout) for f in to_plan])
+        got_units = image.results([pool.submit(_units, f, fs.read[f], fs.folder(f), layout) for f in to_plan])
         for f, got in zip(to_plan, got_units, strict=True):
             if isinstance(got, Bad):
                 fs.leave_out(f, got)

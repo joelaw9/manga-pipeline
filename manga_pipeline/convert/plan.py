@@ -6,10 +6,13 @@ Inputs: the download's measured pages (images.measure_pages), the extracted page
 
 import itertools
 import json
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Literal, NamedTuple, NotRequired, TypedDict, final
+
+import numpy as np
+from numpy.typing import NDArray
 
 from manga_pipeline import archive, db, edit, images, strip
 from manga_pipeline.convert import pages as page_reads
@@ -25,6 +28,10 @@ QUALITY_GROUPS = ("gray", "colour")  # encode groups: 1 AVIF quality each
 CLASS_RANK = {images.GRAY: 0, images.TINTED: 1, images.GRAY_MARK: 2, images.COLOUR: 3}  # rendered page = max
 CHROMA_RANK = {"420": 0, "422": 1, "444": 2}  # rendered page = max
 TURNED = range(2, 9)  # EXIF orientations readers apply: a rotation or mirror
+
+# How page work runs, a function of each item, in order: builtin `map` here, image.Encoder.map in the page workers
+type Each[T, R] = Callable[[Callable[[T], R], Iterable[T]], Iterable[R]]
+type RowScan = Each[Path, NDArray[np.bool_]]  # a strip's row scan: each page file's blank rows
 
 
 class EditPage(TypedDict):
@@ -358,16 +365,22 @@ def _merge_row_spans(spans: Sequence[tuple[int, int]]) -> list[list[int]]:
     return [[s, e] for s, e in edit.merge_intervals(spans)]
 
 
+def _blank_rows(page: Path) -> NDArray[np.bool_]:
+    """Return an extracted page's blank-row profile (strip.page_rows)."""
+    return strip.page_rows(images.open_flat(page)[0])
+
+
 def _strip_spec_from_ops(
     content: list[EditPage],
     dropped: set[int],
     rows_by_page: Mapping[int, Sequence[tuple[int, int]]],
     x_dir: Path,
+    each: RowScan,
 ) -> StripSpec:
     """Build a strip chapter's `StripSpec` from `remove_page` and `remove_rows` ops."""
     sizes = [q["size"] for q in content]
-    rows = [strip.page_rows(images.open_flat(x_dir / q["name"])[0]) for q in content]
-    st = strip.make_strip([x_dir / q["name"] for q in content], sizes, rows)
+    paths = [x_dir / q["name"] for q in content]
+    st = strip.make_strip(paths, sizes, list(each(_blank_rows, paths)))
     raw_removed: list[tuple[int, int]] = []
     for q, p in zip(content, st.pages, strict=True):
         idx = q["index"]
@@ -565,7 +578,7 @@ def _collect_edit_ops(
 
 
 def _edits_from_ops(
-    entries: Sequence[EditPage], ch_edit: edit.Edit, layout: SeriesLayout, files: Sequence[Path]
+    entries: Sequence[EditPage], ch_edit: edit.Edit, layout: SeriesLayout, files: Sequence[Path], each: RowScan
 ) -> PlannedEdits:
     """Convert an `edit.Edit` into `PlannedEdits` (page names, multi-slice crops, infill, strip/divide)."""
     edit.validate_against_pages(ch_edit, entries, layout.kind)
@@ -586,7 +599,7 @@ def _edits_from_ops(
     }
     if layout.kind == "strip":
         if content:
-            out["strip"] = _strip_spec_from_ops(content, dropped, rows_by_page, files[0].parent)
+            out["strip"] = _strip_spec_from_ops(content, dropped, rows_by_page, files[0].parent, each)
         return out
     out["join"] = [{"page": by_index[op["page"]]["name"], "sliver": by_index[op["sliver"]]["name"]} for op in merges]
     if divide_op is not None:
@@ -799,18 +812,18 @@ def avif_groups(plan: RoutedPlan) -> list[str]:
 
 def _build_plan(
     name: str,
-    entries_and_files: Sequence[tuple[PlanPage, Path]],
-    measured: Sequence[images.MeasuredPage],
+    pages: Sequence[tuple[images.MeasuredPage, PlanPage, Path]],
     ch_edit: edit.Edit,
     layout: SeriesLayout,
+    each: RowScan,
 ) -> ChapterPlan:
-    entries = [q for q, _ in entries_and_files]
-    paths = [f for _, f in entries_and_files]
+    entries = [q for _, q, _ in pages]
+    paths = [f for _, _, f in pages]
     plan = ChapterPlan(
         name=name,
         pages=entries,
-        edits=_edits_from_ops(entries, ch_edit, layout, paths),
-        classes={q["name"]: p["colour_class"] for q, p in zip(entries, measured, strict=True)},
+        edits=_edits_from_ops(entries, ch_edit, layout, paths, each),
+        classes={q["name"]: p["colour_class"] for p, q, _ in pages},
         layout=layout,
     )
     if edit_renders(plan.edits) or any(q["format"] == images.JXL for q in plan.kept()):
@@ -820,32 +833,33 @@ def _build_plan(
 
 def build(
     name: str,
-    measured: Sequence[images.MeasuredPage],
-    files: Sequence[Path],
+    pages: Iterable[tuple[images.MeasuredPage, Path]],
     ch_edit: edit.Edit,
     layout: SeriesLayout,
+    *,
+    each: RowScan,
 ) -> ChapterPlan:
     """Build the ChapterPlan of 1 chapter.
 
-    measured: images.measure_pages of the download; files: its pages' extracted files (pages.extract_members), in the
-    same order; ch_edit: its `edit.Edit`; layout: the series' SeriesLayout. Raises NeedsHuman (an EXIF rotation,
-    a strip/split edit that removes every row) and EditError. Route and outcomes are set after, by routes: they depend
-    on the volume cover's AVIF encode; the quality is set by the caller once calibration chose it.
+    pages: the download's pages in order, each as images.measure_pages measured it and its extracted file
+    (pages.extract_members); ch_edit: its `edit.Edit`; layout: the series' SeriesLayout; each: runs the
+    scan of a strip's rows. Raises NeedsHuman (an EXIF rotation, a strip/split edit that removes every row) and
+    EditError. Route and outcomes are set after, by routes: they depend on the volume cover's AVIF encode; the quality
+    is set by the caller once calibration chose it.
     """
-    paired = [(page_entry(p, Path(f)), Path(f)) for p, f in zip(measured, files, strict=True)]
-    return _build_plan(name, paired, measured, ch_edit, layout)
+    return _build_plan(name, [(p, page_entry(p, f), f) for p, f in pages], ch_edit, layout, each)
 
 
 def build_from_members(
     name: str,
-    measured: Sequence[images.MeasuredPage],
-    files_and_data: Sequence[tuple[Path, bytes]],
+    pages: Iterable[tuple[images.MeasuredPage, Path, bytes]],
     ch_edit: edit.Edit,
     layout: SeriesLayout,
+    *,
+    each: RowScan,
 ) -> ChapterPlan:
-    """Build the ChapterPlan of 1 chapter using in-memory page bytes instead of re-reading extracted files."""
-    paired = [(page_entry(p, Path(f), data=raw), Path(f)) for p, (f, raw) in zip(measured, files_and_data, strict=True)]
-    return _build_plan(name, paired, measured, ch_edit, layout)
+    """Build the ChapterPlan of 1 chapter as `build`, from its pages' bytes in memory instead of their files'."""
+    return _build_plan(name, [(p, page_entry(p, f, data=raw), f) for p, f, raw in pages], ch_edit, layout, each)
 
 
 def edit_renders(edits: PlannedEdits) -> bool:
@@ -900,7 +914,7 @@ def reshaped(pages: Sequence[images.MeasuredPage], ch_edit: edit.Edit, page_aspe
         }
         for p in pages
     ]
-    planned = _edits_from_ops(entries, ch_edit, SeriesLayout("pages", page_aspect), [])
+    planned = _edits_from_ops(entries, ch_edit, SeriesLayout("pages", page_aspect), [], map)
     split = planned["split"]
     if split is None:
         return len(planned["join"])

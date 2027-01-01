@@ -138,7 +138,7 @@ def test_pages_merge_chains_surviving_slices_exactly(tmp_path):
     )
     p = ch.plan(e, layout="pages")
     assert len(p.render) == 2
-    rendered = image.render(p, ch.x, ch.rendered_dir)
+    rendered = image.render(p, ch.x, ch.rendered_dir, runs=1, each=map)
     want_0 = _stripe_img([(6, (20, 40, 60)), (6, (60, 40, 20)), (5, (100, 120, 140)), (5, (160, 180, 200))])
     assert np.array_equal(_arr(rendered[0]), np.asarray(want_0))
     assert np.array_equal(_arr(rendered[1]), np.asarray(p3))
@@ -205,7 +205,7 @@ def test_pages_divide_resliced_intersects_original_cuts_and_drops_empty_slice(tm
     assert p.edits["split"] is not None
     assert p.edits["split"]["resliced"] == 3
     assert p.edits["split"]["cuts"] == [0, 30, 70]
-    rendered = image.render(p, ch.x, ch.rendered_dir)
+    rendered = image.render(p, ch.x, ch.rendered_dir, runs=1, each=map)
     assert len(rendered) == 2
     assert np.array_equal(_arr(rendered[0]), np.asarray(_stripe_img([(20, (10, 20, 200)), (10, (20, 200, 20))])))
     assert np.array_equal(_arr(rendered[1]), np.asarray(_stripe_img([(40, (200, 20, 20))])))
@@ -258,7 +258,7 @@ def test_pages_divide_resliced_with_remove_page_keeps_remaining_slices(tmp_path)
     assert [d["page"] for d in p.edits["drop"]] == ["001.png"]
     assert p.edits["split"] is not None
     assert p.edits["split"]["cuts"] == [0, 30, 70]
-    rendered = image.render(p, ch.x, ch.rendered_dir)
+    rendered = image.render(p, ch.x, ch.rendered_dir, runs=1, each=map)
     assert np.array_equal(_arr(rendered[0]), np.asarray(_stripe_img([(30, (20, 120, 220))], width=20)))
     assert np.array_equal(_arr(rendered[1]), np.asarray(_stripe_img([(40, (80, 200, 80))], width=20)))
     assert plan.reshaped(ch.measured, e, None) == 0
@@ -306,7 +306,9 @@ def test_mixed_width_proportional_scaling_on_strip_and_resliced(tmp_path):
     p_s = ch_s.plan(e_s, layout="strip")
     assert p_s.edits["strip"] is not None
     assert p_s.edits["strip"]["kept"] == [(40, 200)]
-    got_s = np.concatenate([_arr(path) for path in image.render(p_s, ch_s.x, ch_s.rendered_dir)], axis=0)
+    got_s = np.concatenate(
+        [_arr(path) for path in image.render(p_s, ch_s.x, ch_s.rendered_dir, runs=1, each=map)], axis=0
+    )
     assert got_s.shape == (160, 40, 3)
     assert np.array_equal(got_s[:40], np.full((40, 40, 3), (10, 100, 200), dtype=np.uint8))
     assert np.array_equal(got_s[40:], np.full((120, 40, 3), (20, 200, 80), dtype=np.uint8))
@@ -320,7 +322,7 @@ def test_mixed_width_proportional_scaling_on_strip_and_resliced(tmp_path):
     p_r = ch_r.plan(e_r, layout="pages")
     assert p_r.edits["split"] is not None
     assert p_r.edits["split"]["cuts"] == [0, 60, 160]
-    rendered_r = image.render(p_r, ch_r.x, ch_r.rendered_dir)
+    rendered_r = image.render(p_r, ch_r.x, ch_r.rendered_dir, runs=1, each=map)
     assert np.array_equal(
         _arr(rendered_r[0]), np.asarray(_stripe_img([(40, (10, 100, 200)), (20, (20, 200, 80))], width=40))
     )
@@ -510,7 +512,7 @@ def test_pages_divide_restitched_renders_cuts_and_checks_end(tmp_path):
     assert p.edits["split"].get("restitched") is True
     assert p.edits["split"]["cuts"] == [0, 55, 110]
     assert plan.reshaped(ch.measured, e, None) == 1
-    rendered = image.render(p, ch.x, ch.rendered_dir)
+    rendered = image.render(p, ch.x, ch.rendered_dir, runs=1, each=map)
     assert len(rendered) == 2
     assert _arr(rendered[0]).shape[0] == 55
     assert _arr(rendered[1]).shape[0] == 55

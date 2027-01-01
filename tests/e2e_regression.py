@@ -68,6 +68,7 @@ from manga_pipeline.junk import (
 )
 from manga_pipeline.metadata import human as metadata_human
 from manga_pipeline.metadata import ids as metadata_ids
+from manga_pipeline.stages import convert as convert_stage
 from scripts import archive_regression_packs as archiver
 from scripts import junk_journal
 
@@ -595,6 +596,7 @@ def _fast_convert_patch() -> Generator[None]:
     try:
         yield
     finally:
+        convert_stage.close_pool()
         convert_tools.run = orig_run
         convert_image.pool = orig_pool
         convert_vship.Scorer = orig_scorer

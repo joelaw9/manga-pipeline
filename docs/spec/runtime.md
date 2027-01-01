@@ -61,7 +61,7 @@ The merged per-machine settings are checked, so a key may be left out of `config
 | `notify.discord_webhook` | secret | the Discord webhook the reports go to (SPEC "Needs human"); null = Discord off (secret: null in the example; set `MANGA_PIPELINE_NOTIFY_DISCORD_WEBHOOK`) |
 | `tools.avifenc`, `tools.jpegtran`, `tools.oxipng` | `config.yaml` | the image tools' executables, per machine (relative = project root); nothing is searched on `PATH` (SPEC "Conversion") |
 | `tools.vship` | `config.yaml` | the Vship scorer library (`libvship.so`, or the Windows DLL), per machine |
-| `convert.workers` | `config.yaml` | processes that encode and decode one chapter's pages; threads on which `junk cut` and `junk blank` read a series' files |
+| `convert.workers` | `config.yaml` | processes that render, scan, encode and decode a chapter's pages, kept until the run's process ends; threads on which `junk cut` and `junk blank` read a series' files |
 | `convert.min_scratch_free_mb` | `config.yaml` | free space (MiB) on `paths.scratch`'s drive below which `process` does not run |
 | `sources.ranking` | database | Suwayomi source display names (`"<name> (<LANG>)"`) a bad download is re-downloaded from, best first (SPEC "Bad downloads") |
 | `sources.download_timeout_hours` | database | hours a queued re-download may take before the next source is tried |

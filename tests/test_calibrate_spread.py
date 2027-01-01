@@ -7,7 +7,6 @@ scorer are the fakes.
 
 import errno
 import json
-from concurrent.futures import Future
 from contextlib import closing
 from pathlib import Path
 
@@ -233,10 +232,10 @@ def test_a_re_sliced_page_file_is_planned_split_as_junk_would(site, monkeypatch)
     planned = []
     build = plan.build
 
-    def recorded(name, measured, files, edit, layout):
+    def recorded(name, measured_files, edit, layout, *, each):
         div = next((op for op in edit["ops"] if op["op"] == "divide"), None)
         planned.append((name, div is not None, None if div is None else div["pages"]))
-        return build(name, measured, files, edit, layout)
+        return build(name, measured_files, edit, layout, each=each)
 
     monkeypatch.setattr(plan, "build", recorded)
     assert site.main() == 0
@@ -266,11 +265,11 @@ def test_a_picked_file_that_cannot_be_rendered_is_replaced_by_another(site, monk
         site.file(series_id, n, pages(8, seed=n))
     render = image.render
 
-    def render_or_fail(chapter_plan, x_dir, out_dir):
+    def render_or_fail(chapter_plan, x_dir, out_dir, **how):
         if chapter_plan.name == "Ch 1.cbz":
             msg = "image file is truncated"  # Pillow's: an OSError with no errno, the file's fault
             raise OSError(msg)
-        return render(chapter_plan, x_dir, out_dir)
+        return render(chapter_plan, x_dir, out_dir, **how)
 
     monkeypatch.setattr(image, "render", render_or_fail)
     assert site.main() == 0
@@ -286,11 +285,11 @@ def test_a_machine_error_on_a_file_fails_its_series_and_the_run_goes_on(site, mo
             site.file(series_id, n, pages(8, seed=series_id * 10 + n))
     render = image.render
 
-    def render_or_deny(chapter_plan, x_dir, out_dir):
+    def render_or_deny(chapter_plan, x_dir, out_dir, **how):
         if f"s{denied}" in Path(x_dir).parts:
             msg = "scratch denied"
             raise OSError(errno.EACCES, msg)
-        return render(chapter_plan, x_dir, out_dir)
+        return render(chapter_plan, x_dir, out_dir, **how)
 
     monkeypatch.setattr(image, "render", render_or_deny)
     assert site.main() == 0
@@ -330,15 +329,6 @@ def test_2_groups_of_20_or_more_are_probed_in_1_call_per_file(site, monkeypatch)
     rows = site.groups(series_id)
     assert (rows["gray"]["q"], rows["colour"]["q"]) == (60, 60), "21 units each: both probed"
     assert calls == [14, 14, 14], "1 probe per picked file, both groups' units in it"
-
-
-@budget(load="pure")
-def test_results_cancels_the_queued_jobs_when_one_fails():
-    failed, queued = Future(), Future()
-    failed.set_exception(ValueError("broken"))
-    with pytest.raises(ValueError, match="broken"):
-        calibration_spread.results([failed, queued])
-    assert queued.cancelled(), "the queued job is cancelled, not left to run"
 
 
 @budget(load="pool", seconds=20)
