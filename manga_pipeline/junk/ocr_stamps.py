@@ -1,14 +1,15 @@
 """Deterministic cross-series OCR-anchored stamp inpainting (SPEC "Junk decisions").
 
 Matches 21 scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
-building filled-pill masks, per-site shapes for `lua`, `luascans`, `violet`, `rinkocomics`, or sparse per-line dilated
-masks, ready for LaMa ONNX inpainting.
+building filled-pill masks, per-site shapes (`StampShape`), or sparse per-line dilated masks, ready for LaMa ONNX
+inpainting.
 
 Pill profiles scale padding, or their shape's outline and clearance, from anchor character width
-(`cw = (ax1 - ax0) / max(1, len(norm))`) with an 8 px minimum LaMa clearance floor; `asura` selects icon side from
-left/right Sobel gradient density on the native page. An anchor touching an existing overlay is painted already and
-skipped. A profile's banner lines join the address when they stand above it within `BANNER_V_GAP`; a banner read whole
-has the wider caps `outcome.EXACT_MAX_W_FRAC` and `BANNER_MAX_AREA_FRAC`, one read in part is refused.
+(`cw = (ax1 - ax0) / max(1, len(norm))`) with an 8 px minimum LaMa clearance floor; `asura` turns its shape to the
+logo's side, read from the native page, and takes a tighter one for its purple bar. An anchor touching an existing
+overlay is painted already and skipped. A profile's banner lines join the address when they stand above it within
+`BANNER_V_GAP`; a banner read whole has the wider caps `outcome.EXACT_MAX_W_FRAC` and `BANNER_MAX_AREA_FRAC`, one read
+in part is refused.
 All-or-nothing refusal per unit: refuses the entire unit if any other anchor splits across pages (including
 <20% slivers via `canvas.box_to_pages(..., min_share=0.0)`), any padded or shaped stamp crosses onto a neighboring page
 (the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
@@ -45,6 +46,14 @@ _ASURA_BAND_PAD_CW = 0.8
 _ASURA_GRAD_THRESHOLD = 60.0
 _ASURA_SIDE_RATIO = 2.5
 _ASURA_MIN_ZONE_PX = 4
+# The bar shows above and below the letters between these distances from the address's middle row, in character widths.
+_ASURA_BAR_ROWS_CW = (1.15, 1.4)
+_ASURA_BAR_SHARE_MIN = 0.35
+# The bar's logo stands between these distances from the address's end.
+_ASURA_BAR_LOGO_CW = (0.9, 3.0)
+_ASURA_LOGO_SHARE_MIN = 0.1
+# How far red and blue both stand above green in a purple pixel.
+_ASURA_PURPLE = 20
 MAX_STAMP_W_FRAC = 0.55
 MAX_STAMP_H_FRAC = 0.25
 MAX_STAMP_AREA_FRAC = 0.10
@@ -79,6 +88,9 @@ class StampProfile:
     None refuses an anchor whose clearance crosses the seam.
     `shape` (pill mode): the site mark's own outline, painted instead of the padded box; `anchor` then names the group
     `site`, the site's name in the address.
+    `asura_bar`: the logo stands at either end of the address, so the shape is drawn as it is, mirrored about the
+    address's middle, or both ways when the page does not tell. This one is drawn for a plate that is clearly the purple
+    bar (`_asura_bar_side`), `shape` for any other (`_detect_asura_side`).
     `banner`: the other lines of the site's banner, their middle above the address's box. All of them are painted with
     it, or nothing is.
     """
@@ -91,8 +103,8 @@ class StampProfile:
     pad_r: float = 0.0
     pad_t: float = 0.0
     pad_b: float = 0.0
-    asura_icon_side: bool = False
     shape: StampShape | None = None
+    asura_bar: StampShape | None = None
     seam_rows: int | None = None
     banner: tuple[re.Pattern[str], ...] = ()
     companion_v_gap: float = COMPANION_V_GAP
@@ -105,16 +117,28 @@ PROFILES: tuple[StampProfile, ...] = (
     StampProfile(
         name="asura",
         anchor=re.compile(
-            r"^[\W_]*(?:https?://)?(?:www\.)?asura(?:(?:scans|comic)\.(?:com|net|gg|org)|\.gg)[\W_]*$",
+            r"^[\W_]*(?:https?://)?(?:www\.)?(?P<site>asura)(?:(?:scans|comic)\.(?:com|net|gg|org)|\.gg)[\W_]*$",
             re.IGNORECASE,
         ),
         companions=(),
         mode="pill",
-        pad_l=6.2,
-        pad_r=2.5,
-        pad_t=1.6,
-        pad_b=1.6,
-        asura_icon_side=True,
+        # Holds both plates in use: a purple bar with a small logo, and a taller grey arrow with a large one.
+        shape=StampShape(
+            line_h=2.6,
+            clear=0.5,
+            outline=(
+                ((-4.9, 0), (-2.35, -2.4), (0.2, 0), (-2.35, 2.4)),
+                ((-2.35, -1.95), (13.4, -1.95), (15, -1.5), (15.6, 0), (15, 1.5), (13.4, 1.95), (-2.35, 1.95)),
+            ),
+        ),
+        asura_bar=StampShape(
+            line_h=2.6,
+            clear=0.5,
+            outline=(
+                ((-3.4, 0), (-1.85, -1.7), (-0.3, 0), (-1.85, 1.7)),
+                ((-1.85, -1.55), (14.9, -1.55), (14.9, 1.55), (-1.85, 1.55)),
+            ),
+        ),
     ),
     StampProfile(
         name="lua",
@@ -170,18 +194,24 @@ PROFILES: tuple[StampProfile, ...] = (
     ),
     StampProfile(
         name="madara",
-        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?madarascans\.com[\W_]*$", re.IGNORECASE),
+        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?(?P<site>madarascans)\.com[\W_]*$", re.IGNORECASE),
         companions=(re.compile(r"^read\s+(?:only\s+)?at:?$", re.IGNORECASE),),
         mode="pill",
-        pad_l=9.8,
-        pad_r=2.8,
-        pad_t=4.2,
-        pad_b=3.0,
+        # Holds both plates in use, whose round logos stand 1 character width apart.
+        shape=StampShape(
+            line_h=1.5,
+            clear=0.5,
+            outline=(
+                _ring(-4.15, -0.7, 4.1),
+                _ring(-5.2, -0.45, 4.2),
+                ((-4.15, -3.25), (15.3, -3.25), (17.2, -1.8), (17.2, 0.3), (15.3, 1.8), (-4.15, 1.8)),
+            ),
+        ),
     ),
     StampProfile(
         name="drake",
         anchor=re.compile(
-            r"^[\W_]*(?:(?:read\s+at|at|website)\s*)?(?:https?://)?(?:www\.)?drakescans[.,:]?com[\W_]*$",
+            r"^[\W_]*(?:(?:read\s+at|at|website)\s*)?(?:https?://)?(?:www\.)?(?P<site>drakescans)[.,:]?com[\W_]*$",
             re.IGNORECASE,
         ),
         companions=(
@@ -189,10 +219,22 @@ PROFILES: tuple[StampProfile, ...] = (
             re.compile(r"^to\s+support\s+us!?$", re.IGNORECASE),
         ),
         mode="pill",
-        pad_l=5.0,
-        pad_r=1.0,
-        pad_t=1.6,
-        pad_b=0.8,
+        shape=StampShape(
+            line_h=2.2,
+            clear=0.3,
+            outline=(
+                (
+                    (-3.7, -0.5),
+                    (-2.1, -1.85),
+                    (8.1, -1.85),
+                    (8.7, -2.3),
+                    (14.7, -2.3),
+                    (14.7, 1),
+                    (13.9, 1.7),
+                    (-3.7, 1.7),
+                ),
+            ),
+        ),
     ),
     StampProfile(
         name="likemanga",
@@ -269,13 +311,14 @@ PROFILES: tuple[StampProfile, ...] = (
     ),
     StampProfile(
         name="artlapsa",
-        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?artlapsa[.,:]?com[\W_]*$", re.IGNORECASE),
+        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?(?P<site>artlapsa)[.,:]?com[\W_]*$", re.IGNORECASE),
         companions=(),
         mode="pill",
-        pad_l=5.2,
-        pad_r=0.8,
-        pad_t=2.0,
-        pad_b=1.5,
+        shape=StampShape(
+            line_h=2.2,
+            clear=0.3,
+            outline=(_ring(-2, 0.12, 2.1), ((0, -1), (11.8, -1), (11.8, 0.9), (0, 0.9))),
+        ),
     ),
     StampProfile(
         name="rinkocomics",
@@ -305,15 +348,30 @@ PROFILES: tuple[StampProfile, ...] = (
     StampProfile(
         name="nightscans",
         anchor=re.compile(
-            r"^[\W_]*(?:(?:read\s+at|from)[:\s]+)?(?:https?://)?(?:www\.)?night-?scans[.,:]?(?:org|com|net)[\W_]*$",
+            r"^[\W_]*(?:(?:read\s+at|from)[:\s]+)?(?:https?://)?(?:www\.)?(?P<site>night-?scans)[.,:]?(?:org|com|net)[\W_]*$",
             re.IGNORECASE,
         ),
         companions=(re.compile(r"^read\s+at:?$", re.IGNORECASE),),
         mode="pill",
-        pad_l=6.8,
-        pad_r=3.5,
-        pad_t=2.5,
-        pad_b=2.0,
+        # Holds the 3 plates in use: 2 arrows, and a bar with `READ AT` above the address.
+        shape=StampShape(
+            line_h=2.4,
+            clear=0.5,
+            outline=(
+                _ring(-3.2, 0, 2.7),
+                (
+                    (-3.2, -2.6),
+                    (-1.5, -2.6),
+                    (0, -2.3),
+                    (14.6, -2.3),
+                    (16.5, -1.5),
+                    (17.7, 0),
+                    (16.5, 1.5),
+                    (14.6, 1.75),
+                    (-3.2, 1.75),
+                ),
+            ),
+        ),
     ),
     StampProfile(
         name="bibimanga",
@@ -538,25 +596,45 @@ def _detect_asura_side(
     return "both"
 
 
-def _anchor_pad(
-    anchor: _NativeBox,
-    profile: StampProfile,
-    lp: canvas.CanvasPage,
-    native_cache: dict[str, Image.Image] | None,
-) -> tuple[float, float, float, float]:
-    cw = _char_width(anchor)
-    if profile.asura_icon_side:
-        side = _detect_asura_side(lp, anchor.box, cw, native_cache)
-        if side == "right":
-            pl, pr = profile.pad_r, profile.pad_l
-        elif side == "both":
-            pl, pr = profile.pad_l, profile.pad_l
-        else:
-            pl, pr = profile.pad_l, profile.pad_r
-    else:
-        pl, pr = profile.pad_l, profile.pad_r
-    floor = float(MIN_PAD_PX)
-    return max(floor, pl * cw), max(floor, pr * cw), max(floor, profile.pad_t * cw), max(floor, profile.pad_b * cw)
+def _purple_share(page: Image.Image, x0: float, y0: float, x1: float, y1: float) -> float:
+    """Return the purple share of the part of a rectangle that lies on the page; 0 when none does."""
+    left, top = max(0, round(x0)), max(0, round(y0))
+    right, bottom = min(page.width, round(x1)), min(page.height, round(y1))
+    if right <= left or bottom <= top:
+        return 0.0
+    rgb = np.asarray(page.crop((left, top, right, bottom)).convert("RGB"), dtype=np.int16)
+    return float((np.minimum(rgb[..., 0], rgb[..., 2]) - rgb[..., 1] > _ASURA_PURPLE).mean())
+
+
+def _asura_bar_side(page: Image.Image, box: images.Box, cw: float) -> Literal["left", "right", "both"] | None:
+    """Return the side of the purple bar's logo, or None for another plate.
+
+    The bar is purple both above and below the letters, where the other plate is grey, and so is its logo past the
+    plate's end; `both` when neither end is clearly the more purple.
+    """
+    x0, y0, x1, y1 = box
+    middle = (y0 + y1) / 2
+    near, far = (d * cw for d in _ASURA_BAR_ROWS_CW)
+    above = _purple_share(page, x0, middle - far, x1, middle - near)
+    below = _purple_share(page, x0, middle + near, x1, middle + far)
+    if min(above, below) < _ASURA_BAR_SHARE_MIN:
+        return None
+    inner, outer = (d * cw for d in _ASURA_BAR_LOGO_CW)
+    left = _purple_share(page, x0 - outer, middle - near, x0 - inner, middle + near)
+    right = _purple_share(page, x1 + inner, middle - near, x1 + outer, middle + near)
+    if max(left, right) < _ASURA_LOGO_SHARE_MIN or max(left, right) < 2 * min(left, right):
+        return "both"
+    return "left" if left > right else "right"
+
+
+def _anchor_pad(anchor: _NativeBox, profile: StampProfile) -> tuple[float, float, float, float]:
+    cw, floor = _char_width(anchor), float(MIN_PAD_PX)
+    return (
+        max(floor, profile.pad_l * cw),
+        max(floor, profile.pad_r * cw),
+        max(floor, profile.pad_t * cw),
+        max(floor, profile.pad_b * cw),
+    )
 
 
 def _plain_share_of(page: Image.Image, box: images.Box) -> float:
@@ -593,22 +671,30 @@ def _grown(box: images.Box, px: int) -> images.Box:
 
 
 def _draw_shape(
-    anchor: _NativeBox, companions: Sequence[_NativeBox], profile: StampProfile, shape: StampShape
+    anchor: _NativeBox,
+    companions: Sequence[_NativeBox],
+    profile: StampProfile,
+    shape: StampShape,
+    side: Literal["left", "right", "both"],
 ) -> tuple[images.Box, NDArray[np.bool_]]:
     """Return the mark's box in page coordinates, which may reach past the page, and its mask over that box.
 
     An address box taller than a level one is a tilted stamp: its outline grows up and down by the difference.
+    `side` is the logo's: an outline is drawn with its logo at the left, and for the right mirrored about the address.
     """
     site = profile.anchor.match(anchor.norm)
     if site is None:
         msg = f"{anchor.norm!r} is no {profile.name} address"
         raise ValueError(msg)
-    ax0, ay0, _, ay1 = anchor.box
+    ax0, ay0, ax1, ay1 = anchor.box
     cw = _char_width(anchor)
     x, y = ax0 + site.start("site") * cw, (ay0 + ay1) / 2
     clear = round(max(MIN_PAD_PX, shape.clear * cw))
     tilt = max(0, round(ay1 - ay0 - shape.line_h * cw))
-    polygons = [np.rint([(x + px * cw, y + py * cw) for px, py in poly]).astype(np.int32) for poly in shape.outline]
+    outline = [[(x + px * cw, y + py * cw) for px, py in poly] for poly in shape.outline]
+    turned = [[(ax0 + ax1 - px, py) for px, py in poly] for poly in outline]
+    drawn_sides = {"left": outline, "right": turned, "both": outline + turned}[side]
+    polygons = [np.rint(poly).astype(np.int32) for poly in drawn_sides]
     boxes = [_grown(anchor.box, clear), *(_grown(comp.box, LINE_DILATE_PX) for comp in companions)]
     points = np.vstack(polygons)
     left, top = (int(v) for v in points.min(axis=0))
@@ -656,8 +742,16 @@ def _build_pill_geometry(
     if (ax1 - ax0) < (ay1 - ay0):
         return f"{profile.name} anchor is rotated vertically"
     if profile.shape is not None:
-        return _cut_to_page(profile.name, *_draw_shape(anchor, companions, profile, profile.shape), bounds)
-    pad_l, pad_r, pad_t, pad_b = _anchor_pad(anchor, profile, ctx.cv.pages[anchor.pos], ctx.native_cache)
+        shape, side = profile.shape, "left"
+        if profile.asura_bar is not None:
+            lp, cw = ctx.cv.pages[anchor.pos], _char_width(anchor)
+            bar_side = _asura_bar_side(_native_page(lp, ctx.native_cache), anchor.box, cw)
+            if bar_side is not None:
+                shape, side = profile.asura_bar, bar_side
+            else:
+                side = _detect_asura_side(lp, anchor.box, cw, ctx.native_cache)
+        return _cut_to_page(profile.name, *_draw_shape(anchor, companions, profile, shape, side), bounds)
+    pad_l, pad_r, pad_t, pad_b = _anchor_pad(anchor, profile)
     raw_y0 = ay0 - pad_t
     raw_y1 = ay1 + pad_b
     if (raw_y0 < 0 and has_prev_page) or (raw_y1 > page_h and has_next_page):

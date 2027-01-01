@@ -65,9 +65,9 @@ def _ctx(
 @pytest.mark.parametrize(
     ("profile", "boxes", "mask_is_full"),
     [
-        ("asura", [((4, 100, 180, 134), "ASURACOMIC.NET")], True),
-        ("asura", [((400, 100, 580, 134), "asurascans.com")], True),
-        ("asura", [((300, 100, 460, 132), "ASURA.GG")], True),
+        ("asura", [((4, 100, 180, 134), "ASURACOMIC.NET")], False),
+        ("asura", [((400, 100, 580, 134), "asurascans.com")], False),
+        ("asura", [((300, 100, 428, 132), "ASURA.GG")], False),
         ("lua", [((400, 110, 580, 140), "LUACOMIC.NET"), ((420, 82, 510, 104), "READ AT")], False),
         ("luascans", [((400, 110, 580, 140), "LUASCANS.COM"), ((420, 82, 510, 104), "READ AT")], False),
         (
@@ -80,8 +80,8 @@ def _ctx(
             [((380, 120, 580, 152), "VIOLETSCANS.COM"), ((370, 96, 590, 122), "READ THIS SERIES ONLY AT:")],
             False,
         ),
-        ("madara", [((380, 120, 580, 152), "madarascans.com")], True),
-        ("madara", [((380, 120, 580, 152), "madarascans.com"), ((395, 96, 550, 114), "READ ONLY AT")], True),
+        ("madara", [((380, 120, 580, 152), "madarascans.com")], False),
+        ("madara", [((380, 120, 580, 152), "madarascans.com"), ((395, 96, 550, 114), "READ ONLY AT")], False),
         (
             "drake",
             [
@@ -89,14 +89,14 @@ def _ctx(
                 ((300, 68, 410, 94), "READ AT"),
                 ((290, 138, 480, 162), "TO SUPPORT US!"),
             ],
-            True,
+            False,
         ),
         ("likemanga", [((300, 100, 520, 132), "likemanga.io")], True),
         ("likemanga", [((300, 100, 520, 132), "ljkemanga.jo")], True),
         ("likemanga", [((300, 100, 520, 132), "likemanga ink")], True),
         ("violet", [((380, 120, 580, 152), "wwww.violetscans.org")], False),
-        ("drake", [((260, 100, 520, 132), "website drakescans.com")], True),
-        ("drake", [((260, 100, 520, 132), "at drakescans,com")], True),
+        ("drake", [((260, 100, 520, 132), "website drakescans.com")], False),
+        ("drake", [((260, 100, 520, 132), "at drakescans,com")], False),
         ("lua", [((400, 110, 580, 140), "LUACOMIC.ORG")], False),
         ("mangastic", [((300, 100, 520, 132), "mangastic9.com"), ((320, 72, 410, 94), "READ AT")], False),
         ("mangastic", [((300, 100, 520, 132), "Read at MANGASTIC9COM")], True),
@@ -116,10 +116,10 @@ def _ctx(
         ("mgread", [((300, 100, 520, 132), "mgread.io")], True),
         ("mgread", [((300, 100, 520, 132), "mgread.com")], True),
         ("acloudmerge", [((300, 100, 520, 132), "acloudmerge.com")], True),
-        ("artlapsa", [((300, 100, 480, 126), "artlapsa.com")], True),
+        ("artlapsa", [((300, 100, 480, 126), "artlapsa.com")], False),
         ("rinkocomics", [((300, 100, 480, 126), "rinkocomics.com")], False),
         ("asmotoon", [((300, 100, 500, 128), "asmotoon.com"), ((320, 72, 410, 94), "READ AT:")], True),
-        ("nightscans", [((300, 100, 500, 128), "from: night-scans.org"), ((320, 72, 410, 94), "READ AT")], True),
+        ("nightscans", [((300, 100, 500, 128), "from: night-scans.org"), ((320, 72, 410, 94), "READ AT")], False),
         ("bibimanga", [((380, 260, 484, 276), "bibimanga.com"), ((380, 222, 484, 238), "BiBiManga")], True),
         ("valir", [((300, 100, 440, 126), "VALIRSCANS.COM")], True),
         ("valir", [((300, 100, 440, 126), "https://valirscans,com")], True),
@@ -227,10 +227,10 @@ def test_might_contain_stamp_needs_a_whole_stamp_line(text: str, *, expect: bool
         "zero-gradient-both-sides",
     ],
 )
-def test_asura_icon_side_detection_and_symmetric_fallback(
+def test_asura_shape_is_drawn_to_the_logos_side_or_to_both(
     tmp_path: Path, anchor_box: images.Box, stripe_side: str, expect: str
 ):
-    """Asura picks icon side from Sobel stroke density, falling back to symmetric on ties."""
+    """The side with the more drawn strokes is the logo's; the shape is drawn both ways when neither is clearly so."""
     arr = np.full((600, 800, 3), 255, dtype=np.uint8)
     # Draw a textured panel well below the anchor band so segment_chapter emits a unit on pages layout.
     rng = np.random.default_rng(7)
@@ -250,7 +250,7 @@ def test_asura_icon_side_detection_and_symmetric_fallback(
     pad_l = ax0 - m.box[0]
     pad_r = m.box[2] - ax1
     if expect == "flush":
-        assert m.box == (0, 79, 258, 155), "the left pad stops at the page's edge, the right one holds an icon"
+        assert m.box == (0, 78, 251, 157), "the left logo is cut at the page's edge, the right one is whole"
     elif expect == "right":
         assert pad_r > pad_l
     elif expect == "left":
@@ -258,6 +258,41 @@ def test_asura_icon_side_detection_and_symmetric_fallback(
     else:
         assert abs(pad_l - pad_r) <= 1
     assert seg.cv.pages[0]["path"] in cache
+
+
+_ASURA_LINE: images.Box = (300, 300, 482, 332)  # 13 px a character
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("logo", "colour", "strokes", "op_box"),
+    [
+        ("left", (110, 40, 170), False, (248, 286, 503, 347)),
+        ("right", (110, 40, 170), False, (280, 286, 535, 347)),
+        ("right", (110, 40, 170), True, (280, 286, 535, 347)),
+        ("", (110, 40, 170), False, (248, 286, 535, 347)),
+        ("left", (70, 70, 75), False, (228, 277, 512, 356)),
+    ],
+    ids=["bar-left", "bar-right", "bar-right-beside-drawn-strokes", "bar-with-no-clear-logo", "grey-arrow"],
+)
+def test_asura_plate_colour_picks_the_shape_and_a_bars_side(
+    tmp_path: Path, logo: str, colour: tuple[int, int, int], op_box: images.Box, *, strokes: bool
+):
+    """A plate purple above and below the letters has the bar's shape and its purple logo's side, strokes or not."""
+    arr = np.full((700, 800, 3), 255, dtype=np.uint8)
+    arr[450:650, 50:750] = np.random.default_rng(7).integers(40, 200, size=(200, 700, 3), dtype=np.uint8)
+    x0, y0, x1, y1 = _ASURA_LINE
+    arr[y0 - 4 : y1 + 4, x0 - 6 : x1 + 6] = colour
+    _draw_stripes(arr, x0, y0 + 4, x1, y1 - 4)
+    for side, lx0, lx1 in (("left", x0 - 44, x0 - 4), ("right", x1 + 4, x1 + 44)):
+        if logo == side:
+            arr[y0 - 4 : y1 + 4, lx0:lx1] = colour
+            _draw_stripes(arr, lx0, y0, lx1, y1)
+    if strokes:
+        _draw_stripes(arr, x0 - 74, y0 - 6, x0 - 30, y1 + 6)
+    seg = _make_seg_arr(tmp_path, arr, layout="pages")
+    (m,) = ocr_stamps.find_stamps(seg.cv, seg.units[0], [(_ASURA_LINE, "ASURASCANS.COM")], _ctx()).matches
+    assert m.box == op_box
 
 
 @budget(load="fs")
@@ -273,8 +308,8 @@ def test_asura_unreadable_page_raises_without_silent_fallback(tmp_path: Path):
 def test_cw_invariance_and_thin_bh_madara_companion(tmp_path: Path):
     """Pill padding stays invariant when OCR bh doubles for equal aw; thin-bh madara still joins READ ONLY AT."""
     seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
-    thin = ocr_stamps.find_stamps(seg.cv, seg.units[0], [((300, 200, 500, 220), "MADARASCANS.COM")], _ctx())
-    tall = ocr_stamps.find_stamps(seg.cv, seg.units[0], [((300, 200, 500, 240), "MADARASCANS.COM")], _ctx())
+    thin = ocr_stamps.find_stamps(seg.cv, seg.units[0], [((300, 200, 500, 220), "VALIRSCANS.COM")], _ctx())
+    tall = ocr_stamps.find_stamps(seg.cv, seg.units[0], [((300, 200, 500, 240), "VALIRSCANS.COM")], _ctx())
     assert len(thin.matches) == 1
     assert len(tall.matches) == 1
     assert thin.matches[0].box[0] == tall.matches[0].box[0]
@@ -498,7 +533,7 @@ def test_refuses_cross_page_split_sliver_padded_seam_and_oversized_stamp(tmp_pat
     assert seam.refused is not None
     assert "page boundary" in seam.refused
 
-    huge = ocr_stamps.find_stamps(seg.cv, unit, [((50, 100, 750, 350), "madarascans.com")], _ctx())
+    huge = ocr_stamps.find_stamps(seg.cv, unit, [((50, 100, 750, 200), "valirscans.com")], _ctx())
     assert huge.matches == ()
     assert huge.refused is not None
     assert "cap" in huge.refused
@@ -708,6 +743,30 @@ _VIOLET_LINE = "READ THIS SERIES ONLY AT:"
             [],
             (537, 317, 800, 425),
         ),
+        (
+            (800, 910),
+            [((63, 452, 179, 466), "MADARASCANS.COM"), ((79, 443, 162, 457), "READ ONLY AT")],
+            [(5, 454), (36, 423), (36, 484), (195, 450), (185, 473)],
+            (0, 412, 205, 499),
+        ),
+        (
+            (800, 920),
+            [((148, 447, 391, 485), "DRAKESCANS.COM")],
+            [(90, 452), (90, 495), (303, 427), (402, 427), (386, 495)],
+            (76, 418, 412, 505),
+        ),
+        (
+            (800, 920),
+            [((196, 449, 358, 477), "NIGHTSCANS.ORG")],
+            [(131, 469), (157, 432), (168, 495), (387, 463), (362, 484)],
+            (120, 424, 410, 503),
+        ),
+        (
+            (1133, 965),
+            [((104, 468, 358, 510), "ARTLAPSA.COM")],
+            [(14, 499), (59, 445), (59, 537), (355, 472), (355, 505)],
+            (9, 439, 366, 545),
+        ),
     ],
     ids=[
         "lua",
@@ -718,6 +777,10 @@ _VIOLET_LINE = "READ THIS SERIES ONLY AT:"
         "violet-com-tilted",
         "lua-small",
         "rinkocomics-tall",
+        "madara",
+        "drake",
+        "nightscans",
+        "artlapsa",
     ],
 )
 def test_shape_mask_holds_the_mark_and_spares_the_corner_beside_its_logo(
@@ -764,6 +827,11 @@ def test_shape_is_placed_by_the_site_name_and_holds_the_whole_address(tmp_path: 
         ("luascans", "luascans.com"),
         ("violet", "violetscans.org"),
         ("rinkocomics", "rinkocomics.com"),
+        ("asura", "asurascans.com"),
+        ("madara", "madarascans.com"),
+        ("drake", "drakescans.com"),
+        ("nightscans", "nightscans.org"),
+        ("artlapsa", "artlapsa.com"),
     ],
 )
 def test_shape_that_crosses_onto_a_neighbour_page_is_refused(tmp_path: Path, profile: str, text: str):
