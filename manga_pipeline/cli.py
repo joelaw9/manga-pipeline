@@ -154,8 +154,9 @@ REMOVE_CHECKS = (*LOCKED_CHECKS, preflight.WORKFLOW_SETTINGS, preflight.SHARE_OW
 INSPECT_CHECKS = (*LOCKED_CHECKS, preflight.SCRATCH_SPACE)
 # junk sweep reads the published files on the share and extracts them into the scratch folder.
 SHARE_READ_CHECKS = (preflight.WORKFLOW_SETTINGS, preflight.SHARE_FOLDERS_PRESENT, preflight.SCRATCH_SPACE)
-# junk check also selects candidates (the word lists) and reads the series' override files.
-CHECK_CHECKS = (*SHARE_READ_CHECKS, preflight.JUNK_WORD_LISTS, preflight.NAMING_OVERRIDES)
+# junk check also selects candidates (the word lists), reads text again where a template covers part of a unit (OCR)
+# and reads the series' override files.
+CHECK_CHECKS = (*SHARE_READ_CHECKS, preflight.OCR_DEVICE, preflight.JUNK_WORD_LISTS, preflight.NAMING_OVERRIDES)
 # state version digests the program, the packages and the tools of this machine.
 VERSION_CHECKS = (preflight.PYTHON_VERSION, preflight.FREE_SPACE, preflight.IMAGE_TOOLS, preflight.SCORER)
 # watch takes no lock and touches no folder: it needs only the database and a webhook, so it still runs when every

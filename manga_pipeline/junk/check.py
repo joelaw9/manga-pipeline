@@ -2,8 +2,8 @@
 
 For each chapter at `junk` that is `needs_human`, `ready`, or waiting on `junk_decision`: checks its series state,
 override layout, current `scan` row, wait-over rule (`stages/junk.junk_decision_over`), and runs
-`runner.run_chapter(..., write_nothing=True)` from cached base-unit evidence against today's decisions. Read only:
-writes nothing and queues nothing.
+`runner.run_chapter(..., write_nothing=True)` from the stored evidence, with the text a template covers
+part of read again, against today's decisions. Read only: writes nothing and queues nothing.
 """
 
 import os
@@ -19,7 +19,8 @@ from manga_pipeline.stages import junk as junk_stage
 FOLDER = "junk-check"
 NOT_PREDICTED = (
     "not predicted: the junk stage's checks before the decide (renamed, put aside, open copy, library copy, notice"
-    " title), proposal-time sub-splitting, local ML gating (junk.ml_model), and the library copy check after it"
+    " title), proposal-time sub-splitting, picture matches of units read again, local ML gating (junk.ml_model), and"
+    " the library copy check after it"
 )
 
 CHAPTER = sql.SQL("""SELECT c.*, s.rules_key, s.status AS series_status, v.layout,
