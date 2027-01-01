@@ -1,13 +1,15 @@
 """Deterministic cross-series OCR-anchored stamp inpainting (SPEC "Junk decisions").
 
-Matches 19 compact scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
+Matches 21 scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
 building filled-pill masks, per-site shapes for `lua`, `luascans`, `violet`, `rinkocomics`, or sparse per-line dilated
 masks, ready for LaMa ONNX inpainting.
 
 Pill profiles scale padding, or their shape's outline and clearance, from anchor character width
 (`cw = (ax1 - ax0) / max(1, len(norm))`) with an 8 px minimum LaMa clearance floor; `asura` selects icon side from
 left/right Sobel gradient density on the native page. An anchor touching an existing overlay is painted already and
-skipped. All-or-nothing refusal per unit: refuses the entire unit if any other anchor splits across pages (including
+skipped. A profile's banner lines join the address when they stand above it within `BANNER_V_GAP`; a banner read whole
+has the wider caps `outcome.EXACT_MAX_W_FRAC` and `BANNER_MAX_AREA_FRAC`, one read in part is refused.
+All-or-nothing refusal per unit: refuses the entire unit if any other anchor splits across pages (including
 <20% slivers via `canvas.box_to_pages(..., min_share=0.0)`), any padded or shaped stamp crosses onto a neighboring page
 (the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
 (`ocr.text_hits(residual, 0, words)`), pure-junk domain, or unsuppressed promo phrase, any stamp overlaps a non-stamp
@@ -18,7 +20,7 @@ has drawn ink crossing its mask's edge on plain ground (`_ink_crosses_edge`).
 import math
 import re
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Literal, NamedTuple
 
 import cv2
@@ -35,6 +37,7 @@ MIN_PAD_PX = 8
 STORY_OCR_MARGIN = 4
 COMPANION_H_GAP = 0.5
 COMPANION_V_GAP = 1.2
+BANNER_V_GAP = 3.0
 _COMPANION_CW_FACTOR = 2.0
 _ASURA_ZONE_INNER_CW = 1.6
 _ASURA_ZONE_OUTER_CW = 5.0
@@ -45,6 +48,7 @@ _ASURA_MIN_ZONE_PX = 4
 MAX_STAMP_W_FRAC = 0.55
 MAX_STAMP_H_FRAC = 0.25
 MAX_STAMP_AREA_FRAC = 0.10
+BANNER_MAX_AREA_FRAC = 0.18
 _SEAM_PLAIN_MIN = 0.95
 
 
@@ -75,6 +79,7 @@ class StampProfile:
     None refuses an anchor whose clearance crosses the seam.
     `shape` (pill mode): the site mark's own outline, painted instead of the padded box; `anchor` then names the group
     `site`, the site's name in the address.
+    `banner`: the other lines of the site's banner, above its address; all of them are painted with it, or nothing is.
     """
 
     name: str
@@ -88,6 +93,7 @@ class StampProfile:
     asura_icon_side: bool = False
     shape: StampShape | None = None
     seam_rows: int | None = None
+    banner: tuple[re.Pattern[str], ...] = ()
     companion_v_gap: float = COMPANION_V_GAP
     max_w_frac: float = MAX_STAMP_W_FRAC
     max_h_frac: float = MAX_STAMP_H_FRAC
@@ -227,6 +233,14 @@ PROFILES: tuple[StampProfile, ...] = (
         ),
         companions=(re.compile(r"^read\s+(?:first\s+)?at:?$", re.IGNORECASE),),
         mode="lines",
+        # OCR loses spaces and adds marks between the words.
+        banner=(
+            re.compile(
+                r"^[\W_]*if\W*you\W*enjoyed\W*this\W*series\W*and\W*want\W*a[\W_]*$",
+                re.IGNORECASE,
+            ),
+            re.compile(r"^[\W_]*faster\W*release\W*please\W*read\W*on[\W_]*$", re.IGNORECASE),
+        ),
     ),
     StampProfile(
         name="manhuaga",
@@ -310,6 +324,26 @@ PROFILES: tuple[StampProfile, ...] = (
         pad_t=15.0,
         pad_b=6.5,
         companion_v_gap=1.8,
+    ),
+    StampProfile(
+        name="valir",
+        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?valirscans[.,:]?com[\W_]*$", re.IGNORECASE),
+        companions=(),
+        mode="pill",
+        pad_l=6.6,
+        pad_r=4.3,
+        pad_t=1.6,
+        pad_b=1.8,
+    ),
+    StampProfile(
+        name="vortex",
+        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?vortexscans[.,:]?com[\W_]*$", re.IGNORECASE),
+        companions=(),
+        mode="pill",
+        pad_l=7.6,
+        pad_r=4.2,
+        pad_t=2.0,
+        pad_b=1.7,
     ),
 )
 
@@ -446,7 +480,8 @@ def _char_width(anchor: _NativeBox) -> float:
 
 
 def _is_companion(anchor: _NativeBox, cand: _NativeBox, profile: StampProfile) -> bool:
-    if cand.pos != anchor.pos or not any(rx.match(cand.norm) for rx in profile.companions):
+    in_banner = any(rx.match(cand.norm) for rx in profile.banner)
+    if cand.pos != anchor.pos or not (in_banner or any(rx.match(cand.norm) for rx in profile.companions)):
         return False
     ax0, ay0, ax1, ay1 = anchor.box
     cx0, cy0, cx1, cy1 = cand.box
@@ -455,6 +490,8 @@ def _is_companion(anchor: _NativeBox, cand: _NativeBox, profile: StampProfile) -
     if h_gap > COMPANION_H_GAP * scale:
         return False
     v_gap = max(ay0 - cy1, cy0 - ay1)
+    if in_banner:
+        return cy0 + cy1 < ay0 + ay1 and v_gap <= BANNER_V_GAP * scale
     return v_gap <= profile.companion_v_gap * scale
 
 
@@ -732,6 +769,16 @@ def _ink_crosses_edge(page: Image.Image, box: images.Box, mask: str) -> bool:
     return outcome.mask_edge_ink(crop, shifted, mask)
 
 
+def _with_banner_caps(profile: StampProfile, companions: Sequence[_NativeBox]) -> StampProfile | str:
+    """Return the profile with the wider caps when its whole banner was read, or why a banner is refused."""
+    lines = sum(any(rx.match(comp.norm) for comp in companions) for rx in profile.banner)
+    if lines == 0:
+        return profile
+    if lines < len(profile.banner):
+        return f"{profile.name} banner is read in part"
+    return replace(profile, max_w_frac=outcome.EXACT_MAX_W_FRAC, max_area_frac=BANNER_MAX_AREA_FRAC)
+
+
 def _build_one_stamp(
     anchor: _NativeBox,
     companions: Sequence[_NativeBox],
@@ -756,7 +803,9 @@ def _build_one_stamp(
             and _boxes_overlap(box, other.box, STORY_OCR_MARGIN)
         ):
             return f"{profile.name} stamp overlaps non-stamp OCR text"
-    ok, why = outcome.infill_safety_for_size(lp["w"], lp["h"], box, mask_str)
+    ok, why = outcome.infill_safety_for_size(
+        lp["w"], lp["h"], box, mask_str, exact=profile.max_w_frac > outcome.INFILL_MAX_W_FRAC
+    )
     if not ok:
         return why or "infill safety check failed"
     if _ink_crosses_edge(_native_page(lp, ctx.native_cache), box, mask_str):
@@ -829,7 +878,8 @@ def find_stamps(
     build_ctx = _StampBuildCtx(cv, items, ctx.native_cache)
     matches: list[StampMatch] = []
     for anchor, prof, comps in clusters:
-        built = _build_one_stamp(anchor, comps, prof, used_indices, build_ctx)
+        capped = _with_banner_caps(prof, comps)
+        built = capped if isinstance(capped, str) else _build_one_stamp(anchor, comps, capped, used_indices, build_ctx)
         if isinstance(built, str):
             return StampResult((), built, lines)
         matches.append(built)

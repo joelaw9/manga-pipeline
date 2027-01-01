@@ -5,7 +5,9 @@ every unit matching the item (when none does, the rows where its kept picture is
 and the lines naming a site are checked against the series' active search templates (filtering out lines already
 covered); remaining lines become places: a page, a box in that page's own pixels, grown over the banner's other lines
 between them, and a picture. When every matching unit has site lines and all are covered, no pictures are drawn and
-`covered_by` lists the covering decision IDs. `locate.py` changes no decision.
+`covered_by` lists the covering decision IDs. When the built-in stamp rules (`ocr_stamps.py`) paint every matching unit
+on the file's next junk run (`_painted_by_rules`), `covered_by` holds the item's own decision. `locate.py` changes no
+decision.
 """
 
 import logging
@@ -29,6 +31,7 @@ from manga_pipeline.junk import (
     cut,
     decision_store,
     geometry_cmd,
+    junk_domains,
     marks,
     ocr,
     ocr_stamps,
@@ -71,7 +74,7 @@ class Place(NamedTuple):
 
 
 class Found(NamedTuple):
-    """An item's places (at most MAX_PLACES of `total`); with none, why or which active decisions covered all lines."""
+    """An item's places (at most MAX_PLACES of `total`); with none, why, or the active decisions that settle it."""
 
     places: tuple[Place, ...]
     total: int
@@ -91,6 +94,13 @@ class _File(NamedTuple):
     undoable: bool
     removed_by_page: Mapping[int, Sequence[tuple[int, int]]]
     greys: list[NDArray[np.uint8]]  # its pages as `_grey` gives them, filled at the first picture search
+
+
+class _Read(NamedTuple):
+    """A unit's canvas rows and every text box read in them, in the rows' own pixels."""
+
+    rows: strip.Rows
+    boxes: Sequence[ocr.TextBox]
 
 
 class _UnitLine(NamedTuple):
@@ -390,17 +400,19 @@ def _open(cfg: config.Config, conn: db.Connection, file_id: int, work: Path) -> 
     return _File(seg, pages.indexes, from_original, undoable, removed_by_page, [])
 
 
-def _projected_lines(cfg: config.Config, cv: canvas.Canvas, units: Sequence[strip.Rows]) -> _UnitText:
-    """Read the unsuppressed text lines in each unit's canvas rows, projected onto their pages."""
-    words = cfg["junk"]
+def _read(cfg: config.Config, cv: canvas.Canvas, rows: strip.Rows) -> _Read:
+    """Read the text boxes of a unit's canvas rows."""
+    return _Read(rows, ocr.boxes(canvas.render_rows(cv, *rows), cfg["junk"]["ocr_device"], ocr.models_dir(cfg)))
+
+
+def _projected_lines(words: ocr.WordLists, cv: canvas.Canvas, units: Sequence[_Read]) -> _UnitText:
+    """Return the unsuppressed text lines of the units read, projected onto their pages."""
     site: list[_UnitLine] = []
     other: list[_UnitLine] = []
     missing_site = False
-    for top, end in units:
+    for (top, end), boxes in units:
         found = len(site)
-        for (x0, y0, x1, y1), line in ocr.boxes(
-            canvas.render_rows(cv, top, end), words["ocr_device"], ocr.models_dir(cfg)
-        ):
+        for (x0, y0, x1, y1), line in boxes:
             if ocr.is_suppressed(line, words):
                 continue
             spans = canvas.box_to_pages(cv, (x0, y0 + top, x1, y1 + top), min_share=SLIVER_SHARE)
@@ -471,6 +483,46 @@ def _filter_template_covered(
     return uncovered, tuple(sorted(covering_ids))
 
 
+def _untouched(file: _File, series_key: str, rows: strip.Rows, cov_ctx: _CoverageCtx) -> bool:
+    """Return whether neither the current dossier's removals nor a template's paint or cut reach a unit's rows."""
+    cv = file.seg.cv
+    for pos, page, (_, y0, _, y1) in canvas.box_to_pages(cv, (0, rows[0], cv.width, rows[1]), min_share=0.0):
+        taken = [
+            *file.removed_by_page.get(file.indexes[page], ()),
+            *((r.box[1], r.box[3]) for r in _page_regions(cv, pos, series_key, cov_ctx)),
+        ]
+        if any(a < y1 and y0 < b for a, b in taken):
+            return False
+    return True
+
+
+def _painted_by_rules(
+    cfg: config.Config,
+    file: _File,
+    item: resolver_store.WorklistItem,
+    units: Sequence[tuple[segment.Unit, _Read]],
+    cov_ctx: _CoverageCtx,
+) -> tuple[str, ...]:
+    """Return the built-in stamp rules that paint every matching unit as the junk stage will, `()` when 1 is left.
+
+    Only for an item of 1 file with an active `contains junk` decision: the junk stage paints no other unit's stamps
+    for a decision, and each file's text and art decide anew whether a rule refuses. Units a removal or a template
+    reaches are left out: the junk stage applies those first, and the rules then read other lines.
+    """
+    if item.decision_id is None or item.nature != "contains junk" or len(item.file_ids) != 1:
+        return ()
+    ctx = ocr_stamps.StampContext(cfg["junk"], junk_domains.PURE_JUNK_DOMAINS, native_cache={})
+    names: set[str] = set()
+    for unit, read in units:
+        matches = ocr_stamps.find_stamps(file.seg.cv, unit, read.boxes, ctx).matches
+        if not matches:
+            return ()
+        names.update(m.profile for m in matches)
+    if not all(_untouched(file, item.series_key, read.rows, cov_ctx) for _, read in units):
+        return ()
+    return tuple(sorted(names))
+
+
 def _find(
     cfg: config.Config,
     file: _File,
@@ -478,15 +530,28 @@ def _find(
     stem: Path,
     cov_ctx: _CoverageCtx,
 ) -> Found:
-    """Return an item's uncovered places in its matching units, else in the rows of its kept picture."""
+    """Return an item's uncovered places in its matching units, else in the rows of its kept picture.
+
+    An item whose units the built-in stamp rules paint is covered by its own decision.
+    """
     cv = file.seg.cv
     units = _matches(file.seg, item)
     if units:
-        return _places(file, item, stem, cov_ctx, _projected_lines(cfg, cv, [u["rows"] for u in units]))
+        read = [_read(cfg, cv, u["rows"]) for u in units]
+        rules = _painted_by_rules(cfg, file, item, list(zip(units, read, strict=True)), cov_ctx)
+        if rules and item.decision_id is not None:
+            log.info(
+                "junk resolve: file %s decision %s is painted by the stamp rules %s",
+                item.sample_file_id,
+                item.decision_id,
+                ", ".join(rules),
+            )
+            return Found((), 0, cv.layout == "strip", None, (item.decision_id,), file.from_original)
+        return _places(file, item, stem, cov_ctx, _projected_lines(cfg["junk"], cv, read))
     rows = _picture_rows(cfg, file, item)
     if rows is None:
         return _not_found("no unit of its file matches its key")
-    found = _places(file, item, stem, cov_ctx, _projected_lines(cfg, cv, [rows]))
+    found = _places(file, item, stem, cov_ctx, _projected_lines(cfg["junk"], cv, [_read(cfg, cv, rows)]))
     if found.places:
         return found
     # `covered_by` settles the item with nobody looking: a picture's place is not certain enough for that.

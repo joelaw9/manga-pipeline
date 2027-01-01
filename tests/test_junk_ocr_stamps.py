@@ -121,6 +121,18 @@ def _ctx(
         ("asmotoon", [((300, 100, 500, 128), "asmotoon.com"), ((320, 72, 410, 94), "READ AT:")], True),
         ("nightscans", [((300, 100, 500, 128), "from: night-scans.org"), ((320, 72, 410, 94), "READ AT")], True),
         ("bibimanga", [((380, 260, 484, 276), "bibimanga.com"), ((380, 222, 484, 238), "BiBiManga")], True),
+        ("valir", [((300, 100, 440, 126), "VALIRSCANS.COM")], True),
+        ("valir", [((300, 100, 440, 126), "https://valirscans,com")], True),
+        ("vortex", [((300, 100, 450, 130), "VORTEXSCANS.COM")], True),
+        (
+            "manhuaplus",
+            [
+                ((300, 100, 520, 132), "MANHUAPLUS.COM"),
+                ((180, 56, 640, 90), "FASTER RELEASE PLEASE READ ON"),
+                ((130, 12, 690, 46), "IF YOU ENJOYED THIS SERIES AND WANT A"),
+            ],
+            False,
+        ),
     ],
     ids=[
         "asura-flush-left",
@@ -159,6 +171,10 @@ def _ctx(
         "asmotoon-pill",
         "nightscans-pill",
         "bibimanga-pill",
+        "valir-pill",
+        "valir-url-comma",
+        "vortex-pill",
+        "manhuaplus-banner",
     ],
 )
 def test_every_profile_matches_and_builds_expected_mask(
@@ -606,8 +622,10 @@ def test_likemanga_seam_prev_page_width_scaling(tmp_path: Path, *, inside_plain:
         (800, (669, 329, 736, 349), "bibimanga.com", (608, 262, 738, 375)),
         (720, (569, 11346, 704, 11371), "rinkocomics.com", (506, 11326, 719, 11387)),
         (1000, (692, 4421, 995, 4470), "drakescans.com", (608, 4398, 1000, 4480)),
+        (720, (539, 3024, 665, 3048), "valirscans.com", (484, 3013, 681, 3059)),
+        (800, (86, 1178, 265, 1222), "vortexscans.com", (0, 1162, 307, 1236)),
     ],
-    ids=["violet", "nightscans", "bibimanga", "rinkocomics", "drake"],
+    ids=["violet", "nightscans", "bibimanga", "rinkocomics", "drake", "valir", "vortex"],
 )
 def test_pill_mask_clears_the_whole_mark(tmp_path: Path, page_w: int, box: images.Box, text: str, mark: images.Box):
     """The mask of an address read on a real page holds its site's whole mark, logo and arrow tip, with clearance."""
@@ -1022,3 +1040,85 @@ def test_painted_stamp_read_over_a_seam_does_not_refuse_the_other_page(tmp_path:
     res = ocr_stamps.find_stamps(seg.cv, unit, boxes, _ctx()._replace(existing_overlays={1: [(292, 0, 528, 41)]}))
     assert res.refused is None
     assert [(m.page, m.box) for m in res.matches] == [(0, (292, 192, 528, 238))]
+
+
+_BANNER_1: ocr.TextBox = ((60, 200, 740, 250), "IF YOU ENJOYED THIS SERIES AND WANT A")
+_BANNER_2: ocr.TextBox = ((130, 262, 670, 312), "FASTER RELEASE PLEASE READ ON")
+_BANNER_URL: ocr.TextBox = ((250, 324, 550, 374), "MANHUAPLUS.COM")
+
+
+@budget(load="fs")
+def test_whole_banner_is_painted_past_the_usual_width_and_area(tmp_path: Path):
+    """A banner read whole may be up to 90 % of the page's width and 18 % in area; no other stamp may."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [_BANNER_1, _BANNER_2, _BANNER_URL], _ctx())
+    assert res.refused is None
+    (m,) = res.matches
+    assert m.box == (52, 192, 748, 382)
+    area = images.mask_of(m.mask, m.box).sum() / 800**2
+    assert ocr_stamps.MAX_STAMP_AREA_FRAC < area < ocr_stamps.BANNER_MAX_AREA_FRAC
+
+    for text in ("MANHUAPLUS.COM", "likemanga.io"):
+        lone = ocr_stamps.find_stamps(seg.cv, seg.units[0], [((160, 324, 640, 364), text)], _ctx())
+        assert lone.matches == ()
+        assert lone.refused is not None
+        assert "width" in lone.refused
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("lines", "reason"),
+    [
+        ([((60, 190, 740, 250), _BANNER_1[1]), ((60, 262, 740, 318), _BANNER_2[1])], "area"),
+        ([((20, 200, 780, 250), _BANNER_1[1]), _BANNER_2], "width"),
+    ],
+    ids=["area", "width"],
+)
+def test_whole_banner_over_its_own_caps_is_refused(tmp_path: Path, lines: list[ocr.TextBox], reason: str):
+    """The banner's wider caps still hold."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [*lines, _BANNER_URL], _ctx())
+    assert res.matches == ()
+    assert res.refused is not None
+    assert reason in res.refused
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    "lines",
+    [
+        [((60, 200, 90, 250), "IF"), ((100, 200, 740, 250), "YOU ENJOYED THIS SERIES AND WANT A"), _BANNER_2],
+        [((60, 200, 710, 250), "IF YOU ENJOYED THIS SERIES AND WANT"), _BANNER_2],
+        [_BANNER_1],
+        [_BANNER_2, ((130, 264, 670, 314), "FASTER RELEASE, PLEASE READ ON")],
+    ],
+    ids=["line-1-split", "line-1-short", "line-2-missing", "line-2-read-twice"],
+)
+def test_banner_read_in_part_is_refused(tmp_path: Path, lines: list[ocr.TextBox]):
+    """A banner line left unread would stay on the page with its unit counted as clean."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [*lines, _BANNER_URL], _ctx())
+    assert res.matches == ()
+    assert res.refused == "manhuaplus banner is read in part"
+
+
+@budget(load="fs")
+def test_banner_over_a_page_seam_is_refused(tmp_path: Path):
+    """Line 1 on the page above is not painted with the address, so nothing is."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 256)), ("002.png", (800, 900))])
+    unit = seg.units[0]
+    unit["rows"] = (0, 1156)
+    res = ocr_stamps.find_stamps(seg.cv, unit, [_BANNER_1, ((130, 272, 670, 312), _BANNER_2[1]), _BANNER_URL], _ctx())
+    assert res.matches == ()
+    assert res.refused == "manhuaplus banner is read in part"
+
+
+@budget(load="fs")
+def test_banner_lines_below_the_address_are_not_its_banner(tmp_path: Path):
+    """The banner stands above its address; lines below it are left, and the junk word in line 2 refuses the unit."""
+    words: ocr.WordLists = {**_WORDS, "keywords": [*_WORDS["keywords"], "read on"]}
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    below: list[ocr.TextBox] = [((60, 386, 740, 430), _BANNER_1[1]), ((130, 440, 670, 484), _BANNER_2[1])]
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [_BANNER_URL, *below], _ctx()._replace(words=words))
+    assert res.matches == ()
+    assert res.refused == "residual junk keyword: read on"
