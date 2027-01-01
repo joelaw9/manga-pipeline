@@ -19,7 +19,8 @@ from manga_pipeline.stages import junk as junk_stage
 FOLDER = "junk-check"
 NOT_PREDICTED = (
     "not predicted: the junk stage's checks before the decide (renamed, put aside, open copy, library copy, notice"
-    " title), proposal-time sub-splitting, local ML gating (junk.ml_model), and the library copy check after it"
+    " title), proposal-time sub-splitting, picture matches of units read again, local ML gating (junk.ml_model), and"
+    " the library copy check after it"
 )
 
 CHAPTER = sql.SQL("""SELECT c.*, s.rules_key, s.status AS series_status, v.layout,

@@ -15,7 +15,17 @@ from manga_pipeline.stages import junk as junk_stage
 
 from tests.builders import run_part
 from tests.test_junk_ml import _FakeClipSession, _FakeHeadSession, _make_bundle
-from tests.test_junk_stage import KEYWORD_TEXT, Site, open_questions, strip_cbz
+from tests.test_junk_stage import (
+    KEYWORD_TEXT,
+    LEFT_MARK,
+    Site,
+    open_questions,
+    scan_pass,
+    store_paint,
+    strip_cbz,
+    two_mark_chapter,
+    two_mark_page,
+)
 from tests.timing import budget
 from tests.world import cbz, decide_junk
 
@@ -117,6 +127,18 @@ def test_a_retried_strip_chapter_waits_on_the_questions_it_names(site, monkeypat
     ((status, listed),) = site.rows("SELECT c.status, s.questions FROM chapter c JOIN scan s ON s.chapter_id = c.id")
     assert status == "waiting", "the stage agrees"
     assert listed, listed
+
+
+@budget(load="db", seconds=20)
+def test_text_a_new_template_partly_covers_is_read_again(site, monkeypatch):
+    monkeypatch.setattr(ocr, "text", lambda _im, _device, _model_dir: KEYWORD_TEXT)
+    chapter_id = two_mark_chapter(site)
+    scan_pass(site, chapter_id)
+    store_paint(site, two_mark_page(), LEFT_MARK)
+    got = lines(site, chapter_id)
+    assert any("rows 110:170): keyword" in ln for ln in got), got
+    run_part(site.cfg, process)
+    assert site.chapters() == [("junk", "waiting", "junk_decision")], "the stage agrees"
 
 
 @budget(load="db", seconds=20)

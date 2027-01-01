@@ -22,7 +22,7 @@ from manga_pipeline.junk import (
     resolver_store,
 )
 
-from tests.builders import run_part
+from tests.builders import add_junk_scans, run_part
 from tests.pages import manga_page
 from tests.test_junk_badges import icon_stamp
 from tests.test_junk_stage import INK_AT, INK_BOX, Site, inked_cbz
@@ -233,13 +233,14 @@ def test_solid_variants_record_shape_and_solid_geometry(site):
 def test_a_proposal_finds_the_mark_and_records_decision_with_images_and_resolves(site):
     target_id = _seed_cut_decision(site)
     args = blank.parse(f"{chapter_id(site)}:1", BOX, None, "0,0,0", blank.BlankOptions(resolves=target_id))
+    ready, _, _ = add_junk_scans(site.cfg, "Alpha")
     lines = blank.propose(site.cfg, args)
     assert any(x.startswith("found 2 times in the chapter: page 1 (1), page 2 (1)") for x in lines), lines
     with closing(db.connect(site.cfg)) as conn:
         act, out = blank.record(site.cfg, conn, args, digest_of(lines))
         row = db.one_row(conn, "SELECT * FROM decision WHERE id <> %s", (target_id,))
         key_row = db.one_row(conn, "SELECT key_kind, key_value FROM decision_key WHERE decision_id = %s", (row["id"],))
-        scan_count = db.one_row(conn, "SELECT count(*) FROM scan")[0]
+        scans = [r[0] for r in conn.execute("SELECT chapter_id FROM scan")]
     assert (row["nature"], row["determiner"], row["series_key"], row["found_by"], row["resolves"]) == (
         "junk",
         "human",
@@ -250,7 +251,7 @@ def test_a_proposal_finds_the_mark_and_records_decision_with_images_and_resolves
     assert key_row["key_kind"] == "template"
     assert len(key_row["key_value"].split("|")) == 2
     assert json.loads(row["geometry"]) == {"kind": "paint", "fill": [0, 0, 0], "shape": False, "infill": False}
-    assert scan_count == 0
+    assert scans == [ready], "only the chapters held at junk are scanned again"
     assert f"junk act {act}: undo it with junk undo {act}" in out, out
     folder = config.abs_path(site.cfg["paths"]["candidates"]) / question_store.DECIDED / row["images"]
     assert {p.name for p in folder.iterdir()} >= {"unit.png", "context.png", "info.json"}

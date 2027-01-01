@@ -462,6 +462,10 @@ def _evidence_from_json(
     *,
     units: Sequence[segment.Unit],
 ) -> dict[int, propose.UnitEvidence]:
+    """Return the stored evidence by unit id, without what was read under an overlay's mask.
+
+    Overlay ids count up afresh at each template search, so a stored one may name another box by now.
+    """
     if not isinstance(raw, dict):
         return {}
     valid_ids = {u["id"] for u in units}
@@ -473,7 +477,8 @@ def _evidence_from_json(
             uid = int(k)
         except ValueError:
             continue
-        if uid not in valid_ids:
+        masked_ids = _as_int_frozenset(v.get("masked_ids"))
+        if uid not in valid_ids or not masked_ids <= valid_ids:
             continue
         ocr_raw = v.get("ocr_text")
         wording_raw = v.get("wording")
@@ -491,7 +496,7 @@ def _evidence_from_json(
             semantic_hit=v.get("semantic_hit") is True,
             semantic_reasons=_as_str_tuple(v.get("semantic_reasons")),
             band_metrics=_as_band_metrics(v.get("band_metrics")),
-            masked_ids=_as_int_frozenset(v.get("masked_ids")),
+            masked_ids=masked_ids,
         )
     return out
 
@@ -1482,6 +1487,7 @@ def predict_scan(cfg: config.Config, conn: db.Connection, target: PredictTarget)
             content_digest=chapter["content_digest"],
             decided_at=db.now(conn),
             words=ocr.word_lists(cfg["junk"]),
+            ocr_fn=_make_ocr_fn(cfg),
             semantic_fn=semantic_fn,
             sightings=scan_store.SightingIndex.from_db(conn, key),
             current_identity=chapter["identity"],

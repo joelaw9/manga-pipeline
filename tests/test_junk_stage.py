@@ -2189,6 +2189,88 @@ def test_pass1_stores_v4_segment_and_pass2_and_predict_skip_resegment_and_decode
         assert isinstance(out2, junk_stage.Finished)
 
 
+# The boxes of the 2 marks of two_mark_page
+LEFT_MARK, RIGHT_MARK = (20, 100, 180, 180), (220, 100, 380, 180)
+
+
+def two_mark_page():
+    """Return 1 long strip page whose first block holds 2 different marks side by side; story art lies below."""
+    arr = np.full((2400, 400, 3), 255, dtype=np.uint8)
+    arr[500:2350, 20:380] = np.random.default_rng(7).integers(30, 200, (1850, 360, 3), dtype=np.uint8)
+    arr[110:124, 30:170] = 20
+    arr[110:170, 30:46] = 20
+    arr[110:170, 90:110] = 20
+    arr[156:170, 230:370] = 20
+    arr[110:170, 354:370] = 20
+    arr[110:170, 270:284] = 20
+    return arr
+
+
+def store_paint(site, arr, box):
+    """Store a paint template of the mark in `box` for series Long, touching no scan; return the decision id."""
+    tpl = present(badges.make(arr, box, arr.shape[1], None))
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        return decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="Long",
+                nature="junk",
+                determiner="human",
+                decided_at=db.now(conn),
+                keys=(decision_store.KeySpec("template", badges.search_key(tpl)),),
+                found_by="search",
+                geometry=json.dumps({"kind": "paint", "fill": None, "shape": False, "infill": False}),
+            ),
+        ).decision_id
+
+
+def two_mark_chapter(site):
+    """Add the page as a chapter of strip series Long and take it to junk; return the chapter id."""
+    site.world.kavita_series("Long", layout="strip")
+    site.mangas["Long"] = site.world.manga("Long")
+    site.download("Long", 2, _single_png_cbz(two_mark_page()))
+    run_part(site.cfg, intake)
+    ((cid,),) = site.rows("SELECT id FROM chapter")
+    return cid
+
+
+def scan_pass(site, cid):
+    """Run and record the scan pass of the chapter; return its stored evidence's masked ids, those not empty."""
+    with closing(db.connect(site.cfg)) as conn:
+        out = junk_stage.run(
+            site.world.context(conn, "process"), db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (cid,))
+        )
+        assert isinstance(out, workflow.Ready), out
+        with db.transaction(conn):
+            present(out.record)(conn)
+        ((document,),) = conn.execute("SELECT document FROM scan WHERE chapter_id = %s", (cid,)).fetchall()
+    return [e["masked_ids"] for e in json.loads(document)["evidence"].values() if e["masked_ids"]]
+
+
+@budget(load="pool", seconds=30)
+@pytest.mark.parametrize("swapped", [True, False])
+def test_text_read_under_a_template_is_read_again_at_the_decide(site, monkeypatch, swapped):
+    """A new template in an old one's place gives its overlay the same id over another mark."""
+    read = []
+    monkeypatch.setattr(ocr, "text", lambda im, _device, _model_dir: read.append(im.size) or "")
+    page = two_mark_page()
+    old = store_paint(site, page, LEFT_MARK) if swapped else None
+    cid = two_mark_chapter(site)
+    masked = scan_pass(site, cid)
+    assert bool(masked) == swapped, masked
+    assert read, "the scan reads the chapter's text"
+    if old is not None:
+        with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+            decision_store.retire(conn, [old], decision_store.new_act(conn, "retire", db.now(conn)))
+        store_paint(site, page, RIGHT_MARK)
+    monkeypatch.setattr(segment, "segment_chapter", lambda *_a, **_kw: pytest.fail("the chapter is scanned again"))
+    read.clear()
+    run_part(site.cfg, process)
+    assert bool(read) == swapped, "only text read under a template is read again"
+    ops = edits(site)[0]["ops"]
+    assert [op["box"][0] > 200 for op in ops if op["op"] == "blank"] == ([True] if swapped else []), ops
+
+
 @budget(load="pool", seconds=30)
 def test_pass2_template_added_after_pass1_filters_cached_logos(site, tmp_path, monkeypatch):
     """A search template added between Pass 1 and Pass 2 runs badges.find fresh and suppresses cached_logos."""

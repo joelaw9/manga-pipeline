@@ -714,7 +714,7 @@ def write_search_decision(
     conn: db.Connection,
     spec: SearchDecisionWrite,
 ) -> tuple[int, list[str]]:
-    """Persist decided images, upsert a `found_by='search'` decision, record reach, and clear series scan rows."""
+    """Persist decided images, upsert a `found_by='search'` decision, record reach, and clear held chapters' scans."""
     meta = spec.meta
     ch_field, file_field = target_info_fields(meta.target_id, is_file=meta.is_file)
     info: question_store.DecidedInfo = {
@@ -757,7 +757,13 @@ def write_search_decision(
             )
             decision_id = require_written(meta.target_id, res, is_file=meta.is_file)
             reached = reach.record_for_files(conn, spec.matched_pub_ids, decision_id)
-            conn.execute("DELETE FROM scan WHERE series_id = %s", (meta.series_id,))
+            # A held chapter's scan names the questions it is held for: a new scan drops those the template settles.
+            conn.execute(
+                """DELETE FROM scan WHERE chapter_id IN (
+                    SELECT id FROM chapter WHERE series_id = %s AND stage = 'junk'
+                        AND (status = 'needs_human' OR (status = 'waiting' AND waiting_on = 'junk_decision')))""",
+                (meta.series_id,),
+            )
     except BaseException:
         shutil.rmtree(written, ignore_errors=True)
         raise
@@ -766,7 +772,7 @@ def write_search_decision(
         f"{label} page {spec.page}: {spec.kind} decision {decision_id} recorded",
         f"junk act {act}: undo it with junk undo {act}",
         (
-            f"the series' chapters at junk are scanned again; published files: "
+            f"the series' chapters held at junk are scanned again; published files: "
             f"{reached} added to reach (junk reach --series {meta.series_id})"
         ),
     ]
