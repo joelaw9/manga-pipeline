@@ -17,7 +17,7 @@ import time
 from collections.abc import Collection
 from pathlib import Path
 
-from manga_pipeline import chapter_checks, config, db, errors, rework, rewrite_covers, workflow
+from manga_pipeline import chapter_checks, config, db, errors, library_copy, rework, rewrite_covers, workflow
 from manga_pipeline.stages import convert, junk
 
 log = logging.getLogger(__name__)
@@ -27,7 +27,8 @@ def _junk(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
     """Run non-junk checks around the junk stage (SPEC "Chapter stages", "Library copies")."""
     if not rework.is_rework(chapter) and (early := chapter_checks.before_junk(ctx, chapter)):
         return early
-    result = junk.run(ctx, chapter)
+    files = library_copy.confirmed_files(ctx.conn, chapter["series_id"])
+    result = junk.run(ctx, chapter, library_copy.copy_limit(ctx.cfg, chapter, files))
     if isinstance(result, junk.Finished):
         if rework.is_rework(chapter):
             return result.done

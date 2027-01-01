@@ -21,6 +21,7 @@ from manga_pipeline import (
     edit,
     images,
     library_copy,
+    names,
     redownload,
     source_review,
     strip,
@@ -61,6 +62,7 @@ class Sampling:
     files: list[db.Row]  # the series' confirmed published files, in chapter order
     listed: list[suwayomi_replies.Chapter]  # the manga's chapters
     known: list[validation.Published]  # what validation compares a sample with
+    source: str  # the manga's source, as a chapter's row names it
 
 
 def sample(ctx: workflow.Context, series_id: int, manga_id: int, n: int) -> list[str]:
@@ -77,7 +79,7 @@ def sample(ctx: workflow.Context, series_id: int, manga_id: int, n: int) -> list
         msg = f"series {series_id} has no layout yet"
         raise workflow.Refused(msg)
     layout = plan.series_layout(ctx.conn, series_id)
-    found, _ = source_review.manga(ctx, manga_id)
+    found, source = source_review.manga(ctx, manga_id)
     files = source_review.published(ctx.conn, series_id)
     picked = source_review.sample_files(files, n)
     if not picked:
@@ -90,7 +92,8 @@ def sample(ctx: workflow.Context, series_id: int, manga_id: int, n: int) -> list
     folder.mkdir(parents=True)
     try:
         listed = source_review.chapters(ctx, found)
-        s = Sampling(ctx, series, layout, folder, files, listed, _known(ctx.conn, series_id, files))
+        known = _known(ctx.conn, series_id, files)
+        s = Sampling(ctx, series, layout, folder, files, listed, known, source["displayName"])
         out = [f"series {series_id} {series['name']} ({layout.kind}) against manga {manga_id} {found['title']}"]
         for row in picked:
             out += judge(s, row)
@@ -138,10 +141,12 @@ def judge(s: Sampling, row: db.Row) -> list[str]:
     verdict = validation.check(cbz, validation.chapter_key(row["identity"]), s.known)
     if verdict.kind != "ok":
         return [f"{head}: {verdict.reason}: left out"]
-    sampled = _junk(s, paths, verdict.pages)
+    name = suwayomi.chapter_file(hit["scanlator"], hit["name"]).removesuffix(".cbz")
+    # a sample is judged as the download that would replace the file
+    copy = library_copy.copy_of(db.row(source=s.source, identity=names.identity(names.parse(name))))
+    sampled = _junk(s, paths, verdict.pages, copy)
     if sampled.problem:
         return [f"{head}: its junk edit is refused ({sampled.problem}): a person decides"]
-    name = suwayomi.chapter_file(hit["scanlator"], hit["name"]).removesuffix(".cbz")
     try:
         candidate = library_copy.our_copy(head, verdict.pages, sampled.edit, s.layout, name)
     except plan.NeedsHuman as e:
@@ -183,11 +188,11 @@ def _fetch(s: Sampling, file_id: int, chapter_id: int) -> tuple[Path, list[Path]
     return cbz, paths
 
 
-def _junk(s: Sampling, paths: list[Path], pages: list[images.MeasuredPage]) -> SampleJunk:
-    """Segment and decide the sample's pages with the series' stored decisions, writing nothing."""
+def _junk(s: Sampling, paths: list[Path], pages: list[images.MeasuredPage], copy: str) -> SampleJunk:
+    """Segment and decide the sample's pages with the series' stored decisions, as the copy it is, writing nothing."""
     conn, key = s.ctx.conn, decision_store.series_key(s.series)
-    decisions = decision_store.Decisions(conn, key)
-    names = [p.name for p in paths]
+    decisions = decision_store.Decisions(conn, key, copy)
+    members = [p.name for p in paths]
     sizes = [(m["width"], m["height"]) for m in pages]
     junk_cfg = s.ctx.cfg["junk"]
     aspects: list[float] | None = None
@@ -195,7 +200,7 @@ def _junk(s: Sampling, paths: list[Path], pages: list[images.MeasuredPage]) -> S
         aspects = s.layout.page_aspect or strip.page_aspect([workflow.live_page_sizes(conn, s.series["id"]), sizes])
     seg = segment.segment_chapter(
         paths,
-        names,
+        members,
         sizes,
         layout="strip" if s.layout.kind == "strip" else "pages",
         aspects=aspects,

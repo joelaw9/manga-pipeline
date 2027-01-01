@@ -193,7 +193,9 @@ def test_calibration_spread_and_source_sample_restitched(tmp_path: Path, monkeyp
     monkeypatch.setattr(source_sample.library_copy, "published_copy", lambda *_a: pub)
     monkeypatch.setattr(source_sample.library_copy, "decide", lambda *_a: library_copy.Duplicate("same"))
     monkeypatch.setattr(source_sample, "_copy_text", lambda *_a: "ok")
-    sampling = cast("source_sample.Sampling", SimpleNamespace(files=[], listed=[], known=[], layout=layout, ctx=None))
+    sampling = cast(
+        "source_sample.Sampling", SimpleNamespace(files=[], listed=[], known=[], layout=layout, ctx=None, source="Src")
+    )
     lines = source_sample.judge(sampling, cast("db.Row", {"id": 1, "identity": "[]"}))
     assert any("restitched pages: its 10 images are 8 manga pages" in ln for ln in lines)
 

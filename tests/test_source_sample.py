@@ -353,7 +353,7 @@ def test_strip_sample_uses_strip_junk_width_not_median_width(world, monkeypatch,
             }
         ],
     }
-    monkeypatch.setattr(source_sample, "_junk", lambda _s, _p, _m: source_sample.SampleJunk(ch_edit, None, ()))
+    monkeypatch.setattr(source_sample, "_junk", lambda _s, _p, _m, _c: source_sample.SampleJunk(ch_edit, None, ()))
     ran = sample(world, capsys, manga, "--chapters", "1")
     assert ran.code == 0, ran
     cand_line = next(line for line in ran.lines if line.startswith("  candidate: "))

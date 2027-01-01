@@ -988,7 +988,7 @@ def _setup_cut_cache(site, tmp_path, monkeypatch):
     pf2 = _publish_cbz(site, "CutCache", _cbz([page, other]), name="ch002.cbz")
     with closing(db.connect(site.cfg)) as conn:
         sid = db.one_row(conn, "SELECT id FROM series WHERE rules_key = 'CutCache'")[0]
-        initial_open, initial_pub = geometry_cmd.load_series_chapters(conn, sid)
+        initial_open, initial_pub, _ = geometry_cmd.load_series_chapters(site.cfg, sid, '["", ""]')
     missing_path = config.abs_path(site.cfg["paths"]["library"]) / "CutCache" / "ch_skip.cbz"
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
         pf_skip = int(

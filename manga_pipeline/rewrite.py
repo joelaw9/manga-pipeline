@@ -94,6 +94,7 @@ VERSION = tuple(
             "unedited",
             "original",
             "joined_parts",
+            "replaced",
         )
     )
 )
@@ -724,7 +725,7 @@ def _keep_copy_download(cfg: config.Config, file: db.Row, chapter: db.Row) -> st
         and file["origin"] != "library"
         and orig_stored is not None
         and not workflow.unusable_here(orig_stored)
-        and dl_stored.startswith(f"staging/{config.LINK_FOLDER}/")
+        and workflow.is_linked(chapter)
     ):
         orig = config.to_local(cfg, orig_stored)
         if errors.exists(orig) and (not errors.exists(dl) or dl.samefile(orig)):
@@ -885,9 +886,13 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
     elif copy:
         values = publish.row_values(conn, chapter)
         cover, shift = values["cover_state"], copy_shift(read, old_pages, new_pages)
+        # a conversion or rebuild is the file's own copy again: it leaves the row's `replaced`
+        replaced = {} if workflow.is_linked(chapter) else {"replaced": True}
         workflow.holds_claim(ctx, chapter)
         original = _keep_copy_download(ctx.cfg, file, chapter)
-        pending_copy = json.dumps({"values": values, "digest": chapter["content_digest"], "original": original})
+        pending_copy = json.dumps(
+            {"values": {**values, **replaced}, "digest": chapter["content_digest"], "original": original}
+        )
     else:
         cover, shift = converted["cover_state"] if converted else None, new_pages - old_pages
         pending_copy = None
@@ -1289,8 +1294,8 @@ def _settle_restore(conn: db.Connection, row: db.Row) -> None:
     """
     with db.transaction(conn):
         undone = _version(conn, row["id"])
-        # a version recorded before junk_chapter (schema 0084) or junk_dossier (schema 0113) lacks it: NULL
-        values = {"junk_chapter": None, "junk_dossier": None} | row["pending_copy"]["values"]
+        # a stored version may lack junk_chapter, junk_dossier and replaced
+        values = {"junk_chapter": None, "junk_dossier": None, "replaced": False} | row["pending_copy"]["values"]
         kept = [c for c in VERSION if c not in ("library_path", "size", "cover_state", "unedited")]
         updated = db.one_row(
             conn,
@@ -1321,9 +1326,9 @@ def _joined(conn: db.Connection, row: db.Row) -> None:
     """Make a join's first file chapter N, inside _settle's transaction.
 
     Its identity and number N; page count, reshaped count, junk, strip length and page hashes the files' sums (none
-    when a file has none), its median width the smallest, its bits per pixel the page-weighted mean; the parts it
-    holds; no original and no junk chapter (its pages come from several downloads). The chapters naming the other
-    files name it; their rows go.
+    when a file has none), its median width the smallest, its bits per pixel the page-weighted mean; replaced when
+    a file is; the parts it holds; no original and no junk chapter (its pages come from several downloads). The
+    chapters naming the other files name it; their rows go.
     """
     ids = [row["id"], *row["pending_parts"]]
     files = conn.execute("SELECT * FROM published_file WHERE id = ANY(%s)", (ids,)).fetchall()
@@ -1333,10 +1338,11 @@ def _joined(conn: db.Connection, row: db.Row) -> None:
     conn.execute(
         """UPDATE published_file f SET identity = %(identity)s, comicinfo_number = %(whole)s, joined_parts = %(top)s,
             pages_in = s.pages_in, reshaped = s.reshaped, junk = s.junk, strip_length = s.strip_length,
-            median_page_width = s.width,
+            median_page_width = s.width, replaced = s.replaced,
             page_phashes = s.phashes, bpp = s.bpp, pages_out = NULL, original = NULL,
             junk_dossier = NULL, junk_chapter = NULL
         FROM (SELECT
+                bool_or(replaced) AS replaced,
                 CASE WHEN bool_and(pages_in IS NOT NULL) THEN sum(pages_in) END AS pages_in,
                 CASE WHEN bool_and(reshaped IS NOT NULL) THEN sum(reshaped) END AS reshaped,
                 CASE WHEN bool_and(junk IS NOT NULL) THEN sum(junk) END AS junk,

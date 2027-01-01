@@ -108,6 +108,8 @@ def test_before_junk_order_and_published_file_skips_put_aside_and_notices(monkey
     monkeypatch.setattr(library_copy, "earlier_copy", lambda *_a: calls.append("earlier_copy") or False)
     monkeypatch.setattr(library_copy, "judge", lambda *_a: calls.append("judge") or None)
     monkeypatch.setattr(notices, "judge", lambda *_a: calls.append("notices") or None)
+    monkeypatch.setattr(library_copy, "confirmed_files", lambda *_a: [])
+    monkeypatch.setattr(library_copy, "copy_limit", lambda *_a: None)
     monkeypatch.setattr(junk_stage, "run", lambda *_a: calls.append("junk") or workflow.Ready())
 
     ctx = _stub_ctx()
@@ -183,6 +185,8 @@ def test_after_junk_record_hook_ordering(monkeypatch, copy_result, expected_type
     monkeypatch.setattr(library_copy, "judge", lambda *_a: None)
     monkeypatch.setattr(notices, "judge", lambda *_a: None)
     monkeypatch.setattr(library_copy, "after_junk", fake_copy)
+    monkeypatch.setattr(library_copy, "confirmed_files", lambda *_a: [])
+    monkeypatch.setattr(library_copy, "copy_limit", lambda *_a: None)
 
     done = workflow.Done(record=lambda _conn: events.append("done"))
     finished = junk_stage.Finished(_empty_edit(), done, lambda _conn: events.append("closed"))

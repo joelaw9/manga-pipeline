@@ -9,9 +9,10 @@ took (`chapter take`: take) takes its file without the rule.
 
 import dataclasses
 import functools
+import json
 import logging
 import zipfile
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
@@ -445,14 +446,64 @@ def copy_file(cfg: config.Config, conn: db.Connection, chapter: db.Row) -> db.Ro
     Returned when the series has 1 confirmed published file of the chapter, still in the library; None when it has
     none; NeedsHuman for 2 or more, or a volume that cannot be read.
     """
+    return _copy_among(cfg, chapter, confirmed_files(conn, chapter["series_id"]))
+
+
+def confirmed_files(conn: db.Connection, series_id: int) -> list[db.Row]:
+    """Return a series' confirmed published files, by id."""
+    return conn.execute(
+        "SELECT * FROM published_file WHERE series_id = %s AND state = 'confirmed' ORDER BY id", (series_id,)
+    ).fetchall()
+
+
+def copy_of(row: db.Row) -> str:
+    """Return the copy a chapter or published file holds, as `decision.learned_on` names it.
+
+    The JSON text [source, scanlator group key], the source null for a library file.
+    """
+    return json.dumps([row["source"], names.read_identity(row["identity"])[0]], ensure_ascii=False)
+
+
+def file_copy_limit(file: db.Row) -> str | None:
+    """Return the only copy whose search templates apply to a published file, None when every template does.
+
+    A file a download took over (published_file.replaced) holds a replacement copy (SPEC "Junk decisions", Decisions).
+    """
+    return copy_of(file) if file["replaced"] else None
+
+
+def copy_limit(cfg: config.Config, chapter: db.Row, files: Sequence[db.Row]) -> str | None:
+    """Return the only copy whose search templates apply to a chapter, None when every template does.
+
+    files: the series' confirmed published files. A conversion, rebuild or rework is the same copy as its file. Another
+    download whose chapter the library holds is a replacement copy, and so is one of which that cannot be told (2 or
+    more files, a volume that cannot be read, a download that is gone).
+    """
+    own = copy_of(chapter)
+    if chapter["kind"] == "rewrite" or workflow.is_linked(chapter):
+        file = next((f for f in files if f["id"] == chapter["published_file_id"]), None)
+        return None if file is None else file_copy_limit(file)
+    # A download naming a file took it, or was downloaded again in its conversion's place.
+    path = chapter["download_path"]
+    if chapter["published_file_id"] is not None or not path or workflow.unusable_here(path):
+        return own
+    try:
+        held = _copy_among(cfg, chapter, files)
+    except FileNotFoundError as e:
+        if errors.dropped_share(e):
+            raise
+        return own
+    if held is None:
+        return None
+    if chapter["status"] == "done" and not isinstance(held, workflow.NeedsHuman) and copy_of(held) == own:
+        return file_copy_limit(held)  # the file it was published as
+    return own
+
+
+def _copy_among(cfg: config.Config, chapter: db.Row, files: Sequence[db.Row]) -> db.Row | workflow.NeedsHuman | None:
+    """Return copy_file's answer among the series' confirmed published files."""
     key = validation.chapter_key(chapter["identity"])
-    rows = [
-        r
-        for r in conn.execute(
-            "SELECT * FROM published_file WHERE series_id = %s AND state = 'confirmed'", (chapter["series_id"],)
-        )
-        if validation.chapter_key(r["identity"]) == key and _in_library(cfg, r)
-    ]
+    rows = [r for r in files if validation.chapter_key(r["identity"]) == key and _in_library(cfg, r)]
     if rows:
         ours = functools.cache(
             lambda: chapter_names.download_volume(cfg, chapter["download_path"], fields=chapter["download_comicinfo"])

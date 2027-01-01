@@ -23,7 +23,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-from manga_pipeline import config, db, edit, errors, images, strip, workflow
+from manga_pipeline import config, db, edit, errors, images, library_copy, strip, workflow
 from manga_pipeline.junk import (
     badges,
     canvas,
@@ -670,6 +670,7 @@ class _Inputs(NamedTuple):
     layout: canvas.Layout
     cuts: list[decision_store.SearchTemplate]
     state: Json
+    files: list[db.Row]
     pub_fallback: db.Row | None = None
 
 
@@ -682,7 +683,8 @@ def _inputs(conn: db.Connection, args: CutArgs) -> _Inputs:
     geometry_cmd.check_resolves_active(conn, key, args.resolves, label=label)
     all_tpls = decision_store.search_templates(conn, key)
     cuts = [t for t in all_tpls.values() if t.kind == "cut"]
-    return _Inputs(target, series, key, layout, cuts, state(conn, key), pub_fallback)
+    files = library_copy.confirmed_files(conn, series["id"])
+    return _Inputs(target, series, key, layout, cuts, state(conn, key), files, pub_fallback)
 
 
 def _map_cut(cv: canvas.Canvas, args: CutArgs) -> tuple[canvas.CanvasPage, int, int, images.Box | None]:
@@ -898,15 +900,14 @@ def _scan_one_cbz(
 
 def _run_two_stage_check(
     cfg: config.Config,
-    open_rows: Sequence[db.Row],
-    pub_rows: Sequence[db.Row],
+    files: geometry_cmd.SeriesFiles,
     layout: canvas.Layout,
     cutter: _Cutter,
 ) -> geometry_cmd.CheckSummary:
     return geometry_cmd.scan_series_cbzs(
         cfg,
-        open_rows,
-        pub_rows,
+        files.open_rows,
+        files.pub_rows,
         lambda label, cbz: _scan_one_cbz(label, cbz, layout, cutter),
     )
 
@@ -965,6 +966,7 @@ class _Plan(NamedTuple):
     credits: list[staff_credits.CreditRun]
     digest: str
     pages: geometry_cmd.CbzPages
+    learned_on: str
 
     @property
     def clean(self) -> bool:
@@ -987,20 +989,20 @@ def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan
     label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
     with db.read_only_snapshot(cfg) as conn:
         inp = _inputs(conn, args)
-        open_rows, pub_rows = geometry_cmd.load_series_chapters(conn, inp.series["id"]) if run_check else ([], [])
         dossier = load_dossier(conn, inp.chapter, inp.pub_fallback, is_file=args.is_file)
         db_digest: str | None = (
             str(inp.chapter["content_digest"]) if (not args.is_file and inp.chapter["content_digest"]) else None
         )
         if args.is_file and dossier is not None:
             db_digest = dossier[0]
-    cbz = geometry_cmd.resolve_target_cbz(cfg, inp.chapter, inp.pub_fallback, is_file=args.is_file)
-    if cbz is None:
+    opened = geometry_cmd.target_archive(cfg, inp.chapter, inp.pub_fallback, inp.files, is_file=args.is_file)
+    if opened is None:
         msg = f"{label}: no usable download, retention original, or published file on this machine"
         raise workflow.Refused(msg)
-    pages = geometry_cmd.read_cbz(cbz, need_digest=True)
+    inp = inp._replace(cuts=[t for t in inp.cuts if decision_store.applies(t.decision, opened.limit)])
+    pages = geometry_cmd.read_cbz(opened.cbz, need_digest=True)
     if pages is None or pages.digest is None:
-        msg = f"{label}: its archive cannot be read ({cbz.name})"
+        msg = f"{label}: its archive cannot be read ({opened.cbz.name})"
         raise workflow.Refused(msg)
     content_digest = db_digest if db_digest is not None else pages.digest
     with geometry_cmd.workspace(cfg) as work:
@@ -1033,7 +1035,12 @@ def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan
         )
         _check_dossier_removed(args, refusal_ctx)
         summary = (
-            _run_two_stage_check(cfg, open_rows, pub_rows, inp.layout, _Cutter(badge, (pad_top, pad_bottom), label, []))
+            _run_two_stage_check(
+                cfg,
+                geometry_cmd.load_series_chapters(cfg, inp.series["id"], opened.copy),
+                inp.layout,
+                _Cutter(badge, (pad_top, pad_bottom), label, []),
+            )
             if run_check
             else None
         )
@@ -1070,6 +1077,7 @@ def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan
         credits=credit_runs,
         digest=digest,
         pages=pages,
+        learned_on=opened.copy,
     )
 
 
@@ -1123,7 +1131,15 @@ def propose(cfg: config.Config, args: CutArgs) -> list[str]:
 def _meta(args: CutArgs, plan: _Plan) -> geometry_cmd.ProposalMeta:
     inp = plan.inputs
     return geometry_cmd.ProposalMeta(
-        int(inp.series["id"]), inp.key, inp.state, args.chapter, args.is_file, inp.chapter, plan.digest, args.resolves
+        int(inp.series["id"]),
+        inp.key,
+        inp.state,
+        args.chapter,
+        args.is_file,
+        inp.chapter,
+        plan.digest,
+        args.resolves,
+        plan.learned_on,
     )
 
 
@@ -1159,11 +1175,10 @@ def _series_check(cfg: config.Config, args: CutArgs, plan: _Plan, bands: list[_B
 
     `bands` are the target's own cut rows, which the other files' are compared with.
     """
-    with db.read_only_snapshot(cfg) as ro:
-        open_rows, pub_rows = geometry_cmd.load_series_chapters(ro, plan.inputs.series["id"])
+    files = geometry_cmd.load_series_chapters(cfg, plan.inputs.series["id"], plan.learned_on)
     own = geometry_cmd.scan_label(args.chapter, is_file=args.is_file)
     cutter = _Cutter(plan.badge, (plan.pad_top, plan.pad_bottom), own, bands)
-    return _run_two_stage_check(cfg, open_rows, pub_rows, plan.inputs.layout, cutter)
+    return _run_two_stage_check(cfg, files, plan.inputs.layout, cutter)
 
 
 def record(
@@ -1182,7 +1197,7 @@ def record(
         cfg,
         _meta(args, plan),
         given,
-        lambda open_rows, pub_rows: _run_two_stage_check(cfg, open_rows, pub_rows, plan.inputs.layout, cutter),
+        lambda files: _run_two_stage_check(cfg, files, plan.inputs.layout, cutter),
     )
     return _write_cut(cfg, conn, args, plan, matched)
 
@@ -1247,20 +1262,20 @@ def _confirm_cached_cut(
     cached: geometry_cmd.ProposalCache,
 ) -> tuple[int | None, list[str]]:
     """Confirm a previewed cut on Call 3 using cached series results, scanning only delta/skipped rows."""
-    delta = geometry_cmd.delta_series_rows(cfg, int(plan.inputs.series["id"]), cached)
+    delta = geometry_cmd.delta_series_rows(cfg, int(plan.inputs.series["id"]), plan.learned_on, cached)
     if delta is None:
         return _confirm_full_cut(cfg, conn, args, plan)
-    delta_open, delta_pub, current_pub_ids = delta
+    files, current_pub_ids = delta
     delta_checked = 0
     delta_matched: set[int] = set()
-    if delta_open or delta_pub:
+    if files.open_rows or files.pub_rows:
         cutter = _Cutter(
             plan.badge,
             (plan.pad_top, plan.pad_bottom),
             geometry_cmd.scan_label(args.chapter, is_file=args.is_file),
             [],
         )
-        delta_summary = _run_two_stage_check(cfg, delta_open, delta_pub, plan.inputs.layout, cutter)
+        delta_summary = _run_two_stage_check(cfg, files, plan.inputs.layout, cutter)
         if delta_summary.stage2_failures:
             return None, [
                 *_summary_lines(plan._replace(summary=delta_summary), args),

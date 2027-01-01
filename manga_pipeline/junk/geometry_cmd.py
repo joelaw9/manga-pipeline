@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-from manga_pipeline import archive, config, db, errors, images, retention, strip, workflow
+from manga_pipeline import archive, config, db, errors, images, library_copy, retention, strip, workflow
 from manga_pipeline.junk import decision_store, groups, question_store, reach, resolver_store
 from manga_pipeline.replies import Json
 
@@ -237,12 +237,46 @@ def resolve_target_cbz(
     is_file: bool,
 ) -> Path | None:
     """Resolve local CBZ path for a chapter (download/retention, else pub fallback) or published file."""
-    if is_file:
-        return published_cbz(cfg, target)
-    cbz = _chapter_cbz(cfg, target)
-    if cbz is not None:
-        return cbz
-    return None if pub_fallback is None else published_cbz(cfg, pub_fallback)
+    found = _target_cbz(cfg, target, pub_fallback, is_file=is_file)
+    return None if found is None else found[0]
+
+
+def _target_cbz(
+    cfg: config.Config, target: db.Row, pub_fallback: db.Row | None, *, is_file: bool
+) -> tuple[Path, db.Row | None] | None:
+    """Return a target's CBZ here and the published file it was read from, None for the chapter's own download."""
+    if not is_file and (own := _chapter_cbz(cfg, target)) is not None:
+        return own, None
+    file = target if is_file else pub_fallback
+    cbz = None if file is None else published_cbz(cfg, file)
+    return None if cbz is None else (cbz, file)
+
+
+class TargetArchive(NamedTuple):
+    """A target's CBZ here, the copy it holds and the only copy whose templates apply to it (None: all do)."""
+
+    cbz: Path
+    copy: str
+    limit: str | None
+
+
+def target_archive(
+    cfg: config.Config,
+    target: db.Row,
+    pub_fallback: db.Row | None,
+    files: Sequence[db.Row],
+    *,
+    is_file: bool,
+) -> TargetArchive | None:
+    """Resolve a target's CBZ as `resolve_target_cbz` does, with its copy; files: the series' confirmed files."""
+    found = _target_cbz(cfg, target, pub_fallback, is_file=is_file)
+    if found is None:
+        return None
+    cbz, file = found
+    if file is not None:
+        return TargetArchive(cbz, library_copy.copy_of(file), library_copy.file_copy_limit(file))
+    with workflow.share_errors():
+        return TargetArchive(cbz, library_copy.copy_of(target), library_copy.copy_limit(cfg, target, files))
 
 
 def check_target_state(
@@ -305,6 +339,7 @@ class ProposalMeta(NamedTuple):
     expected_row: db.Row
     digest: str
     resolves: int | None
+    learned_on: str  # the copy the opened archive holds
 
 
 def check_proposal_state(
@@ -425,36 +460,58 @@ def load_proposal_cache(
     return ProposalCache(ids, checked_open, checked_pub)
 
 
-def load_series_chapters(conn: db.Connection, series_id: int) -> tuple[list[db.Row], list[db.Row]]:
-    """Return `(open_chapters, confirmed_published_files)` for `series_id`, ordered by id."""
-    open_rows = conn.execute(
-        """SELECT id, content_digest, download_path FROM chapter
-        WHERE series_id = %s AND status <> 'done' ORDER BY id""",
-        (series_id,),
-    ).fetchall()
-    pub_rows = conn.execute(
-        "SELECT id, original, library_path FROM published_file WHERE series_id = %s AND state = 'confirmed'"
-        " ORDER BY id",
-        (series_id,),
-    ).fetchall()
-    return open_rows, pub_rows
+class SeriesFiles(NamedTuple):
+    """The open chapters and confirmed published files a series check reads, by id.
+
+    limits: by `scan_label`, the only copy whose templates apply to each (None: all do).
+    """
+
+    open_rows: list[db.Row]
+    pub_rows: list[db.Row]
+    limits: dict[str, str | None]
+
+
+def load_series_chapters(cfg: config.Config, series_id: int, learned_on: str) -> SeriesFiles:
+    """Return the series' open chapters and confirmed published files a template learned on a copy applies to.
+
+    The replacement copies of any other copy are left out (SPEC "Junk decisions", Decisions). Read from 1 snapshot,
+    closed before the library is looked at.
+    """
+    with db.read_only_snapshot(cfg) as ro:
+        open_rows = ro.execute(
+            "SELECT * FROM chapter WHERE series_id = %s AND status <> 'done' ORDER BY id", (series_id,)
+        ).fetchall()
+        files = library_copy.confirmed_files(ro, series_id)
+    with workflow.share_errors():
+        limits = {
+            scan_label(int(r["id"]), is_file=False): library_copy.copy_limit(cfg, r, files) for r in open_rows
+        } | {scan_label(int(r["id"]), is_file=True): library_copy.file_copy_limit(r) for r in files}
+
+    def applies(row: db.Row, *, is_file: bool) -> bool:
+        return limits[scan_label(int(row["id"]), is_file=is_file)] in (None, learned_on)
+
+    return SeriesFiles(
+        [r for r in open_rows if applies(r, is_file=False)], [r for r in files if applies(r, is_file=True)], limits
+    )
 
 
 def delta_series_rows(
     cfg: config.Config,
     series_id: int,
+    learned_on: str,
     cached: ProposalCache,
-) -> tuple[list[db.Row], list[db.Row], set[int]] | None:
-    """Return `(delta_open, delta_pub, current_pub_ids)` when `cached` has checked-id sets, else None."""
+) -> tuple[SeriesFiles, set[int]] | None:
+    """Return the files not checked yet and the current published file ids when `cached` has checked-id sets."""
     if cached.checked_open_ids is None or cached.checked_pub_ids is None:
         return None
-    with db.read_only_snapshot(cfg) as ro:
-        open_rows, pub_rows = load_series_chapters(ro, series_id)
+    files = load_series_chapters(cfg, series_id, learned_on)
     checked_open = set(cached.checked_open_ids)
     checked_pub = set(cached.checked_pub_ids)
-    delta_open = [r for r in open_rows if int(r["id"]) not in checked_open]
-    delta_pub = [r for r in pub_rows if int(r["id"]) not in checked_pub]
-    return delta_open, delta_pub, {int(r["id"]) for r in pub_rows}
+    delta = files._replace(
+        open_rows=[r for r in files.open_rows if int(r["id"]) not in checked_open],
+        pub_rows=[r for r in files.pub_rows if int(r["id"]) not in checked_pub],
+    )
+    return delta, {int(r["id"]) for r in files.pub_rows}
 
 
 class Place(NamedTuple):
@@ -752,6 +809,7 @@ def write_search_decision(
                     resolves=meta.resolves,
                     images=name,
                     geometry=spec.geometry,
+                    learned_on=meta.learned_on,
                 ),
                 act_id=act,
             )
@@ -789,7 +847,7 @@ def matched_for_record(
     cfg: config.Config,
     meta: ProposalMeta,
     given: str,
-    run_check: Callable[[Sequence[db.Row], Sequence[db.Row]], CheckSummary],
+    run_check: Callable[[SeriesFiles], CheckSummary],
 ) -> list[int]:
     """Verify `meta.digest == given` and return cached published hits, else scan the series."""
     if meta.digest != given:
@@ -798,6 +856,4 @@ def matched_for_record(
     cached = load_proposal_cache(cfg, meta.digest, meta.series_key, meta.db_state)
     if cached is not None:
         return cached.matched_pub_ids
-    with db.read_only_snapshot(cfg) as ro:
-        open_rows, pub_rows = load_series_chapters(ro, meta.series_id)
-    return run_check(open_rows, pub_rows).matched_pub_ids
+    return run_check(load_series_chapters(cfg, meta.series_id, meta.learned_on)).matched_pub_ids
