@@ -1,6 +1,6 @@
 """Deterministic cross-series OCR-anchored stamp inpainting (SPEC "Junk decisions").
 
-Matches 21 scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
+Matches 22 scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
 building filled-pill masks, per-site shapes for `lua`, `luascans`, `violet`, `rinkocomics`, or sparse per-line dilated
 masks, ready for LaMa ONNX inpainting.
 
@@ -9,6 +9,7 @@ Pill profiles scale padding, or their shape's outline and clearance, from anchor
 left/right Sobel gradient density on the native page. An anchor touching an existing overlay is painted already and
 skipped. A profile's banner lines join the address when they stand above it within `BANNER_V_GAP`; a banner read whole
 has the wider caps `outcome.EXACT_MAX_W_FRAC` and `BANNER_MAX_AREA_FRAC`, one read in part is refused.
+`lua_text` has those caps too, and is refused when no companion line is read with it (`require_companion`).
 All-or-nothing refusal per unit: refuses the entire unit if any other anchor splits across pages (including
 <20% slivers via `canvas.box_to_pages(..., min_share=0.0)`), any padded or shaped stamp crosses onto a neighboring page
 (the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
@@ -81,6 +82,8 @@ class StampProfile:
     `site`, the site's name in the address.
     `banner`: the other lines of the site's banner, their middle above the address's box. All of them are painted with
     it, or nothing is.
+    `require_companion`: an address read without a companion line is refused: an unread line would stay on the page with
+    its unit counted as clean.
     """
 
     name: str
@@ -95,6 +98,7 @@ class StampProfile:
     shape: StampShape | None = None
     seam_rows: int | None = None
     banner: tuple[re.Pattern[str], ...] = ()
+    require_companion: bool = False
     companion_v_gap: float = COMPANION_V_GAP
     max_w_frac: float = MAX_STAMP_W_FRAC
     max_h_frac: float = MAX_STAMP_H_FRAC
@@ -345,6 +349,20 @@ PROFILES: tuple[StampProfile, ...] = (
         pad_r=4.2,
         pad_t=2.0,
         pad_b=1.7,
+    ),
+    StampProfile(
+        name="lua_text",
+        anchor=re.compile(
+            r"^[\W_]*read\s*at[\s:-]*(?:https?://)?(?:www\.)?luacomic[.,:]?(?:net|com|org)[\W_]*$", re.IGNORECASE
+        ),
+        companions=(
+            re.compile(r"^[\W_]*to\s*support\s*us[\W_]*$", re.IGNORECASE),
+            re.compile(r"^[\W_]*for\s*the\s*fastest\s*releases?[\W_]*$", re.IGNORECASE),
+        ),
+        mode="lines",
+        require_companion=True,
+        max_w_frac=outcome.EXACT_MAX_W_FRAC,
+        max_area_frac=BANNER_MAX_AREA_FRAC,
     ),
 )
 
@@ -879,6 +897,8 @@ def find_stamps(
     build_ctx = _StampBuildCtx(cv, items, ctx.native_cache)
     matches: list[StampMatch] = []
     for anchor, prof, comps in clusters:
+        if prof.require_companion and not comps:
+            return StampResult((), f"{prof.name} companion line not read", lines)
         capped = _with_banner_caps(prof, comps)
         built = capped if isinstance(capped, str) else _build_one_stamp(anchor, comps, capped, used_indices, build_ctx)
         if isinstance(built, str):

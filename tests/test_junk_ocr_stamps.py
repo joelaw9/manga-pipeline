@@ -1049,7 +1049,7 @@ _BANNER_URL: ocr.TextBox = ((250, 324, 550, 374), "MANHUAPLUS.COM")
 
 @budget(load="fs")
 def test_whole_banner_is_painted_past_the_usual_width_and_area(tmp_path: Path):
-    """A banner read whole may be up to 90 % of the page's width and 18 % in area; no other stamp may."""
+    """A banner read whole may be up to 90 % of the page's width and 18 % in area; a lone address may not."""
     seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
     res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [_BANNER_1, _BANNER_2, _BANNER_URL], _ctx())
     assert res.refused is None
@@ -1134,3 +1134,58 @@ def test_banner_line_beside_the_address_is_not_its_banner(tmp_path: Path):
     assert res.matches == ()
     assert res.refused is not None
     assert "width" in res.refused
+
+
+_LUA_URL: ocr.TextBox = ((60, 200, 740, 250), "READ AT LUACOMIC.NET")
+_LUA_SUPPORT: ocr.TextBox = ((160, 262, 640, 312), "TO SUPPORT US!")
+_LUA_FASTEST: ocr.TextBox = ((100, 262, 700, 312), "FOR THE FASTEST RELEASES!")
+
+
+@budget(load="fs")
+@pytest.mark.parametrize("url", ["READ AT LUACOMIC.NET", "READ ATLUACOMIC.ORG", "Read at: luacomic,com"])
+@pytest.mark.parametrize("companion", [_LUA_SUPPORT, _LUA_FASTEST], ids=["support", "fastest"])
+def test_lua_text_is_painted_with_its_companion_past_the_usual_width(tmp_path: Path, url: str, companion: ocr.TextBox):
+    """The address line and the line below it are painted together, each by its own box, up to 90 % of the width."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [(_LUA_URL[0], url), companion], _ctx())
+    assert res.refused is None
+    (m,) = res.matches
+    assert (m.profile, m.box) == ("lua_text", (52, 192, 748, 320))
+    mask = images.mask_of(m.mask, m.box)
+    assert mask[:66].all()
+    assert not mask[70:, : companion[0][0] - 52 - 8].any()
+    assert ocr_stamps.MAX_STAMP_AREA_FRAC < mask.sum() / 800**2 < ocr_stamps.BANNER_MAX_AREA_FRAC
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("lines", "reason"),
+    [
+        ([_LUA_URL], "lua_text companion line not read"),
+        ([_LUA_URL, ((160, 262, 640, 312), "TO SUPPORT")], "lua_text companion line not read"),
+        ([_LUA_URL, ((160, 500, 640, 550), "TO SUPPORT US!")], "lua_text companion line not read"),
+        ([((20, 200, 780, 250), _LUA_URL[1]), _LUA_SUPPORT], "width"),
+        ([((60, 190, 740, 260), _LUA_URL[1]), ((60, 270, 740, 340), _LUA_SUPPORT[1])], "area"),
+    ],
+    ids=["no-companion", "companion-short", "companion-far", "width", "area"],
+)
+def test_lua_text_is_refused_without_its_companion_and_over_its_caps(
+    tmp_path: Path, lines: list[ocr.TextBox], reason: str
+):
+    """An unread second line would stay on the page, and the wider caps still hold."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], lines, _ctx())
+    assert res.matches == ()
+    assert res.refused is not None
+    assert reason in res.refused
+
+
+@budget(load="fs")
+def test_lua_text_companion_on_the_next_page_is_refused(tmp_path: Path):
+    """The companion is painted only on the address's own page, so nothing is painted."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 262)), ("002.png", (800, 900))])
+    unit = seg.units[0]
+    unit["rows"] = (0, 1162)
+    res = ocr_stamps.find_stamps(seg.cv, unit, [_LUA_URL, ((160, 272, 640, 312), _LUA_SUPPORT[1])], _ctx())
+    assert res.matches == ()
+    assert res.refused == "lua_text companion line not read"
