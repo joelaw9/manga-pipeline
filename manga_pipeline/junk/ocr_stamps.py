@@ -1,6 +1,6 @@
 """Deterministic cross-series OCR-anchored stamp inpainting (SPEC "Junk decisions").
 
-Matches 21 scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
+Matches 22 scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
 building filled-pill masks, per-site shapes for `lua`, `luascans`, `violet`, `rinkocomics`, or sparse per-line dilated
 masks, ready for LaMa ONNX inpainting.
 
@@ -9,6 +9,8 @@ Pill profiles scale padding, or their shape's outline and clearance, from anchor
 left/right Sobel gradient density on the native page. An anchor touching an existing overlay is painted already and
 skipped. A profile's banner lines join the address when they stand above it within `BANNER_V_GAP`; a banner read whole
 has the wider caps `outcome.EXACT_MAX_W_FRAC` and `BANNER_MAX_AREA_FRAC`, one read in part is refused.
+`lua_text` has those caps too, and is refused when no companion line is read with it (`require_companion`); its mask
+holds the letters alone (`dark_letters`), so the art between them stays.
 All-or-nothing refusal per unit: refuses the entire unit if any other anchor splits across pages (including
 <20% slivers via `canvas.box_to_pages(..., min_share=0.0)`), any padded or shaped stamp crosses onto a neighboring page
 (the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
@@ -50,6 +52,11 @@ MAX_STAMP_H_FRAC = 0.25
 MAX_STAMP_AREA_FRAC = 0.10
 BANNER_MAX_AREA_FRAC = 0.18
 _SEAM_PLAIN_MIN = 0.95
+_LETTER_LUMA_MAX = 130
+_LETTER_RIM_CW = 0.3  # a letter's light rim and its soft edge, in character widths
+_LETTER_RIM_MIN_PX = 7
+_LETTER_SLICES = 5
+_LETTER_SHARE_MIN = 0.10  # of each slice of a text box: dark letters fill 0.15 or more
 
 
 class StampShape(NamedTuple):
@@ -81,6 +88,9 @@ class StampProfile:
     `site`, the site's name in the address.
     `banner`: the other lines of the site's banner, their middle above the address's box. All of them are painted with
     it, or nothing is.
+    `require_companion`: an address read without a companion line is refused: an unread line would stay on the page with
+    its unit counted as clean.
+    `dark_letters` (line mode): the letters are dark with a light rim, and only they are painted (`_letter_mask`).
     """
 
     name: str
@@ -95,6 +105,8 @@ class StampProfile:
     shape: StampShape | None = None
     seam_rows: int | None = None
     banner: tuple[re.Pattern[str], ...] = ()
+    require_companion: bool = False
+    dark_letters: bool = False
     companion_v_gap: float = COMPANION_V_GAP
     max_w_frac: float = MAX_STAMP_W_FRAC
     max_h_frac: float = MAX_STAMP_H_FRAC
@@ -345,6 +357,21 @@ PROFILES: tuple[StampProfile, ...] = (
         pad_r=4.2,
         pad_t=2.0,
         pad_b=1.7,
+    ),
+    StampProfile(
+        name="lua_text",
+        anchor=re.compile(
+            r"^[\W_]*read\s*at[\s:-]*(?:https?://)?(?:www\.)?luacomic[.,:]?(?:net|com|org)[\W_]*$", re.IGNORECASE
+        ),
+        companions=(
+            re.compile(r"^[\W_]*to\s*support\s*us[\W_]*$", re.IGNORECASE),
+            re.compile(r"^[\W_]*for\s*the\s*fastest\s*releases?[\W_]*$", re.IGNORECASE),
+        ),
+        mode="lines",
+        require_companion=True,
+        dark_letters=True,
+        max_w_frac=outcome.EXACT_MAX_W_FRAC,
+        max_area_frac=BANNER_MAX_AREA_FRAC,
     ),
 )
 
@@ -759,6 +786,22 @@ def _stamp_cap_error(profile: StampProfile, lp: canvas.CanvasPage, box: images.B
     return None
 
 
+def _placement_error(
+    profile: StampProfile, lp: canvas.CanvasPage, built: tuple[images.Box, str], others: Sequence[images.Box]
+) -> str | None:
+    """Return why a built stamp (box and mask) is refused by its size, by the page's other text boxes or for infill."""
+    box, mask_str = built
+    cap_err = _stamp_cap_error(profile, lp, box, int(images.mask_of(mask_str, box).sum()))
+    if cap_err is not None:
+        return cap_err
+    if any(_boxes_overlap(box, other, STORY_OCR_MARGIN) for other in others):
+        return f"{profile.name} stamp overlaps non-stamp OCR text"
+    ok, why = outcome.infill_safety_for_size(
+        lp["w"], lp["h"], box, mask_str, exact=profile.max_w_frac > outcome.INFILL_MAX_W_FRAC
+    )
+    return None if ok else why or "infill safety check failed"
+
+
 def _ink_crosses_edge(page: Image.Image, box: images.Box, mask: str) -> bool:
     """Return whether drawn ink crosses the paint mask's edge on plain ground (delegates to `outcome.mask_edge_ink`)."""
     x0, y0, x1, y1 = box
@@ -768,6 +811,28 @@ def _ink_crosses_edge(page: Image.Image, box: images.Box, mask: str) -> bool:
     crop = np.asarray(page.crop((cx0, cy0, cx1, cy1)).convert("RGB"), dtype=np.uint8)
     shifted = (x0 - cx0, y0 - cy0, x1 - cx0, y1 - cy0)
     return outcome.mask_edge_ink(crop, shifted, mask)
+
+
+def _letter_mask(page: Image.Image, box: images.Box, mask: str, lines: Sequence[_NativeBox]) -> str | None:
+    """Return the part of the line mask on dark letters and their light rim, or None when a line's letters are not dark.
+
+    Each of `_LETTER_SLICES` equal slices along a line must hold dark pixels, so dark art or dark words at 1 end do not
+    pass light letters at the other.
+
+    `lines` starts with the address line, whose character width scales the rim. Dark art inside the mask is painted
+    with the letters: on a dark page the whole line mask stays.
+    """
+    dark = np.asarray(page.crop(box).convert("L"), dtype=np.uint8) < _LETTER_LUMA_MAX
+    for line in lines:
+        x0, y0, x1, y1 = line.box
+        on_line = dark[max(0, y0 - box[1]) : y1 - box[1], max(0, x0 - box[0]) : x1 - box[0]]
+        if min(part.mean() for part in np.array_split(on_line, _LETTER_SLICES, axis=1)) < _LETTER_SHARE_MIN:
+            return None
+    rim = max(_LETTER_RIM_MIN_PX, round(_LETTER_RIM_CW * _char_width(lines[0])))
+    line_mask = images.mask_of(mask, box)
+    seed = (dark & line_mask).astype(np.uint8)
+    grown = cv2.dilate(seed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rim + 1, 2 * rim + 1)))
+    return images.mask_text((grown > 0) & line_mask)
 
 
 def _with_banner_caps(profile: StampProfile, companions: Sequence[_NativeBox]) -> StampProfile | str:
@@ -794,23 +859,18 @@ def _build_one_stamp(
     if isinstance(built, str):
         return built
     box, mask_str = built
-    cap_err = _stamp_cap_error(profile, lp, box, int(images.mask_of(mask_str, box).sum()))
-    if cap_err is not None:
-        return cap_err
-    for other in ctx.page_items:
-        if (
-            other.pos == anchor.pos
-            and other.idx not in used_indices
-            and _boxes_overlap(box, other.box, STORY_OCR_MARGIN)
-        ):
-            return f"{profile.name} stamp overlaps non-stamp OCR text"
-    ok, why = outcome.infill_safety_for_size(
-        lp["w"], lp["h"], box, mask_str, exact=profile.max_w_frac > outcome.INFILL_MAX_W_FRAC
-    )
-    if not ok:
-        return why or "infill safety check failed"
-    if _ink_crosses_edge(_native_page(lp, ctx.native_cache), box, mask_str):
+    others = [o.box for o in ctx.page_items if o.pos == anchor.pos and o.idx not in used_indices]
+    misplaced = _placement_error(profile, lp, built, others)
+    if misplaced is not None:
+        return misplaced
+    page = _native_page(lp, ctx.native_cache)
+    if _ink_crosses_edge(page, box, mask_str):
         return f"{profile.name} stamp edge crosses ink on plain ground"
+    if profile.dark_letters:
+        letters = _letter_mask(page, box, mask_str, (anchor, *companions))
+        if letters is None:
+            return f"{profile.name} letters are not dark"
+        mask_str = letters
     sy = lp["th"] / lp["h"]
     c0 = lp["top"] + math.floor(box[1] * sy)
     c1 = lp["top"] + min(lp["th"], math.ceil(box[3] * sy))
@@ -879,6 +939,8 @@ def find_stamps(
     build_ctx = _StampBuildCtx(cv, items, ctx.native_cache)
     matches: list[StampMatch] = []
     for anchor, prof, comps in clusters:
+        if prof.require_companion and not comps:
+            return StampResult((), f"{prof.name} companion line not read", lines)
         capped = _with_banner_caps(prof, comps)
         built = capped if isinstance(capped, str) else _build_one_stamp(anchor, comps, capped, used_indices, build_ctx)
         if isinstance(built, str):
