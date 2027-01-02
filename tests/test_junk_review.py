@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 import yaml
 
-from manga_pipeline import cli, config, db, errors, intake, logs, preflight, process
+from manga_pipeline import cli, config, db, errors, intake, logs, preflight, process, workflow
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.junk import groups, ml_embeddings, question_store, resolver_store, review, review_run, show
@@ -1173,7 +1173,7 @@ def test_run_claude_polls_growth_and_silence_and_cleans_stdin(tmp_path, monkeypa
 
 
 @budget(load="subprocess", seconds=15)
-def test_run_claude_kills_on_db_error_and_survives_lock_not_available(tmp_path, monkeypatch):
+def test_run_claude_kills_on_db_error_and_survives_lock_not_available(tmp_path, monkeypatch, caplog):
     """`LockNotAvailable` leaves Claude running; `db.OperationalError` from `check_alive` kills it and cleans stdin."""
     monkeypatch.setattr(review_run, "CLAUDE_POLL_S", 0.05)
     script = tmp_path / "wait_claude.py"
@@ -1189,29 +1189,35 @@ def test_run_claude_kills_on_db_error_and_survives_lock_not_available(tmp_path, 
     prompt.write_text("sys", encoding="utf-8")
     out_dir = tmp_path / "out"
 
-    # 1. LockNotAvailable swallowed by on_progress leaves Claude running to completion.
+    # 1. Real Heartbeat hitting LockNotAvailable leaves Claude running to completion.
     seen_lock: list[int] = []
 
-    def busy_progress() -> bool:
+    def lock_busy(_conn):
         seen_lock.append(1)
-        return False
+        msg = "write lock timeout"
+        raise db.LockNotAvailable(msg)
 
-    ok = review_run.launch(
-        review_run.Call(
-            [sys.executable, str(script)],
-            {},
-            prompt,
-            "junk",
-            "lock1",
-            "hi",
-            out_dir,
-            tmp_path / "cwd",
-            timeout_s=10,
-            on_progress=busy_progress,
+    monkeypatch.setattr(workflow.db, "transaction", lock_busy)
+    fake_conn: Any = None
+    hb = workflow.Heartbeat(fake_conn, "junk-review", interval_s=0.0)
+    with caplog.at_level("WARNING", logger="manga_pipeline.workflow"):
+        ok = review_run.launch(
+            review_run.Call(
+                [sys.executable, str(script)],
+                {},
+                prompt,
+                "junk",
+                "lock1",
+                "hi",
+                out_dir,
+                tmp_path / "cwd",
+                timeout_s=10,
+                on_progress=hb.beat,
+            )
         )
-    )
     assert ok.status.startswith("ok:"), ok.status
     assert seen_lock
+    assert "heartbeat skipped (write lock busy)" in caplog.text
     assert not (out_dir / "lock1.stdin").exists()
 
     # 2. OperationalError from check_alive kills Claude and cleans up `.stdin`.

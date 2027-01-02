@@ -9,6 +9,7 @@ import secrets
 import sys
 import zipfile
 from contextlib import closing
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -16,7 +17,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from manga_pipeline import cli, config, db, edit, images, pause, settings, workflow
+from manga_pipeline import cli, config, db, edit, images, pause, settings, status, workflow
 from manga_pipeline.junk import (
     badges,
     blank,
@@ -36,6 +37,7 @@ from manga_pipeline.junk import (
     segment,
     staff_credits,
 )
+from scripts.human_review import dashboard
 
 from tests.builders import config_file
 from tests.test_junk_stage import Site
@@ -589,7 +591,7 @@ def test_junk_resolve_series_drains_only_those_series(site, monkeypatch):
 
         def batch(_cfg, _conn, _folder, items, _hb):
             batches.append([it.series_key for it in items])
-            return False
+            return (False, True)
 
         monkeypatch.setattr(resolve_run, "_run_one_batch", batch)
         resolve_run.run(site.cfg, conn)
@@ -1921,6 +1923,16 @@ def test_resolve_run_keeps_last_start_fixed_and_writes_last_end_only_on_exit(sit
             return ("ok: 1 turn(s)", False, (), False)
 
         monkeypatch.setattr(resolve_run, "_run_session", fake_session)
+        real_now = db.now
+        calls = [0]
+
+        def ticking_now(c):
+            calls[0] += 1
+            base = datetime.fromisoformat(real_now(c))
+            # Advance clock between the final batch end and run()'s exit stamp.
+            return (base + timedelta(seconds=2 * calls[0])).isoformat()
+
+        monkeypatch.setattr(db, "now", ticking_now)
         resolve_run.run(site.cfg, conn)
         assert len(seen) == 2
         assert seen[0][0] is not None
@@ -1929,8 +1941,44 @@ def test_resolve_run_keeps_last_start_fixed_and_writes_last_end_only_on_exit(sit
         assert seen[1][1] is None, "last_end is not stamped between batches"
         assert seen[0][2] is not None
         assert seen[1][2] is not None
+        last_end = db.meta_get(conn, "junk-resolve.last_end")
+        last_success = db.meta_get(conn, "junk-resolve.last_success")
+        assert last_end is not None
+        assert last_success == last_end, "successful drain stamps last_success at last_end"
+        assert db.meta_get(conn, "junk-resolve.last_heartbeat") == last_end
+        assert db.meta_get(conn, "junk-resolve.first_start") is None
+        run_row = dict(status.runs(conn)["junk-resolve"])
+        now_dt = datetime.fromisoformat(last_end) + timedelta(seconds=10)
+        assert dashboard.worker_colour(run_row, paused=False, running=False, now=now_dt) == ("green", "ok")
+
+
+@budget(load="db")
+def test_resolve_run_records_unexpected_exception_and_suppresses_secondary_db_error(site, monkeypatch):
+    """Unexpected `run()` errors record `error: ...` in `last_result`; secondary `db.Error` on exit does not mask."""
+    with closing(db.connect(site.cfg)) as conn:
+
+        def boom(_conn, _cfg, _series_keys):
+            msg = "worklist broke"
+            raise RuntimeError(msg)
+
+        monkeypatch.setattr(resolve_run, "_select_batch", boom)
+        with pytest.raises(RuntimeError, match="worklist broke"):
+            resolve_run.run(site.cfg, conn)
+        assert (db.meta_get(conn, "junk-resolve.last_result") or "").startswith("error: RuntimeError: worklist broke")
         assert db.meta_get(conn, "junk-resolve.last_end") is not None
-        assert db.meta_get(conn, "junk-resolve.last_heartbeat") is not None
+
+        def dead_select(_conn, _cfg, _series_keys):
+            msg = "connection terminated"
+            raise db.OperationalError(msg)
+
+        def dead_end(*_args, **_kwargs):
+            msg = "server closed"
+            raise db.OperationalError(msg)
+
+        monkeypatch.setattr(resolve_run, "_select_batch", dead_select)
+        monkeypatch.setattr(resolve_run, "_record_run_end", dead_end)
+        with pytest.raises(db.OperationalError, match="connection terminated"):
+            resolve_run.run(site.cfg, conn)
 
 
 @budget(load="db", seconds=20)

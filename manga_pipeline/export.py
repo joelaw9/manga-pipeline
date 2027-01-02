@@ -348,6 +348,7 @@ def drain_reach(ctx: workflow.Context) -> None:
         workflow.scope_params(ctx.cfg),
     ).fetchall()
     for row in rows:
+        ctx.beat()
         if state.rebuild_full and state.rework_full:
             break
         _drain_one_reach(ctx, row, state)

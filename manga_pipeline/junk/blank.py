@@ -1377,12 +1377,13 @@ def _confirm_full_blank(
     cfg: config.Config,
     conn: db.Connection,
     args: BlankArgs,
-    plan: _Plan,
-    pages: _Pages,
+    target: tuple[_Plan, _Pages],
+    *,
+    on_progress: Callable[[], object] | None = None,
 ) -> tuple[int, list[str]]:
-    beat = workflow.Heartbeat(conn, resolver_store.OWNER).beat
+    plan, pages = target
     files = geometry_cmd.load_series_chapters(cfg, plan.inputs.chapter["series_id"], plan.learned_on)
-    summary = _run_paint_check(cfg, files, plan.new, on_progress=beat)
+    summary = _run_paint_check(cfg, files, plan.new, on_progress=on_progress)
     return _write_blank(cfg, conn, args, _WriteCtx(plan._replace(summary=summary), pages, summary.matched_pub_ids))
 
 
@@ -1391,17 +1392,18 @@ def _confirm_cached_blank(
     conn: db.Connection,
     args: BlankArgs,
     state_ctx: tuple[_Plan, _Pages, geometry_cmd.ProposalCache],
+    *,
+    on_progress: Callable[[], object] | None = None,
 ) -> tuple[int, list[str]]:
     plan, pages, cached = state_ctx
     delta = geometry_cmd.delta_series_rows(cfg, int(plan.inputs.chapter["series_id"]), plan.learned_on, cached)
     if delta is None:
-        return _confirm_full_blank(cfg, conn, args, plan, pages)
+        return _confirm_full_blank(cfg, conn, args, (plan, pages), on_progress=on_progress)
     files, current_pub_ids = delta
     delta_checked = 0
     delta_matched: set[int] = set()
     if files.open_rows or files.pub_rows:
-        beat = workflow.Heartbeat(conn, resolver_store.OWNER).beat
-        delta_summary = _run_paint_check(cfg, files, plan.new, on_progress=beat)
+        delta_summary = _run_paint_check(cfg, files, plan.new, on_progress=on_progress)
         delta_checked = delta_summary.open_checked + delta_summary.pub_checked
         delta_matched = set(delta_summary.matched_pub_ids)
         plan = plan._replace(summary=delta_summary)
@@ -1445,9 +1447,9 @@ def _apply_previewed(
     if shown.is_file():
         cached = geometry_cmd.load_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state)
         if cached is not None:
-            act, out = _confirm_cached_blank(cfg, conn, args, (plan, pages, cached))
+            act, out = _confirm_cached_blank(cfg, conn, args, (plan, pages, cached), on_progress=beat)
         else:
-            act, out = _confirm_full_blank(cfg, conn, args, plan, pages)
+            act, out = _confirm_full_blank(cfg, conn, args, (plan, pages), on_progress=beat)
         geometry_cmd.clear_resolve_markers(marker, shown, cache_file)
         return act, out
     if marker.is_file():

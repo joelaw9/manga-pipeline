@@ -195,14 +195,13 @@ def _running_colour(
     now: datetime,
 ) -> tuple[Colour, str]:
     start = _parse_ts(run.get("last_start"))
-    if start is None:
+    if start is None or backend_start is None:
         return "green", "running"
     hb = _parse_ts(run.get("last_heartbeat"))
     end = _parse_ts(run.get("last_end"))
-    if backend_start is not None:
-        backend_s = backend_start.replace(microsecond=0)
-        if start < backend_s and not (hb is not None and (end is None or hb > end) and hb >= backend_s):
-            return "green", "running"
+    backend_s = backend_start.replace(microsecond=0)
+    if start < backend_s and not (hb is not None and (end is None or hb > end) and hb >= backend_s):
+        return "green", "running"
     latest = max(hb, start) if hb is not None else start
     return ("red", "stalled") if now - latest > HEARTBEAT_STALE else ("green", "running")
 

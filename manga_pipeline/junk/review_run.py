@@ -212,14 +212,11 @@ def record_run_meta(
     owner: str,
     values: Iterable[tuple[str, str]],
     *,
-    first_start: str | None = None,
     clear_first_start: bool = False,
 ) -> None:
-    """Persist `<owner>.*` run metadata keys (and optional `first_start` set/clear) in 1 transaction."""
+    """Persist `<owner>.*` run metadata keys (and optional `first_start` clear) in 1 transaction."""
     with db.transaction(conn):
         db.meta_set_many(conn, [(f"{owner}.{k}", v) for k, v in values])
-        if first_start is not None:
-            db.meta_set_if_absent(conn, f"{owner}.first_start", first_start)
         if clear_first_start:
             db.meta_delete(conn, f"{owner}.first_start")
 
@@ -384,18 +381,16 @@ def _run_cleanup(cfg: config.Config, conn: db.Connection) -> bool:
     return True
 
 
-def _sync_embeddings(cfg: config.Config, conn: db.Connection, hb: workflow.Heartbeat | None = None) -> None:
+def _sync_embeddings(cfg: config.Config, conn: db.Connection, hb: workflow.Heartbeat) -> None:
     """Best-effort embedding sync for active non-ML `decided/` images (matches `ML_MODEL_SOFT`)."""
     if not cfg["junk"]["ml_model"].strip():
         return
 
     def _beat(*_a: int) -> None:
-        if hb is not None:
-            hb.beat()
+        hb.beat()
 
-    options = ml_embeddings.DEFAULT_OPTIONS if hb is None else ml_embeddings.SyncOptions(on_progress=_beat)
     try:
-        added = ml_embeddings.sync_missing(cfg, conn, options)
+        added = ml_embeddings.sync_missing(cfg, conn, ml_embeddings.SyncOptions(on_progress=_beat))
         if added:
             log.info("junk review: embedded %d missing decision image(s)", added)
     except (errors.Unreachable, OSError, ValueError) as e:

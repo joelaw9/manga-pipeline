@@ -434,8 +434,8 @@ def _run_one_batch(
     folder: Path,
     items: Sequence[resolver_store.WorklistItem],
     hb: workflow.Heartbeat,
-) -> bool:
-    """Run 1 session over `items`, updating meta and cleaning scratch; return whether the drain may continue."""
+) -> tuple[bool, bool]:
+    """Run 1 session over `items`, updating meta and cleaning scratch; return `(keep_going, ok)`."""
     resolve_id = uuid.uuid4().hex
     resolve_dir = folder / resolve_id
     scope_items: tuple[resolver_store.ScopeItem, ...] = ()
@@ -459,15 +459,45 @@ def _run_one_batch(
         log.info("junk resolve %s: %s; %d item(s)", resolve_id, "terminated" if terminated else result, len(items))
     if not unreachable and not ok:
         raise review_run.ReviewError(result)
-    return not unreachable and not had_stale
+    return not unreachable and not had_stale, ok
 
 
-def _record_run_end(conn: db.Connection, hb: workflow.Heartbeat) -> None:
-    """Stamp `last_end` and `last_heartbeat` once when `run()` exits."""
+def _record_run_end(
+    conn: db.Connection,
+    hb: workflow.Heartbeat,
+    *,
+    last_ok: bool,
+    run_error: str | None,
+) -> None:
+    """Stamp `last_end`, `last_heartbeat`, and final outcome keys once when `run()` exits."""
     with db.transaction(conn):
         end = db.now(conn)
-        db.meta_set(conn, f"{OWNER}.last_end", end)
+        pairs = [(f"{OWNER}.last_end", end)]
+        if run_error is not None:
+            pairs.append((f"{OWNER}.last_result", run_error))
+        elif last_ok:
+            pairs.append((f"{OWNER}.last_success", end))
+        db.meta_set_many(conn, pairs)
+        if run_error is None and last_ok:
+            db.meta_delete(conn, f"{OWNER}.first_start")
         hb.in_tx(end)
+
+
+def _finish_run(
+    conn: db.Connection,
+    hb: workflow.Heartbeat,
+    *,
+    last_ok: bool,
+    run_error: str | None,
+) -> None:
+    """Record run end, suppressing secondary `db.Error` when an error is already propagating."""
+    if run_error is None and last_ok:
+        _record_run_end(conn, hb, last_ok=True, run_error=None)
+        return
+    try:
+        _record_run_end(conn, hb, last_ok=last_ok, run_error=run_error)
+    except db.Error as err:
+        log.warning("junk resolve: could not record run end after error: %s", err)
 
 
 def _stop_after_batch(
@@ -488,6 +518,48 @@ def _stop_after_batch(
     return False
 
 
+def _start_run(conn: db.Connection) -> workflow.Heartbeat:
+    """Stamp `last_start`, `first_start` (if absent), and `last_heartbeat` once at run start."""
+    start = db.now(conn)
+    hb = workflow.Heartbeat(conn, OWNER)
+    with db.transaction(conn):
+        db.meta_set(conn, f"{OWNER}.last_start", start)
+        db.meta_set_if_absent(conn, f"{OWNER}.first_start", start)
+        hb.in_tx(start)
+    return hb
+
+
+def _drain(
+    cfg: config.Config,
+    conn: db.Connection,
+    folder: Path,
+    hb: workflow.Heartbeat,
+    options: tuple[bool, Collection[str] | None, float, int],
+) -> tuple[bool, bool]:
+    """Drain sessions until empty, paused, budgeted, or stopped; return `(ended, last_ok)`."""
+    scheduled, series_keys, run_start, budget_min = options
+    sessions = 0
+    last_ok = False
+    while True:
+        if sessions > 0 and _stop_after_batch(
+            conn, scheduled=scheduled, sessions=sessions, run_start=run_start, budget_min=budget_min
+        ):
+            return False, last_ok
+        items = _select_batch(conn, cfg, series_keys)
+        if not items:
+            if sessions == 0:
+                log.info("junk resolve: nothing on worklist")
+                review_run.record_session_end(conn, OWNER, "ok: nothing to resolve")
+                return True, True
+            log.info("junk resolve: worklist drained after %d session(s)", sessions)
+            return False, last_ok
+        keep_going, last_ok = _run_one_batch(cfg, conn, folder, items, hb)
+        sessions += 1
+        if not keep_going:
+            log.info("junk resolve: stopping drain after %d session(s)", sessions)
+            return False, last_ok
+
+
 def run(
     cfg: config.Config,
     conn: db.Connection,
@@ -506,38 +578,21 @@ def run(
     run_start = _clock()
     folder = config.abs_path(cfg["paths"]["scratch"]) / SCRATCH
     shutil.rmtree(folder, ignore_errors=True)
-    start = db.now(conn)
-    hb = workflow.Heartbeat(conn, OWNER)
-    with db.transaction(conn):
-        db.meta_set(conn, f"{OWNER}.last_start", start)
-        db.meta_set_if_absent(conn, f"{OWNER}.first_start", start)
-        hb.in_tx(start)
-    sessions = 0
+    hb = _start_run(conn)
+    last_ok = False
     terminated = False
     ended = False
+    run_error: str | None = None
     try:
-        while True:
-            if sessions > 0 and _stop_after_batch(
-                conn, scheduled=scheduled, sessions=sessions, run_start=run_start, budget_min=budget_min
-            ):
-                return
-            items = _select_batch(conn, cfg, series_keys)
-            if not items:
-                if sessions == 0:
-                    log.info("junk resolve: nothing on worklist")
-                    review_run.record_session_end(conn, OWNER, "ok: nothing to resolve")
-                    ended = True
-                else:
-                    log.info("junk resolve: worklist drained after %d session(s)", sessions)
-                return
-            keep_going = _run_one_batch(cfg, conn, folder, items, hb)
-            sessions += 1
-            if not keep_going:
-                log.info("junk resolve: stopping drain after %d session(s)", sessions)
-                return
+        ended, last_ok = _drain(cfg, conn, folder, hb, (scheduled, series_keys, run_start, budget_min))
     except SystemExit:
         terminated = True
         raise
+    except Exception as e:
+        last_ok = False
+        if not isinstance(e, review_run.ReviewError):
+            run_error = f"error: {type(e).__name__}: {e}"
+        raise
     finally:
         if not terminated and not ended:
-            _record_run_end(conn, hb)
+            _finish_run(conn, hb, last_ok=last_ok, run_error=run_error)

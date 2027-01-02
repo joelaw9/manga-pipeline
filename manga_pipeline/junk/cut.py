@@ -1291,25 +1291,26 @@ def _confirm_cached_cut(
     cfg: config.Config,
     conn: db.Connection,
     args: CutArgs,
-    plan: _Plan,
-    cached: geometry_cmd.ProposalCache,
+    state_ctx: tuple[_Plan, geometry_cmd.ProposalCache],
+    *,
+    on_progress: Callable[[], object] | None = None,
 ) -> tuple[int | None, list[str]]:
     """Confirm a previewed cut on Call 3 using cached series results, scanning only delta/skipped rows."""
+    plan, cached = state_ctx
     delta = geometry_cmd.delta_series_rows(cfg, int(plan.inputs.series["id"]), plan.learned_on, cached)
     if delta is None:
-        return _confirm_full_cut(cfg, conn, args, plan)
+        return _confirm_full_cut(cfg, conn, args, plan, on_progress=on_progress)
     files, current_pub_ids = delta
     delta_checked = 0
     delta_matched: set[int] = set()
     if files.open_rows or files.pub_rows:
-        beat = workflow.Heartbeat(conn, resolver_store.OWNER).beat
         cutter = _Cutter(
             plan.badge,
             (plan.pad_top, plan.pad_bottom),
             geometry_cmd.scan_label(args.chapter, is_file=args.is_file),
             [],
         )
-        delta_summary = _run_two_stage_check(cfg, files, plan.inputs.layout, cutter, on_progress=beat)
+        delta_summary = _run_two_stage_check(cfg, files, plan.inputs.layout, cutter, on_progress=on_progress)
         if delta_summary.stage2_failures:
             return None, [
                 *_summary_lines(plan._replace(summary=delta_summary), args),
@@ -1330,9 +1331,10 @@ def _confirm_full_cut(
     conn: db.Connection,
     args: CutArgs,
     plan: _Plan,
+    *,
+    on_progress: Callable[[], object] | None = None,
 ) -> tuple[int | None, list[str]]:
-    beat = workflow.Heartbeat(conn, resolver_store.OWNER).beat
-    summary = _series_check(cfg, args, plan, [], on_progress=beat)
+    summary = _series_check(cfg, args, plan, [], on_progress=on_progress)
     plan = plan._replace(summary=summary)
     if not plan.clean:
         return None, [
@@ -1352,7 +1354,7 @@ def _apply_previewed(
     the 3rd call (scanning only newly added or previously skipped rows).
     """
     beat = workflow.Heartbeat(conn, resolver_store.OWNER).beat
-    plan = _plan(cfg, args, run_check=False, on_progress=beat)
+    plan = _plan(cfg, args, run_check=False)
     marker = geometry_cmd.marker_path(folder, plan.digest, "preview")
     if not marker.is_file():
         sheets = _save_previews(args, plan, folder, "matches", _own_tiles(cfg, args, plan, on_progress=beat))
@@ -1370,9 +1372,9 @@ def _apply_previewed(
     if shown.is_file():
         cached = geometry_cmd.load_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state)
         act, lines = (
-            _confirm_cached_cut(cfg, conn, args, plan, cached)
+            _confirm_cached_cut(cfg, conn, args, (plan, cached), on_progress=beat)
             if cached is not None
-            else _confirm_full_cut(cfg, conn, args, plan)
+            else _confirm_full_cut(cfg, conn, args, plan, on_progress=beat)
         )
         if act is not None:
             geometry_cmd.clear_resolve_markers(marker, shown, cache_file)

@@ -852,7 +852,6 @@ def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _Sca
             scan_row, scan_res = scan_pages(segmented, decisions, opts, rcfg)
         except (propose.NonConvergenceError, propose.NeedsHumanError) as exc:
             return workflow.NeedsHuman(str(exc), record=lambda conn: _delete_open_scans(conn, chapter["id"]))
-        ctx.beat()
     finally:
         shutil.rmtree(work.parent, ignore_errors=True)
 

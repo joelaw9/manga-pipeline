@@ -201,6 +201,7 @@ class Heartbeat:
                 db.meta_set(self._conn, f"{self._owner}.last_heartbeat", stamp)
         except db.LockNotAvailable as e:
             log.warning("%s: heartbeat skipped (write lock busy): %s", self._owner, e)
+            self._last = _hb_clock()
             return False
         self._last = _hb_clock()
         return True

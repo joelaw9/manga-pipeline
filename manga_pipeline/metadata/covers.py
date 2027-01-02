@@ -392,6 +392,7 @@ def fetch_wanted(ctx: workflow.Context) -> None:
     ).fetchall()
     cached: dict[int, tuple[MangaDexManga | None, Sequence[MangaDexCover]]] = {}
     for r in rows:
+        ctx.beat()
         sid = r["series_id"]
         if sid not in cached:
             cached[sid] = _mangadex_records(ctx.conn, sid)

@@ -416,13 +416,15 @@ def test_heartbeat_throttles_swallows_lock_timeout_and_propagates_other_db_error
     assert "heartbeat skipped (write lock busy)" in caplog.text
 
     monkeypatch.setattr(workflow.db, "transaction", real_tx)
-    assert hb.beat() is True, "LockNotAvailable leaves _last unchanged so next call retries immediately"
+    assert hb.beat() is False, "LockNotAvailable advances _last so callbacks wait for the next interval"
+    clock[0] = 220.0
+    assert hb.beat() is True
 
     def conn_lost(_conn):
         msg = "connection terminated"
         raise db.OperationalError(msg)
 
-    clock[0] = 220.0
+    clock[0] = 280.0
     monkeypatch.setattr(workflow.db, "transaction", conn_lost)
     with pytest.raises(db.OperationalError, match="connection terminated"):
         hb.beat()

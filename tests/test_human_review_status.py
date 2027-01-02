@@ -313,6 +313,13 @@ def _ago(minutes):
             NOW - timedelta(minutes=1),
             ("green", "running"),
         ),
+        (
+            {"last_start": _ago(60), "last_heartbeat": _ago(40)},
+            False,
+            True,
+            None,
+            ("green", "running"),
+        ),
         ({"last_start": _ago(16)}, False, True, NOW - timedelta(minutes=16), ("red", "stalled")),
         ({"last_start": _ago(14)}, False, True, NOW - timedelta(minutes=14), ("green", "running")),
         (
