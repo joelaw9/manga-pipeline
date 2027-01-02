@@ -1,6 +1,6 @@
 """Deterministic cross-series OCR-anchored stamp inpainting (SPEC "Junk decisions").
 
-Matches 28 scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
+Matches 34 scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
 building filled-pill masks, per-site shapes (`StampShape`), or sparse per-line dilated masks, ready for LaMa ONNX
 inpainting.
 
@@ -12,9 +12,9 @@ overlay is painted already and skipped. A profile's banner lines join the addres
 in part is refused.
 `lua_text` has those caps too, and is refused when no companion line is read with it (`require_companion`); its mask
 holds the letters alone (`dark_letters`), so the art between them stays. `shojoscans` sets `require_companion` too.
-`thunder_opaque` sets `companion_identifies`: `en-thunderscans.com` is shared with `convert/site_marks.py`, so an
-unpaired address (including translucent `READ THIS SERIES ON:` stamps) is ignored rather than refused or listed in
-`lines`.
+`thunder_opaque`, `manhuafast`, and `ezmanga` set `companion_identifies`: their bare addresses also appear on other
+site marks (`convert/site_marks.py` for `thunder_opaque`, full-width banners/footers for `manhuafast` and `ezmanga`),
+so an unpaired address is ignored rather than refused or listed in `lines`.
 All-or-nothing refusal per unit: refuses the entire unit if any other anchor splits across pages (including
 <20% slivers via `canvas.box_to_pages(..., min_share=0.0)`), any padded or shaped stamp crosses onto a neighboring page
 (the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
@@ -71,7 +71,10 @@ _LETTER_RIM_MIN_PX = 7
 _LETTER_SLICES = 5
 _LETTER_SHARE_MIN = 0.10  # of each slice of a text box: dark letters fill 0.15 or more
 _YCR_COMPANION = re.compile(r"^[\W_]*you\s*can\s*read\s*the\s*chapter\s*on[\W_i1l!]*$", re.IGNORECASE)
-_RESIDUAL_STAMP_SITE = re.compile(r"reset[\s-]?scan|[uj]toon|hivetoon", re.IGNORECASE)
+_RESIDUAL_STAMP_SITE = re.compile(
+    r"reset[\s-]?scan|[uj]toon|hivetoon|ezmanga|magustoon|magusmanga|manhuafast|zinmanga|nightsup|scythescans|scythe\s*team",
+    re.IGNORECASE,
+)
 
 
 class StampShape(NamedTuple):
@@ -488,6 +491,107 @@ PROFILES: tuple[StampProfile, ...] = (
             outline=(
                 _ring(-3.2, 0.0, 2.9),
                 ((-3.2, -1.8), (13.0, -1.8), (15.6, 0.0), (13.0, 1.8), (-3.2, 1.8)),
+            ),
+        ),
+    ),
+    StampProfile(
+        name="magustoon",
+        anchor=re.compile(
+            r"^[\W_]*(?:https?://)?(?:www\.)?(?P<site>magustoon)[.,:\s]?(?:com|org)[\W_]*$",
+            re.IGNORECASE,
+        ),
+        companions=(),
+        mode="pill",
+        shape=StampShape(
+            line_h=2.7,
+            clear=0.45,
+            outline=(
+                _ring(-2.7, -0.1, 2.8),
+                ((-2.7, -2.2), (13.6, -2.2), (15.0, -0.1), (13.6, 2.5), (-2.7, 2.5)),
+            ),
+        ),
+    ),
+    StampProfile(
+        name="scythescans",
+        anchor=re.compile(
+            r"^[\W_]*(?:https?://)?(?:www\.)?(?P<site>scythescans)[.,:\s]?com[\W_]*$",
+            re.IGNORECASE,
+        ),
+        companions=(),
+        mode="pill",
+        shape=StampShape(
+            line_h=2.4,
+            clear=0.45,
+            outline=(
+                (
+                    (-5.9, 2.6),
+                    (-5.1, -2.3),
+                    (-3.7, -3.2),
+                    (-1.3, -2.6),
+                    (-0.3, -1.5),
+                    (-1.2, -1.2),
+                    (-3.4, -1.6),
+                    (-4.3, 2.6),
+                ),
+                ((-4.9, -1.55), (15.0, -1.55), (16.1, 0.0), (15.0, 1.55), (-4.9, 1.55)),
+            ),
+        ),
+    ),
+    StampProfile(
+        name="manhuafast",
+        anchor=re.compile(
+            r"^[\W_]*(?:https?://)?(?:www\.)?manhuafast[.,:\s]?(?:net|com)[\W_]*$",
+            re.IGNORECASE,
+        ),
+        companions=(re.compile(r"^[\W_]*read\s*first\s*at[\W_i1l!]*$", re.IGNORECASE),),
+        mode="lines",
+        companion_identifies=True,
+    ),
+    StampProfile(
+        name="ezmanga",
+        anchor=re.compile(
+            r"^[\W_]*(?:https?://)?(?:www\.)?(?P<site>ezmanga)[.,:\s]?org[\W_]*$",
+            re.IGNORECASE,
+        ),
+        companions=(re.compile(r"^[\W_]*visit\s*our\s*website[\W_i1l!]*$", re.IGNORECASE),),
+        mode="pill",
+        companion_identifies=True,
+        shape=StampShape(
+            line_h=2.2,
+            clear=0.4,
+            outline=(
+                ((-5.1, -0.7), (-2.6, -3.2), (-0.1, -0.7), (-2.6, 1.8)),
+                ((-0.2, -1.1), (11.2, -1.1), (11.2, 1.1), (-0.2, 1.1)),
+            ),
+        ),
+    ),
+    StampProfile(
+        name="zinmanga",
+        anchor=re.compile(
+            r"^[\W_]*(?:https?://)?(?:www\.)?zinmanga[.,:\s]?(?:net|com)[\W_]*$",
+            re.IGNORECASE,
+        ),
+        companions=(),
+        mode="pill",
+        pad_l=0.9,
+        pad_r=0.9,
+        pad_t=0.5,
+        pad_b=0.5,
+    ),
+    StampProfile(
+        name="nightsup",
+        anchor=re.compile(
+            r"^[\W_]*(?:https?://)?(?:www\.)?(?P<site>nightsup)[.,:\s]?net[\W_]*$",
+            re.IGNORECASE,
+        ),
+        companions=(),
+        mode="pill",
+        shape=StampShape(
+            line_h=3.0,
+            clear=0.45,
+            outline=(
+                _ring(-2.5, -0.1, 2.35),
+                ((-2.5, -1.65), (13.5, -1.65), (15.0, -0.1), (13.5, 1.65), (-2.5, 1.65)),
             ),
         ),
     ),
