@@ -188,7 +188,31 @@ def _ctx(
         ),
         ("zinmanga", [((600, 200, 706, 222), "zinmanga.net")], True),
         ("zinmanga", [((600, 200, 706, 222), "zinmanga.com")], True),
-        ("nightsup", [((56, 426, 194, 454), "nightsup.net")], False),
+        ("nightscans", [((56, 426, 194, 454), "nightsup.net")], False),
+        ("nightscans", [((56, 426, 194, 454), "nightsup net")], False),
+        ("nightscans", [((200, 100, 380, 128), "NIGHT-SCANS.COM")], False),
+        ("magusmanga", [((300, 100, 524, 142), "MAGUSMANGA.COM")], False),
+        ("qi", [((200, 100, 365, 142), "QIMANGA.COM")], False),
+        ("qi", [((200, 100, 365, 142), "QISCANS.ORG")], False),
+        (
+            "qi",
+            [
+                ((200, 110, 365, 152), "QISCANS.ORG"),
+                ((200, 82, 365, 106), "Discover more chapters on:"),
+            ],
+            False,
+        ),
+        (
+            "kaiscans_arrow",
+            [
+                ((200, 110, 500, 162), "KAISCANS.COM"),
+                ((215, 62, 340, 92), "READ AT:"),
+            ],
+            False,
+        ),
+        ("kaiscans", [((200, 100, 500, 146), "KAISCANS.COM")], False),
+        ("akaicomic", [((300, 100, 468, 142), "READ ON AKAICOMIC.ORG")], False),
+        ("drakecomic", [((200, 100, 424, 150), "DRAKECOMIC.ORG")], False),
     ],
     ids=[
         "asura-flush-left",
@@ -252,7 +276,17 @@ def _ctx(
         "ezmanga-visitour",
         "zinmanga-net",
         "zinmanga-com",
-        "nightsup-net",
+        "nightscans-nightsup",
+        "nightscans-nightsup-space",
+        "nightscans-hyphen-com",
+        "magusmanga-com",
+        "qi-qimanga-com",
+        "qi-scans-org",
+        "qi-scans-companion",
+        "kaiscans-arrow",
+        "kaiscans-bare",
+        "akaicomic-read-on",
+        "drakecomic-org",
     ],
 )
 def test_every_profile_matches_and_builds_expected_mask(
@@ -279,8 +313,37 @@ def test_every_profile_matches_and_builds_expected_mask(
         ("visit likemanga.io to read the latest updated manga", False),
         ("sevenseasentertainment.com", False),
         ("", False),
+        ("KAISCANS.COM", True),
+        ("READ AT:\nKAISCANS.COM", True),
+        ("NIGHTSUP.NET", True),
+        ("MAGUSTOON.COM", True),
+        ("QIMANGA.COM", True),
+        ("READ ON AKAICOMIC.ORG", True),
+        ("DRAKECOMIC.ORG", True),
+        ("WWW.MAGUSTOON.COM", False),
+        ("WWW.MAGUSMANGA.COM", False),
+        ("AKAICOMIC.ORG", False),
+        ("READ ON WWW.AKAICOMIC.ORG", False),
+        ("WEBSITE DRAKECOMIC.ORG", False),
     ],
-    ids=["own-line", "inside-a-sentence", "official-address", "no-text"],
+    ids=[
+        "own-line",
+        "inside-a-sentence",
+        "official-address",
+        "no-text",
+        "kaiscans-bare-fallback",
+        "kaiscans-arrow-companion",
+        "nightsup-net",
+        "magustoon-com",
+        "qimanga-com",
+        "akaicomic-read-on",
+        "drakecomic-org",
+        "magustoon-www-excluded",
+        "magusmanga-www-excluded",
+        "akaicomic-bare-excluded",
+        "akaicomic-www-excluded",
+        "drakecomic-website-excluded",
+    ],
 )
 def test_might_contain_stamp_needs_a_whole_stamp_line(text: str, *, expect: bool):
     """Only a text with a line that is a profile's whole anchor might hold a stamp."""
@@ -944,7 +1007,19 @@ _VIOLET_LINE = "READ THIS SERIES ONLY AT:"
             (800, 900),
             [((56, 426, 194, 454), "nightsup.net")],
             [(4, 439), (27, 416), (27, 462), (224, 439)],
-            (0, 404, 237, 475),
+            (0, 401, 246, 480),
+        ),
+        (
+            (800, 900),
+            [((300, 440, 524, 482), "MAGUSMANGA.COM")],
+            [(202, 461), (223, 420), (274, 420), (274, 502), (546, 461)],
+            (188, 407, 562, 516),
+        ),
+        (
+            (800, 900),
+            [((200, 440, 424, 490), "DRAKECOMIC.ORG")],
+            [(115, 463), (150, 429), (150, 498), (438, 463)],
+            (101, 415, 454, 513),
         ),
     ],
     ids=[
@@ -968,6 +1043,8 @@ _VIOLET_LINE = "READ THIS SERIES ONLY AT:"
         "scythescans",
         "ezmanga",
         "nightsup",
+        "magusmanga",
+        "drakecomic",
     ],
 )
 def test_shape_mask_holds_the_mark_and_spares_the_corner_beside_its_logo(
@@ -1026,7 +1103,13 @@ def test_shape_is_placed_by_the_site_name_and_holds_the_whole_address(tmp_path: 
         ("magustoon", "magustoon.com", None),
         ("scythescans", "scythescans.com", None),
         ("ezmanga", "ezmanga.org", "VISIT OUR WEBSITE:"),
-        ("nightsup", "nightsup.net", None),
+        ("nightscans", "nightsup.net", None),
+        ("magusmanga", "magusmanga.com", None),
+        ("qi", "qiscans.org", None),
+        ("kaiscans_arrow", "kaiscans.com", "READ AT:"),
+        ("kaiscans", "kaiscans.com", None),
+        ("akaicomic", "read on akaicomic.org", None),
+        ("drakecomic", "drakecomic.org", None),
     ],
 )
 def test_shape_that_crosses_onto_a_neighbour_page_is_refused(
@@ -1052,7 +1135,7 @@ def test_shape_that_crosses_onto_a_neighbour_page_is_refused(
     assert (below.matches, below.refused) == ((), refused)
     above = ocr_stamps.find_stamps(seg.cv, unit, boxes(460, 490), _ctx())
     assert (above.matches, above.refused) == ((), refused)
-    (free,) = ocr_stamps.find_stamps(seg.cv, unit, boxes(22, 52, comp_below=True), _ctx()).matches
+    (free,) = ocr_stamps.find_stamps(seg.cv, unit, boxes(15, 45, comp_below=True), _ctx()).matches
     assert (free.page, free.box[1]) == (0, 0)
 
 
@@ -1580,6 +1663,12 @@ def test_utoon_reset_scan_and_hivetoon_costamp_paint_together(tmp_path: Path):
         ("NIGHTSUP", "UTOON.NET", "residual stamp site: nightsup"),
         ("SCYTHESCANSCOO", "UTOON.NET", "residual stamp site: scythescans"),
         ("BY SCYTHE TEAM", "SCYTHESCANS.COM", "residual stamp site: scythe team"),
+        ("QIMANGACO", "UTOON.NET", "residual stamp site: qimanga"),
+        ("QISCANSOR", "UTOON.NET", "residual stamp site: qiscans"),
+        ("KAISCANSCO", "UTOON.NET", "residual stamp site: kaiscans"),
+        ("AKAICOMICOR", "UTOON.NET", "residual stamp site: akaicomic"),
+        ("DRAKECOMICOR", "UTOON.NET", "residual stamp site: drakecomic"),
+        ("NIGHTSUPNE", "UTOON.NET", "residual stamp site: nightsup"),
     ],
     ids=[
         "reset-scan-coo",
@@ -1593,6 +1682,12 @@ def test_utoon_reset_scan_and_hivetoon_costamp_paint_together(tmp_path: Path):
         "nightsup",
         "scythescans-garbled-tld",
         "scythe-team",
+        "qimanga",
+        "qiscans",
+        "kaiscans",
+        "akaicomic",
+        "drakecomic",
+        "nightsup-garbled-tld",
     ],
 )
 def test_residual_stamp_site_refuses_garbled_costamp(tmp_path: Path, garbled: str, matched: str, expected: str):
@@ -1892,3 +1987,158 @@ def test_stamp_profile_rejects_both_require_companion_and_companion_identifies()
             require_companion=True,
             companion_identifies=True,
         )
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("size", "boxes", "mark", "op_box"),
+    [
+        (
+            (800, 900),
+            [((200, 440, 365, 482), "QISCANS.ORG")],
+            [(130, 440), (130, 482), (385, 440), (385, 482)],
+            (116, 426, 399, 497),
+        ),
+        (
+            (800, 900),
+            [((200, 440, 365, 482), "QISCANS.ORG"), ((200, 412, 365, 436), "Discovermore chapters onI")],
+            [(130, 440), (130, 482), (200, 412), (365, 436), (385, 440), (385, 482)],
+            (116, 404, 399, 497),
+        ),
+        (
+            (800, 900),
+            [((200, 440, 500, 486), "KAISCANS.COM")],
+            [(114, 427), (114, 494), (512, 427), (512, 494)],
+            (96, 408, 533, 511),
+        ),
+        (
+            (800, 900),
+            [((200, 440, 500, 492), "KAISCANS.COM"), ((215, 392, 340, 422), "READ AT:")],
+            [(184, 466), (344, 411), (553, 466)],
+            (166, 376, 573, 514),
+        ),
+        (
+            (800, 900),
+            [((300, 440, 468, 482), "READ ON AKAICOMIC.ORG")],
+            [(258, 461), (292, 446), (484, 446), (508, 461)],
+            (244, 432, 523, 490),
+        ),
+    ],
+    ids=["qi", "qi-companion", "kaiscans", "kaiscans_arrow", "akaicomic"],
+)
+def test_flat_shape_mask_holds_the_mark(
+    tmp_path: Path, size: tuple[int, int], boxes: list[ocr.TextBox], mark: list[tuple[int, int]], op_box: images.Box
+):
+    """Flat-topped shapes cover every mark landmark with 4 px clearance and match their tight box bounds."""
+    m, painted = _shape_paint(tmp_path, size, boxes)
+    assert m.box == op_box
+    for x, y in mark:
+        around = [(x, y), (max(0, x - 4), y), (x + 4, y), (x, y - 4), (x, y + 4)]
+        assert all(painted[py, px] for px, py in around), f"the mark's point {(x, y)} is not 4 px inside the mask"
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("text", "width", "expect_right"),
+    [
+        ("NIGHTSUP.NET", 144, 397),
+        ("NIGHTSCANSORG", 156, 409),
+        ("NIGHTSCANS.ORG", 168, 421),
+        ("NIGHT-SCANS.ORG", 180, 433),
+    ],
+    ids=["12ch-nightsup", "13ch-lost-dot", "14ch-baseline", "15ch-hyphen"],
+)
+def test_nightscans_right_edge_scales_with_address_length(tmp_path: Path, text: str, width: int, expect_right: int):
+    """At equal `cw = 12`, `nightscans` (`chars=14`) shifts its right edge by `(len - 14) * cw`."""
+    m, _ = _shape_paint(tmp_path, (800, 900), [((200, 440, 200 + width, 468), text)])
+    assert m.profile == "nightscans"
+    assert m.box == (121, 414, expect_right, 495)
+
+
+@budget(load="fs")
+def test_kaiscans_arrow_falls_back_to_kaiscans_when_unpaired_or_overlaid(tmp_path: Path):
+    """Without a bare same-page `READ AT:`, `kaiscans_arrow` falls through to `kaiscans`."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    arrow_boxes: list[ocr.TextBox] = [
+        ((200, 440, 500, 492), "KAISCANS.COM"),
+        ((215, 392, 340, 422), "READ AT:"),
+    ]
+    arrow_res = ocr_stamps.find_stamps(seg.cv, seg.units[0], arrow_boxes, _ctx())
+    assert arrow_res.refused is None
+    assert [m.profile for m in arrow_res.matches] == ["kaiscans_arrow"]
+
+    colon_i_res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [arrow_boxes[0], (arrow_boxes[1][0], "READATI")], _ctx())
+    assert colon_i_res.refused is None
+    assert [m.profile for m in colon_i_res.matches] == ["kaiscans_arrow"]
+
+    bare_res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [arrow_boxes[0]], _ctx())
+    assert bare_res.refused is None
+    assert [m.profile for m in bare_res.matches] == ["kaiscans"]
+
+    distant_boxes: list[ocr.TextBox] = [
+        ((200, 440, 500, 492), "KAISCANS.COM"),
+        ((215, 80, 340, 110), "READ AT:"),
+    ]
+    distant_res = ocr_stamps.find_stamps(seg.cv, seg.units[0], distant_boxes, _ctx())
+    assert distant_res.refused is None
+    assert [m.profile for m in distant_res.matches] == ["kaiscans"]
+    assert distant_res.matches[0].box[1] > 110
+
+    distant_junk_res = ocr_stamps.find_stamps(
+        seg.cv, seg.units[0], [*distant_boxes, ((215, 116, 340, 146), "DISCORD")], _ctx()
+    )
+    assert distant_junk_res.matches == ()
+    assert distant_junk_res.refused == "residual junk keyword: read at"
+    assert distant_junk_res.lines == ((440, 492),)
+
+    overlaid_ctx = _ctx(existing_overlays={0: [(210, 388, 345, 426)]})
+    overlaid_res = ocr_stamps.find_stamps(seg.cv, seg.units[0], arrow_boxes, overlaid_ctx)
+    assert overlaid_res.refused is None
+    assert [m.profile for m in overlaid_res.matches] == ["kaiscans"]
+
+
+@budget(load="fs")
+def test_kaiscans_painted_over_seam_is_skipped_while_bare_pill_paints(tmp_path: Path):
+    """An already-painted `KAISCANS.COM` over a seam is skipped whole while another bare pill still paints."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, 500))])
+    unit = seg.units[0]
+    unit["rows"] = (0, 1000)
+    boxes: list[ocr.TextBox] = [
+        ((200, 498, 500, 536), "KAISCANS.COM"),
+        ((215, 540, 340, 568), "READ AT:"),
+        ((200, 180, 440, 220), "KAISCANS.COM"),
+    ]
+    ctx = _ctx(existing_overlays={1: [(180, 0, 540, 80)]})
+    res = ocr_stamps.find_stamps(seg.cv, unit, boxes, ctx)
+    assert res.refused is None
+    assert [(m.profile, m.page) for m in res.matches] == [("kaiscans", 0)]
+
+
+@budget(load="fs")
+def test_kaiscans_bare_project_unit_boxes_fallthrough_at_seam(tmp_path: Path):
+    """Bare `KAISCANS.COM` falls through `kaiscans_arrow` in `_project_unit_boxes` for seam split and skip."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, 500))])
+    unit = seg.units[0]
+    unit["rows"] = (0, 1000)
+    seam_box: list[ocr.TextBox] = [((200, 486, 440, 526), "KAISCANS.COM")]
+
+    split_res = ocr_stamps.find_stamps(seg.cv, unit, seam_box, _ctx())
+    assert split_res == ocr_stamps.StampResult((), "stamp anchor spans multiple pages", ((486, 526),))
+
+    overlaid_ctx = _ctx(existing_overlays={1: [(180, 0, 460, 60)]})
+    skipped_res = ocr_stamps.find_stamps(seg.cv, unit, seam_box, overlaid_ctx)
+    assert skipped_res == ocr_stamps.StampResult((), None, ())
+
+
+@budget(load="fs")
+def test_kaiscans_mixed_unit_paints_arrow_and_bare_with_distinct_profiles(tmp_path: Path):
+    """A page holding both a `READ AT:` arrow plate and a bare pill paints each with its own profile."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    boxes: list[ocr.TextBox] = [
+        ((200, 210, 500, 262), "KAISCANS.COM"),
+        ((215, 162, 340, 192), "READ AT:"),
+        ((200, 800, 500, 846), "KAISCANS.COM"),
+    ]
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], boxes, _ctx())
+    assert res.refused is None
+    assert [m.profile for m in res.matches] == ["kaiscans_arrow", "kaiscans"]

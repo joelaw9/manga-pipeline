@@ -1,6 +1,6 @@
 """Deterministic cross-series OCR-anchored stamp inpainting (SPEC "Junk decisions").
 
-Matches 34 scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
+Matches 39 scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
 building filled-pill masks, per-site shapes (`StampShape`), or sparse per-line dilated masks, ready for LaMa ONNX
 inpainting.
 
@@ -14,7 +14,9 @@ in part is refused.
 holds the letters alone (`dark_letters`), so the art between them stays. `shojoscans` sets `require_companion` too.
 `thunder_opaque`, `manhuafast`, and `ezmanga` set `companion_identifies`: their bare addresses also appear on other
 site marks (`convert/site_marks.py` for `thunder_opaque`, full-width banners/footers for `manhuafast` and `ezmanga`),
-so an unpaired address is ignored rather than refused or listed in `lines`.
+so an unpaired address is ignored rather than refused or listed in `lines`. `kaiscans_arrow` sets `companion_identifies`
+ahead of `kaiscans` on the same anchor: when a bare, unused `READ AT` stands beside the address on the same page
+(`_is_companion`) it claims the double-arrow shape, and otherwise it falls through to `kaiscans`.
 All-or-nothing refusal per unit: refuses the entire unit if any other anchor splits across pages (including
 <20% slivers via `canvas.box_to_pages(..., min_share=0.0)`), any padded or shaped stamp crosses onto a neighboring page
 (the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
@@ -72,7 +74,12 @@ _LETTER_SLICES = 5
 _LETTER_SHARE_MIN = 0.10  # of each slice of a text box: dark letters fill 0.15 or more
 _YCR_COMPANION = re.compile(r"^[\W_]*you\s*can\s*read\s*the\s*chapter\s*on[\W_i1l!]*$", re.IGNORECASE)
 _RESIDUAL_STAMP_SITE = re.compile(
-    r"reset[\s-]?scan|[uj]toon|hivetoon|ezmanga|magustoon|magusmanga|manhuafast|zinmanga|nightsup|scythescans|scythe\s*team",
+    r"reset[\s-]?scan|[uj]toon|hivetoon|ezmanga|magustoon|magusmanga|manhuafast|zinmanga|nightsup"
+    r"|scythescans|scythe\s*team|qimanga|qiscans|kaiscans|akaicomic|drakecomic",
+    re.IGNORECASE,
+)
+_KAISCANS_ANCHOR = re.compile(
+    r"^[\W_]*(?:https?://)?(?:www\.)?(?P<site>kaiscans)[.,:]?com[\W_]*$",
     re.IGNORECASE,
 )
 
@@ -113,10 +120,11 @@ class StampProfile:
     it, or nothing is.
     `require_companion`: an address read without a companion line is refused: an unread line would stay on the page with
     its unit counted as clean.
-    `companion_identifies`: the address alone is shared with another site mark (such as `convert/site_marks.py`); a box
-    is treated as an anchor of this profile only when a companion line is also present (same-page `_is_companion` in
-    `find_stamps`, another line in `might_contain_stamp`), and an unpaired address is ignored rather than refused or
-    listed in `lines`.
+    `companion_identifies`: the address alone is shared with another site mark or fallback profile (such as
+    `convert/site_marks.py` or `kaiscans`); a box is treated as an anchor of this profile only when a companion line is
+    also present (same-page `_is_companion` in `find_stamps`, another line in `might_contain_stamp`). An unpaired
+    address falls through to later matching profiles in `PROFILES` and is ignored rather than refused or listed in
+    `lines` only when no matching profile claims it.
     `dark_letters` (line mode): the letters are dark with a light rim, and only they are painted (`_letter_mask`).
     """
 
@@ -384,7 +392,8 @@ PROFILES: tuple[StampProfile, ...] = (
     StampProfile(
         name="nightscans",
         anchor=re.compile(
-            r"^[\W_]*(?:(?:read\s+at|from)[:\s]+)?(?:https?://)?(?:www\.)?(?P<site>night-?scans)[.,:]?(?:org|com|net)[\W_]*$",
+            r"^[\W_]*(?:(?:read\s+at|from)[:\s]+)?(?:https?://)?(?:www\.)?"
+            r"(?P<site>night(?:-?scans[.,:]?(?:org|com|net)|sup[.,:\s]?net))[\W_]*$",
             re.IGNORECASE,
         ),
         companions=(re.compile(r"^read\s+at:?$", re.IGNORECASE),),
@@ -393,6 +402,7 @@ PROFILES: tuple[StampProfile, ...] = (
         shape=StampShape(
             line_h=2.4,
             clear=0.5,
+            chars=14,
             outline=(
                 _ring(-3.2, 0, 2.7),
                 (
@@ -496,8 +506,9 @@ PROFILES: tuple[StampProfile, ...] = (
     ),
     StampProfile(
         name="magustoon",
+        # Pills never display `www.`; omitting it excludes yellow `WWW.` promo cards.
         anchor=re.compile(
-            r"^[\W_]*(?:https?://)?(?:www\.)?(?P<site>magustoon)[.,:\s]?(?:com|org)[\W_]*$",
+            r"^[\W_]*(?:https?://)?(?P<site>magustoon)[.,:\s]?(?:com|org)[\W_]*$",
             re.IGNORECASE,
         ),
         companions=(),
@@ -508,6 +519,22 @@ PROFILES: tuple[StampProfile, ...] = (
             outline=(
                 _ring(-2.7, -0.1, 2.8),
                 ((-2.7, -2.2), (13.6, -2.2), (15.0, -0.1), (13.6, 2.5), (-2.7, 2.5)),
+            ),
+        ),
+    ),
+    StampProfile(
+        name="magusmanga",
+        # Pills never display `www.`; omitting it excludes yellow `WWW.` promo cards.
+        # Kept apart from `magustoon` because the 14-char address has narrower `cw`, scaling its hexagon wider.
+        anchor=re.compile(r"^[\W_]*(?:https?://)?(?P<site>magusmanga)[.,:]?com[\W_]*$", re.IGNORECASE),
+        companions=(),
+        mode="pill",
+        shape=StampShape(
+            line_h=2.75,
+            clear=0.5,
+            outline=(
+                ((-6.5, 0), (-4.8, -2.9), (-1.6, -2.9), (-0.2, 0), (-1.6, 2.9), (-4.8, 2.9)),
+                ((-1.6, -1.7), (14.1, -1.7), (15.8, 0), (14.1, 1.7), (-1.6, 1.7)),
             ),
         ),
     ),
@@ -579,19 +606,72 @@ PROFILES: tuple[StampProfile, ...] = (
         pad_b=0.5,
     ),
     StampProfile(
-        name="nightsup",
+        name="qi",
         anchor=re.compile(
-            r"^[\W_]*(?:https?://)?(?:www\.)?(?P<site>nightsup)[.,:\s]?net[\W_]*$",
+            r"^[\W_]*(?:https?://)?(?:www\.)?(?P<site>qi(?:manga[.,:]?com|scans[.,:]?org))[\W_]*$",
             re.IGNORECASE,
         ),
-        companions=(),
+        # OCR drops spaces or reads the colon as a letter.
+        companions=(re.compile(r"^discover\s*more\s*chapters\s*on[:!.il1]?$", re.IGNORECASE),),
         mode="pill",
         shape=StampShape(
             line_h=3.0,
-            clear=0.45,
+            clear=0.5,
+            outline=(((-5.1, -1.8), (12.7, -1.8), (12.7, 1.8), (-5.1, 1.8)),),
+        ),
+    ),
+    # Precedes `kaiscans`, so `READ AT` claims the double-arrow plate first.
+    StampProfile(
+        name="kaiscans_arrow",
+        anchor=_KAISCANS_ANCHOR,
+        # OCR drops spaces or reads the colon as a letter.
+        companions=(re.compile(r"^read\s*at[:!.il1]?$", re.IGNORECASE),),
+        mode="pill",
+        companion_identifies=True,
+        shape=StampShape(
+            line_h=2.25,
+            clear=0.5,
             outline=(
-                _ring(-2.5, -0.1, 2.35),
-                ((-2.5, -1.65), (13.5, -1.65), (15.0, -0.1), (13.5, 1.65), (-2.5, 1.65)),
+                ((-0.9, -1.4), (12.4, -1.4), (14.4, 0), (12.4, 1.4), (-0.9, 1.4)),
+                ((-0.9, -3.1), (6.0, -3.1), (7.6, -2.2), (6.0, -1.4), (-0.9, -1.4)),
+            ),
+        ),
+    ),
+    StampProfile(
+        name="kaiscans",
+        anchor=_KAISCANS_ANCHOR,
+        companions=(),
+        mode="pill",
+        shape=StampShape(
+            line_h=1.95,
+            clear=0.5,
+            outline=(((-3.7, -1.7), (12.3, -1.7), (12.8, 1.4), (-3.7, 1.4)),),
+        ),
+    ),
+    StampProfile(
+        name="akaicomic",
+        # Omits `http://` and `www.` because the outline's left end assumes `read on ` directly precedes the site name.
+        anchor=re.compile(r"^[\W_]*read\s+on\s+(?P<site>akaicomic)[.,:]?org[\W_]*$", re.IGNORECASE),
+        companions=(),
+        mode="pill",
+        shape=StampShape(
+            line_h=6.1,
+            clear=0.6,
+            outline=(((-14.0, 0), (-9.8, -2.5), (15.4, -2.5), (18.8, 0), (15.4, 2.5), (-9.8, 2.5)),),
+        ),
+    ),
+    StampProfile(
+        name="drakecomic",
+        # Omits a `website` prefix so translucent `WEBSITE DRAKECOMIC.ORG` blocks stay untouched.
+        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?(?P<site>drakecomic)[.,:]?org[\W_]*$", re.IGNORECASE),
+        companions=(),
+        mode="pill",
+        shape=StampShape(
+            line_h=3.25,
+            clear=0.5,
+            outline=(
+                _ring(-3.15, -0.1, 2.55),
+                ((-1.5, -1.8), (14.3, -1.8), (15.1, -1.1), (15.3, -0.1), (15.1, 0.9), (14.3, 1.6), (-1.5, 1.6)),
             ),
         ),
     ),
@@ -704,13 +784,11 @@ def might_contain_stamp(text: str) -> bool:
     """Return whether the OCR text holds a profiled stamp anchor (and a companion when `companion_identifies`)."""
     norms = [ocr.normalize(line) for line in text.splitlines()]
     for i, norm in enumerate(norms):
-        prof = _match_profile(norm)
-        if prof is None:
-            continue
-        if not prof.companion_identifies:
-            return True
-        if any(rx.match(other) for j, other in enumerate(norms) if j != i for rx in prof.companions):
-            return True
+        for prof in _match_profiles(norm):
+            if not prof.companion_identifies:
+                return True
+            if any(rx.match(other) for j, other in enumerate(norms) if j != i for rx in prof.companions):
+                return True
     return False
 
 
@@ -827,24 +905,23 @@ def _project_unit_boxes(
     lines: list[tuple[int, int]] = []
     split = False
     for p in projected:
-        prof = _match_profile(p.norm)
-        if prof is not None:
+        role: Literal["skip", "anchor", "other"] = "other"
+        for prof in _match_profiles(p.norm):
             role = _classify_anchor(p, prof, projected, cache)
-            if role == "skip":
-                continue  # painted already; OCR may read its line a few rows over a page seam
-            if role == "anchor":
-                lines.append((p.cbox[1], p.cbox[3]))
-                if len(p.spans) > 1:
-                    split = True
+            if role != "other":
+                break
+        if role == "skip":
+            continue  # painted already; OCR may read its line a few rows over a page seam
+        if role == "anchor":
+            lines.append((p.cbox[1], p.cbox[3]))
+            if len(p.spans) > 1:
+                split = True
         items.extend(_NativeBox(p.idx, sp.pos, sp.page, sp.box, p.raw_text, p.norm) for sp in p.bare)
     return items, tuple(lines), "stamp anchor spans multiple pages" if split else None
 
 
-def _match_profile(norm: str) -> StampProfile | None:
-    for profile in PROFILES:
-        if profile.anchor.match(norm):
-            return profile
-    return None
+def _match_profiles(norm: str) -> tuple[StampProfile, ...]:
+    return tuple(profile for profile in PROFILES if profile.anchor.match(norm))
 
 
 def _char_width(anchor: _NativeBox) -> float:
@@ -1263,22 +1340,23 @@ def _build_one_stamp(
 def _cluster_anchors(
     items: Sequence[_NativeBox],
 ) -> tuple[list[tuple[_NativeBox, StampProfile, list[_NativeBox]]], set[int]]:
-    anchors = [(it, prof) for it in items if (prof := _match_profile(it.norm)) is not None]
     used_indices: set[int] = set()
     clusters: list[tuple[_NativeBox, StampProfile, list[_NativeBox]]] = []
-    for anchor, prof in anchors:
+    for anchor in items:
         if anchor.idx in used_indices:
             continue
-        comps = [
-            cand
-            for cand in items
-            if cand.idx != anchor.idx and cand.idx not in used_indices and _is_companion(anchor, cand, prof)
-        ]
-        if prof.companion_identifies and not comps:
-            continue
-        used_indices.add(anchor.idx)
-        used_indices.update(cand.idx for cand in comps)
-        clusters.append((anchor, prof, comps))
+        for prof in _match_profiles(anchor.norm):
+            comps = [
+                cand
+                for cand in items
+                if cand.idx != anchor.idx and cand.idx not in used_indices and _is_companion(anchor, cand, prof)
+            ]
+            if prof.companion_identifies and not comps:
+                continue
+            used_indices.add(anchor.idx)
+            used_indices.update(cand.idx for cand in comps)
+            clusters.append((anchor, prof, comps))
+            break
     return clusters, used_indices
 
 
