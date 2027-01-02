@@ -158,6 +158,37 @@ def _ctx(
             ],
             False,
         ),
+        ("magustoon", [((219, 400, 454, 453), "magustoon.com")], False),
+        ("magustoon", [((219, 400, 454, 453), "MAGUSTOON.ORG")], False),
+        ("scythescans", [((78, 384, 294, 416), "scythescans.com")], False),
+        (
+            "manhuafast",
+            [((14, 490, 306, 539), "MANHUAFAST.NET"), ((50, 450, 270, 494), "READ FIRST AT")],
+            False,
+        ),
+        (
+            "manhuafast",
+            [((6, 653, 265, 698), "MANHUAFASTNET"), ((41, 621, 227, 656), "READ FIRST AT")],
+            False,
+        ),
+        (
+            "ezmanga",
+            [((66, 439, 209, 467), "EZMANGA.ORG"), ((66, 423, 190, 443), "VISIT OUR WEBSITE:")],
+            False,
+        ),
+        (
+            "ezmanga",
+            [((112, 517, 348, 562), "EZMANGA.ORG"), ((112, 490, 314, 521), "VISIT OUR WEBSITE :")],
+            False,
+        ),
+        (
+            "ezmanga",
+            [((110, 592, 344, 638), "EZMANGA.ORG"), ((111, 566, 300, 595), "VISITOUR WEBSITE")],
+            False,
+        ),
+        ("zinmanga", [((600, 200, 706, 222), "zinmanga.net")], True),
+        ("zinmanga", [((600, 200, 706, 222), "zinmanga.com")], True),
+        ("nightsup", [((56, 426, 194, 454), "nightsup.net")], False),
     ],
     ids=[
         "asura-flush-left",
@@ -211,6 +242,17 @@ def _ctx(
         "manhuaplus-banner",
         "shojoscans-pill",
         "thunder-opaque-pill",
+        "magustoon-com",
+        "magustoon-org",
+        "scythescans-com",
+        "manhuafast-net",
+        "manhuafast-lost-dot",
+        "ezmanga-org",
+        "ezmanga-space-colon",
+        "ezmanga-visitour",
+        "zinmanga-net",
+        "zinmanga-com",
+        "nightsup-net",
     ],
 )
 def test_every_profile_matches_and_builds_expected_mask(
@@ -736,8 +778,20 @@ def test_likemanga_seam_prev_page_width_scaling(tmp_path: Path, *, inside_plain:
         (800, (86, 1178, 265, 1222), "vortexscans.com", (0, 1162, 307, 1236)),
         (800, (78, 343, 269, 390), "utoon.net", (7, 324, 300, 399)),
         (1200, (802, 9089, 1054, 9134), "reset-scan.org", (762, 9082, 1061, 9140)),
+        (720, (600, 211, 706, 233), "zinmanga.net", (596, 211, 710, 233)),
     ],
-    ids=["violet", "nightscans", "bibimanga", "rinkocomics", "drake", "valir", "vortex", "utoon", "reset_scan"],
+    ids=[
+        "violet",
+        "nightscans",
+        "bibimanga",
+        "rinkocomics",
+        "drake",
+        "valir",
+        "vortex",
+        "utoon",
+        "reset_scan",
+        "zinmanga",
+    ],
 )
 def test_pill_mask_clears_the_whole_mark(tmp_path: Path, page_w: int, box: images.Box, text: str, mark: images.Box):
     """The mask of an address read on a real page holds its site's whole mark, logo and arrow tip, with clearance."""
@@ -868,6 +922,30 @@ _VIOLET_LINE = "READ THIS SERIES ONLY AT:"
             [(208, 437), (249, 395), (249, 479), (542, 441)],
             (198, 386, 554, 489),
         ),
+        (
+            (720, 900),
+            [((219, 400, 454, 453), "magustoon.com")],
+            [(128, 425), (170, 384), (170, 466), (273, 383), (318, 474), (484, 425)],
+            (112, 362, 499, 488),
+        ),
+        (
+            (800, 900),
+            [((78, 384, 294, 416), "scythescans.com")],
+            [(4, 432), (24, 358), (305, 400)],
+            (0, 346, 319, 446),
+        ),
+        (
+            (800, 900),
+            [((66, 439, 209, 467), "EZMANGA.ORG"), ((66, 423, 190, 443), "VISIT OUR WEBSITE:")],
+            [(6, 444), (32, 415), (32, 472), (210, 453)],
+            (0, 403, 221, 485),
+        ),
+        (
+            (800, 900),
+            [((56, 426, 194, 454), "nightsup.net")],
+            [(4, 439), (27, 416), (27, 462), (224, 439)],
+            (0, 404, 237, 475),
+        ),
     ],
     ids=[
         "lua",
@@ -886,6 +964,10 @@ _VIOLET_LINE = "READ THIS SERIES ONLY AT:"
         "hivetoon",
         "shojoscans",
         "thunder_opaque",
+        "magustoon",
+        "scythescans",
+        "ezmanga",
+        "nightsup",
     ],
 )
 def test_shape_mask_holds_the_mark_and_spares_the_corner_beside_its_logo(
@@ -941,6 +1023,10 @@ def test_shape_is_placed_by_the_site_name_and_holds_the_whole_address(tmp_path: 
         ("hivetoon", "hivetoon.com", None),
         ("shojoscans", "shojoscans.com", "YOU CAN READ THE CHAPTER ON:"),
         ("thunder_opaque", "en-thunderscans.com", "YOU CAN READ THE CHAPTER ON:"),
+        ("magustoon", "magustoon.com", None),
+        ("scythescans", "scythescans.com", None),
+        ("ezmanga", "ezmanga.org", "VISIT OUR WEBSITE:"),
+        ("nightsup", "nightsup.net", None),
     ],
 )
 def test_shape_that_crosses_onto_a_neighbour_page_is_refused(
@@ -1486,8 +1572,28 @@ def test_utoon_reset_scan_and_hivetoon_costamp_paint_together(tmp_path: Path):
         ("RESET-SCAN.COO", "UTOON.NET", "residual stamp site: reset-scan"),
         ("UTOONETA", "RESET-SCAN.CO", "residual stamp site: utoon"),
         ("RESET-SCANS.ORG", "UTOON.NET", "residual junk keyword: .org"),
+        ("EZMANGA", "UTOON.NET", "residual stamp site: ezmanga"),
+        ("MagusToon", "UTOON.NET", "residual stamp site: magustoon"),
+        ("MAGUSMANGA", "UTOON.NET", "residual stamp site: magusmanga"),
+        ("MANHUAFAST", "UTOON.NET", "residual stamp site: manhuafast"),
+        ("ZINMANGA", "UTOON.NET", "residual stamp site: zinmanga"),
+        ("NIGHTSUP", "UTOON.NET", "residual stamp site: nightsup"),
+        ("SCYTHESCANSCOO", "UTOON.NET", "residual stamp site: scythescans"),
+        ("BY SCYTHE TEAM", "SCYTHESCANS.COM", "residual stamp site: scythe team"),
     ],
-    ids=["reset-scan-coo", "utooneta", "reset-scans-plural"],
+    ids=[
+        "reset-scan-coo",
+        "utooneta",
+        "reset-scans-plural",
+        "ezmanga",
+        "magustoon",
+        "magusmanga",
+        "manhuafast",
+        "zinmanga",
+        "nightsup",
+        "scythescans-garbled-tld",
+        "scythe-team",
+    ],
 )
 def test_residual_stamp_site_refuses_garbled_costamp(tmp_path: Path, garbled: str, matched: str, expected: str):
     """A garbled co-stamp or plural `RESET-SCANS.ORG` banner left in residual text refuses the whole unit."""
@@ -1596,6 +1702,95 @@ def test_thunder_opaque_mixed_unit_refuses_on_residual_and_lists_only_opaque_row
     assert res.refused is not None
     assert res.refused.startswith("residual junk keyword:")
     assert res.lines == ((200, 226),)
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("text", "expect"),
+    [
+        ("MANHUAFAST.NET", False),
+        ("visit and read at\nMANHUAFAST.NET\nfor the fastest releases", False),
+        ("READ FIRST AT\nMANHUAFAST.NET", True),
+        ("EZMANGA.ORG", False),
+        ("VISIT OUR WEBSITE:\nEZMANGA.ORG", True),
+        ("VISITOUR WEBSITE\nEZMANGA.ORG", True),
+        ("READ AT: MAGUSTOON.COM", False),
+        ("WWW.MAGUSMANGA.COM", False),
+        ("ON SCYTHESCANS.COM", False),
+    ],
+    ids=[
+        "manhuafast-bare",
+        "manhuafast-visit-banner",
+        "manhuafast-paired",
+        "ezmanga-bare",
+        "ezmanga-paired",
+        "ezmanga-visitour",
+        "magustoon-chibi-inline",
+        "magusmanga-card",
+        "scythescans-on-inline",
+    ],
+)
+def test_batch_c_might_contain_stamp_excludes_non_pill_variants(text: str, *, expect: bool):
+    """`manhuafast`/`ezmanga` require their companion, and excluded credit/card lines never trigger."""
+    assert ocr_stamps.might_contain_stamp(text) is expect
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    "boxes",
+    [
+        [((14, 490, 306, 539), "MANHUAFAST.NET")],
+        [
+            ((50, 450, 270, 494), "visit and read at"),
+            ((14, 490, 306, 539), "MANHUAFAST.NET"),
+            ((14, 542, 306, 580), "for the fastest releases"),
+        ],
+        [((66, 439, 209, 467), "EZMANGA.ORG")],
+    ],
+    ids=["manhuafast-bare", "manhuafast-visit-banner", "ezmanga-bare-footer"],
+)
+def test_batch_c_companion_identifies_ignores_unpaired_marks(tmp_path: Path, boxes: list[ocr.TextBox]):
+    """Unpaired `manhuafast` and `ezmanga` marks yield no matches, no refusal, and no `lines`."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    assert ocr_stamps.find_stamps(seg.cv, seg.units[0], boxes, _ctx()) == ocr_stamps.StampResult((), None, ())
+
+
+@budget(load="fs")
+def test_batch_c_unpaired_ezmanga_costamp_is_refused_on_other_profile(tmp_path: Path):
+    """An unpaired `EZMANGA.ORG` on another profile's unit still refuses via `_check_residual`."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    boxes: list[ocr.TextBox] = [
+        ((300, 100, 520, 132), "LIKEMANGA.IO"),
+        ((66, 439, 209, 467), "EZMANGA.ORG"),
+    ]
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], boxes, _ctx())
+    assert res.matches == ()
+    assert res.refused is not None
+    assert res.refused.startswith("residual junk keyword:")
+
+
+@budget(load="fs")
+def test_scythescans_dual_sword_credit_frame_is_refused(tmp_path: Path):
+    """A `SCYTHESCANS.COM` corner pill on a `BY SCYTHE TEAM` credit frame refuses the whole unit."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 771))])
+    boxes: list[ocr.TextBox] = [
+        ((240, 290, 560, 340), "THIS CHAPTER IS"),
+        ((230, 345, 570, 395), "BROUGHT TO YOU"),
+        ((250, 400, 550, 450), "BY SCYTHE TEAM"),
+        ((622, 690, 780, 718), "SCYTHESCANS.COM"),
+    ]
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], boxes, _ctx())
+    assert res.matches == ()
+    assert res.refused == "residual stamp site: scythe team"
+
+
+@budget(load="fs")
+def test_zinmanga_pad_scales_above_min_pad_floor(tmp_path: Path):
+    """At `cw = 20`, `zinmanga` pads `18 px` horizontally (`0.9 * cw`) and `10 px` vertically (`0.5 * cw`)."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 900))])
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [((300, 200, 540, 232), "zinmanga.net")], _ctx())
+    assert res.refused is None
+    assert [(m.profile, m.box) for m in res.matches] == [("zinmanga", (282, 190, 558, 242))]
 
 
 @budget(load="fs")
