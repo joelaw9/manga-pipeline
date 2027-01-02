@@ -289,55 +289,100 @@ def _ago(minutes):
 
 @budget(load="pure")
 @pytest.mark.parametrize(
-    ("owner", "run", "paused", "running", "want"),
+    ("run", "paused", "running", "backend_start", "want"),
     [
-        ("intake", {"last_start": _ago(5)}, True, True, ("grey", "paused")),
-        ("intake", {"last_start": _ago(89)}, False, True, ("green", "running")),
-        ("intake", {"last_start": _ago(91)}, False, True, ("amber", "long run")),
-        ("process@a", {"last_start": _ago(209)}, False, True, ("green", "running")),
-        ("process@a", {"last_start": _ago(211)}, False, True, ("amber", "long run")),
+        ({"last_start": _ago(5)}, True, True, NOW - timedelta(minutes=5), ("grey", "paused")),
         (
-            "export",
-            {"last_start": _ago(29), "last_end": _ago(28), "last_success": _ago(28)},
+            {"last_start": _ago(220), "last_heartbeat": _ago(1)},
+            False,
+            True,
+            NOW - timedelta(minutes=220),
+            ("green", "running"),
+        ),
+        (
+            {"last_start": _ago(220), "last_heartbeat": _ago(16)},
+            False,
+            True,
+            NOW - timedelta(minutes=220),
+            ("red", "stalled"),
+        ),
+        (
+            {"last_start": _ago(60), "last_heartbeat": _ago(40)},
+            False,
+            True,
+            NOW - timedelta(minutes=1),
+            ("green", "running"),
+        ),
+        ({"last_start": _ago(16)}, False, True, NOW - timedelta(minutes=16), ("red", "stalled")),
+        ({"last_start": _ago(14)}, False, True, NOW - timedelta(minutes=14), ("green", "running")),
+        (
+            {"last_start": _ago(40), "last_end": _ago(5), "last_success": _ago(5)},
             False,
             False,
+            None,
             ("green", "ok"),
         ),
         (
-            "export",
-            {"last_start": _ago(31), "last_end": _ago(28), "last_success": _ago(28)},
+            {"last_start": _ago(40), "last_end": _ago(31), "last_success": _ago(31)},
             False,
             False,
+            None,
             ("red", "stale"),
         ),
-        ("export", {"last_start": _ago(7 * 24 * 60 - 1)}, False, False, ("red", "stale")),
-        ("export", {"last_start": _ago(7 * 24 * 60 + 1)}, False, False, ("grey", "idle")),
-        ("export", {}, False, False, ("grey", "idle")),
+        ({"last_start": _ago(7 * 24 * 60 - 1)}, False, False, None, ("red", "stale")),
+        ({"last_start": _ago(7 * 24 * 60 + 1)}, False, False, None, ("grey", "idle")),
+        ({}, False, False, None, ("grey", "idle")),
+        ({"last_start": _ago(20), "last_heartbeat": _ago(5)}, False, False, None, ("amber", "interrupted")),
         (
-            "export",
+            {"last_start": _ago(5), "last_end": _ago(10), "last_success": _ago(10)},
+            False,
+            False,
+            None,
+            ("amber", "interrupted"),
+        ),
+        (
             {"last_start": _ago(9), "last_end": _ago(8), "last_success": _ago(20)},
             False,
             False,
+            None,
             ("amber", "last run failed"),
         ),
-        ("export", {"last_start": _ago(9), "last_end": _ago(8)}, False, False, ("amber", "last run failed")),
+        ({"last_start": _ago(9), "last_end": _ago(8)}, False, False, None, ("amber", "last run failed")),
     ],
 )
-def test_worker_colour_at_each_edge(owner, run, paused, running, want):
-    got = dashboard.worker_colour(owner, run, paused=paused, running=running, now=NOW)
-    assert got == want, f"{owner} {run}: plan D3's colour, first match wins"
+def test_worker_colour_at_each_edge(run, paused, running, backend_start, want):
+    got = dashboard.worker_colour(run, paused=paused, running=running, backend_start=backend_start, now=NOW)
+    assert got == want, f"{run} backend={backend_start}: heartbeat colour, first match wins"
 
 
 @budget(load="db")
-def test_workers_show_a_running_part_and_its_claims(tmp_path):
+def test_workers_show_a_running_part_and_its_claims(tmp_path, monkeypatch):
     cfg = site_cfg(tmp_path)
     with closing(db.connect(cfg)) as conn:
         ids = _seed(conn)
         with running(cfg, "intake"):
             got = {w["owner"]: w for w in dashboard.snapshot(cfg)["workers"]}
-    assert set(got) == {"intake", "export", "junk-review", "junk-resolve", "process@celestia"}, "1 row per part owner"
-    assert got["intake"]["running"], "intake holds its run lock"
-    assert (got["intake"]["colour"], got["intake"]["label"]) == ("amber", "long run"), "running since 2026-12-01"
+            assert set(got) == {"intake", "export", "junk-review", "junk-resolve", "process@celestia"}
+            assert got["intake"]["running"], "intake holds its run lock"
+            # New lock session started after 2026-12-01 (preflight or targeted run after a prior crash).
+            assert (got["intake"]["colour"], got["intake"]["label"]) == ("green", "running")
+            assert got["intake"]["last_heartbeat"] is None
+            assert got["intake"]["heartbeat_age_min"] is None
+
+            now = datetime.fromisoformat(db.now(conn))
+            stale_hb = (now - timedelta(minutes=20)).isoformat()
+            with db.transaction(conn):
+                conn.execute("DELETE FROM meta WHERE key LIKE 'intake.last_%'")
+                conn.execute("INSERT INTO meta (key, value) VALUES ('intake.last_start', %s)", (stale_hb,))
+                conn.execute("INSERT INTO meta (key, value) VALUES ('intake.last_heartbeat', %s)", (stale_hb,))
+            monkeypatch.setattr(
+                dashboard,
+                "_lock_starts",
+                lambda _c, holders: {owner: now - timedelta(minutes=25) for _, owner in holders},
+            )
+            stalled = {w["owner"]: w for w in dashboard.snapshot(cfg)["workers"]}
+            assert (stalled["intake"]["colour"], stalled["intake"]["label"]) == ("red", "stalled")
+            assert stalled["intake"]["heartbeat_age_min"] == 20
     assert (got["process@celestia"]["claims"], got["process@celestia"]["oldest_claim_min"]) == (1, 5)
     assert (got["junk-review"]["colour"], got["junk-review"]["label"]) == ("grey", "idle"), "never run"
     assert ids["claimed"], "the seeded claim"

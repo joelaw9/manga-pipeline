@@ -39,6 +39,8 @@ When Suwayomi, Kavita, a metadata source or the share cannot be reached, the cha
 
 A scorer (Vship) error is this machine's fault: its chapter fails 1 attempt, and the part claims no chapter at convert for the rest of the run, which ends `unreachable: gpu`.
 
+Non-targeted part runs write cooperative progress check-ins to `meta["<owner>.last_heartbeat"]` (at most once every 60 s standalone via `workflow.Heartbeat`, and in the same transaction on run start, claim, outcome finish, and run end; write-lock contention logs a warning and skips the tick without failing work). Targeted `process --series` / `--chapter` runs skip `last_heartbeat` along with the other run-record keys.
+
 ## State
 
 One PostgreSQL 17 database on a server (on the LXC), reached with the settings of SPEC "Config", from every machine that runs the pipeline. The run locks are locks of the database (SPEC "Run lock"), so they hold across machines. Any machine may run the commands that take no lock (every command but `intake`, `process`, `export`, `junk review`, `junk resolve`, `junk cut`, `junk blank`, `junk restore`, `file remove`, `source sample`, `source switch`, `source new`, `source replace`, `source retire`, `source migrate`, `series rename`, `state reset`, `state adopt` and `state version`: SPEC "Run lock") against the same database. It holds 4 kinds of data:

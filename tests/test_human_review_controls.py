@@ -1576,8 +1576,9 @@ const sampleSnap = {
   at: "2026-12-30T12:00:00+00:00",
   now: { paused: null, waiting: 0, chapters: [["junk", "ready", 2]], runs: {}, claims: [], waits: [], needs_human: [] },
   workers: [{
-    owner: "intake", running: false, last_start: null, last_end: null, last_result: null,
-    last_success: null, success_age_min: null, claims: 0, oldest_claim_min: null, colour: "grey", label: "idle",
+    owner: "intake", running: false, last_start: null, last_end: null, last_heartbeat: null, heartbeat_age_min: null,
+    last_result: null, last_success: null, success_age_min: null, claims: 0, oldest_claim_min: null,
+    colour: "grey", label: "idle",
   }],
   stages: [{ stage: "junk", status: { ready: 2 }, waiting: {}, tried: 0, oldest: "2026-12-30" }],
 };

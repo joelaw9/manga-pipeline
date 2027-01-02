@@ -15,10 +15,10 @@ that fails shows its error; the others draw (each runs in a savepoint).
 import logging
 import threading
 from collections import defaultdict
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from contextlib import closing
 from datetime import UTC, datetime, timedelta
-from typing import Literal, LiteralString, NotRequired, TypedDict
+from typing import Literal, LiteralString, NamedTuple, NotRequired, TypedDict
 
 from manga_pipeline import config, conversions, db, errors, lock, pause, status, workflow
 from manga_pipeline.junk import decision_store, ml_scorer, reach
@@ -37,6 +37,8 @@ class Worker(TypedDict):
     running: bool
     last_start: str | None
     last_end: str | None
+    last_heartbeat: str | None
+    heartbeat_age_min: int | None
     last_result: str | None
     last_success: str | None
     success_age_min: int | None
@@ -149,53 +151,124 @@ RANGES: dict[str, tuple[timedelta | None, Bucket]] = {
     "all": (None, "week"),
 }
 STALE = timedelta(minutes=30)  # every part's timer fires every 10 minutes (deploy/systemd)
-IDLE = timedelta(days=7)  # not run this long: a retired owner or a machine off by design, grey
-LONG_RUN = timedelta(minutes=90)
-LONG_PROCESS = timedelta(minutes=210)  # under the 4-hour machine kill limit
+IDLE = timedelta(days=7)  # not seen this long: a retired owner or a machine off by design, grey
+HEARTBEAT_STALE = timedelta(minutes=15)  # running with no check-in this long: stalled
 ML_ACT = "ml auto-junk"  # stages/junk.py's act command for ML auto-junk
 
 
-def worker_colour(owner: str, run: dict[str, str], *, paused: bool, running: bool, now: datetime) -> tuple[Colour, str]:
-    """Return a worker's colour and label (first match wins) from its meta last_* values."""
-    if paused:
-        return "grey", "paused"
-    start = datetime.fromisoformat(run["last_start"]) if "last_start" in run else None
-    if running:
-        limit = LONG_PROCESS if owner.startswith("process@") else LONG_RUN
-        return ("amber", "long run") if start is not None and now - start > limit else ("green", "running")
-    if start is None or now - start > IDLE:
+class _LiveLocks(NamedTuple):
+    runs: dict[str, dict[str, str]]
+    held: set[str]
+    starts: dict[str, datetime]
+
+
+def _parse_ts(value: str | None) -> datetime | None:
+    return None if value is None else datetime.fromisoformat(value)
+
+
+def _lock_starts(conn: db.Connection, holders: Sequence[tuple[int, str]]) -> dict[str, datetime]:
+    if not holders:
+        return {}
+    rows = conn.execute(
+        """SELECT pid,
+                  to_char(date_trunc('second', backend_start AT TIME ZONE 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS"+00:00"')
+                      AS started
+           FROM pg_stat_activity WHERE pid = ANY(%s) AND backend_start IS NOT NULL""",
+        ([pid for pid, _ in holders],),
+    ).fetchall()
+    by_pid = {int(r["pid"]): datetime.fromisoformat(str(r["started"])) for r in rows}
+    return {owner: by_pid[pid] for pid, owner in holders if pid in by_pid}
+
+
+def _live_locks(conn: db.Connection) -> _LiveLocks:
+    runs = {who: dict(r) for who, r in status.runs(conn).items() if pause.is_part_owner(who)}
+    for name in lock.PART_LOCKS:
+        runs.setdefault(name, {})
+    holders = lock.run_lock_holders(conn, list(runs))
+    return _LiveLocks(runs, {owner for _, owner in holders}, _lock_starts(conn, holders))
+
+
+def _running_colour(
+    run: Mapping[str, str],
+    *,
+    backend_start: datetime | None,
+    now: datetime,
+) -> tuple[Colour, str]:
+    start = _parse_ts(run.get("last_start"))
+    if start is None:
+        return "green", "running"
+    hb = _parse_ts(run.get("last_heartbeat"))
+    end = _parse_ts(run.get("last_end"))
+    if backend_start is not None:
+        backend_s = backend_start.replace(microsecond=0)
+        if start < backend_s and not (hb is not None and (end is None or hb > end) and hb >= backend_s):
+            return "green", "running"
+    latest = max(hb, start) if hb is not None else start
+    return ("red", "stalled") if now - latest > HEARTBEAT_STALE else ("green", "running")
+
+
+def _stopped_colour(run: Mapping[str, str], now: datetime) -> tuple[Colour, str]:
+    start = _parse_ts(run.get("last_start"))
+    end = _parse_ts(run.get("last_end"))
+    hb = _parse_ts(run.get("last_heartbeat"))
+    seen = [t for t in (end, hb, start) if t is not None]
+    if not seen or now - max(seen) > IDLE:
         return "grey", "idle"
-    if now - start > STALE:
+    if now - max(seen) > STALE:
         return "red", "stale"
-    end, success = run.get("last_end"), run.get("last_success")
-    if end is not None and (success is None or success < end):
+    if start is not None and (end is None or end < start):
+        return "amber", "interrupted"
+    end_s, success = run.get("last_end"), run.get("last_success")
+    if end_s is not None and (success is None or success < end_s):
         return "amber", "last run failed"
     return "green", "ok"
+
+
+def worker_colour(
+    run: Mapping[str, str],
+    *,
+    paused: bool,
+    running: bool,
+    backend_start: datetime | None = None,
+    now: datetime,
+) -> tuple[Colour, str]:
+    """Return a worker's colour and label (first match wins) from its meta last_* values and lock session."""
+    if paused:
+        return "grey", "paused"
+    if running:
+        return _running_colour(run, backend_start=backend_start, now=now)
+    return _stopped_colour(run, now)
 
 
 def _age_min(now: datetime, at: str | None) -> int | None:
     return None if at is None else int((now - datetime.fromisoformat(at)).total_seconds() // 60)
 
 
-def workers(conn: db.Connection, now: datetime) -> list[Worker]:
-    """Return 1 row per part owner: running now, its meta last_* values, the success's age, claims held and colour."""
-    runs = {who: r for who, r in status.runs(conn).items() if pause.is_part_owner(who)}
-    for name in lock.PART_LOCKS:
-        runs.setdefault(name, {})
-    held = {owner for _, owner in lock.run_lock_holders(conn, list(runs))}
+def workers(conn: db.Connection, now: datetime, *, live: _LiveLocks | None = None) -> list[Worker]:
+    """Return 1 row per part owner: running now, its meta last_* values, check-in/success ages, claims and colour."""
+    snap_locks = _live_locks(conn) if live is None else live
     claims: dict[str, list[int]] = defaultdict(list)
     for c in status.claims(conn, now):
         claims[c.owner].append(c.minutes)
     paused = pause.paused(conn) is not None
     out: list[Worker] = []
-    for who, r in sorted(runs.items()):
-        colour, label = worker_colour(who, r, paused=paused, running=who in held, now=now)
+    for who, r in sorted(snap_locks.runs.items()):
+        colour, label = worker_colour(
+            r,
+            paused=paused,
+            running=who in snap_locks.held,
+            backend_start=snap_locks.starts.get(who),
+            now=now,
+        )
+        hb = r.get("last_heartbeat")
         out.append(
             {
                 "owner": who,
-                "running": who in held,
+                "running": who in snap_locks.held,
                 "last_start": r.get("last_start"),
                 "last_end": r.get("last_end"),
+                "last_heartbeat": hb,
+                "heartbeat_age_min": _age_min(now, hb),
                 "last_result": r.get("last_result"),
                 "last_success": r.get("last_success"),
                 "success_age_min": _age_min(now, r.get("last_success")),
@@ -248,10 +321,11 @@ def snapshot(cfg: config.Config) -> Snapshot:
     """Return the Now panel, worker and stage health, read in 1 snapshot."""
     with db.read_only_snapshot(cfg) as conn:
         now = datetime.fromisoformat(db.now(conn))
+        live = _live_locks(conn)
         return {
             "at": now.isoformat(),
             "now": now_panel(conn, now),
-            "workers": workers(conn, now),
+            "workers": workers(conn, now, live=live),
             "stages": stages(conn),
         }
 
