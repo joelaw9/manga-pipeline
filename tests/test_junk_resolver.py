@@ -29,6 +29,7 @@ from manga_pipeline.junk import (
     marks,
     ocr,
     question_store,
+    redecide,
     resolve_run,
     resolver_store,
     review_run,
@@ -738,23 +739,28 @@ def test_worklist_prefers_active_decision_and_refuses_unadmitted_scope(site, tmp
     base_sig = images.signature(Image.fromarray(_banner_page()))
     sig_a = images.sig_to_str(base_sig)
     sig_b = _sig_with_flip(base_sig, bits=1)
+    sig_c = _sig_with_flip(base_sig, bits=2)
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
         sid, pf_old, _ = _seed_series_and_file(conn, site.cfg, series_key="Alpha")
         _, pf_new, _ = _seed_series_and_file(conn, site.cfg, series_key="Beta")
         conn.execute("UPDATE published_file SET series_id = %s WHERE id = %s", (sid, pf_new))
         ident2 = json.dumps(["", None, None, "2", ""])
         conn.execute("UPDATE published_file SET identity = %s WHERE id = %s", (ident2, pf_new))
+        pf_none = _add_file_in_series(conn, site.cfg, sid, "Alpha", 3)
 
         dec_retired = _seed_decision(conn, "Alpha", sig_a, nature="contains junk", determiner="claude")
         ret_act = decision_store.new_act(conn, "retire", db.now(conn))
         conn.execute("UPDATE decision SET retired_by = %s, active = FALSE WHERE id = %s", (ret_act, dec_retired))
+        conn.execute("UPDATE decision_key SET active = FALSE WHERE decision_id = %s", (dec_retired,))
         dec_active = _seed_decision(conn, "Alpha", sig_b, nature="contains junk", determiner="claude")
         _seed_dossier_with_kept(conn, "Alpha", pf_old, "signature", sig_a, decision_id=dec_retired)
         _seed_dossier_with_kept(conn, "Alpha", pf_new, "signature", sig_b, decision_id=dec_active)
+        _seed_dossier_with_kept(conn, "Alpha", pf_none, "signature", sig_c, decision_id=None)
         items = resolver_store.worklist(conn)
         assert len(items) == 1
         assert items[0].decision_id == dec_active
         assert items[0].sample_file_id == pf_new
+        assert set(items[0].file_ids) == {pf_old, pf_new, pf_none}
 
         conn.execute(
             "INSERT INTO series (name, rules_key, folder, origin, status) VALUES ('Unadm', NULL, 'u', 'new', 'ok')"
@@ -1180,6 +1186,8 @@ def test_resolve_prompt_contract():
         "decided_unit",
         "multi-line watermarks",
         "flagged hits",
+        "Prefer `--shape X,Y ...` over a rectangular box",
+        "move the vertices outward",
     ):
         assert required in flat, f"resolve_prompt.md missing {required!r}"
     assert "at the bottom of this prompt" not in flat
@@ -1725,3 +1733,161 @@ def test_resolve_run_stops_drain_immediately_on_error_or_unreachable(site, monke
             assert db.meta_get(conn, "junk-resolve.last_result") == "unreachable: share"
             assert db.meta_get(conn, "junk-resolve.last_success") is not None
             assert len(resolver_store.worklist(conn, include_attempted=False)) == 2
+
+
+def _add_file_in_series(conn, cfg, series_id: int, series_key: str, num: int) -> int:
+    lib_path = config.abs_path(cfg["paths"]["library"]) / series_key / f"ch{num:03d}.cbz"
+    ident = json.dumps(["", None, None, str(num), ""])
+    row = db.one_row(
+        conn,
+        """INSERT INTO published_file (series_id, identity, library_path, state, origin, original)
+           VALUES (%s, %s, %s, 'confirmed', 'pipeline', NULL) RETURNING id""",
+        (series_id, ident, config.to_stored(cfg, lib_path)),
+    )
+    return int(row[0])
+
+
+def _distinct_sigs(count: int) -> list[str]:
+    tiles, aspect = images.signature(Image.fromarray(_banner_page()))
+    return [images.sig_to_str(((tiles[0] ^ (0xFFFF << (i * 4)), *tiles[1:]), aspect)) for i in range(count)]
+
+
+@budget(load="db")
+def test_worklist_excludes_retired_and_superseded_decisions(site):
+    """Retired or superseded decision_ids without an active contains junk match leave the worklist."""
+    sig_null, sig_content, sig_junk, sig_retired, sig_sup_content = _distinct_sigs(5)
+    badge = badges.Badge(
+        np.full((20, 20), 120, np.uint8), np.ones((20, 20), dtype=bool), 20, (255, 255, 255), shape=False
+    )
+    tpl_key = badges.search_key(badge)
+
+    with closing(db.connect(site.cfg)) as conn:
+        with db.transaction(conn):
+            sid, pf_null, _ = _seed_series_and_file(conn, site.cfg, series_key="Alpha")
+            pf_content = _add_file_in_series(conn, site.cfg, sid, "Alpha", 2)
+            pf_junk = _add_file_in_series(conn, site.cfg, sid, "Alpha", 3)
+            pf_retired = _add_file_in_series(conn, site.cfg, sid, "Alpha", 4)
+            pf_tpl = _add_file_in_series(conn, site.cfg, sid, "Alpha", 5)
+            pf_sup = _add_file_in_series(conn, site.cfg, sid, "Alpha", 6)
+
+            dec_content = _seed_decision(conn, "Alpha", sig_content)
+            dec_junk = _seed_decision(conn, "Alpha", sig_junk)
+            dec_retired = _seed_decision(conn, "Alpha", sig_retired)
+            dec_sup_old = _seed_decision(conn, "Alpha", sig_sup_content)
+            dec_sup_new = _seed_decision(
+                conn, "Alpha", _sig_with_flip(images.sig_from_str(sig_sup_content), 1), nature="content"
+            )
+            conn.execute(
+                "UPDATE decision SET superseded_by = %s, active = FALSE WHERE id = %s", (dec_sup_new, dec_sup_old)
+            )
+            conn.execute("UPDATE decision_key SET active = FALSE WHERE decision_id = %s", (dec_sup_old,))
+
+            at = db.now(conn)
+            tpl_act = decision_store.new_act(conn, "seed tpl", at)
+            tpl_res = decision_store.upsert(
+                conn,
+                decision_store.DecisionWrite(
+                    series_key="Alpha",
+                    nature="junk",
+                    determiner="claude",
+                    decided_at=at,
+                    keys=(decision_store.KeySpec("template", tpl_key),),
+                    command="seed tpl",
+                    found_by="search",
+                    geometry=json.dumps({"kind": "paint", "fill": [255, 255, 255], "shape": False}),
+                ),
+                act_id=tpl_act,
+            )
+            assert tpl_res.decision_id is not None
+            dec_tpl = tpl_res.decision_id
+            decision_store.retire(conn, [dec_tpl], decision_store.new_act(conn, "undo tpl", at, undoes=tpl_act))
+
+            _seed_dossier_with_kept(conn, "Alpha", pf_null, "signature", sig_null, decision_id=None)
+            _seed_dossier_with_kept(conn, "Alpha", pf_content, "signature", sig_content, decision_id=dec_content)
+            _seed_dossier_with_kept(conn, "Alpha", pf_junk, "signature", sig_junk, decision_id=dec_junk)
+            _seed_dossier_with_kept(conn, "Alpha", pf_retired, "signature", sig_retired, decision_id=dec_retired)
+            _seed_dossier_with_kept(conn, "Alpha", pf_tpl, "template", tpl_key, nature="junk", decision_id=dec_tpl)
+            _seed_dossier_with_kept(conn, "Alpha", pf_sup, "signature", sig_sup_content, decision_id=dec_sup_old)
+
+        at = db.now(conn)
+        redecide.redecide(conn, [dec_content], "content", at)
+        redecide.redecide(conn, [dec_junk], "junk", at)
+        redecide.retire(conn, [dec_retired], at)
+
+        for include_attempted in (False, True):
+            items = resolver_store.worklist(conn, include_attempted=include_attempted)
+            assert [it.key_value for it in items] == [sig_null]
+            assert items[0].decision_id is None
+
+
+@budget(load="db")
+def test_worklist_rebinds_active_contains_junk_replacements(site):
+    """Retired signature rows rebind via exact or near match to active contains junk decisions."""
+    sig_notrain, sig_kept_junk, sig_sup_cj = _distinct_sigs(3)
+    sig_notrain_near = _sig_with_flip(images.sig_from_str(sig_notrain), 1)
+
+    with closing(db.connect(site.cfg)) as conn:
+        with db.transaction(conn):
+            sid, pf_notrain, _ = _seed_series_and_file(conn, site.cfg, series_key="Alpha")
+            pf_notrain_near = _add_file_in_series(conn, site.cfg, sid, "Alpha", 2)
+            pf_kept_junk = _add_file_in_series(conn, site.cfg, sid, "Alpha", 3)
+            pf_sup_cj = _add_file_in_series(conn, site.cfg, sid, "Alpha", 4)
+
+            dec_notrain = _seed_decision(conn, "Alpha", sig_notrain)
+            conn.execute("UPDATE decision SET images = 'q-notrain-1-0' WHERE id = %s", (dec_notrain,))
+            dec_kept_junk = _seed_decision(conn, "Alpha", sig_kept_junk, nature="junk", determiner="claude")
+            dec_sup_old = _seed_decision(conn, "Alpha", sig_sup_cj, nature="contains junk", determiner="claude")
+            dec_sup_new = _seed_decision(
+                conn, "Alpha", _sig_with_flip(images.sig_from_str(sig_sup_cj), 1), determiner="human"
+            )
+            conn.execute("UPDATE decision SET images = 'q-sup-cj-1-0' WHERE id = %s", (dec_sup_new,))
+            conn.execute(
+                "UPDATE decision SET superseded_by = %s, active = FALSE WHERE id = %s", (dec_sup_new, dec_sup_old)
+            )
+            conn.execute("UPDATE decision_key SET active = FALSE WHERE decision_id = %s", (dec_sup_old,))
+
+            _seed_dossier_with_kept(conn, "Alpha", pf_notrain, "signature", sig_notrain, decision_id=dec_notrain)
+            _seed_dossier_with_kept(
+                conn, "Alpha", pf_notrain_near, "signature", sig_notrain_near, decision_id=dec_notrain
+            )
+            _seed_dossier_with_kept(
+                conn,
+                "Alpha",
+                pf_kept_junk,
+                "signature",
+                sig_kept_junk,
+                nature="junk",
+                determiner="claude",
+                decision_id=dec_kept_junk,
+            )
+            _seed_dossier_with_kept(
+                conn, "Alpha", pf_sup_cj, "signature", sig_sup_cj, determiner="claude", decision_id=dec_sup_old
+            )
+
+        at = db.now(conn)
+        nt_1 = decision_store.act_rows(conn, redecide.no_train(conn, [dec_notrain], at), "wrote")[0]
+        nt_2 = decision_store.act_rows(conn, redecide.no_train(conn, [nt_1], at, clear=True), "wrote")[0]
+        kj_new = decision_store.act_rows(conn, redecide.redecide(conn, [dec_kept_junk], "contains-junk", at), "wrote")[
+            0
+        ]
+
+        for include_attempted in (False, True):
+            by_key = {it.key_value: it for it in resolver_store.worklist(conn, include_attempted=include_attempted)}
+            assert set(by_key) == {sig_notrain_near, sig_kept_junk, sig_sup_cj}
+
+            nt_item = by_key[sig_notrain_near]
+            assert set(nt_item.file_ids) == {pf_notrain, pf_notrain_near}
+            assert (nt_item.decision_id, nt_item.decision_images, nt_item.nature) == (
+                nt_2,
+                "q-notrain-1-0",
+                "contains junk",
+            )
+            kj_item = by_key[sig_kept_junk]
+            assert (kj_item.decision_id, kj_item.nature, kj_item.determiner) == (kj_new, "contains junk", "human")
+            sup_item = by_key[sig_sup_cj]
+            assert (sup_item.decision_id, sup_item.decision_images, sup_item.nature, sup_item.determiner) == (
+                dec_sup_new,
+                "q-sup-cj-1-0",
+                "contains junk",
+                "human",
+            )

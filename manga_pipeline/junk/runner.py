@@ -1931,7 +1931,7 @@ def _run_body_pages_branch(state: _LoopState, pstate: _StampPassState) -> None:
             continue
         im = canvas.render_rows(cv, page_rows[0], page_rows[1], state.render_cache)
         boxes = pstate.boxes[page_rows] = pstate.boxes_fn(im)
-        if not any(ocr_stamps.might_contain_stamp(t) for _, t in boxes):
+        if not ocr_stamps.might_contain_stamp("\n".join(t for _, t in boxes)):
             continue
         page_unit: segment.Unit = {
             "id": -(pos + 1),
@@ -1978,7 +1978,7 @@ def _run_body_blocks_branch(state: _LoopState, pstate: _StampPassState) -> None:
         ):
             continue
         boxes = _unit_boxes(state, pstate, u)
-        if not any(ocr_stamps.might_contain_stamp(t) for _, t in boxes):
+        if not ocr_stamps.might_contain_stamp("\n".join(t for _, t in boxes)):
             continue
         res = ocr_stamps.find_stamps(cv, u, boxes, pstate.stamp_ctx)
         reason = _unpainted_reason(state, pstate, u, res, "\n".join(t for _, t in boxes))

@@ -1,6 +1,6 @@
 """Deterministic cross-series OCR-anchored stamp inpainting (SPEC "Junk decisions").
 
-Matches 22 scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
+Matches 24 scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
 building filled-pill masks, per-site shapes (`StampShape`), or sparse per-line dilated masks, ready for LaMa ONNX
 inpainting.
 
@@ -11,7 +11,10 @@ overlay is painted already and skipped. A profile's banner lines join the addres
 `BANNER_V_GAP`; a banner read whole has the wider caps `outcome.EXACT_MAX_W_FRAC` and `BANNER_MAX_AREA_FRAC`, one read
 in part is refused.
 `lua_text` has those caps too, and is refused when no companion line is read with it (`require_companion`); its mask
-holds the letters alone (`dark_letters`), so the art between them stays.
+holds the letters alone (`dark_letters`), so the art between them stays. `shojoscans` sets `require_companion` too.
+`thunder_opaque` sets `companion_identifies`: `en-thunderscans.com` is shared with `convert/site_marks.py`, so an
+unpaired address (including translucent `READ THIS SERIES ON:` stamps) is ignored rather than refused or listed in
+`lines`.
 All-or-nothing refusal per unit: refuses the entire unit if any other anchor splits across pages (including
 <20% slivers via `canvas.box_to_pages(..., min_share=0.0)`), any padded or shaped stamp crosses onto a neighboring page
 (the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
@@ -66,6 +69,7 @@ _LETTER_RIM_CW = 0.3  # a letter's light rim and its soft edge, in character wid
 _LETTER_RIM_MIN_PX = 7
 _LETTER_SLICES = 5
 _LETTER_SHARE_MIN = 0.10  # of each slice of a text box: dark letters fill 0.15 or more
+_YCR_COMPANION = re.compile(r"^[\W_]*you\s*can\s*read\s*the\s*chapter\s*on[\W_i1l!]*$", re.IGNORECASE)
 
 
 class StampShape(NamedTuple):
@@ -104,6 +108,10 @@ class StampProfile:
     it, or nothing is.
     `require_companion`: an address read without a companion line is refused: an unread line would stay on the page with
     its unit counted as clean.
+    `companion_identifies`: the address alone is shared with another site mark (such as `convert/site_marks.py`); a box
+    is treated as an anchor of this profile only when a companion line is also present (same-page `_is_companion` in
+    `find_stamps`, another line in `might_contain_stamp`), and an unpaired address is ignored rather than refused or
+    listed in `lines`.
     `dark_letters` (line mode): the letters are dark with a light rim, and only they are painted (`_letter_mask`).
     """
 
@@ -120,11 +128,18 @@ class StampProfile:
     seam_rows: int | None = None
     banner: tuple[re.Pattern[str], ...] = ()
     require_companion: bool = False
+    companion_identifies: bool = False
     dark_letters: bool = False
     companion_v_gap: float = COMPANION_V_GAP
     max_w_frac: float = MAX_STAMP_W_FRAC
     max_h_frac: float = MAX_STAMP_H_FRAC
     max_area_frac: float = MAX_STAMP_AREA_FRAC
+
+    def __post_init__(self) -> None:
+        """Reject profiles that set both `require_companion` and `companion_identifies`."""
+        if self.require_companion and self.companion_identifies:
+            msg = f"{self.name}: require_companion and companion_identifies are mutually exclusive"
+            raise ValueError(msg)
 
 
 PROFILES: tuple[StampProfile, ...] = (
@@ -435,6 +450,42 @@ PROFILES: tuple[StampProfile, ...] = (
         max_w_frac=outcome.EXACT_MAX_W_FRAC,
         max_area_frac=BANNER_MAX_AREA_FRAC,
     ),
+    StampProfile(
+        name="shojoscans",
+        anchor=re.compile(
+            r"^[\W_]*(?:https?://)?(?:www\.)?(?P<site>shojoscans)[.,:]?com[\W_]*$",
+            re.IGNORECASE,
+        ),
+        companions=(_YCR_COMPANION,),
+        mode="pill",
+        require_companion=True,
+        shape=StampShape(
+            line_h=1.9,
+            clear=0.5,
+            outline=(
+                _ring(-3.3, -0.9, 3.0),
+                ((-3.3, -2.4), (14.4, -2.4), (16.3, -0.7), (14.4, 1.05), (-3.3, 1.05)),
+            ),
+        ),
+    ),
+    StampProfile(
+        name="thunder_opaque",
+        anchor=re.compile(
+            r"^[\W_]*(?:https?://)?(?:www\.)?(?P<site>en-thunderscans)[.,:]?com[\W_]*$",
+            re.IGNORECASE,
+        ),
+        companions=(_YCR_COMPANION,),
+        mode="pill",
+        companion_identifies=True,
+        shape=StampShape(
+            line_h=1.85,
+            clear=0.5,
+            outline=(
+                _ring(-4.6, -1.2, 3.9),
+                ((-4.6, -3.2), (19.8, -3.2), (22.3, -0.8), (19.8, 1.5), (-4.6, 1.5)),
+            ),
+        ),
+    ),
 )
 
 
@@ -489,8 +540,17 @@ class _StampBuildCtx(NamedTuple):
 
 
 def might_contain_stamp(text: str) -> bool:
-    """Return whether any line of the OCR text is a profiled stamp anchor."""
-    return any(_match_profile(ocr.normalize(line)) is not None for line in text.splitlines())
+    """Return whether the OCR text holds a profiled stamp anchor (and a companion when `companion_identifies`)."""
+    norms = [ocr.normalize(line) for line in text.splitlines()]
+    for i, norm in enumerate(norms):
+        prof = _match_profile(norm)
+        if prof is None:
+            continue
+        if not prof.companion_identifies:
+            return True
+        if any(rx.match(other) for j, other in enumerate(norms) if j != i for rx in prof.companions):
+            return True
+    return False
 
 
 def _iou(a: images.Box, b: images.Box) -> float:
@@ -529,6 +589,57 @@ def _row_overlaps(y0: int, y1: int, ranges: Sequence[tuple[int, int]]) -> bool:
     return any(y0 < r1 and r0 < y1 for r0, r1 in ranges)
 
 
+class _ProjectedBox(NamedTuple):
+    idx: int
+    cbox: images.Box
+    raw_text: str
+    norm: str
+    spans: tuple[canvas.PageBox, ...]
+    bare: tuple[canvas.PageBox, ...]
+
+
+def _has_same_page_companion(
+    proj: _ProjectedBox,
+    spans: Sequence[canvas.PageBox],
+    candidates: Sequence[_NativeBox],
+    profile: StampProfile,
+) -> bool:
+    return any(
+        cand.idx != proj.idx
+        and _is_companion(_NativeBox(proj.idx, sp.pos, sp.page, sp.box, proj.raw_text, proj.norm), cand, profile)
+        for sp in spans
+        for cand in candidates
+    )
+
+
+def _native_boxes(projected: Sequence[_ProjectedBox], *, bare: bool) -> list[_NativeBox]:
+    return [
+        _NativeBox(q.idx, sp.pos, sp.page, sp.box, q.raw_text, q.norm)
+        for q in projected
+        for sp in (q.bare if bare else q.spans)
+    ]
+
+
+def _classify_anchor(
+    p: _ProjectedBox,
+    prof: StampProfile,
+    projected: Sequence[_ProjectedBox],
+    cache: dict[bool, list[_NativeBox]],
+) -> Literal["skip", "anchor", "other"]:
+    """Return whether `p` is an already-painted anchor (`skip`), an active anchor (`anchor`), or ordinary text."""
+    overlaid = len(p.bare) < len(p.spans)
+    if not prof.companion_identifies:
+        return "skip" if overlaid else "anchor"
+    bare = not overlaid
+    if bare not in cache:
+        cache[bare] = _native_boxes(projected, bare=bare)
+    cands = cache[bare]
+    spans = p.bare if bare else p.spans
+    if _has_same_page_companion(p, spans, cands, prof):
+        return "skip" if overlaid else "anchor"
+    return "other"
+
+
 def _project_unit_boxes(
     cv: canvas.Canvas,
     top: int,
@@ -536,25 +647,35 @@ def _project_unit_boxes(
     taken_ranges: Sequence[tuple[int, int]],
     existing_overlays: Mapping[int, Sequence[images.Box]],
 ) -> tuple[list[_NativeBox], tuple[tuple[int, int], ...], str | None]:
-    items: list[_NativeBox] = []
-    lines: list[tuple[int, int]] = []
-    split = False
+    projected: list[_ProjectedBox] = []
     for idx, (local_box, raw_text, norm) in enumerate(_dedup_boxes(ocr_boxes)):
         lx0, ly0, lx1, ly1 = local_box
         cbox: images.Box = (lx0, ly0 + top, lx1, ly1 + top)
         if _row_overlaps(cbox[1], cbox[3], taken_ranges):
             continue
-        spans = canvas.box_to_pages(cv, cbox, min_share=0.0)
+        spans = tuple(canvas.box_to_pages(cv, cbox, min_share=0.0))
         if not spans:
             continue
-        bare = [sp for sp in spans if not any(_boxes_overlap(sp.box, ob) for ob in existing_overlays.get(sp.page, ()))]
-        if _match_profile(norm) is not None:
-            if len(bare) < len(spans):
+        bare = tuple(
+            sp for sp in spans if not any(_boxes_overlap(sp.box, ob) for ob in existing_overlays.get(sp.page, ()))
+        )
+        projected.append(_ProjectedBox(idx, cbox, raw_text, norm, spans, bare))
+
+    cache: dict[bool, list[_NativeBox]] = {}
+    items: list[_NativeBox] = []
+    lines: list[tuple[int, int]] = []
+    split = False
+    for p in projected:
+        prof = _match_profile(p.norm)
+        if prof is not None:
+            role = _classify_anchor(p, prof, projected, cache)
+            if role == "skip":
                 continue  # painted already; OCR may read its line a few rows over a page seam
-            lines.append((cbox[1], cbox[3]))
-            if len(spans) > 1:
-                split = True
-        items.extend(_NativeBox(idx, sp.pos, sp.page, sp.box, raw_text, norm) for sp in bare)
+            if role == "anchor":
+                lines.append((p.cbox[1], p.cbox[3]))
+                if len(p.spans) > 1:
+                    split = True
+        items.extend(_NativeBox(p.idx, sp.pos, sp.page, sp.box, p.raw_text, p.norm) for sp in p.bare)
     return items, tuple(lines), "stamp anchor spans multiple pages" if split else None
 
 
@@ -985,12 +1106,15 @@ def _cluster_anchors(
     for anchor, prof in anchors:
         if anchor.idx in used_indices:
             continue
+        comps = [
+            cand
+            for cand in items
+            if cand.idx != anchor.idx and cand.idx not in used_indices and _is_companion(anchor, cand, prof)
+        ]
+        if prof.companion_identifies and not comps:
+            continue
         used_indices.add(anchor.idx)
-        comps: list[_NativeBox] = []
-        for cand in items:
-            if cand.idx not in used_indices and _is_companion(anchor, cand, prof):
-                used_indices.add(cand.idx)
-                comps.append(cand)
+        used_indices.update(cand.idx for cand in comps)
         clusters.append((anchor, prof, comps))
     return clusters, used_indices
 
