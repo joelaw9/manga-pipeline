@@ -439,7 +439,7 @@ def _run_one_batch(
     resolve_id = uuid.uuid4().hex
     resolve_dir = folder / resolve_id
     scope_items: tuple[resolver_store.ScopeItem, ...] = ()
-    result, unreachable, had_stale, terminated, ok = "error: not run", False, False, False, False
+    result, unreachable, had_stale, terminated, exc_raised, ok = "error: not run", False, False, False, False, False
     try:
         result, unreachable, scope_items, had_stale = _run_session(
             cfg, conn, _SessionCtx(items, folder, resolve_id, resolve_dir), hb
@@ -448,6 +448,7 @@ def _run_one_batch(
         terminated = True
         raise
     except Exception as e:
+        exc_raised = True
         result = f"error: {type(e).__name__}: {e}"
         raise
     finally:
@@ -455,7 +456,13 @@ def _run_one_batch(
         if not terminated:
             if result.startswith("ok"):
                 _record_missing_attempts(conn, scope_items)
-            ok = review_run.record_session_end(conn, OWNER, result, write_end=False)
+            if exc_raised:
+                try:
+                    review_run.record_session_end(conn, OWNER, result, write_end=False)
+                except db.Error as err:
+                    log.warning("junk resolve %s: could not record session end after error: %s", resolve_id, err)
+            else:
+                ok = review_run.record_session_end(conn, OWNER, result, write_end=False)
         log.info("junk resolve %s: %s; %d item(s)", resolve_id, "terminated" if terminated else result, len(items))
     if not unreachable and not ok:
         raise review_run.ReviewError(result)
@@ -489,10 +496,11 @@ def _finish_run(
     *,
     last_ok: bool,
     run_error: str | None,
+    propagating: bool,
 ) -> None:
-    """Record run end, suppressing secondary `db.Error` when an error is already propagating."""
-    if run_error is None and last_ok:
-        _record_run_end(conn, hb, last_ok=True, run_error=None)
+    """Record run end, suppressing secondary `db.Error` only when an exception is propagating."""
+    if not propagating:
+        _record_run_end(conn, hb, last_ok=last_ok, run_error=run_error)
         return
     try:
         _record_run_end(conn, hb, last_ok=last_ok, run_error=run_error)
@@ -582,6 +590,7 @@ def run(
     last_ok = False
     terminated = False
     ended = False
+    propagating = False
     run_error: str | None = None
     try:
         ended, last_ok = _drain(cfg, conn, folder, hb, (scheduled, series_keys, run_start, budget_min))
@@ -589,10 +598,11 @@ def run(
         terminated = True
         raise
     except Exception as e:
+        propagating = True
         last_ok = False
         if not isinstance(e, review_run.ReviewError):
             run_error = f"error: {type(e).__name__}: {e}"
         raise
     finally:
         if not terminated and not ended:
-            _finish_run(conn, hb, last_ok=last_ok, run_error=run_error)
+            _finish_run(conn, hb, last_ok=last_ok, run_error=run_error, propagating=propagating)

@@ -1980,6 +1980,27 @@ def test_resolve_run_records_unexpected_exception_and_suppresses_secondary_db_er
         with pytest.raises(db.OperationalError, match="connection terminated"):
             resolve_run.run(site.cfg, conn)
 
+        # A db.OperationalError inside _run_session is not masked when record_session_end fails on exit.
+        with db.transaction(conn):
+            _, pf_id, _ = _seed_series_and_file(conn, site.cfg, series_key="DeadSess")
+            sig = images.sig_to_str(images.signature(Image.fromarray(_banner_page())))
+            dec = _seed_decision(conn, "DeadSess", sig)
+            _seed_dossier_with_kept(conn, "DeadSess", pf_id, "signature", sig, decision_id=dec)
+
+        def dead_session(*_args, **_kwargs):
+            msg = "session killed"
+            raise db.OperationalError(msg)
+
+        def dead_session_end(*_args, **_kwargs):
+            msg = "cannot write session end"
+            raise db.OperationalError(msg)
+
+        monkeypatch.setattr(resolve_run, "_select_batch", lambda *_a, **_kw: [object()])
+        monkeypatch.setattr(resolve_run, "_run_session", dead_session)
+        monkeypatch.setattr(review_run, "record_session_end", dead_session_end)
+        with pytest.raises(db.OperationalError, match="session killed"):
+            resolve_run.run(site.cfg, conn)
+
 
 @budget(load="db", seconds=20)
 def test_cut_and_blank_beat_resolver_heartbeat_only_inside_resolve(site, monkeypatch, tmp_path):

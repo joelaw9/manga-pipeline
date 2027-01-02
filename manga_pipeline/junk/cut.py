@@ -989,13 +989,7 @@ def _credits(
     )
 
 
-def _plan(
-    cfg: config.Config,
-    args: CutArgs,
-    *,
-    run_check: bool = True,
-    on_progress: Callable[[], object] | None = None,
-) -> _Plan:
+def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan:
     label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
     with db.read_only_snapshot(cfg) as conn:
         inp = _inputs(conn, args)
@@ -1050,7 +1044,6 @@ def _plan(
                 geometry_cmd.load_series_chapters(cfg, inp.series["id"], opened.copy),
                 inp.layout,
                 _Cutter(badge, (pad_top, pad_bottom), label, []),
-                on_progress=on_progress,
             )
             if run_check
             else None
