@@ -301,7 +301,9 @@ def test_a_blank_elsewhere_is_painted_beside_the_lift(tmp_path):
     ch = flat_chapter(tmp_path)
     p, covered = plan.add_lifts(ch.plan(blank([0, 60, 30, 90])), [flat_lift()])
     assert covered == []
-    painted = image.paint_pages(p, ch.x, tmp_path / "painted", page_threads=2)["001.png"]
+    painted = image.paint_pages(
+        p, ch.x, tmp_path / "painted", each=lambda fn, names: image.on_pages(fn, names, workers=2)
+    )["001.png"]
     with Image.open(painted) as im:
         assert im.convert("RGB").getpixel((10, 70)) == (200, 30, 30)
     assert under(painted) == [100, 100, 100]

@@ -51,6 +51,7 @@ def checks_and_admit(ctx: workflow.Context, clients: sources.Sources) -> set[int
         log.warning("%s: wanted volume covers not fetched: %s", ctx.part, e)
     covers.clean(ctx)
     for series_id in check.due(ctx):
+        ctx.beat()
         try:
             check.run(ctx, clients, series_id)
         except CHECK_FAILURES as e:
@@ -101,6 +102,7 @@ def baseline_pass(ctx: workflow.Context, listed_series: Sequence[kavita_replies.
     ).fetchall()
     taken = 0
     for listed in rows:
+        ctx.beat()
         if not baseline.needed(listed):
             continue
         if adoption.waiting(conn, listed["id"]) is None:

@@ -157,7 +157,8 @@ def test_avif_score_failure_and_multi_member_filename_match_and_unreadable_av1c(
             return [rec], rec
 
     @contextmanager
-    def fake_enc(_cfg):
+    def fake_enc(_cfg, *, on_progress=None):
+        del on_progress
         yield _SecondFails()
 
     monkeypatch.setattr(convert, "encoder", fake_enc)

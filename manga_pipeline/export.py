@@ -98,12 +98,15 @@ def _work(ctx: workflow.Context) -> None:
     workflow.free_dead_claims(ctx.conn)
     _purge_retention(ctx)
     clean_dossiers(ctx)
+    ctx.beat()
     # The comparison (SPEC "Retroactive updates"): rewrite chapters for comicinfo and publish below
     with workflow.share_errors():
         rewrite.compare(ctx)
+    ctx.beat()
     with workflow.share_errors():
         drain_reach(ctx)
     joins.queue(ctx)  # SPEC "Split chapters": under the same cap
+    ctx.beat()
     workflow.drain(ctx, {"comicinfo": _comicinfo})
     if not workflow.paused(ctx):
         for series_id in workflow.series_with_ready(ctx, ("publish",)):
@@ -115,6 +118,7 @@ def _work(ctx: workflow.Context) -> None:
             workflow.drain(ctx, {"publish": _publish}, series_id)
     # Every queued rewrite, this run's and what a crash or a reset left: 1 try a run
     finished = rewrite.finish_all(ctx)
+    ctx.beat()
     checked_scans = False
     if not workflow.paused(ctx):
         # Kavita unreachable here ends the run: what is left all needs Kavita. An error reply charges its chapter and

@@ -198,6 +198,7 @@ def run(
         return None
     failed = 0
     for series_id in due(ctx, rules, duplicates=duplicates):
+        ctx.beat()
         try:
             write(ctx, series_id, rules, duplicate=series_id in duplicates)
         except (http.HttpError, kavita_client.CoverError, kavita_client.ReplyError, OSError) as e:

@@ -104,7 +104,7 @@ class Chapter:
                 self.x,
                 self.root / "painted",
                 inpainter=inpainter,
-                page_threads=base_cfg()["convert"]["page_threads"],
+                each=lambda fn, names: image.on_pages(fn, names, workers=base_cfg()["convert"]["page_threads"]),
             )
             if avif_first
             else {}

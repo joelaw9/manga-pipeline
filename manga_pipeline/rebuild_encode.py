@@ -12,7 +12,7 @@ Shared by `rework.py` (AVIF, PNG, JPEG, lossy/lossless WebP pages). Owns the sin
 import io
 import shutil
 import uuid
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures.process import BrokenProcessPool
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,6 +53,7 @@ class EncodeOptions:
     unit_label: str
     scratch_prefix: str
     allowed_formats: Collection[str]
+    on_progress: Callable[[], object] | None = None
 
 
 class _ToolTasks(NamedTuple):
@@ -237,7 +238,7 @@ def _encode_tool_members(
     try:
         tasks = _prepare_tool_tasks(members, cal_q, work_dir, opts.unit_label)
         try:
-            with convert.encoder(cfg) as enc:
+            with convert.encoder(cfg, on_progress=opts.on_progress) as enc:
                 if tasks.avif_tasks:
                     recs, failed = enc.avif_pages(tasks.avif_tasks, stop_on_fail=True)
                     if failed is not None or any(not r["ok"] for r in recs):

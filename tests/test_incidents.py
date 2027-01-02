@@ -483,7 +483,7 @@ def test_state_retire_owner_deletes_meta_keys_and_refuses_active_or_unknown_owne
         with pytest.raises(workflow.Refused, match="no run records"):
             state.retire_owner(conn, "process@ghost")
         with db.transaction(conn):
-            for suffix in ("last_start", "last_end", "last_result", "last_success", "first_start"):
+            for suffix in ("last_start", "last_end", "last_result", "last_success", "first_start", "last_heartbeat"):
                 db.meta_set(conn, f"process@old.{suffix}", "2026-01-01T00:00:00+00:00")
             db.meta_set(conn, "process@old_other.last_success", "2026-01-01T00:00:00+00:00")
         with running(cfg, "process@old"), pytest.raises(workflow.Refused, match="run lock"):
@@ -496,7 +496,7 @@ def test_state_retire_owner_deletes_meta_keys_and_refuses_active_or_unknown_owne
             state.retire_owner(conn, "process@old")
         with db.transaction(conn):
             conn.execute("UPDATE chapter SET status = 'ready', claimed_by = NULL WHERE id = %s", (cid,))
-        assert state.retire_owner(conn, "process@old") == 5
+        assert state.retire_owner(conn, "process@old") == 6
         remaining = [
             r[0] for r in conn.execute("SELECT key FROM meta WHERE key LIKE 'process@%' ORDER BY key").fetchall()
         ]

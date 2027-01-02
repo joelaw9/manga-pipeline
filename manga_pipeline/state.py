@@ -13,7 +13,7 @@ from manga_pipeline.db import sql
 from manga_pipeline.junk import question_store
 
 log = logging.getLogger(__name__)
-OWNER_KEYS = ("last_start", "last_end", "last_result", "last_success", "first_start")
+OWNER_KEYS = ("last_start", "last_end", "last_result", "last_success", "first_start", "last_heartbeat")
 
 
 def reset(cfg: config.Config, conn: db.Connection) -> None:
