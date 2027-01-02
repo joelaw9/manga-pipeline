@@ -3,6 +3,7 @@
 A mark made on 1 copy of a chapter is not painted on a download of another source or group that replaces a library file.
 """
 
+import dataclasses
 import json
 from contextlib import closing
 from typing import cast
@@ -53,10 +54,26 @@ def world(tmp_path):
     return World(tmp_path)
 
 
-def add_mark(cfg, learned_on, *, key=SERIES_NAME, seed=21):
-    """Store a paint template of the ink mark, learned on a copy; return its decision id."""
+def _before(tpl, other_key):
+    """Return the template with 1 pixel changed so that it is searched before `other_key`'s on every platform.
+
+    Templates are searched by the hash of their PNG, whose bytes differ between zlib builds.
+    """
+    for value in range(256):
+        luma = tpl.luma.copy()
+        luma[0, 0] = value
+        found = dataclasses.replace(tpl, luma=luma)
+        ids = [decision_store.search_template_id(k) for k in (badges.search_key(found), other_key)]
+        if ids[0] < ids[1]:
+            return found
+    pytest.fail("no such template")
+
+
+def add_mark(cfg, learned_on, *, key=SERIES_NAME, seed=21, before=None):
+    """Store a paint template of the ink mark, learned on a copy; return its decision id. before: as `_before`."""
     page = inked(seed)
     tpl = present(badges.make(page, MARK, page.shape[1], (0, 0, 0)))
+    tpl = tpl if before is None else _before(tpl, before)
     with closing(db.connect(cfg)) as conn, db.transaction(conn):
         return present(
             decision_store.upsert(
@@ -386,8 +403,10 @@ def test_the_repeat_check_skips_the_files_the_first_check_skipped(world):
 def test_a_new_mark_competes_in_a_file_only_with_the_marks_that_file_uses(world):
     """The library file's mark of the same place neither refuses the replacement's own nor hides it in its file."""
     _sid, kept, replaced = two_files(world)
-    add_mark(world.cfg, LIBRARY_FILE)
     x0, y0, x1, y1 = MARK
+    page = inked(21)
+    new = badges.make(page, (x0 - 6, y0 - 6, x1 + 6, y1 + 6), page.shape[1], (0, 0, 0))
+    add_mark(world.cfg, LIBRARY_FILE, before=badges.search_key(new))
     for target, want in ((replaced, f" [{replaced}]"), (kept, None)):
         args = blank.parse(
             f"{target}:1", f"{x0 - 6},{y0 - 6},{x1 + 6},{y1 + 6}", None, "0,0,0", blank.BlankOptions(is_file=True)
