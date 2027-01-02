@@ -340,6 +340,7 @@ class ProposalMeta(NamedTuple):
     digest: str
     resolves: int | None
     learned_on: str  # the copy the opened archive holds
+    limit: str | None  # the only copy whose templates apply to it (None: all do)
 
 
 def check_proposal_state(
@@ -367,15 +368,6 @@ def resolve_determiner(conn: db.Connection, resolves: int | None) -> str:
         msg = f"stale: --resolves {resolves} is no longer an active decision"
         raise workflow.Refused(msg)
     return target.determiner
-
-
-def require_written(target_id: int, res: decision_store.UpsertResult, *, is_file: bool = False) -> int:
-    """Return the written decision id, or raise `workflow.Refused` if an existing owner kept the exact template key."""
-    if res.decision_id is None:
-        kept = ", ".join(map(str, res.kept_decision_ids))
-        msg = f"{target_label(target_id, is_file=is_file)}: decision {kept} already owns this exact template key"
-        raise workflow.Refused(msg)
-    return res.decision_id
 
 
 def _proposal_cache_dir(cfg: config.Config) -> Path:
@@ -766,6 +758,25 @@ class SearchDecisionWrite(NamedTuple):
     check_write: Callable[[db.Connection], str] | None = None
 
 
+def _require_written(conn: db.Connection, spec: SearchDecisionWrite, res: decision_store.UpsertResult) -> int:
+    """Return the written decision id, or raise `workflow.Refused` if an existing owner kept the exact template key."""
+    if res.decision_id is not None:
+        return res.decision_id
+    meta = spec.meta
+    kept = ", ".join(map(str, res.kept_decision_ids))
+    msg = f"{target_label(meta.target_id, is_file=meta.is_file)}: decision {kept} already owns this exact template key"
+    owners = decision_store.get_many(conn, res.kept_decision_ids).values()
+    if not any(decision_store.applies(row, meta.limit) for row in owners):
+        # Blank rows round a cut's mark, and plain ground round a painted one, are no part of their template.
+        works = (
+            "a slightly different --box works"
+            if spec.kind == "cut"
+            else "a slightly different box works, or --shape where the mark stands on plain ground"
+        )
+        msg += f", but was learned on another copy, or on one not recorded, and does not apply here: {works}"
+    raise workflow.Refused(msg)
+
+
 def write_search_decision(
     cfg: config.Config,
     conn: db.Connection,
@@ -813,7 +824,7 @@ def write_search_decision(
                 ),
                 act_id=act,
             )
-            decision_id = require_written(meta.target_id, res, is_file=meta.is_file)
+            decision_id = _require_written(conn, spec, res)
             reached = reach.record_for_files(conn, spec.matched_pub_ids, decision_id)
             # A held chapter's scan names the questions it is held for: a new scan drops those the template settles.
             conn.execute(

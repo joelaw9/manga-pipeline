@@ -967,6 +967,7 @@ class _Plan(NamedTuple):
     digest: str
     pages: geometry_cmd.CbzPages
     learned_on: str
+    limit: str | None
 
     @property
     def clean(self) -> bool:
@@ -1078,6 +1079,7 @@ def _plan(cfg: config.Config, args: CutArgs, *, run_check: bool = True) -> _Plan
         digest=digest,
         pages=pages,
         learned_on=opened.copy,
+        limit=opened.limit,
     )
 
 
@@ -1140,6 +1142,7 @@ def _meta(args: CutArgs, plan: _Plan) -> geometry_cmd.ProposalMeta:
         plan.digest,
         args.resolves,
         plan.learned_on,
+        plan.limit,
     )
 
 

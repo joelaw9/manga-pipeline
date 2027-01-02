@@ -139,7 +139,8 @@ def _chapter(cfg: config.Config, conn: db.Connection, chapter_id: int, work: Pat
             known = page_store.load(conn, chapter_id)
             series_row = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (row["series_id"],))
             files = library_copy.confirmed_files(conn, row["series_id"])
-        copy = library_copy.copy_limit(cfg, row, files)
+        with workflow.share_errors():
+            copy = library_copy.copy_limit(cfg, row, files)
         res = junk_stage.predict_scan(cfg, conn, junk_stage.PredictTarget(row, series_row, scan_row, known, work, copy))
     except errors.Unreachable:
         raise

@@ -318,6 +318,7 @@ class _Plan(NamedTuple):
     found: list[badges.Finds]
     digest: str
     learned_on: str
+    limit: str | None
     summary: geometry_cmd.CheckSummary | None = None
 
 
@@ -747,7 +748,7 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
     form = _plan_form(args, pages.indexes[n], box, points, badge)
     value: Json = [form, inp.state, [args.chapter, content_digest]]
     digest = hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()[: geometry_cmd.DIGEST_HEX]
-    return _Plan(inp, new, rgb, pages.indexes[n], box, points, found, digest, opened.copy, summary), pages
+    return _Plan(inp, new, rgb, pages.indexes[n], box, points, found, digest, opened.copy, opened.limit, summary), pages
 
 
 def _draw_mask_outline(
@@ -1251,6 +1252,7 @@ def _meta(args: BlankArgs, plan: _Plan) -> geometry_cmd.ProposalMeta:
         plan.digest,
         args.resolves,
         plan.learned_on,
+        plan.limit,
     )
 
 

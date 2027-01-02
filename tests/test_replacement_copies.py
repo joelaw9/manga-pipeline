@@ -19,7 +19,7 @@ from scripts import junk_journal
 
 from tests import pages as fx
 from tests import test_source_sample as sampling
-from tests.builders import add_chapter, add_series, present, site_cfg
+from tests.builders import WinFileNotFoundError, add_chapter, add_series, present, site_cfg
 from tests.test_better_copies import copy as better_copy
 from tests.test_better_copies import library as bulk_library
 from tests.test_better_copies import row as file_named
@@ -316,6 +316,35 @@ def test_blanks_series_check_skips_a_replacement_of_another_copy_and_stores_the_
                 conn.execute("TRUNCATE reach, act_row, decision_key, decision, act CASCADE")
 
 
+def _record(world, conn, command, args):
+    (line,) = [x for x in command.propose(world.cfg, args) if x.startswith("digest: ")]
+    return command.record(world.cfg, conn, args, line.split()[1])
+
+
+OTHER_COPYS_KEY = "learned on another copy, or on one not recorded, and does not apply here"
+
+
+@budget(load="db", seconds=40)
+@pytest.mark.parametrize("plain", [True, False], ids=["plain-ground", "art"])
+def test_blank_says_when_its_template_is_another_copys_and_what_records(world, plain):
+    sid, kept, replaced = two_files(world)
+    for n, r in enumerate(world.rows("SELECT library_path FROM published_file WHERE series_id = %s ORDER BY id", sid)):
+        config.to_local(world.cfg, r[0]).write_bytes(inked_cbz(n + 1, {1, 2}, plain=plain))
+    x0, y0, x1, y1 = MARK
+    box, grown = f"{x0},{y0},{x1},{y1}", f"{x0 - 2},{y0 - 2},{x1 + 2},{y1 + 2}"
+    shape = [f"{x0},{y0}", f"{x1},{y0}", f"{x1},{y1}", f"{x0},{y1}"]
+    refused, works = ([(box, None), (grown, None)], (None, shape)) if plain else ([(box, None)], (grown, None))
+    options = blank.BlankOptions(is_file=True)
+    with closing(db.connect(world.cfg)) as conn:
+        _record(world, conn, blank, blank.parse(f"{kept}:1", box, None, "0,0,0", options))
+        owner = db.one_row(conn, "SELECT id FROM decision")[0]
+        for mark in refused:
+            with pytest.raises(workflow.Refused, match=f"decision {owner} .*{OTHER_COPYS_KEY}.*different box.*--shape"):
+                _record(world, conn, blank, blank.parse(f"{replaced}:1", *mark, "0,0,0", options))
+        _record(world, conn, blank, blank.parse(f"{replaced}:1", *works, "0,0,0", options))
+        assert [r[0] for r in conn.execute("SELECT learned_on FROM decision ORDER BY id")] == [LIBRARY_FILE, FAN]
+
+
 @budget(load="db", seconds=40)
 def test_cut_stores_the_copy_and_its_series_check_skips_a_replacement_of_another(world):
     banner = np.full((600, 400, 3), 255, np.uint8)
@@ -336,6 +365,11 @@ def test_cut_stores_the_copy_and_its_series_check_skips_a_replacement_of_another
         with pytest.raises(workflow.Refused, match="decision"):
             cut.propose(world.cfg, cut.parse(f"{kept}:0", "50:130", is_file=True))
         assert cut.propose(world.cfg, cut.parse(f"{replaced}:0", "50:130", is_file=True))
+        for rows in ("40:120", "50:130"):  # the rows' mark is the same: the key of the other copy's decision
+            with pytest.raises(workflow.Refused, match=f"{OTHER_COPYS_KEY}.*different --box"):
+                _record(world, conn, cut, cut.parse(f"{replaced}:0", rows, is_file=True))
+        _record(world, conn, cut, cut.parse(f"{replaced}:0", "40:120", box="38,58,202,102", is_file=True))
+        assert [r[0] for r in conn.execute("SELECT learned_on FROM decision ORDER BY id")] == [LIBRARY_FILE, FAN]
 
 
 @budget(load="db", seconds=20)
@@ -416,6 +450,21 @@ def test_junk_check_predicts_a_replacement_by_its_own_marks(site, learned_on, pa
     with closing(db.read_only(site.cfg)) as conn:
         lines = check.run(site.cfg, conn, [cid])
     assert any("blank" in x for x in lines) == painted, lines
+
+
+@budget(load="pool", seconds=40)
+def test_junk_check_reports_a_share_that_drops_while_it_looks_for_the_library_copy(site, monkeypatch):
+    cid = arrive(site, 1, "Fan")
+    assert isinstance(stage_pass(site, cid, FAN), workflow.Ready)
+    gone = WinFileNotFoundError("share gone")
+    gone.winerror = 53
+
+    def drop(*_args, **_kwargs):
+        raise gone
+
+    monkeypatch.setattr(library_copy, "_in_library", drop)
+    with closing(db.read_only(site.cfg)) as conn, pytest.raises(workflow.Unreachable, match="share gone"):
+        check.run(site.cfg, conn, [cid])
 
 
 @budget(load="pool", seconds=40)
@@ -560,3 +609,24 @@ def test_a_restored_old_version_is_no_replacement_and_the_swap_back_is(world, st
     assert restore(world, fid) == (1, [])
     world.run(export)
     assert file_row(world, fid)["replaced"], "the download's version back"
+
+
+@budget(load="db", seconds=90)
+def test_a_restore_to_a_replacements_version_from_before_step_0119_is_a_replacement(world):
+    bulk_library(world)
+    fid = file_named(world)["id"]
+    better_copy(world, width=20)
+    through(world)
+    reread(world)
+    assert rebuild(world, fid) == (1, [])
+    run_rebuild(world)
+    reread(world)
+    step = (db.SCHEMA / "0119_replacement_copies.sql").read_bytes()
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):  # the rows as step 0119 finds them
+        conn.execute("UPDATE published_file SET previous_values = previous_values #- '{before,replaced}'")
+        conn.execute("ALTER TABLE published_file DROP COLUMN replaced")
+        conn.execute("ALTER TABLE decision DROP COLUMN learned_on")
+        conn.execute(step)
+    assert restore(world, fid) == (1, [])
+    world.run(export)
+    assert file_row(world, fid)["replaced"], "the version the download brought, before its rebuild"

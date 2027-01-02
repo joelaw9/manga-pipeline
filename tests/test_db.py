@@ -1655,6 +1655,7 @@ def test_step_0118_drops_legacy_junk_tables_chapter_edit_and_dossier_published_f
 
 FAN, OFFICIAL, OLD = '["Src", "fan"]', '["Src", "official"]', '[null, ""]'
 BEFORE, TAKEN, AFTER = "2026-12-01T00:00:00+00:00", "2026-12-10T00:00:00+00:00", "2026-12-20T00:00:00+00:00"
+BETWEEN, LATER = "2026-12-15T00:00:00+00:00", "2026-12-25T00:00:00+00:00"
 
 
 def _copy_columns(copy):
@@ -1704,7 +1705,8 @@ def _chapter_0118(conn, copy, file_id, *, path="downloads/a.cbz", at=TAKEN):
 def _seed_marks_0118(conn):
     """Add files and chapters in each state a mark's target can be in.
 
-    Returns ({marks' images: (decided_at, the copy it was learned on)}, {file id: (replaced, its queued copy's)}).
+    Returns ({marks' images: (decided_at, the copy it was learned on)},
+    {file id: (replaced, its queued copy's, its previous version's)}).
     """
     untouched, converted = _file_0118(conn, OLD, origin="library"), _file_0118(conn, OLD)
     _chapter_0118(conn, OLD, converted, path="staging/adopted/2/a.cbz")
@@ -1723,6 +1725,31 @@ def _seed_marks_0118(conn):
     _chapter_0118(conn, FAN, restored)
     queued = _file_0118(conn, FAN, pending=OFFICIAL)
     _chapter_0118(conn, OFFICIAL, queued)
+    twice = _file_0118(conn, FAN, before=OFFICIAL)
+    _chapter_0118(conn, OFFICIAL, twice)
+    _chapter_0118(conn, FAN, twice, at=AFTER)
+    twice_same = _file_0118(conn, FAN, before=FAN)
+    _chapter_0118(conn, FAN, twice_same)
+    _chapter_0118(conn, FAN, twice_same, at=AFTER)
+    swap_back = _file_0118(conn, OLD, before=FAN, pending=FAN)
+    _chapter_0118(conn, FAN, swap_back)
+    swap_old = _file_0118(conn, FAN, before=OLD, pending=OLD)
+    _chapter_0118(conn, FAN, swap_old)
+    conn.execute(
+        """UPDATE published_file SET pending_copy = pending_copy || '{"restore": true}' WHERE id IN (%s, %s)""",
+        (swap_back, swap_old),
+    )
+    rebuild_queued = _file_0118(conn, FAN, before=FAN, pending=FAN)
+    _chapter_0118(conn, FAN, rebuild_queued)
+    _chapter_0118(conn, FAN, rebuild_queued, path="staging/adopted/13/a.cbz", at=AFTER)
+    rebuild_dropped = _file_0118(conn, FAN, before=FAN)
+    _chapter_0118(conn, FAN, rebuild_dropped)
+    dropped = _chapter_0118(conn, FAN, rebuild_dropped, path="staging/adopted/14/a.cbz", at=AFTER)
+    conn.execute("UPDATE chapter SET last_error = 'dropped by a person' WHERE id = %s", (dropped,))
+    rework_empty = _file_0118(conn, FAN, before=FAN)
+    _chapter_0118(conn, FAN, rework_empty)
+    unchanged = _chapter_0118(conn, FAN, rework_empty, at=AFTER)
+    conn.execute("UPDATE chapter SET kind = 'rewrite', stage = 'junk' WHERE id = %s", (unchanged,))
     marks = {
         f"d-template-f{untouched}-aa-1": (BEFORE, OLD),
         f"d-template-f{converted}-aa-1": (BEFORE, OLD),
@@ -1734,6 +1761,13 @@ def _seed_marks_0118(conn):
         f"d-template-f{rebuilt}-aa-1": (BEFORE, None),
         f"d-template-f{restored}-aa-1": (BEFORE, OLD),
         f"d-template-f{queued}-aa-1": (BEFORE, FAN),
+        f"d-template-f{twice}-aa-1": (BEFORE, None),
+        f"d-template-f{twice}-bb-1": (BETWEEN, OFFICIAL),
+        f"d-template-f{twice}-cc-1": (LATER, FAN),
+        f"d-template-f{twice_same}-aa-1": (BEFORE, None),
+        f"d-template-f{twice_same}-bb-1": (BETWEEN, FAN),
+        f"d-template-f{rebuild_dropped}-aa-1": (BEFORE, FAN),
+        f"d-template-f{rework_empty}-aa-1": (BEFORE, FAN),
         f"d-template-c{chapter}-aa-1": (BEFORE, FAN),
         f"0a1b2c-c{chapter}-aa-1": (BEFORE, FAN),
         f"0a1b2c-{chapter}-aa-1": (BEFORE, FAN),
@@ -1743,14 +1777,21 @@ def _seed_marks_0118(conn):
         "f1": (BEFORE, None),
     }
     files = {
-        untouched: (False, None),
-        converted: (False, None),
-        taken: (True, None),
-        lost: (True, None),
-        same: (True, None),
-        rebuilt: (True, None),
-        restored: (False, None),
-        queued: (False, True),
+        untouched: (False, None, None),
+        converted: (False, None, None),
+        taken: (True, None, None),
+        lost: (True, None, None),
+        same: (True, None, None),
+        rebuilt: (True, None, True),
+        restored: (False, None, True),
+        queued: (False, True, None),
+        twice: (True, None, True),
+        twice_same: (True, None, True),
+        swap_back: (False, True, True),
+        swap_old: (True, None, None),
+        rebuild_queued: (True, True, None),
+        rebuild_dropped: (True, None, None),
+        rework_empty: (True, None, None),
     }
     return marks, files
 
@@ -1787,8 +1828,11 @@ def test_step_0119_fills_the_copy_each_mark_was_made_on_and_the_replaced_files(t
     with closing(db.connect(cfg)) as conn:
         got = [tuple(r) for r in conn.execute("SELECT images, learned_on FROM decision WHERE found_by = 'search'")]
         unit = db.one_row(conn, "SELECT learned_on FROM decision WHERE found_by IS DISTINCT FROM 'search'")[0]
-        held = conn.execute("SELECT id, replaced, pending_copy #> '{values,replaced}' FROM published_file").fetchall()
+        held = conn.execute(
+            """SELECT id, replaced, pending_copy #> '{values,replaced}', previous_values #> '{before,replaced}'
+            FROM published_file"""
+        ).fetchall()
     assert {(i, c) for i, c in got} == {(i, copy) for i, (_, copy) in marks.items()}
     assert len(got) == len(marks) + 1
     assert unit is None, "a unit's verdict is learned on no copy"
-    assert {r[0]: (r[1], r[2]) for r in held} == files
+    assert {r[0]: (r[1], r[2], r[3]) for r in held} == files
