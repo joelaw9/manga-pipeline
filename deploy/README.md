@@ -70,7 +70,7 @@ On any machine, with no `state version` (SPEC "Config"):
 python -m manga_pipeline.cli settings set export.rewrites_open=20
 ```
 
-A running command keeps the values it started with, so 2 machines may work on different ones for up to 3 hours. For a setting that changes what is published (the `junk` lists, `junk.ml_model`, `junk.ml_auto_junk`), run `state pause` first and `state resume` after. The human review tool restarts by itself.
+A running command keeps the values it started with, so 2 machines may work on different ones for up to `convert.run_budget_minutes` (plus the chapter in hand). For a setting that changes what is published (the `junk` lists, `junk.ml_model`, `junk.ml_auto_junk`, `junk.ml_audit_keep_every`, `junk.ml_audit_junk_every`), run `state pause` first and `state resume` after. The human review tool restarts by itself.
 
 The database holds the only copy. Save the settings beside each `junk backup`:
 

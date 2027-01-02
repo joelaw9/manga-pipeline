@@ -614,7 +614,7 @@ def test_a_timed_out_review_keeps_its_transcript_and_no_empty_stderr(world, tmp_
 
     def write_then_timeout(*_a, **kw):
         kw["stdout"].write(b'{"type":"assistant","message":{"id":"m1","content":[]}}\n')
-        raise review_run.subprocess.TimeoutExpired(["claude"], review_run.TIMEOUT_S)
+        raise review_run.subprocess.TimeoutExpired(["claude"], world.cfg["junk"]["review_timeout_minutes"] * 60)
 
     monkeypatch.setattr(review_run, "_run_claude", write_then_timeout)
     with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="killed after"):
@@ -638,7 +638,7 @@ def test_timeout_with_zero_json_lines_counts_no_review(world, tmp_path, monkeypa
     world.cfg["junk"]["claude_path"] = str(exe)
 
     def raise_timeout(*_a, **_kw):
-        raise review_run.subprocess.TimeoutExpired(["claude"], review_run.TIMEOUT_S)
+        raise review_run.subprocess.TimeoutExpired(["claude"], world.cfg["junk"]["review_timeout_minutes"] * 60)
 
     monkeypatch.setattr(review_run, "_run_claude", raise_timeout)
     with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="killed after"):
@@ -654,7 +654,7 @@ def test_timeout_after_json_lines_counts_no_review(world, tmp_path, monkeypatch)
     def write_then_timeout(*_a, **kw):
         kw["stdout"].write(b'{"type":"assistant","message":{"id":"m1","content":[]}}\n')
         kw["stderr"].write(b"timed out stderr\n")
-        raise review_run.subprocess.TimeoutExpired(["claude"], review_run.TIMEOUT_S)
+        raise review_run.subprocess.TimeoutExpired(["claude"], world.cfg["junk"]["review_timeout_minutes"] * 60)
 
     monkeypatch.setattr(review_run, "_run_claude", write_then_timeout)
     with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="timed out stderr"):
@@ -829,7 +829,7 @@ def test_run_claude_starts_new_session_and_kills_process_group_on_posix_timeout(
 
 @pytest.mark.skipif(sys.platform == "win32", reason="POSIX process groups")
 @budget(load="subprocess", seconds=20)
-def test_timeout_kills_sleeping_child_in_claudes_process_group(world, tmp_path, monkeypatch):
+def test_timeout_kills_sleeping_child_in_claudes_process_group(tmp_path):
     pid_file = tmp_path / "child.pid"
     script = tmp_path / "slow_claude.py"
     script.write_text(
@@ -845,10 +845,12 @@ def test_timeout_kills_sleeping_child_in_claudes_process_group(world, tmp_path, 
     exe = tmp_path / "claude"
     exe.write_bytes(f'#!/bin/sh\nexec "{sys.executable}" "{script}" "$@"\n'.encode())
     exe.chmod(0o755)
-    world.cfg["junk"]["claude_path"] = str(exe)
-    monkeypatch.setattr(review_run, "TIMEOUT_S", 3)
-    with closing(db.connect(world.cfg)) as conn, pytest.raises(review_run.ReviewError, match="killed after 3 s"):
-        review_run.run(world.cfg, conn)
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("hi", encoding="utf-8")
+    outcome = review_run.launch(
+        review_run.Call([str(exe)], {}, prompt, "junk", "s1", "", tmp_path / "out", tmp_path / "cwd", timeout_s=3)
+    )
+    assert "killed after 3 s" in outcome.status
     child_pid = int(pid_file.read_text(encoding="utf-8"))
     try:
         deadline = time.monotonic() + 2.0
@@ -930,7 +932,7 @@ def test_launch_runs_a_session_in_its_folders_and_returns_claudes_final_text(tmp
     work, out = tmp_path / "work", tmp_path / "out"
     cmd = review_run.claude_command(cfg, ["Bash(p preview *)"], [work, tmp_path / "more"])
     env = review_run.child_env("t", "s1", scratch / "junk-review" / "x.yaml")
-    outcome = review_run.launch(review_run.Call(cmd, env, prompt, "p", "s1", "M", out, work))
+    outcome = review_run.launch(review_run.Call(cmd, env, prompt, "p", "s1", "M", out, work, timeout_s=60))
     assert outcome == review_run.Outcome(outcome.status, ran=True, text='{"files": []}'), outcome
     assert outcome.status.startswith("ok: 2 turn(s)"), outcome
     (argv,) = dumps(tmp_path / "claude", "argv")
@@ -940,7 +942,7 @@ def test_launch_runs_a_session_in_its_folders_and_returns_claudes_final_text(tmp
     assert (tmp_path / "claude" / "dump" / "prompt-0.txt").read_bytes() == b"M\n"
     assert not (out / "s1.system.md").exists(), "system prompt temp file is unlinked after launch"
     assert (out / "s1.jsonl").is_file()
-    review_run.launch(review_run.Call(cmd, env, prompt, "p", "s2", "", out, work))
+    review_run.launch(review_run.Call(cmd, env, prompt, "p", "s2", "", out, work, timeout_s=60))
     assert (tmp_path / "claude" / "dump" / "prompt-1.txt").read_bytes() == b"Begin.\n"
     assert not (out / "s2.system.md").exists()
 
@@ -1105,3 +1107,19 @@ def test_child_config_env_guards(tmp_path, monkeypatch, capsys):
     assert cli.main(["junk", "list"]) == 4
     assert seen == [other]
     assert "stub" in capsys.readouterr().err
+
+
+@budget(load="db", seconds=15)
+def test_review_run_forwards_configured_timeout_minutes_in_seconds(world, tmp_path, monkeypatch):
+    world.cfg["junk"]["claude_path"] = str(fake_claude(tmp_path / "claude", world.cfg, []))
+    world.cfg["junk"]["review_timeout_minutes"] = 23
+    seen_timeouts: list[int] = []
+
+    def fake_launch(call: review_run.Call) -> review_run.Outcome:
+        seen_timeouts.append(call.timeout_s)
+        return review_run.Outcome("ok: 1 turn(s)", ran=True, text="ok")
+
+    monkeypatch.setattr(review_run, "launch", fake_launch)
+    with closing(db.connect(world.cfg)) as conn:
+        review_run.run(world.cfg, conn)
+    assert seen_timeouts == [23 * 60]

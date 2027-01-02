@@ -814,7 +814,6 @@ RESLICE_SLIVERS = 0.25  # this share of slivers or more: slice repair's chapter,
 CUT_TOLERANCE = 0.003  # an image boundary within this share of a page (and CUT_MIN_PX) of a cut lies on it
 CUT_MIN_PX = 2
 RESLICE_MIN_PAGES = 3  # content pages a re-slice needs
-RESLICE_MIN_N = 2  # pages a re-slice's stack holds at least
 
 
 def page_cuts(height: int, n: int) -> list[int]:
@@ -864,7 +863,7 @@ def reslice_pages(
         if sum(round(k) >= 1 and abs(k - round(k)) < cfg["reslice_fraction"] for k in ks) >= RESLICE_WHOLE * len(ks):
             continue  # under c the images are pages
         n = round(total / page_h)
-        if n < RESLICE_MIN_N or abs(total / page_h - n) > cfg["reslice_stack_window"]:
+        if n < edit.RESLICE_MIN_N or abs(total / page_h - n) > cfg["reslice_stack_window"]:
             continue
         aligned = sum(_on_cut(b, total / n, n) for b in bounds)
         if aligned >= cfg["reslice_align"] * len(bounds) and (best is None or aligned > best[0]):
@@ -1148,7 +1147,7 @@ def _backtrack_dp(
         cuts.append(nodes[cur])
         cur = prev[cur]
     cuts.reverse()
-    if len(cuts) < RESLICE_MIN_N + 1:
+    if len(cuts) < edit.RESLICE_MIN_N + 1:
         return None
     interior = cuts[1:-1]
     bh_f = sum(1 for y in interior if reward[y] >= RESTITCH_STRONG_REWARD) / len(interior)
@@ -1273,7 +1272,7 @@ def is_restitched(
     cfg: SliceRepair = SLICE_REPAIR,
 ) -> bool:
     """Return True when a page chapter is sliced mid-art and has periodic manga page boundaries."""
-    if len(sizes) < RESLICE_MIN_N:
+    if len(sizes) < edit.RESLICE_MIN_N:
         return False
     stitched = is_stitched(sizes, aspects, cfg)
     if not _has_midart_edges(image, sizes[:SAMPLE_PAGES], stitched=stitched, cfg=cfg):

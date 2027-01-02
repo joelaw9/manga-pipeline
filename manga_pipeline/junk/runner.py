@@ -45,7 +45,7 @@ from manga_pipeline.replies import Json
 MAX_ROUNDS = 10  # at most 3 were seen across 428 chapters
 MAX_SUBSPLITS = 12  # caps proposal-time edge sub-splits per chapter so cascading splits stay bounded
 _MIN_SPLIT_CHILDREN = 2  # a sub-split must yield at least 2 signable child blocks
-PROACTIVE_MIN_NORM_HEIGHT = 800  # matches ocr.MAX_WEAK_PX; shorter strips stay on normal decisioning
+PROACTIVE_MIN_NORM_HEIGHT = ocr.MAX_WEAK_PX  # shorter strips stay on normal decisioning
 PROACTIVE_MAX_ML_PROB = 0.20  # rejects >98% of pure junk cards while passing 86% of contains-junk panels
 _OVERLAY_ID_GAP = 1_000_000  # keeps resegment_range unit IDs strictly disjoint from overlay IDs.
 
@@ -86,6 +86,8 @@ class RunOptions(NamedTuple):
     offers: Sequence[offer.OfferRow] = ()
     ml_score_fn: Callable[[ml_scorer.ScoreInput], ml_scorer.Score] | None = None
     ml_auto_junk: bool = False
+    ml_audit_keep_every: int | None = None
+    ml_audit_junk_every: int | None = None
     ml_retired_fn: Callable[[images.Signature], bool] | None = None
     has_open_question_fn: Callable[[str], bool] | None = None
     rework: bool = False
@@ -1294,6 +1296,9 @@ def _maybe_ml_junk(state: _LoopState) -> tuple[list[determine.MlScoreCandidate],
     """Score the open proposals and let the ML gate remove once; return the scores and whether it removed."""
     if state.opts.ml_score_fn is None or not state.final_proposals:
         return [], False
+    if state.opts.ml_audit_junk_every is None or state.opts.ml_audit_keep_every is None:
+        msg = "RunOptions.ml_audit_keep_every and ml_audit_junk_every are required when ml_score_fn is set"
+        raise ValueError(msg)
     removed_ranges = _removed_ranges_for_context(state)
     scored = _score_proposals_for_ml(state, removed_ranges)
     if not state.ml_junk_acted:
@@ -1304,6 +1309,7 @@ def _maybe_ml_junk(state: _LoopState) -> tuple[list[determine.MlScoreCandidate],
             ml_retired_fn=state.opts.ml_retired_fn,
             acted_ml_sigs=state.acted_ml_sigs,
             next_placeholder_id=state.next_ml_placeholder_id,
+            ml_audit_junk_every=state.opts.ml_audit_junk_every,
             chapter_id=state.opts.chapter_id,
         )
         j_res = determine.apply_ml_junk(j_ctx, scored)
@@ -1327,7 +1333,17 @@ def _maybe_ml_junk(state: _LoopState) -> tuple[list[determine.MlScoreCandidate],
 
 def _ml_keep(state: _LoopState, scored: Sequence[determine.MlScoreCandidate]) -> None:
     """Drop the proposals the ML gate keeps."""
-    keep_preds, suppressed = determine.apply_ml_keep(state.opts.series_key, scored, chapter_id=state.opts.chapter_id)
+    if not scored:
+        return
+    if state.opts.ml_audit_keep_every is None:
+        msg = "RunOptions.ml_audit_keep_every is required when ML keep runs"
+        raise ValueError(msg)
+    keep_preds, suppressed = determine.apply_ml_keep(
+        state.opts.series_key,
+        scored,
+        audit_every=state.opts.ml_audit_keep_every,
+        chapter_id=state.opts.chapter_id,
+    )
     for p in keep_preds:
         _note_ml_prediction(state.ml_predictions, p)
     for uid in suppressed:
@@ -1915,7 +1931,7 @@ def _run_body_pages_branch(state: _LoopState, pstate: _StampPassState) -> None:
             continue
         im = canvas.render_rows(cv, page_rows[0], page_rows[1], state.render_cache)
         boxes = pstate.boxes[page_rows] = pstate.boxes_fn(im)
-        if not any(ocr_stamps.might_contain_stamp(t) for _, t in boxes):
+        if not ocr_stamps.might_contain_stamp("\n".join(t for _, t in boxes)):
             continue
         page_unit: segment.Unit = {
             "id": -(pos + 1),
@@ -1962,7 +1978,7 @@ def _run_body_blocks_branch(state: _LoopState, pstate: _StampPassState) -> None:
         ):
             continue
         boxes = _unit_boxes(state, pstate, u)
-        if not any(ocr_stamps.might_contain_stamp(t) for _, t in boxes):
+        if not ocr_stamps.might_contain_stamp("\n".join(t for _, t in boxes)):
             continue
         res = ocr_stamps.find_stamps(cv, u, boxes, pstate.stamp_ctx)
         reason = _unpainted_reason(state, pstate, u, res, "\n".join(t for _, t in boxes))

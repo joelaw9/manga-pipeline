@@ -661,6 +661,33 @@ def own_decisions(conn: db.Connection, series_keys: Collection[str]) -> dict[str
     return {sk: OwnDecisions(Decisions.of_index(idx, sk)) for sk in keys_list}
 
 
+def active_signature_decisions(conn: db.Connection, series_keys: Collection[str]) -> dict[str, OwnDecisions]:
+    """Return `{series_key: OwnDecisions}` from active signature decisions for `series_keys` (no transaction needed)."""
+    keys_list = list(dict.fromkeys(series_keys))
+    if not keys_list:
+        return {}
+    decisions = [
+        _row_from_db(r)
+        for r in conn.execute(
+            sql.SQL(
+                "SELECT {} FROM decision WHERE series_key = ANY(%s) AND active"
+                " AND (found_by IS NULL OR found_by <> 'search')"
+            ).format(sql.SQL(_DECISION_COLS)),
+            (keys_list,),
+        )
+    ]
+    key_rows = [
+        (int(r[0]), str(r[1]), str(r[2]), None if r[3] is None else int(r[3]))
+        for r in conn.execute(
+            "SELECT decision_id, key_kind, key_value, unit_height FROM decision_key"
+            " WHERE series_key = ANY(%s) AND active AND key_kind = 'signature'",
+            (keys_list,),
+        )
+    ]
+    idx = index_of(decisions, key_rows)
+    return {sk: OwnDecisions(Decisions.of_index(idx, sk)) for sk in keys_list}
+
+
 def _stand_in(hits: Sequence[DecisionRow]) -> DecisionRow:
     newest = max(hits, key=lambda r: (r.decided_at, r.id))
     ids = tuple(sorted({r.id for r in hits}))

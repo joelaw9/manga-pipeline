@@ -13,8 +13,6 @@ from PIL import Image
 from manga_pipeline import config, db, edit, images
 from manga_pipeline.junk import dossier_store
 
-INFILL_AUDIT_PAD = 160  # px of page around the infill's box (matches images.INPAINT_PATCH_PAD)
-
 
 class Pair(NamedTuple):
     """1 infill's audit pictures: its page before and after painting, RGB crops."""
@@ -26,16 +24,18 @@ class Pair(NamedTuple):
 def crop(ops: Sequence[edit.InfillOp], before: Image.Image, after: Image.Image) -> dict[int, Pair]:
     """Return {`cause.unit`: crops} of 1 page's infill ops, from that page before and after painting, in any mode.
 
-    Each crop is the op's box plus `INFILL_AUDIT_PAD` px, clamped to the page, on white where the page is transparent.
+    Each crop is the op's box plus `images.INPAINT_PATCH_PAD` px, clamped to the page, on white where the page is
+    transparent.
     """
     out: dict[int, Pair] = {}
     for op in ops:
         x0, y0, x1, y1 = op["box"]
+        pad = images.INPAINT_PATCH_PAD
         box = (
-            max(0, x0 - INFILL_AUDIT_PAD),
-            max(0, y0 - INFILL_AUDIT_PAD),
-            min(before.width, x1 + INFILL_AUDIT_PAD),
-            min(before.height, y1 + INFILL_AUDIT_PAD),
+            max(0, x0 - pad),
+            max(0, y0 - pad),
+            min(before.width, x1 + pad),
+            min(before.height, y1 + pad),
         )
         out[_cause(op)["unit"]] = Pair(_rgb(before.crop(box)), _rgb(after.crop(box)))
     return out

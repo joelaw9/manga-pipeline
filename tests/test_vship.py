@@ -64,7 +64,7 @@ def blurred(im, radius):
 
 @pytest.fixture
 def scorer(vship_path):
-    return vship.Scorer(vship_path)
+    return vship.Scorer(vship_path, gpu=0, threads=2)
 
 
 @pytest.mark.gpu
@@ -163,7 +163,7 @@ def test_a_handle_vship_fails_to_free_raises_with_vships_message():
         },
     )
     lib = object.__new__(lib_class)  # a CDLL of the stubbed entry points: no library is loaded
-    scorer = fake_convert.REAL_SCORER("stub", loader=lambda _path: lib)  # the autouse fake stands in for vship.Scorer
+    scorer = fake_convert.REAL_SCORER("stub", gpu=0, threads=2, loader=lambda _path: lib)
     scorer.score(np.zeros((500, 300, 3), np.uint8), np.zeros((500, 300, 3), np.uint8))
     with pytest.raises(vship.VshipError, match=r"free handle 300x500: Vship error 5"):
         scorer.score(np.zeros((10, 10, 3), np.uint8), np.zeros((10, 10, 3), np.uint8))
@@ -273,7 +273,7 @@ def test_vship_scorer_stubbed_c_api_validation_errors_and_thread_pool():
         loaded_paths.append(p)
         return lib
 
-    scorer = fake_convert.REAL_SCORER("stub.so", loader=loader)
+    scorer = fake_convert.REAL_SCORER("stub.so", gpu=0, threads=2, loader=loader)
     assert loaded_paths == ["stub.so"]
     assert state.gpu == 0
     assert scorer.threads.submit(lambda: threading.current_thread().name).result().startswith("vship")
@@ -389,7 +389,7 @@ def test_compute_error_drops_and_frees_cached_handle_preserving_error_detail():
         },
     )
     lib = object.__new__(lib_class)
-    scorer = fake_convert.REAL_SCORER("stub.so", loader=lambda _p: lib)
+    scorer = fake_convert.REAL_SCORER("stub.so", gpu=0, threads=2, loader=lambda _p: lib)
     a = np.zeros((8, 10, 3), np.uint8)
     with pytest.raises(vship.VshipError, match=r"score 10x8: Vship error 4: compute boom"):
         scorer.score(a, a)
@@ -398,3 +398,52 @@ def test_compute_error_drops_and_frees_cached_handle_preserving_error_detail():
     compute_code[0] = 0
     assert scorer.score(a, a) == 91.0
     assert events == ["init", "compute-fail", "free", "init", "compute-ok"]
+
+
+@budget(load="pure")
+def test_vship_scorer_forwards_gpu_and_threads_and_validates_bounds():
+    """Check that gpu reaches GPUFullCheck and InitHandler, threads sizes the pool, and invalid values fail."""
+    seen: dict[str, list[int]] = {"check": [], "init": []}
+
+    def gpu_check(gpu):
+        seen["check"].append(gpu)
+        return 0
+
+    def init_handler(ptr_ref, init_ref):
+        assert ptr_ref is not None
+        assert init_ref is not None
+        seen["init"].append(ctypes.cast(init_ref, ctypes.POINTER(vship.Init)).contents.gpu_id)
+        ctypes.cast(ptr_ref, ctypes.POINTER(ctypes.c_void_p))[0] = 1
+        return 0
+
+    def compute_handler(*args):
+        out_addr = ctypes.cast(args[1], ctypes.c_void_p).value
+        assert out_addr is not None
+        ctypes.memmove(out_addr + 8, ctypes.byref(ctypes.c_double(90.0)), ctypes.sizeof(ctypes.c_double))
+        return 0
+
+    lib_class: type[ctypes.CDLL] = type(
+        "GpuArgLib",
+        (ctypes.CDLL,),
+        {
+            "Vship_GPUFullCheck": staticmethod(gpu_check),
+            "Vship_InitHandler": staticmethod(init_handler),
+            "Vship_ComputeHandler": staticmethod(compute_handler),
+            "Vship_FreeHandler": staticmethod(lambda _ptr: 0),
+            "Vship_GetDetailedLastError": staticmethod(lambda _buf, _n: 0),
+        },
+    )
+    lib = object.__new__(lib_class)
+
+    with pytest.raises(ValueError, match=r"convert\.gpu must be 0 or more, got -1"):
+        fake_convert.REAL_SCORER("stub.so", gpu=-1, threads=2, loader=lambda _p: lib)
+    with pytest.raises(ValueError, match=r"convert\.score_threads must be at least 1, got 0"):
+        fake_convert.REAL_SCORER("stub.so", gpu=0, threads=0, loader=lambda _p: lib)
+
+    scorer = fake_convert.REAL_SCORER("stub.so", gpu=1, threads=3, loader=lambda _p: lib)
+    a = np.zeros((8, 10, 3), np.uint8)
+    assert scorer.score(a, a) == 90.0
+    assert seen == {"check": [1], "init": [1]}
+    barrier = threading.Barrier(3, timeout=5)
+    futs = [scorer.threads.submit(barrier.wait) for _ in range(3)]
+    assert sorted(f.result() for f in futs) == [0, 1, 2]

@@ -82,7 +82,7 @@ def test_for_model_loads_lazily_and_caches_per_path(tmp_path: Path, monkeypatch)
     severities: list[int] = []
     monkeypatch.setattr(inpaint.ort, "set_default_logger_severity", severities.append)
     monkeypatch.setattr(inpaint.ort, "InferenceSession", _FakeSession)
-    fn = inpaint.for_model(model_file)
+    fn = inpaint.for_model(model_file, threads=2)
     assert loads == []
 
     patch = np.full((120, 200, 3), 80, dtype=np.uint8)
@@ -120,9 +120,9 @@ def test_pages_painted_at_once_load_1_session_and_run_it_together(tmp_path: Path
     monkeypatch.setattr(inpaint, "_sessions", {})
     monkeypatch.setattr(inpaint.ort, "set_default_logger_severity", lambda _level: None)
     monkeypatch.setattr(inpaint.ort, "InferenceSession", _SlowSession)
-    fn = inpaint.for_model(model_file)
+    fn = inpaint.for_model(model_file, threads=4)
     patch, mask = np.full((64, 64, 3), 80, dtype=np.uint8), np.ones((64, 64), dtype=bool)
-    image.on_pages(lambda _page: fn(patch, mask), range(4))
+    image.on_pages(lambda _page: fn(patch, mask), range(4), workers=4)
     assert len(loads) == 1
 
 
@@ -234,10 +234,47 @@ def test_real_lama_onnx_smoke_paints_only_mask_and_smooths_mark():
     box = (230, 230, 290, 270)
     page[230:270, 230:290] = (255, 0, 255)
     mask = np.ones((40, 60), dtype=bool)
-    fn = inpaint.for_model(REPO_MODEL)
+    fn = inpaint.for_model(REPO_MODEL, threads=2)
     out = images.inpaint_blank(page, box, images.mask_text(mask), fn)
     under = np.zeros((520, 520), dtype=bool)
     under[230:270, 230:290] = True
     assert np.array_equal(out[~under], page[~under])
     mean_rgb = out[under].mean(axis=0)
     assert np.abs(mean_rgb - np.array([120, 170, 220])).max() < 25
+
+
+@budget(load="fs")
+@pytest.mark.real_inpaint
+def test_session_cache_keys_on_path_and_threads_and_rejects_nonpositive_threads(tmp_path: Path, monkeypatch):
+    """_sessions keys on (norm_path, threads), rejects threads < 1, and for_config forwards convert.inpaint_threads."""
+    model_file = tmp_path / inpaint.MODEL_SUBDIR / inpaint.MODEL_NAME
+    model_file.parent.mkdir(parents=True)
+    model_file.write_bytes(b"x")
+    seen_threads: list[int] = []
+
+    class _FakeSession:
+        def __init__(self, _path: str, opts: Any, providers: Any = None) -> None:
+            del providers
+            seen_threads.append(opts.intra_op_num_threads)
+
+        def run(self, _names: object, feed: dict[str, np.ndarray]) -> list[np.ndarray]:
+            return [feed["image"] * 255.0]
+
+    monkeypatch.setattr(inpaint, "_sessions", {})
+    monkeypatch.setattr(inpaint.ort, "set_default_logger_severity", lambda _level: None)
+    monkeypatch.setattr(inpaint.ort, "InferenceSession", _FakeSession)
+
+    with pytest.raises(ValueError, match=r"convert\.inpaint_threads must be at least 1, got 0"):
+        inpaint.for_model(model_file, threads=0)
+
+    patch, mask = np.full((32, 32, 3), 80, dtype=np.uint8), np.ones((32, 32), dtype=bool)
+    inpaint.for_model(model_file, threads=2)(patch, mask)
+    inpaint.for_model(model_file, threads=2)(patch, mask)
+    inpaint.for_model(model_file, threads=3)(patch, mask)
+    assert seen_threads == [2, 3]
+
+    cfg = site_cfg(tmp_path)
+    cfg["paths"]["ml_models"] = str(tmp_path)
+    cfg["convert"]["inpaint_threads"] = 5
+    inpaint.for_config(cfg)(patch, mask)
+    assert seen_threads == [2, 3, 5]

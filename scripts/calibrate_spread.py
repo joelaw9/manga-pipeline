@@ -28,7 +28,13 @@ from manga_pipeline.db import sql
 from manga_pipeline.stages import convert
 
 FOLDER = "calibrate-spread"  # below paths.scratch: 1 folder per run (its pid)
-CHECKS = (preflight.SHARE_FOLDERS_PRESENT, preflight.IMAGE_TOOLS, preflight.SCRATCH_SPACE, preflight.LONG_PATHS)
+CHECKS = (
+    preflight.SHARE_FOLDERS_PRESENT,
+    preflight.IMAGE_TOOLS,
+    preflight.MachineCheck("scorer settings", preflight.HARD, preflight.scorer_settings),
+    preflight.SCRATCH_SPACE,
+    preflight.LONG_PATHS,
+)
 NOT_TAKEN = "not taken (not in scope, ok, admitted, of layout pages or strip)"
 
 SERIES = sql.SQL("""SELECT s.id, s.name, c.layout, c.page_aspect FROM series s

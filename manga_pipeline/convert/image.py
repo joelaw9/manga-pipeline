@@ -55,7 +55,6 @@ SPEED = 6
 SCORE_FLOOR = 80  # SSIMULACRA2, rounded to 2 decimals
 MAX_SIZE_RATIO = 0.90  # page route: AVIF total bytes at most this share of the source pages' bytes
 RENDERED_FMT = "RENDERED"  # task format of a rendered PNG page
-PAGE_THREADS = 4  # pages painted at once: each holds its decoded page and an infill's inference
 LOSSLESS_GRAY = (images.GRAY, images.GRAY_MARK)  # the lossless path drops their colour channels (kept pages only)
 
 
@@ -233,13 +232,16 @@ def results[T](jobs: Sequence[Future[T]]) -> list[T]:
     return [j.result() for j in jobs if not j.cancelled()]
 
 
-def on_pages[T, R](fn: Callable[[T], R], items: Iterable[T], /) -> list[R]:
-    """Return fn of each item (1 page's work), in order, run in PAGE_THREADS threads; errors as `results` raises them.
+def on_pages[T, R](fn: Callable[[T], R], items: Iterable[T], /, *, workers: int) -> list[R]:
+    """Return fn of each item (1 page's work), in order, run in `workers` threads; errors as `results` raises them.
 
     Threads, not the page workers: an infill's model is loaded once, in this process.
     """
+    if workers < 1:
+        msg = f"convert.page_threads must be at least 1, got {workers}"
+        raise ValueError(msg)
     Image.init()  # before the threads: Pillow's plugins register once, and a page opened meanwhile would miss some
-    with ThreadPoolExecutor(PAGE_THREADS) as threads:
+    with ThreadPoolExecutor(workers) as threads:
         return results([threads.submit(fn, item) for item in items])
 
 
@@ -574,6 +576,7 @@ def paint_pages(
     out_dir: Path,
     *,
     inpainter: images.Inpainter | None = None,
+    page_threads: int,
 ) -> dict[str, Path]:
     """Apply the plan's lifts and blanks: {page name: its painted PNG in out_dir}, alpha kept ({} when it has none).
 
@@ -604,7 +607,7 @@ def paint_pages(
         return path
 
     names = list(dict.fromkeys([one.page for one in lifts] + [b["page"] for b in blanks]))
-    return dict(zip(names, on_pages(paint, names), strict=True))
+    return dict(zip(names, on_pages(paint, names, workers=page_threads), strict=True))
 
 
 def sources(chapter_plan: plan.ChapterPlan, x_dir: Path, painted: Mapping[str, Path], out_dir: Path) -> Path:

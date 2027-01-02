@@ -44,8 +44,6 @@ _BAR_LANE = 14
 _BOX_W = 4
 _PAGE_CONTEXT_H = 800
 _PAGE_GAP = 8
-_SHEET_LONG_EDGE = 1568
-_SHEET_PIXELS = 1_150_000
 _EXTRA_KEY_LEN = 3
 _BOX_LEN = 4
 
@@ -640,8 +638,8 @@ def render_strip_context(
     right = sheet_draw.lane_width([t for _, t in labelled]) if labelled else 0
     w, h = im.size
     lanes = _BAR_LANE + right
-    by_area = (math.sqrt((lanes * h) ** 2 + 4 * w * h * _SHEET_PIXELS) - lanes * h) / (2 * w * h)
-    scale = min(1.0, (UNIT_WIDTH - lanes) / w, _SHEET_LONG_EDGE / h, by_area)
+    by_area = (math.sqrt((lanes * h) ** 2 + 4 * w * h * sheet_draw.SHEET_PIXELS) - lanes * h) / (2 * w * h)
+    scale = min(1.0, (UNIT_WIDTH - lanes) / w, sheet_draw.SHEET_LONG_EDGE / h, by_area)
     pg = sheet_draw.SheetPage(window[0], window[1], scale, _px(h * scale))
     strip_im = im.convert("RGB").resize((_px(w * scale), pg.height))
     if labelled:

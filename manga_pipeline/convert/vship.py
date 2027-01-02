@@ -2,8 +2,9 @@
 
 The library path is config `tools.vship` (the Linux libvship.so or the Windows DLL; the binding loads either unchanged).
 
-Scorer(path) loads the library and checks the GPU (Vship_GPUFullCheck); a failure raises VshipError naming Vship's own
-message. Use it in 1 process only (the parent): every process holding a handle opens its own CUDA context (~390 MiB).
+Scorer(path, *, gpu, threads) loads the library and checks the GPU (Vship_GPUFullCheck); a failure raises VshipError
+naming Vship's own message. Use it in 1 process only (the parent): every process holding a handle opens its own CUDA
+context (~390 MiB).
 Each scoring thread holds 1 handle, made again when the image size changes, so video memory stays bounded by the
 thread count.
 
@@ -28,8 +29,6 @@ from manga_pipeline import errors, images
 
 log = logging.getLogger(__name__)
 
-GPU = 0
-SCORE_THREADS = 3  # scoring threads, 1 Vship handle each (79-97 scores/s measured with 2-4)
 ALPHA_BACKGROUNDS = (26, 230)  # a page with alpha: min score over dark / light backdrops (libjxl's tool: 0.1 / 0.9)
 
 # Vship enum values (VshipColor.h)
@@ -70,7 +69,9 @@ class _Colorspace(ctypes.Structure):
     ]
 
 
-class _Init(ctypes.Structure):
+class Init(ctypes.Structure):
+    """Vship handler init parameters (`Vship_InitHandler`)."""
+
     _fields_ = [("structType", ctypes.c_int), ("src", _Colorspace), ("dis", _Colorspace), ("gpu_id", ctypes.c_int)]
 
 
@@ -102,7 +103,7 @@ def _error(lib: ctypes.CDLL, code: int) -> str:
     return f"Vship error {code}: {buf.value.decode(errors='replace').strip() or '(no detail)'}"
 
 
-def check_gpu(lib: ctypes.CDLL, gpu: int = GPU) -> None:
+def check_gpu(lib: ctypes.CDLL, gpu: int) -> None:
     """Vship_GPUFullCheck on 1 GPU. Raises VshipError (no usable GPU, driver too old, ...)."""
     code = lib.Vship_GPUFullCheck(gpu)
     if code:
@@ -113,7 +114,7 @@ def check_gpu(lib: ctypes.CDLL, gpu: int = GPU) -> None:
 class _Handle:
     """1 thread's Vship handle for 1 image size."""
 
-    def __init__(self, lib: ctypes.CDLL, w: int, h: int) -> None:
+    def __init__(self, lib: ctypes.CDLL, w: int, h: int, gpu: int) -> None:
         cs = _Colorspace(
             w,
             h,
@@ -130,7 +131,7 @@ class _Handle:
             _Crop(0, 0, 0, 0),
         )
         self.lib, self.size, self.ptr = lib, (w, h), ctypes.c_void_p()
-        code = lib.Vship_InitHandler(ctypes.byref(self.ptr), ctypes.byref(_Init(_INIT_STRUCT, cs, cs, GPU)))
+        code = lib.Vship_InitHandler(ctypes.byref(self.ptr), ctypes.byref(Init(_INIT_STRUCT, cs, cs, gpu)))
         if code:
             msg = f"handle {w}x{h}: {_error(lib, code)}"
             raise VshipError(msg)
@@ -143,18 +144,32 @@ class _Handle:
 
 
 class Scorer:
-    """The loaded, GPU-checked library, its scoring threads (`threads`, SCORE_THREADS of them, made once) and handles.
+    """The loaded, GPU-checked library, its scoring threads (`threads`, made once) and handles.
 
     A thread's handle lives as long as the thread, so the threads live as long as the Scorer: a thread that ended would
     leave its handle's GPU memory allocated.
     """
 
-    def __init__(self, path: str | Path, *, loader: Callable[[str | Path], ctypes.CDLL] = load) -> None:
+    def __init__(
+        self,
+        path: str | Path,
+        *,
+        gpu: int,
+        threads: int,
+        loader: Callable[[str | Path], ctypes.CDLL] = load,
+    ) -> None:
         """loader(path): the Vship library at path (load by default)."""
+        if gpu < 0:
+            msg = f"convert.gpu must be 0 or more, got {gpu}"
+            raise ValueError(msg)
+        if threads < 1:
+            msg = f"convert.score_threads must be at least 1, got {threads}"
+            raise ValueError(msg)
         self.lib = loader(path)
-        check_gpu(self.lib)
+        self.gpu = gpu
+        check_gpu(self.lib, gpu)
         self._local = threading.local()
-        self.threads = ThreadPoolExecutor(SCORE_THREADS, thread_name_prefix="vship")
+        self.threads = ThreadPoolExecutor(threads, thread_name_prefix="vship")
 
     def _handle(self, w: int, h: int) -> _Handle:
         hd = getattr(self._local, "handle", None)
@@ -162,7 +177,7 @@ class Scorer:
             if hd is not None:
                 self._local.handle = None
                 hd.free()
-            self._local.handle = _Handle(self.lib, w, h)
+            self._local.handle = _Handle(self.lib, w, h, self.gpu)
         return self._local.handle
 
     def score(self, ref: NDArray[np.uint8], dist: NDArray[np.uint8]) -> float:

@@ -17,7 +17,7 @@ from typing import Protocol
 
 from PIL import features as pil_features
 
-from manga_pipeline import config, db, fleet, inpaint
+from manga_pipeline import config, db, fleet, inpaint, notify
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.convert import tools, vship
 from manga_pipeline.junk import ml_scorer, ocr
@@ -28,6 +28,7 @@ if sys.platform == "win32":
 log = logging.getLogger(__name__)
 HARD, SOFT = "hard", "soft"
 MIB = 1024 * 1024
+MAX_BUDGET_MINUTES = 230  # leaves 10 min under the 4-hour systemd/Windows kill limit
 OWNER_FILE = config.OWNER_FILE
 LONG_PATHS_KEY = r"SYSTEM\CurrentControlSet\Control\FileSystem"
 
@@ -195,17 +196,47 @@ def share_folders(cfg: config.MachineConfig) -> str | None:
 
 
 def workflow_settings(cfg: config.Config) -> str | None:
-    """Check convert.workers' minimum and the shared settings (shared_settings)."""
-    workers = cfg["convert"]["workers"]
-    problems = [f"convert.workers must be at least 1, got {workers}"] if workers < 1 else []
+    """Check convert.workers, convert.page_threads, convert.run_budget_minutes, and the shared settings."""
+    conv = cfg["convert"]
+    problems: list[str] = []
+    if conv["workers"] < 1:
+        problems.append(f"convert.workers must be at least 1, got {conv['workers']}")
+    if conv["page_threads"] < 1:
+        problems.append(f"convert.page_threads must be at least 1, got {conv['page_threads']}")
+    budget = conv["run_budget_minutes"]
+    if not 1 <= budget <= MAX_BUDGET_MINUTES:
+        problems.append(f"convert.run_budget_minutes must be between 1 and {MAX_BUDGET_MINUTES}, got {budget}")
     if shared := shared_settings(cfg):
         problems.append(shared)
+    return "; ".join(problems) or None
+
+
+def incident_settings(cfg: config.Config) -> str | None:
+    """Check the incidents thresholds (>= 1) and notify.digest_over (1..notify.MAX_DIGEST_OVER)."""
+    problems: list[str] = []
+    inc = cfg["incidents"]
+    for name in (
+        "stall_hours",
+        "unmatched_hours",
+        "pause_max_hours",
+        "metadata_overdue_hours",
+        "ml_retrain_decisions",
+        "kavita_write_fail_threshold",
+    ):
+        value = inc[name]
+        if value < 1:
+            problems.append(f"incidents.{name} must be at least 1, got {value}")
+    digest_over = cfg["notify"]["digest_over"]
+    if not 1 <= digest_over <= notify.MAX_DIGEST_OVER:
+        problems.append(f"notify.digest_over must be between 1 and {notify.MAX_DIGEST_OVER}, got {digest_over}")
     return "; ".join(problems) or None
 
 
 def shared_settings(cfg: config.Config) -> str | None:
     """Check the shared settings' minimums, complete_months above recent_months, and list element types."""
     problems: list[str] = []
+    if inc := incident_settings(cfg):
+        problems.append(inc)
     for key, low in (
         ("preflight.min_share_free_mb", 0),
         ("workflow.attempt_limit", 1),
@@ -219,6 +250,9 @@ def shared_settings(cfg: config.Config) -> str | None:
         ("junk.review_batch", 1),
         ("junk.review_min", 0),
         ("junk.review_max_wait_minutes", 1),
+        ("junk.resolve_batch", 1),
+        ("junk.ml_audit_keep_every", 0),
+        ("junk.ml_audit_junk_every", 0),
         *((f"metadata.{name}", 1) for name in cfg["metadata"]),
     ):
         section, name = key.split(".")
@@ -335,10 +369,24 @@ def _pillow_avif() -> str | None:
     return None if pil_features.check("avif") else "Pillow lacks AVIF support"
 
 
+def scorer_settings(cfg: config.MachineConfig) -> str | None:
+    """Check convert.gpu (>= 0) and convert.score_threads (>= 1) without loading the Vship library."""
+    gpu, threads = cfg["convert"]["gpu"], cfg["convert"]["score_threads"]
+    problems: list[str] = []
+    if gpu < 0:
+        problems.append(f"convert.gpu must be 0 or more, got {gpu}")
+    if threads < 1:
+        problems.append(f"convert.score_threads must be at least 1, got {threads}")
+    return "; ".join(problems) or None
+
+
 def scorer(cfg: config.MachineConfig) -> str | None:
-    """Check that the vship scorer loads from tools.vship."""
+    """Check convert.gpu / convert.score_threads and that the vship scorer loads from tools.vship."""
+    if problem := scorer_settings(cfg):
+        return problem
+    gpu, threads = cfg["convert"]["gpu"], cfg["convert"]["score_threads"]
     try:
-        vship.Scorer(config.abs_path(cfg["tools"]["vship"]))
+        vship.Scorer(config.abs_path(cfg["tools"]["vship"]), gpu=gpu, threads=threads)
     except (OSError, vship.VshipError) as e:
         return str(e)
     return None
@@ -353,13 +401,28 @@ def scratch_space(cfg: config.Config) -> str | None:
 
 
 def claude_settings(cfg: config.MachineConfig) -> str | None:
-    """Check that junk review can start Claude: junk.claude_path resolves to an executable, junk.claude_token is set."""
+    """Check Claude executable, token, and session/budget timeouts (within the 4h systemd limit)."""
     problems: list[str] = []
-    if shutil.which(cfg["junk"]["claude_path"]) is None:
-        problems.append(f"junk.claude_path {cfg['junk']['claude_path']!r} is no executable (path or name on PATH)")
-    token = cfg["junk"]["claude_token"]
+    junk = cfg["junk"]
+    if shutil.which(junk["claude_path"]) is None:
+        problems.append(f"junk.claude_path {junk['claude_path']!r} is no executable (path or name on PATH)")
+    token = junk["claude_token"]
     if not isinstance(token, str) or not token.strip():
         problems.append("junk.claude_token is not a non-blank string (set MANGA_PIPELINE_JUNK_CLAUDE_TOKEN)")
+    review_timeout = junk["review_timeout_minutes"]
+    if not 1 <= review_timeout <= MAX_BUDGET_MINUTES:
+        problems.append(f"junk.review_timeout_minutes must be between 1 and {MAX_BUDGET_MINUTES}, got {review_timeout}")
+    resolve_timeout = junk["resolve_timeout_minutes"]
+    resolve_budget = junk["resolve_budget_minutes"]
+    if resolve_timeout < 1:
+        problems.append(f"junk.resolve_timeout_minutes must be at least 1, got {resolve_timeout}")
+    if resolve_budget < 1:
+        problems.append(f"junk.resolve_budget_minutes must be at least 1, got {resolve_budget}")
+    if resolve_timeout >= 1 and resolve_budget >= 1 and resolve_timeout + resolve_budget > MAX_BUDGET_MINUTES:
+        problems.append(
+            f"junk.resolve_timeout_minutes + junk.resolve_budget_minutes must be at most {MAX_BUDGET_MINUTES},"
+            f" got {resolve_timeout + resolve_budget}"
+        )
     return "; ".join(problems) or None
 
 
@@ -430,7 +493,10 @@ def ml_model(cfg: config.Config) -> str | None:
 
 
 def inpaint_model(cfg: config.Config) -> str | None:
-    """Check that the LaMa ONNX inpaint model exists and is readable and CPUExecutionProvider is available."""
+    """Check convert.inpaint_threads >= 1 and that the LaMa ONNX inpaint model is readable on CPU."""
+    threads = cfg["convert"]["inpaint_threads"]
+    if threads < 1:
+        return f"convert.inpaint_threads must be at least 1, got {threads}"
     return inpaint.check_model(cfg)
 
 
@@ -444,6 +510,7 @@ WORKFLOW_SETTINGS = Check("workflow settings", HARD, workflow_settings)
 SERVICE_SETTINGS = Check("service settings", HARD, service_settings)
 DISCORD_SETTINGS = Check("discord settings", HARD, discord_settings)
 DISCORD_WEBHOOK = Check("discord webhook", HARD, discord_webhook)
+INCIDENT_SETTINGS = Check("incident settings", HARD, incident_settings)
 SHARE_OWNERSHIP = Check("share ownership", HARD, share_ownership)
 OCR_DEVICE = Check("OCR device", HARD, ocr_device)
 INPAINT_MODEL = Check("inpaint model", HARD, inpaint_model)

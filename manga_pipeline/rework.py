@@ -438,6 +438,7 @@ def _build_rebuilt_members(
     plan_edits: _PagePlan,
     *,
     inpainter: images.Inpainter | None = None,
+    page_threads: int,
 ) -> _RebuiltPages | str:
     """Return the changed pages with their infills' audit pictures, or why a page cannot be rebuilt.
 
@@ -463,7 +464,7 @@ def _build_rebuilt_members(
             rebuild_encode.check_format(
                 idx, members[idx][0], fmt, allowed=rebuild_encode.PAGE_FORMATS, unit_label="page"
             )
-        rebuilt = image.on_pages(rebuild, formats)
+        rebuilt = image.on_pages(rebuild, formats, workers=page_threads)
     except errors.CommandError as e:
         return str(e)
     return _RebuiltPages(
@@ -601,6 +602,8 @@ def _write_restitch_inputs(
     kept_content: Sequence[tuple[int, str, bytes]],
     flat_names: Sequence[str],
     x_dir: Path,
+    *,
+    page_threads: int,
 ) -> dict[int, infill_audit.Pair] | str:
     """Write the kept pages, painted, into x_dir; return their infills' audit pictures, or why a page cannot be read.
 
@@ -630,7 +633,7 @@ def _write_restitch_inputs(
         return infill_audit.crop(_infills(overlays[idx]), decoded, edited)
 
     try:
-        painted = image.on_pages(paint, to_paint)
+        painted = image.on_pages(paint, to_paint, workers=page_threads)
     except errors.CommandError as e:
         return str(e)
     return {unit: pair for pairs in painted for unit, pair in pairs.items()}
@@ -780,7 +783,9 @@ def _convert_restitch(ctx: workflow.Context, inp: _RestitchInput) -> workflow.Do
     scratch_dir = config.abs_path(ctx.cfg["paths"]["scratch"]) / workflow.claim_name(inp.chapter)
     x_dir, out_dir = scratch_dir / "in", scratch_dir / "out"
     try:
-        audits = _write_restitch_inputs(inp, kept_content, flat_names, x_dir)
+        audits = _write_restitch_inputs(
+            inp, kept_content, flat_names, x_dir, page_threads=ctx.cfg["convert"]["page_threads"]
+        )
         if isinstance(audits, str):
             return workflow.NeedsHuman(audits)
         rebuilt, encoded, meta, enc_err = _render_and_encode_restitch(
@@ -809,7 +814,9 @@ class _InPlaceInput(NamedTuple):
 
 def _convert_in_place(ctx: workflow.Context, inp: _InPlaceInput) -> workflow.Done | workflow.NeedsHuman:
     conn = ctx.conn
-    built = _build_rebuilt_members(inp.members, inp.plan_edits, inpainter=inp.inpainter)
+    built = _build_rebuilt_members(
+        inp.members, inp.plan_edits, inpainter=inp.inpainter, page_threads=ctx.cfg["convert"]["page_threads"]
+    )
     if isinstance(built, str):
         return workflow.NeedsHuman(built)
     replaced: dict[str, bytes] = {}

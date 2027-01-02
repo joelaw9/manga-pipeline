@@ -352,3 +352,29 @@ def test_state_reset_keeps_the_settings(tmp_path):
     before = stored(cfg)
     assert main(tmp_path, cfg, "state", "reset", "--yes") == 0
     assert stored(cfg) == before
+
+
+@budget(load="db")
+@pytest.mark.parametrize(
+    ("item", "match"),
+    [
+        ("incidents.stall_hours=0", "incidents.stall_hours"),
+        ("notify.digest_over=0", "notify.digest_over"),
+        ("notify.digest_over=21", "notify.digest_over"),
+        ("junk.resolve_batch=0", "junk.resolve_batch"),
+        ("junk.ml_audit_keep_every=-1", "junk.ml_audit_keep_every"),
+        ("junk.ml_audit_junk_every=-1", "junk.ml_audit_junk_every"),
+    ],
+)
+def test_settings_set_refuses_invalid_new_operational_keys(tmp_path, cfg, capsys, item, match):
+    with pytest.raises(SystemExit) as exit_:
+        main(tmp_path, cfg, "settings", "set", item)
+    assert exit_.value.code == 2
+    assert match in capsys.readouterr().err
+
+
+@budget(load="db")
+def test_settings_set_accepts_zero_ml_audit_rates(tmp_path, cfg):
+    assert main(tmp_path, cfg, "settings", "set", "junk.ml_audit_keep_every=0", "junk.ml_audit_junk_every=0") == 0
+    data = stored(cfg)
+    assert (data["junk.ml_audit_keep_every"], data["junk.ml_audit_junk_every"]) == (0, 0)

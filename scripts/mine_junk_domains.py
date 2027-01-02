@@ -12,19 +12,11 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from manga_pipeline import config, db, settings
-from manga_pipeline.junk import auto_rules, decision_store, question_store
+from manga_pipeline.junk import auto_rules, decision_store, question_store, subsplit
 
-# Official platforms and generic social networks are never pure-junk domains (author social links stay).
-EXCLUDED_DOMAINS = frozenset(
+# Official platforms, generic social networks, donation sites, and safe URL domains are never pure-junk domains.
+EXCLUDED_DOMAINS = subsplit.SAFE_URL_DOMAINS | frozenset(
     {
-        "facebook.com",
-        "instagram.com",
-        "twitter.com",
-        "x.com",
-        "youtube.com",
-        "tiktok.com",
-        "naver.com",
-        "kakao.com",
         "kakaopage.com",
         "tapas.io",
         "webtoons.com",

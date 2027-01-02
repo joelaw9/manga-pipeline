@@ -731,6 +731,8 @@ def run_options(cfg: config.Config, conn: db.Connection, rcfg: RunConfig, *, wit
         offers=offer.chapter_offers(conn, chapter["id"], chapter["content_digest"]),
         ml_score_fn=ml_score_fn,
         ml_auto_junk=bool(junk_cfg["ml_auto_junk"]) if ml_score_fn is not None else False,
+        ml_audit_keep_every=junk_cfg["ml_audit_keep_every"],
+        ml_audit_junk_every=junk_cfg["ml_audit_junk_every"],
         ml_retired_fn=ml_retired_fn,
         has_open_question_fn=has_open_question_fn,
         rework=workflow.is_rework(chapter),

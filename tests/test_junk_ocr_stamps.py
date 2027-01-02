@@ -142,6 +142,22 @@ def _ctx(
             ],
             False,
         ),
+        (
+            "shojoscans",
+            [
+                ((300, 120, 520, 150), "SHOJOSCANS.COM"),
+                ((300, 92, 520, 114), "YOU CAN READ THE CHAPTER ON:"),
+            ],
+            False,
+        ),
+        (
+            "thunder_opaque",
+            [
+                ((300, 120, 560, 146), "EN-THUNDERSCANS.COM"),
+                ((300, 92, 560, 114), "YOU CAN READ THE CHAPTER ON:"),
+            ],
+            False,
+        ),
     ],
     ids=[
         "asura-flush-left",
@@ -193,6 +209,8 @@ def _ctx(
         "reset-scan-space-co",
         "hivetoon-com",
         "manhuaplus-banner",
+        "shojoscans-pill",
+        "thunder-opaque-pill",
     ],
 )
 def test_every_profile_matches_and_builds_expected_mask(
@@ -838,6 +856,18 @@ _VIOLET_LINE = "READ THIS SERIES ONLY AT:"
             [(506, 365), (544, 329), (544, 400), (795, 365)],
             (495, 316, 800, 415),
         ),
+        (
+            (800, 900),
+            [((300, 440, 510, 468), "SHOJOSCANS.COM"), ((300, 412, 510, 434), "YOU CAN READ THE CHAPTER ON:")],
+            [(207, 440), (250, 397), (250, 484), (540, 444)],
+            (198, 388, 553, 495),
+        ),
+        (
+            (800, 900),
+            [((300, 440, 509, 460), "EN-THUNDERSCANS.COM"), ((300, 414, 509, 434), "YOU CAN READ THE CHAPTER ON:")],
+            [(208, 437), (249, 395), (249, 479), (542, 441)],
+            (198, 386, 554, 489),
+        ),
     ],
     ids=[
         "lua",
@@ -854,6 +884,8 @@ _VIOLET_LINE = "READ THIS SERIES ONLY AT:"
         "artlapsa",
         "sirenscans",
         "hivetoon",
+        "shojoscans",
+        "thunder_opaque",
     ],
 )
 def test_shape_mask_holds_the_mark_and_spares_the_corner_beside_its_logo(
@@ -894,32 +926,47 @@ def test_shape_is_placed_by_the_site_name_and_holds_the_whole_address(tmp_path: 
 
 @budget(load="fs")
 @pytest.mark.parametrize(
-    ("profile", "text"),
+    ("profile", "text", "companion"),
     [
-        ("lua", "luacomic.net"),
-        ("luascans", "luascans.com"),
-        ("violet", "violetscans.org"),
-        ("rinkocomics", "rinkocomics.com"),
-        ("asura", "asurascans.com"),
-        ("madara", "madarascans.com"),
-        ("drake", "drakescans.com"),
-        ("nightscans", "nightscans.org"),
-        ("artlapsa", "artlapsa.com"),
-        ("sirenscans", "sirenscans.com"),
-        ("hivetoon", "hivetoon.com"),
+        ("lua", "luacomic.net", None),
+        ("luascans", "luascans.com", None),
+        ("violet", "violetscans.org", None),
+        ("rinkocomics", "rinkocomics.com", None),
+        ("asura", "asurascans.com", None),
+        ("madara", "madarascans.com", None),
+        ("drake", "drakescans.com", None),
+        ("nightscans", "nightscans.org", None),
+        ("artlapsa", "artlapsa.com", None),
+        ("sirenscans", "sirenscans.com", None),
+        ("hivetoon", "hivetoon.com", None),
+        ("shojoscans", "shojoscans.com", "YOU CAN READ THE CHAPTER ON:"),
+        ("thunder_opaque", "en-thunderscans.com", "YOU CAN READ THE CHAPTER ON:"),
     ],
 )
-def test_shape_that_crosses_onto_a_neighbour_page_is_refused(tmp_path: Path, profile: str, text: str):
+def test_shape_that_crosses_onto_a_neighbour_page_is_refused(
+    tmp_path: Path, profile: str, text: str, companion: str | None
+):
     """A logo reaching over a page seam refuses the unit, though its address does not; a free page edge cuts it."""
     seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, 500))])
     unit = seg.units[0]
     unit["rows"] = (0, 1000)
     refused = f"{profile} shape crosses page boundary"
-    below = ocr_stamps.find_stamps(seg.cv, unit, [((300, 510, 500, 540), text)], _ctx())
+
+    def boxes(y0: int, y1: int, *, comp_below: bool = False) -> list[ocr.TextBox]:
+        out: list[ocr.TextBox] = [((300, y0, 500, y1), text)]
+        if companion is not None:
+            if comp_below:
+                out.append(((300, y1 + 2, 500, y1 + 22), companion))
+            else:
+                cy1 = y0 - 2
+                out.append(((300, cy1 - 20, 500, cy1), companion))
+        return out
+
+    below = ocr_stamps.find_stamps(seg.cv, unit, boxes(510, 540, comp_below=True), _ctx())
     assert (below.matches, below.refused) == ((), refused)
-    above = ocr_stamps.find_stamps(seg.cv, unit, [((300, 460, 500, 490), text)], _ctx())
+    above = ocr_stamps.find_stamps(seg.cv, unit, boxes(460, 490), _ctx())
     assert (above.matches, above.refused) == ((), refused)
-    (free,) = ocr_stamps.find_stamps(seg.cv, unit, [((300, 10, 500, 40), text)], _ctx()).matches
+    (free,) = ocr_stamps.find_stamps(seg.cv, unit, boxes(22, 52, comp_below=True), _ctx()).matches
     assert (free.page, free.box[1]) == (0, 0)
 
 
@@ -1458,3 +1505,195 @@ def test_residual_stamp_site_refuses_garbled_costamp(tmp_path: Path, garbled: st
 def test_reset_scans_plural_is_not_matched_as_pill_anchor():
     """Plural `RESET-SCANS.ORG` header banners do not match the compact `reset_scan` pill anchor."""
     assert not ocr_stamps.might_contain_stamp("RESET-SCANS.ORG")
+
+
+_YCR = "YOU CAN READ THE CHAPTER ON:"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("text", "expect"),
+    [
+        ("READ THIS SERIES ON:\nEN-THUNDERSCANS.COM", False),
+        ("EN-THUNDERSCANS.COM", False),
+        ("YOU CAN READ THE CHAPTER ON:\nEN-THUNDERSCANS.COM", True),
+        ("EN-THUNDERSCANS.COM\nYOU CAN READ THECHAPTER ONI", True),
+        ("SHOJOSCANS.COM", True),
+    ],
+    ids=["translucent", "bare-thunder", "opaque-thunder", "thunder-ocr-variant", "shojo-address"],
+)
+def test_might_contain_stamp_requires_companion_for_thunder_opaque(text: str, *, expect: bool):
+    """`thunder_opaque` matches only when a companion line is present; `shojoscans` matches on its address alone."""
+    assert ocr_stamps.might_contain_stamp(text) is expect
+
+
+@budget(load="fs")
+def test_shojoscans_without_companion_is_refused(tmp_path: Path):
+    """A bare `shojoscans.com` line is refused so differently shaped cards are never painted as the pill."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [((300, 200, 520, 230), "SHOJOSCANS.COM")], _ctx())
+    assert (res.matches, res.refused) == ((), "shojoscans companion line not read")
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    "boxes",
+    [
+        [((300, 200, 560, 226), "EN-THUNDERSCANS.COM")],
+        [((300, 174, 560, 196), "READ THIS SERIES ON:"), ((300, 200, 560, 226), "EN-THUNDERSCANS.COM")],
+    ],
+    ids=["bare", "translucent-phrase"],
+)
+def test_thunder_opaque_ignores_unpaired_and_translucent_addresses(tmp_path: Path, boxes: list[ocr.TextBox]):
+    """Unpaired or translucent `en-thunderscans.com` lines produce no matches, no refusal, and no `lines`."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    assert ocr_stamps.find_stamps(seg.cv, seg.units[0], boxes, _ctx()) == ocr_stamps.StampResult((), None, ())
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("extra", "taken_ranges", "existing_overlays"),
+    [
+        ([], (), None),
+        ([((300, 120, 560, 142), _YCR)], (), None),
+        ([((300, 300, 560, 322), _YCR)], (), None),
+        ([((300, 460, 560, 482), _YCR)], ((450, 485),), None),
+        ([((300, 460, 560, 482), _YCR)], (), {0: [(290, 455, 570, 485)]}),
+    ],
+    ids=["alone", "other-page", "too-far", "taken-companion", "overlaid-companion"],
+)
+def test_thunder_opaque_translucent_across_seam_is_not_flagged_as_split(
+    tmp_path: Path,
+    extra: list[ocr.TextBox],
+    taken_ranges: tuple[tuple[int, int], ...],
+    existing_overlays: dict[int, list[images.Box]] | None,
+):
+    """A translucent `en-thunderscans.com` spanning a seam stays ignored even with an unusable companion elsewhere."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, 500))])
+    unit = seg.units[0]
+    unit["rows"] = (0, 1000)
+    boxes: list[ocr.TextBox] = [((300, 488, 560, 514), "EN-THUNDERSCANS.COM"), *extra]
+    ctx = _ctx(taken_ranges=taken_ranges, existing_overlays=existing_overlays)
+    assert ocr_stamps.find_stamps(seg.cv, unit, boxes, ctx) == ocr_stamps.StampResult((), None, ())
+
+
+@budget(load="fs")
+@pytest.mark.parametrize("translucent_rows", [(680, 706), (488, 514)], ids=["single-page", "across-seam"])
+def test_thunder_opaque_mixed_unit_refuses_on_residual_and_lists_only_opaque_rows(
+    tmp_path: Path, translucent_rows: tuple[int, int]
+):
+    """A unit holding both an opaque pill and a translucent address refuses cleanly and omits the translucent rows."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, 500))])
+    unit = seg.units[0]
+    unit["rows"] = (0, 1000)
+    boxes: list[ocr.TextBox] = [
+        ((300, 174, 560, 196), _YCR),
+        ((300, 200, 560, 226), "EN-THUNDERSCANS.COM"),
+        ((300, translucent_rows[0], 560, translucent_rows[1]), "EN-THUNDERSCANS.COM"),
+    ]
+    res = ocr_stamps.find_stamps(seg.cv, unit, boxes, _ctx())
+    assert res.matches == ()
+    assert res.refused is not None
+    assert res.refused.startswith("residual junk keyword:")
+    assert res.lines == ((200, 226),)
+
+
+@budget(load="fs")
+def test_thunder_opaque_painted_pill_over_seam_is_skipped_while_other_pill_paints(tmp_path: Path):
+    """An already-painted opaque pill read 2 rows over a seam is skipped so another opaque pill in the unit paints."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, 500))])
+    unit = seg.units[0]
+    unit["rows"] = (0, 1000)
+    boxes: list[ocr.TextBox] = [
+        ((300, 498, 560, 524), "EN-THUNDERSCANS.COM"),
+        ((300, 526, 560, 548), _YCR),
+        ((300, 174, 560, 196), _YCR),
+        ((300, 200, 560, 226), "EN-THUNDERSCANS.COM"),
+    ]
+    ctx = _ctx(existing_overlays={1: [(200, 0, 620, 60)]})
+    res = ocr_stamps.find_stamps(seg.cv, unit, boxes, ctx)
+    assert res.refused is None
+    assert [(m.profile, m.page) for m in res.matches] == [("thunder_opaque", 0)]
+
+
+@budget(load="fs")
+def test_thunder_opaque_split_anchor_with_same_page_companion_is_refused(tmp_path: Path):
+    """An opaque pill whose address spans a seam with its bare companion on 1 page refuses as split."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, 500))])
+    unit = seg.units[0]
+    unit["rows"] = (0, 1000)
+    boxes: list[ocr.TextBox] = [
+        ((300, 460, 560, 482), _YCR),
+        ((300, 488, 560, 514), "EN-THUNDERSCANS.COM"),
+    ]
+    res = ocr_stamps.find_stamps(seg.cv, unit, boxes, _ctx())
+    assert res == ocr_stamps.StampResult((), "stamp anchor spans multiple pages", ((488, 514),))
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("profile", "address", "phrase", "phrase_y"),
+    [
+        ("thunder_opaque", "EN-THUNDERSCANS.COM", _YCR, (232, 254)),
+        ("shojoscans", "SHOJOSCANS.COM", _YCR, (232, 254)),
+        ("thunder_opaque", "EN-THUNDERSCANS.COM", "YOU CAN READ THECHAPTER ONI", (174, 196)),
+    ],
+    ids=["thunder-phrase-below", "shojo-phrase-below", "thunder-merged-oni"],
+)
+def test_companion_phrase_position_and_ocr_variants(
+    tmp_path: Path, profile: str, address: str, phrase: str, phrase_y: tuple[int, int]
+):
+    """Both new profiles accept the companion below the address and with OCR-merged trailing `I`."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    boxes: list[ocr.TextBox] = [
+        ((300, 200, 560, 226), address),
+        ((300, phrase_y[0], 560, phrase_y[1]), phrase),
+    ]
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], boxes, _ctx())
+    assert res.refused is None
+    assert [m.profile for m in res.matches] == [profile]
+
+
+@budget(load="fs")
+def test_thunder_opaque_companion_on_neighbouring_page_is_ignored(tmp_path: Path):
+    """When the companion lies on the next page, an opaque Thunder address on the previous page is ignored."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, 500))])
+    unit = seg.units[0]
+    unit["rows"] = (0, 1000)
+    boxes: list[ocr.TextBox] = [
+        ((300, 460, 560, 486), "EN-THUNDERSCANS.COM"),
+        ((300, 504, 560, 526), _YCR),
+    ]
+    assert ocr_stamps.find_stamps(seg.cv, unit, boxes, _ctx()) == ocr_stamps.StampResult((), None, ())
+
+
+@budget(load="fs")
+def test_thunder_opaque_partially_overlaid_translucent_sliver_stays_in_residual(tmp_path: Path):
+    """A seam-spanning translucent address with 1 page overlaid and no companion stays in residual and refuses."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 500)), ("002.png", (800, 500))])
+    unit = seg.units[0]
+    unit["rows"] = (0, 1000)
+    boxes: list[ocr.TextBox] = [
+        ((300, 174, 560, 196), _YCR),
+        ((300, 200, 560, 226), "EN-THUNDERSCANS.COM"),
+        ((300, 490, 560, 514), "EN-THUNDERSCANS.COM"),
+    ]
+    ctx = _ctx(existing_overlays={1: [(290, 0, 570, 20)]})
+    res = ocr_stamps.find_stamps(seg.cv, unit, boxes, ctx)
+    assert res.matches == ()
+    assert res.refused is not None
+    assert res.refused.startswith("residual junk keyword:")
+
+
+@budget(load="pure")
+def test_stamp_profile_rejects_both_require_companion_and_companion_identifies():
+    """Setting both `require_companion` and `companion_identifies` raises `ValueError` at construction."""
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        ocr_stamps.StampProfile(
+            name="bad",
+            anchor=re.compile(r"^bad\.com$"),
+            companions=(re.compile(r"^read$"),),
+            mode="pill",
+            require_companion=True,
+            companion_identifies=True,
+        )

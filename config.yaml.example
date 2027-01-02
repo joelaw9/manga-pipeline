@@ -51,9 +51,17 @@ tools:   # per machine; relative = project root; nothing is searched on PATH
 convert:
   workers: 8                   # processes that render, scan, encode and decode a chapter's pages, kept until the run's process ends; threads `junk cut` and `junk blank` read a series on
   min_scratch_free_mb: 2000    # process does not run with less free space (MiB) on paths.scratch's drive
+  gpu: 0                       # GPU index Vship checks and scores on (0 or more)
+  score_threads: 3             # Vship scoring threads (1 GPU handle each; at least 1)
+  page_threads: 4              # threads painting or rebuilding pages at once in convert and rework (at least 1)
+  inpaint_threads: 4           # ONNX intra-op CPU threads for LaMa inpainting (at least 1)
+  run_budget_minutes: 180      # minutes after which process stops claiming new chapters (1..230; under 4h kill limit)
 
 junk:
   claude_token: null   # token from `claude setup-token`, handed to claude -p; secret: set MANGA_PIPELINE_JUNK_CLAUDE_TOKEN
   claude_path: "claude"   # the claude executable: a path, or a name on PATH
   ocr_device: "cpu"    # cpu | dml (DirectML, Windows) | cuda (NVIDIA, Linux)
   ocr_workers: 4       # OCR engines reading a chapter's units at once; 1 reads serially; 1 on dml
+  review_timeout_minutes: 15    # minutes before junk review kills a claude -p session (1..230)
+  resolve_timeout_minutes: 180  # minutes before junk resolve kills a claude -p session (sum with resolve_budget_minutes <= 230 under systemd TimeoutStartSec=4h)
+  resolve_budget_minutes: 50    # minutes after which junk resolve stops starting new sessions (sum with resolve_timeout_minutes <= 230)

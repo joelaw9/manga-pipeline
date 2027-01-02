@@ -8,12 +8,28 @@ from contextlib import closing
 from datetime import datetime, timedelta
 
 import pytest
+import yaml
 
-from manga_pipeline import cli, db, export, incidents, intake, notify, pause, process, rewrite, state, status, workflow
+from manga_pipeline import (
+    cli,
+    config,
+    db,
+    export,
+    incidents,
+    intake,
+    notify,
+    pause,
+    process,
+    rewrite,
+    state,
+    status,
+    workflow,
+)
 from manga_pipeline.clients import discord as discord_client
 from manga_pipeline.errors import Unreachable
 
-from tests.builders import add_chapter, add_series, config_file, loaded_cfg, running, site_cfg
+from tests import pg
+from tests.builders import add_chapter, add_series, config_file, loaded_cfg, running, shared_values, site_cfg
 from tests.fakes.discord import FakeDiscord
 from tests.timing import budget
 from tests.world import World
@@ -304,7 +320,7 @@ def test_incidents_are_sent_alone_before_a_digest_of_the_other_reports(cfg, disc
             for i in range(7):
                 notify.queue(conn, "series", i + 1, f"series {i + 1} (S{i}): source ids disagree", "retry")
         incidents.queue_key_refused(conn)
-        notify.send(conn, discord)
+        notify.send(conn, discord, digest_over=5)
     assert len(discord.posts) == 2, "SPEC 'Needs human': the incident alone, then the digest"
     assert discord.posts[0] == KEY_POST, "incidents are sent first"
     assert discord.posts[1].startswith("7 reports"), "the digest counts the other reports only"
@@ -320,7 +336,7 @@ def test_watch_refuses_to_run_without_a_webhook(cfg, tmp_path, capsys):
 @budget(load="db")
 def test_watch_runs_with_the_share_and_the_fleet_version_missing(cfg, tmp_path, discord):
     stamp = succeeded(cfg, "export", 25)  # cfg's site is not adopted: no owner file, no fleet version
-    path = config_file(tmp_path, {**cfg, "notify": {"discord_webhook": WEBHOOK}})
+    path = config_file(tmp_path, {**cfg, "notify": {**cfg["notify"], "discord_webhook": WEBHOOK}})
     assert cli.main(["--config", str(path), "watch"]) == 0
     assert rows(cfg, "SELECT kind FROM notification") == [("incident",)]
     assert discord.posts == [stall("export", stamp)], "SPEC 'Needs human': watch needs only the database and a webhook"
@@ -341,7 +357,7 @@ def test_an_unreachable_discord_stops_the_incidents_and_keeps_them_queued(cfg, d
             "SPEC 'Needs human': an unreachable Discord loses nothing"
         )
         discord.failure = None
-        notify.send(conn, discord)
+        notify.send(conn, discord, digest_over=5)
     assert discord.posts == [stall("export", first), stall("intake", second), "a -> retry 1", "b -> retry 2"], (
         "the incidents first, then the reports"
     )
@@ -436,6 +452,29 @@ def test_scheduled_watch_reports_long_pause_while_paused_without_stall_spam(cfg,
     assert discord.posts == [f"automation paused since {paused_at} -> {incidents.PAUSE_FIX}"], (
         "scheduled watch checks long pause while paused and does not spam stall alerts"
     )
+
+
+@budget(load="db")
+def test_scheduled_watch_while_paused_exits_4_without_nothing_run_when_shared_setting_missing(cfg, tmp_path, capsys):
+    with closing(db.connect(cfg)) as conn, db.transaction(conn):
+        db.meta_set(conn, pause.KEY, f"{ago(conn, 30)} lxc")
+    pg.store_settings(
+        cfg["database"]["name"],
+        {k: v for k, v in shared_values(cfg).items() if k != "notify.digest_over"},
+    )
+    path = tmp_path / "machine.yaml"
+    path.write_text(yaml.safe_dump(config.only_machine(cfg)), encoding="utf-8")
+    assert cli.main(["--config", str(path), "--scheduled", "watch"]) == 4
+    out, err = capsys.readouterr()
+    assert "nothing run" not in out
+    assert "notify.digest_over is not stored" in err
+
+
+@budget(load="db")
+def test_watch_preflight_refuses_invalid_digest_over_via_set(cfg, tmp_path, capsys):
+    cfg_path = str(config_file(tmp_path, {**cfg, "notify": {**cfg["notify"], "discord_webhook": WEBHOOK}}))
+    assert cli.main(["--config", cfg_path, "--set", "notify.digest_over=0", "watch"]) == 4
+    assert "notify.digest_over" in capsys.readouterr().err
 
 
 @budget(load="db")
@@ -721,3 +760,80 @@ def test_kavita_write_failing_incident_lifecycle_and_watch(cfg, discord, monkeyp
         incidents.queue_kavita_write_failing(conn)
     watch(cfg)
     assert len(discord.posts) == 2, "re-alerts on a second outage after clear_sent"
+
+
+@budget(load="db")
+def test_watch_paused_skips_when_incident_settings_invalid(cfg, discord, caplog):
+    cfg["incidents"]["pause_max_hours"] = 0
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            db.meta_set(conn, pause.KEY, f"{ago(conn, 30)} lxc")
+        with caplog.at_level("ERROR", logger="manga_pipeline"):
+            incidents.watch_paused(cfg, conn)
+    assert "skipping watch while paused" in caplog.text
+    assert rows(cfg, "SELECT count(*) FROM notification WHERE kind = 'incident'") == [(0,)]
+    assert discord.posts == []
+
+
+@budget(load="db")
+def test_watch_and_export_honour_distinct_non_default_incident_thresholds(cfg, discord, monkeypatch):
+    cfg["incidents"].update(
+        {
+            "stall_hours": 10,
+            "unmatched_hours": 15,
+            "pause_max_hours": 20,
+            "metadata_overdue_hours": 30,
+            "kavita_write_fail_threshold": 3,
+        }
+    )
+    stall_old = succeeded(cfg, "export", 11)
+    succeeded(cfg, "intake", 9)
+    not_taken(cfg, "mangas/Old/ch1.cbz", 16)
+    not_taken(cfg, "mangas/New/ch1.cbz", 14)
+    library_id = cfg["kavita"]["library_id"]
+    with closing(db.connect(cfg)) as conn:
+        sid_old = add_series(conn, "OldDue", origin="kavita", kavita_library_id=library_id)
+        sid_new = add_series(conn, "NewDue", origin="kavita", kavita_library_id=library_id)
+        with db.transaction(conn):
+            db.meta_set(conn, pause.KEY, f"{ago(conn, 21)} lxc")
+            conn.execute("UPDATE series SET kavita_series_id = 101 WHERE id = %s", (sid_old,))
+            conn.execute("UPDATE series SET kavita_series_id = 102 WHERE id = %s", (sid_new,))
+            conn.execute(
+                """INSERT INTO series_check (series_id, data_version, next_check_at)
+                VALUES (%s, 1, %s), (%s, 1, %s)""",
+                (sid_old, ago(conn, 31), sid_new, ago(conn, 29)),
+            )
+    watch(cfg)
+    joined = "\n".join(discord.posts)
+    assert f"export: no successful run since {stall_old}" in joined
+    assert "intake: no successful run" not in joined
+    assert "downloads not taken in mangas/Old since" in joined
+    assert "mangas/New" not in joined
+    assert "automation paused since" in joined
+    assert "OldDue" in joined
+    assert "NewDue" not in joined
+
+    seen_thresholds: list[int] = []
+    queued: list[str] = []
+
+    def fake_run(_ctx, *, on_threshold=None, threshold=0):
+        seen_thresholds.append(threshold)
+        if on_threshold is not None and threshold == 3:
+            on_threshold()
+        return 3
+
+    monkeypatch.setattr(export.kavita_write, "run", fake_run)
+    monkeypatch.setattr(export, "scan_awaited", lambda _ctx: None)
+    monkeypatch.setattr(export.incidents, "queue_kavita_write_failing", lambda _c: queued.append("q"))
+    monkeypatch.setattr(export, "new_series", lambda _ctx: None)
+    monkeypatch.setattr(export.rewrite, "restore_all", lambda _ctx, **_kw: None)
+    monkeypatch.setattr(export, "_purge_retention", lambda _ctx: None)
+    monkeypatch.setattr(export, "clean_dossiers", lambda _ctx: None)
+    monkeypatch.setattr(export.rewrite, "compare", lambda _ctx: None)
+    monkeypatch.setattr(export, "drain_reach", lambda _ctx: None)
+    monkeypatch.setattr(export.joins, "queue", lambda _ctx: None)
+    monkeypatch.setattr(export.rewrite, "finish_all", lambda _ctx: set())
+    monkeypatch.setattr(export, "request_scan", lambda _ctx, **_kw: None)
+    with closing(db.connect(cfg)) as conn:
+        export.run(cfg, conn)
+    assert (seen_thresholds, queued) == ([3], ["q"])

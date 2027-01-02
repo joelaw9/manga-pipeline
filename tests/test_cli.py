@@ -137,7 +137,7 @@ SPEC = {
     "chapter take": (set(), None, ["share folders"]),
     "chapter drop": (set(), None, ["share folders"]),
     "smoke": (set(), None, ["workflow settings", "service settings"]),
-    "watch": (set(), None, ["runtime version", "discord settings", "discord webhook"]),
+    "watch": (set(), None, ["runtime version", "incident settings", "discord settings", "discord webhook"]),
     "series link": (set(), None, ["workflow settings", "service settings"]),
     "series set-id": (set(), None, []),
     "series new": (set(), None, []),

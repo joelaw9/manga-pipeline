@@ -863,7 +863,7 @@ def test_2_overlapping_blanks_on_1_page_are_painted_in_order(tmp_path):
     ch = Chapter(tmp_path, [("001.jpg", jpeg(colour()))])
     second = {"op": "blank", "page": 0, "box": [20, 20, 50, 40], "fill": [0, 0, 255], "cause": _U}
     p = ch.plan(_ed(*BLANK["ops"], second))
-    blanked = image.paint_pages(p, ch.x, tmp_path / "blank")
+    blanked = image.paint_pages(p, ch.x, tmp_path / "blank", page_threads=2)
     assert list(blanked) == ["001.jpg"], "1 PNG per blanked page"
     assert filled(blanked["001.jpg"], [10, 10, 40, 20]), "the first box where the second does not cover it"
     assert filled(blanked["001.jpg"], [20, 20, 50, 40], [0, 0, 255]), "the second box painted over the first"
@@ -892,7 +892,7 @@ def test_infills_of_several_pages_are_painted_as_1_after_another(tmp_path):
         {"op": "infill", "page": page, "box": box, "mask": mask, "cause": _U}
         for (page, box), mask in zip(boxes, masks, strict=True)
     ]
-    painted = image.paint_pages(ch.plan(_ed(*ops)), ch.x, tmp_path / "painted", inpainter=fake_inpaint)
+    painted = image.paint_pages(ch.plan(_ed(*ops)), ch.x, tmp_path / "painted", inpainter=fake_inpaint, page_threads=4)
     want = list(sources)
     for (page, box), mask in zip(boxes, masks, strict=True):
         want[page] = images.inpaint_blank(want[page], box, mask, fill)
@@ -914,7 +914,7 @@ def test_a_masked_blank_is_inpainted_as_paint_blank_paints_it(tmp_path):
     mask[5:15, 5:25] = True
     text = images.mask_text(mask)
     p = ch.plan(_ed({"op": "infill", "page": 0, "box": BOX, "mask": text, "cause": _U}))
-    blanked = image.paint_pages(p, ch.x, tmp_path / "blank", inpainter=fake_inpaint)
+    blanked = image.paint_pages(p, ch.x, tmp_path / "blank", inpainter=fake_inpaint, page_threads=2)
     with Image.open(ch.x / "001.jpg") as src, Image.open(blanked["001.jpg"]) as got:
         want = images.inpaint_blank(np.asarray(src.convert("RGB")), BOX, text, fake_inpaint)
         assert np.array_equal(np.asarray(got.convert("RGB")), want), "convert inpaints the infill under its mask"
@@ -927,7 +927,7 @@ def test_a_flat_masked_blank_is_filled_under_its_mask(tmp_path):
     mask[5:15, 5:25] = True
     text = images.mask_text(mask)
     p = ch.plan(_ed({"op": "blank", "page": 0, "box": BOX, "fill": FILL, "mask": text, "cause": _U}))
-    blanked = image.paint_pages(p, ch.x, tmp_path / "blank")
+    blanked = image.paint_pages(p, ch.x, tmp_path / "blank", page_threads=2)
     with Image.open(ch.x / "001.jpg") as src, Image.open(blanked["001.jpg"]) as got:
         want = images.paint_blank(np.asarray(src.convert("RGB")), BOX, FILL, text, flat=True)
         assert np.array_equal(np.asarray(got.convert("RGB")), want), "convert fills a shape blank under its mask"
@@ -1000,7 +1000,7 @@ def test_a_blanked_page_keeps_its_alpha(tmp_path):
     im.putalpha(128)
     ch = Chapter(tmp_path, [("001.png", png(im))])
     p = ch.plan(_ed({"op": "blank", "page": 0, "box": BOX, "fill": FILL, "cause": _U}))
-    blanked = image.paint_pages(p, ch.x, tmp_path / "blank")
+    blanked = image.paint_pages(p, ch.x, tmp_path / "blank", page_threads=2)
     with Image.open(blanked["001.png"]) as out:
         assert out.mode == "RGBA", "alpha kept"
         assert out.getchannel("A").getextrema() == (128, 128), "alpha kept"
@@ -1762,7 +1762,7 @@ def test_on_pages_runs_4_pages_at_once_and_returns_them_in_order():
             ended.append(i)
         return i * 10
 
-    assert image.on_pages(page, range(12)) == [i * 10 for i in range(12)], "the pages' order"
+    assert image.on_pages(page, range(12), workers=4) == [i * 10 for i in range(12)], "the pages' order"
     assert max(most) == 4, "4 pages at once, never more"
     assert ended != sorted(ended), "the pages ended in another order"
 
@@ -1781,7 +1781,7 @@ def test_on_pages_stops_at_a_later_pages_error():
         ended.append(i)
 
     with pytest.raises(FileNotFoundError, match=r"^inpaint model missing$"):
-        image.on_pages(page, range(12))
+        image.on_pages(page, range(12), workers=4)
     assert sorted([*ended, 1]) == sorted(started), "every running page ended before the error came out"
     assert len(started) <= 5, "the queued pages are cancelled; the failed page's thread may take 1 more first"
 

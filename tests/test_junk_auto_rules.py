@@ -3,7 +3,8 @@
 import cv2
 import numpy as np
 
-from manga_pipeline.junk import auto_rules, junk_domains, ocr
+from manga_pipeline.junk import auto_rules, groups, junk_domains, ocr, runner, sheet_draw, subsplit
+from scripts import legacy_info, mine_junk_domains, train_junk_ml
 
 from tests.timing import budget
 
@@ -50,3 +51,12 @@ def test_subdomain_matches_pure_junk_domain_and_qr_urls_decodes_single_and_multi
     assert auto_rules.qr_urls(canvas) == ["https://discord.gg/test123"]
     canvas[30:150, 190:310] = np.repeat(q2[..., None], 3, axis=2)
     assert set(auto_rules.qr_urls(canvas)) == {"https://discord.gg/test123", "https://asuracomic.net/ch1"}
+
+
+@budget()
+def test_unified_constant_bindings():
+    assert groups.SHEET_LONG_EDGE == sheet_draw.SHEET_LONG_EDGE
+    assert groups.SHEET_PIXELS == sheet_draw.SHEET_PIXELS
+    assert runner.PROACTIVE_MIN_NORM_HEIGHT == ocr.MAX_WEAK_PX
+    assert subsplit.SAFE_URL_DOMAINS <= mine_junk_domains.EXCLUDED_DOMAINS
+    assert train_junk_ml.REWRITE_SOURCES == legacy_info.REWRITE_SOURCES

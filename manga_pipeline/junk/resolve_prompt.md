@@ -35,8 +35,8 @@ Run exactly these commands, nothing else, written out in full, 1 command per Bas
 - Propose and apply a remembered cut when clean (`--box` only when all rows outside the box are blank):
   {prefix} cut --file FILE_ID[:PAGE] START:END [--box X0,Y0,X1,Y1] [--resolves DECISION_ID] --apply-if-clean
 - Propose and apply a paint template when clean (`--infill` implies solid mask; plain `blank` keeps auto-ring flat):
-  {prefix} blank --file FILE_ID[:PAGE] X0,Y0,X1,Y1 [--infill] [--resolves DECISION_ID] --apply-if-clean
   {prefix} blank --file FILE_ID[:PAGE] --shape X,Y X,Y X,Y... [--infill] [--resolves DECISION_ID] --apply-if-clean
+  {prefix} blank --file FILE_ID[:PAGE] X0,Y0,X1,Y1 [--infill] [--resolves DECISION_ID] --apply-if-clean
 - Record the outcome for each item in the manifest:
   {prefix} resolve-record ITEM_ID resolved|no_safe_geometry|failed
 
@@ -48,7 +48,8 @@ This is a non-interactive headless run: never ask whether to continue, and proce
    listed on a `place: not found (all site lines are already removed...)` item) in parallel before running any
    `cut`, `blank`, or `inspect` command. Each picture shows where the site's text was read:
    the box in red, the rulers and `box` in page `page`'s own pixels. The box covers the text only: when a logo
-   stands beside it, choose the larger box before your first try.
+   stands beside it, plan a `--shape` polygon for `--infill` on art when the full mark is not a flush rectangle (or the
+   larger box for plain `blank`, `cut --box`, or a flush rectangle) before your first try.
    Each `place:` line may include informational cues:
    - `page_size=WxH`: native page dimensions in pixels.
    - `ring=XX% (plain|non-plain OCR ring; plain blank refuses <98%)`: ring share around the OCR box (`PAD=3` px).
@@ -99,10 +100,16 @@ This is a non-interactive headless run: never ask whether to continue, and proce
      tiny/thin low-feature marks lacking distinct typography or logo edges, or partial/half ads such as removing only
      1 line of a 2-line `READ AT ... / TO SUPPORT US!` promo — cover the whole ad or record `no_safe_geometry`): go
      straight to `blank --infill --apply-if-clean` on your 1st try (do NOT probe with plain `blank` first).
-     Draw a tight box or `--shape X,Y ...` polygon enclosing the whole mark (icons, borders, chevrons, halos, mascot
-     ears/tips) and ALL lines of multi-line watermarks (including Korean/CJK lines above/below a URL such as Newtoki);
-     use `--shape` for any non-rectangular badge (circles, mascots, angled banners, protruding icons) or whenever a
-     rectangle would clip adjacent faces/bubbles or fail safety checks. Inside `junk resolve`, the
+     **Prefer `--shape X,Y ...` over a rectangular box on art (`--infill`)** unless the whole mark is a level, flush
+     rectangle with no protruding icon, tail, or empty corners. Background art trapped inside empty box corners hurts
+     cross-chapter matching and makes LaMa smear adjacent art. Use `--shape` (typically 6–12 vertices in perimeter
+     order, inclusive `0 <= x < W` / `0 <= y < H`, tight on the mark since `--infill` adds +8 px automatically; 3+
+     allowed, 4 rotated corners are fine for a tilted banner, never an axis-aligned 4-point rectangle — use
+     `X0,Y0,X1,Y1`) for any circle/oval/hexagon/mascot + narrower text bar, chevron or ribbon end, tilted or angled
+     banner, stacked lines of different widths, protruding icon/ear/tip, or whenever a rectangle would clip adjacent
+     faces/bubbles or exceed `padded_area`. Always enclose the whole mark (icons, borders, chevrons, halos, mascot
+     ears/tips) and ALL lines of multi-line watermarks (including Korean/CJK lines above/below a URL such as
+     Newtoki). Inside `junk resolve`, the
      1st call writes 1:1 vertical before-over-after `matches:` preview sheet(s) without recording anything (up to 6
      infill hits get full LaMa previews — the named target first, then own-file edge-ink hits, then worst-scoring; any
      remaining infill hits beyond 6 and any ineligible skipped-on-art hits appear on `*-other-matches*.png` as unpainted
@@ -120,8 +127,10 @@ This is a non-interactive headless run: never ask whether to continue, and proce
      or record `no_safe_geometry` if uninspectable): `Read` every sheet, treat small/faint marks flagging many files or
      multiple hits on 1 file (`(N flagged hits)`) as false-positive sprayers unless every shown hit is unmistakably the
      stamp, and re-run the exact same command a 3rd time
-     only if every shown hit is safe; if a corner/icon/tail or lettering is clipped, adjust the box/shape once and
-     inspect the new preview before confirming (never widen past the mark to evade safety checks).
+     only if every shown hit is safe; on either preview call, if a corner/icon/tail or lettering is clipped or a tile
+     shows `[edge ink!]`, move the vertices outward to enclose the whole mark (never widen past the mark to evade safety
+     checks); if a box preview smears art in empty corners, switch to `--shape`; 1 retry in total before confirming.
+     If refused for `padded_area` only (not width/height) on a non-rectangular box, retry once with `--shape`.
      If refused on a size/infill-limit check for a place on pure uniform plain ground, fall back to plain `blank`
      (NO `--infill`); otherwise if refused or not clean, record `no_safe_geometry`. Never `cut` a mark on art.
    - Settled vs not-covered rules (overlap & multi-mark completion):
