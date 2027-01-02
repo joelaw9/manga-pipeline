@@ -4,7 +4,10 @@ Owns:
 - `resolver_attempt` reads/writes/clears keyed by `METHOD_VERSION` (near-key matching in Python via
   `images.matches` / `keys.wording_matches` / `marks.same_variant`, never exact `md5(key_value)` SQL joins).
 - The `worklist` query over current dossiers (`published_file.junk_dossier`) of confirmed published files
-  (`judged_unit.resolution = 'kept'`). Joined files (`junk_dossier IS NULL`) are excluded automatically.
+  (`judged_unit.resolution = 'kept'`). Joined files (`junk_dossier IS NULL`) and `kept` rows whose `decision_id`
+  was retired or superseded are excluded, except `signature` rows matched by an active own-series `contains junk`
+  decision (exact or near signature, such as after `junk no-train`), which rebind to the active decision's
+  `decision_id`, `images`, `nature`, and `determiner`.
 - Active resolver session environment (`MANGA_JUNK_RESOLVE_ID` + `MANGA_JUNK_RESOLVE_DIR`) and `scope.json`
   atomic read/write (`read_scope` is the single JSON reader for `scope.json`).
 """
@@ -16,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
-from manga_pipeline import db, workflow
+from manga_pipeline import db, images, workflow
 from manga_pipeline.db import sql
 from manga_pipeline.junk import decision_store, dossier_store
 from manga_pipeline.replies import Json
@@ -268,7 +271,7 @@ def _load_kept_units(conn: db.Connection, series_key: str | None) -> list[_RawUn
     query = sql.SQL(
         """SELECT s.id, ju.series_key, s.name, pf.id, d.chapter_id, d.id, ju.unit_no,
                   ju.key_kind, ju.key_value, ju.nature, ju.determiner,
-                  dec.id, ju.rule, ju.note, dec.images
+                  ju.decision_id, dec.id, ju.rule, ju.note, dec.images
            FROM published_file pf
            JOIN series s ON s.id = pf.series_id
            JOIN dossier d ON d.id = pf.junk_dossier
@@ -276,10 +279,15 @@ def _load_kept_units(conn: db.Connection, series_key: str | None) -> list[_RawUn
            LEFT JOIN decision dec
              ON dec.id = ju.decision_id AND dec.superseded_by IS NULL AND dec.retired_by IS NULL
            WHERE {where}
+             AND (ju.decision_id IS NULL OR dec.id IS NOT NULL OR ju.key_kind = 'signature')
            ORDER BY ju.series_key, ju.key_kind, (dec.id IS NULL), pf.id DESC, ju.unit_no"""
     ).format(where=where)
-    return [
-        _RawUnit(
+    kept: list[_RawUnit] = []
+    retired: list[_RawUnit] = []
+    for r in conn.execute(query, params).fetchall():
+        raw_dec_id = None if r[11] is None else int(r[11])
+        active_dec_id = None if r[12] is None else int(r[12])
+        unit = _RawUnit(
             series_id=int(r[0]),
             series_key=str(r[1]),
             series_name=str(r[2]),
@@ -291,13 +299,35 @@ def _load_kept_units(conn: db.Connection, series_key: str | None) -> list[_RawUn
             key_value=str(r[8]),
             nature=str(r[9]),
             determiner=str(r[10]),
-            decision_id=None if r[11] is None else int(r[11]),
-            rule=None if r[12] is None else str(r[12]),
-            note=None if r[13] is None else str(r[13]),
-            decision_images=None if r[14] is None else str(r[14]),
+            decision_id=active_dec_id,
+            rule=None if r[13] is None else str(r[13]),
+            note=None if r[14] is None else str(r[14]),
+            decision_images=None if r[15] is None else str(r[15]),
         )
-        for r in conn.execute(query, params).fetchall()
-    ]
+        if raw_dec_id is not None and active_dec_id is None:
+            retired.append(unit)
+        else:
+            kept.append(unit)
+    if not retired:
+        return kept
+    by_series = decision_store.active_signature_decisions(conn, {u.series_key for u in retired})
+    for unit in retired:
+        try:
+            sig = images.sig_from_str(unit.key_value)
+        except ValueError:
+            continue
+        hit = by_series[unit.series_key].own_sig(sig)
+        if hit is not None and hit.row.nature == "contains junk":
+            kept.append(
+                unit._replace(
+                    decision_id=hit.row.id,
+                    decision_images=hit.row.images,
+                    nature=hit.row.nature,
+                    determiner=hit.row.determiner,
+                )
+            )
+    kept.sort(key=lambda u: (u.series_key, u.key_kind, u.decision_id is None, -u.file_id, u.unit_no))
+    return kept
 
 
 def _load_attempts(conn: db.Connection, series_keys: Sequence[str]) -> dict[tuple[str, str], list[AttemptRow]]:
