@@ -1,6 +1,6 @@
 """Deterministic cross-series OCR-anchored stamp inpainting (SPEC "Junk decisions").
 
-Matches 21 scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
+Matches 22 scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
 building filled-pill masks, per-site shapes (`StampShape`), or sparse per-line dilated masks, ready for LaMa ONNX
 inpainting.
 
@@ -10,6 +10,8 @@ logo's side, read from the native page, and takes a tighter one for its purple b
 overlay is painted already and skipped. A profile's banner lines join the address when they stand above it within
 `BANNER_V_GAP`; a banner read whole has the wider caps `outcome.EXACT_MAX_W_FRAC` and `BANNER_MAX_AREA_FRAC`, one read
 in part is refused.
+`lua_text` has those caps too, and is refused when no companion line is read with it (`require_companion`); its mask
+holds the letters alone (`dark_letters`), so the art between them stays.
 All-or-nothing refusal per unit: refuses the entire unit if any other anchor splits across pages (including
 <20% slivers via `canvas.box_to_pages(..., min_share=0.0)`), any padded or shaped stamp crosses onto a neighboring page
 (the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
@@ -59,18 +61,25 @@ MAX_STAMP_H_FRAC = 0.25
 MAX_STAMP_AREA_FRAC = 0.10
 BANNER_MAX_AREA_FRAC = 0.18
 _SEAM_PLAIN_MIN = 0.95
+_LETTER_LUMA_MAX = 130
+_LETTER_RIM_CW = 0.3  # a letter's light rim and its soft edge, in character widths
+_LETTER_RIM_MIN_PX = 7
+_LETTER_SLICES = 5
+_LETTER_SHARE_MIN = 0.10  # of each slice of a text box: dark letters fill 0.15 or more
 
 
 class StampShape(NamedTuple):
     """A site mark's outline in character widths: x from the site name's left end, y from the address box's middle row.
 
     `line_h` is the height of a level address box, `clear` the clearance around the outline, and `outline` the polygons
-    painted together.
+    painted together. `chars`: the address length the outline is drawn for, when the site has addresses of several
+    lengths: the outline's points past its middle move with the address's end.
     """
 
     line_h: float
     clear: float
     outline: tuple[tuple[tuple[float, float], ...], ...]
+    chars: int | None = None
 
 
 def _ring(cx: float, cy: float, r: float) -> tuple[tuple[float, float], ...]:
@@ -93,6 +102,9 @@ class StampProfile:
     bar (`_asura_bar_side`), `shape` for any other (`_detect_asura_side`).
     `banner`: the other lines of the site's banner, their middle above the address's box. All of them are painted with
     it, or nothing is.
+    `require_companion`: an address read without a companion line is refused: an unread line would stay on the page with
+    its unit counted as clean.
+    `dark_letters` (line mode): the letters are dark with a light rim, and only they are painted (`_letter_mask`).
     """
 
     name: str
@@ -107,6 +119,8 @@ class StampProfile:
     asura_bar: StampShape | None = None
     seam_rows: int | None = None
     banner: tuple[re.Pattern[str], ...] = ()
+    require_companion: bool = False
+    dark_letters: bool = False
     companion_v_gap: float = COMPANION_V_GAP
     max_w_frac: float = MAX_STAMP_W_FRAC
     max_h_frac: float = MAX_STAMP_H_FRAC
@@ -126,6 +140,7 @@ PROFILES: tuple[StampProfile, ...] = (
         shape=StampShape(
             line_h=2.6,
             clear=0.5,
+            chars=14,
             outline=(
                 ((-4.9, 0), (-2.35, -2.4), (0.2, 0), (-2.35, 2.4)),
                 ((-2.35, -1.95), (13.4, -1.95), (15, -1.5), (15.6, 0), (15, 1.5), (13.4, 1.95), (-2.35, 1.95)),
@@ -134,6 +149,7 @@ PROFILES: tuple[StampProfile, ...] = (
         asura_bar=StampShape(
             line_h=2.6,
             clear=0.5,
+            chars=14,
             outline=(
                 ((-3.4, 0), (-1.85, -1.7), (-0.3, 0), (-1.85, 1.7)),
                 ((-1.85, -1.55), (14.9, -1.55), (14.9, 1.55), (-1.85, 1.55)),
@@ -353,7 +369,7 @@ PROFILES: tuple[StampProfile, ...] = (
         ),
         companions=(re.compile(r"^read\s+at:?$", re.IGNORECASE),),
         mode="pill",
-        # Holds the 3 plates in use: 2 arrows, and a bar with `READ AT` above the address.
+        # Holds every plate in use: arrows, pills, and a bar with `READ AT` above the address.
         shape=StampShape(
             line_h=2.4,
             clear=0.5,
@@ -403,6 +419,21 @@ PROFILES: tuple[StampProfile, ...] = (
         pad_r=4.2,
         pad_t=2.0,
         pad_b=1.7,
+    ),
+    StampProfile(
+        name="lua_text",
+        anchor=re.compile(
+            r"^[\W_]*read\s*at[\s:-]*(?:https?://)?(?:www\.)?luacomic[.,:]?(?:net|com|org)[\W_]*$", re.IGNORECASE
+        ),
+        companions=(
+            re.compile(r"^[\W_]*to\s*support\s*us[\W_]*$", re.IGNORECASE),
+            re.compile(r"^[\W_]*for\s*the\s*fastest\s*releases?[\W_]*$", re.IGNORECASE),
+        ),
+        mode="lines",
+        require_companion=True,
+        dark_letters=True,
+        max_w_frac=outcome.EXACT_MAX_W_FRAC,
+        max_area_frac=BANNER_MAX_AREA_FRAC,
     ),
 )
 
@@ -568,14 +599,8 @@ def _native_page(lp: canvas.CanvasPage, native_cache: dict[str, Image.Image] | N
     return strip.cached_page(native_cache, lp["path"])
 
 
-def _detect_asura_side(
-    lp: canvas.CanvasPage,
-    box: images.Box,
-    cw: float,
-    native_cache: dict[str, Image.Image] | None,
-) -> Literal["left", "right", "both"]:
+def _detect_asura_side(im: Image.Image, box: images.Box, cw: float) -> Literal["left", "right", "both"]:
     ax0, ay0, ax1, ay1 = box
-    im = _native_page(lp, native_cache)
     by0 = max(0, math.floor(ay0 - _ASURA_BAND_PAD_CW * cw))
     by1 = min(im.height, math.ceil(ay1 + _ASURA_BAND_PAD_CW * cw))
     if by1 - by0 < _ASURA_MIN_ZONE_PX:
@@ -610,7 +635,7 @@ def _asura_bar_side(page: Image.Image, box: images.Box, cw: float) -> Literal["l
     """Return the side of the purple bar's logo, or None for another plate.
 
     The bar is purple both above and below the letters, where the other plate is grey, and so is its logo past the
-    plate's end; `both` when neither end is clearly the more purple.
+    plate's end; `both` when both ends are purple, or neither: art, or the plate's own end, can be purple too.
     """
     x0, y0, x1, y1 = box
     middle = (y0 + y1) / 2
@@ -622,9 +647,10 @@ def _asura_bar_side(page: Image.Image, box: images.Box, cw: float) -> Literal["l
     inner, outer = (d * cw for d in _ASURA_BAR_LOGO_CW)
     left = _purple_share(page, x0 - outer, middle - near, x0 - inner, middle + near)
     right = _purple_share(page, x1 + inner, middle - near, x1 + outer, middle + near)
-    if max(left, right) < _ASURA_LOGO_SHARE_MIN or max(left, right) < 2 * min(left, right):
+    at_left, at_right = left >= _ASURA_LOGO_SHARE_MIN, right >= _ASURA_LOGO_SHARE_MIN
+    if at_left == at_right:
         return "both"
-    return "left" if left > right else "right"
+    return "left" if at_left else "right"
 
 
 def _anchor_pad(anchor: _NativeBox, profile: StampProfile) -> tuple[float, float, float, float]:
@@ -680,7 +706,8 @@ def _draw_shape(
     """Return the mark's box in page coordinates, which may reach past the page, and its mask over that box.
 
     An address box taller than a level one is a tilted stamp: its outline grows up and down by the difference.
-    `side` is the logo's: an outline is drawn with its logo at the left, and for the right mirrored about the address.
+    `side` is the logo's: an outline is drawn with its logo at the left, and for the right mirrored about the
+    address from the site's name on.
     """
     site = profile.anchor.match(anchor.norm)
     if site is None:
@@ -691,8 +718,13 @@ def _draw_shape(
     x, y = ax0 + site.start("site") * cw, (ay0 + ay1) / 2
     clear = round(max(MIN_PAD_PX, shape.clear * cw))
     tilt = max(0, round(ay1 - ay0 - shape.line_h * cw))
-    outline = [[(x + px * cw, y + py * cw) for px, py in poly] for poly in shape.outline]
-    turned = [[(ax0 + ax1 - px, py) for px, py in poly] for poly in outline]
+    chars = len(anchor.norm) - site.start("site")
+    drawn_for = shape.chars or chars
+    outline = [
+        [(x + (px + chars - drawn_for if 2 * px > drawn_for else px) * cw, y + py * cw) for px, py in poly]
+        for poly in shape.outline
+    ]
+    turned = [[(x + ax1 - px, py) for px, py in poly] for poly in outline]
     drawn_sides = {"left": outline, "right": turned, "both": outline + turned}[side]
     polygons = [np.rint(poly).astype(np.int32) for poly in drawn_sides]
     boxes = [_grown(anchor.box, clear), *(_grown(comp.box, LINE_DILATE_PX) for comp in companions)]
@@ -744,12 +776,12 @@ def _build_pill_geometry(
     if profile.shape is not None:
         shape, side = profile.shape, "left"
         if profile.asura_bar is not None:
-            lp, cw = ctx.cv.pages[anchor.pos], _char_width(anchor)
-            bar_side = _asura_bar_side(_native_page(lp, ctx.native_cache), anchor.box, cw)
+            page, cw = _native_page(ctx.cv.pages[anchor.pos], ctx.native_cache), _char_width(anchor)
+            bar_side = _asura_bar_side(page, anchor.box, cw)
             if bar_side is not None:
                 shape, side = profile.asura_bar, bar_side
             else:
-                side = _detect_asura_side(lp, anchor.box, cw, ctx.native_cache)
+                side = _detect_asura_side(page, anchor.box, cw)
         return _cut_to_page(profile.name, *_draw_shape(anchor, companions, profile, shape, side), bounds)
     pad_l, pad_r, pad_t, pad_b = _anchor_pad(anchor, profile)
     raw_y0 = ay0 - pad_t
@@ -853,6 +885,22 @@ def _stamp_cap_error(profile: StampProfile, lp: canvas.CanvasPage, box: images.B
     return None
 
 
+def _placement_error(
+    profile: StampProfile, lp: canvas.CanvasPage, built: tuple[images.Box, str], others: Sequence[images.Box]
+) -> str | None:
+    """Return why a built stamp (box and mask) is refused by its size, by the page's other text boxes or for infill."""
+    box, mask_str = built
+    cap_err = _stamp_cap_error(profile, lp, box, int(images.mask_of(mask_str, box).sum()))
+    if cap_err is not None:
+        return cap_err
+    if any(_boxes_overlap(box, other, STORY_OCR_MARGIN) for other in others):
+        return f"{profile.name} stamp overlaps non-stamp OCR text"
+    ok, why = outcome.infill_safety_for_size(
+        lp["w"], lp["h"], box, mask_str, exact=profile.max_w_frac > outcome.INFILL_MAX_W_FRAC
+    )
+    return None if ok else why or "infill safety check failed"
+
+
 def _ink_crosses_edge(page: Image.Image, box: images.Box, mask: str) -> bool:
     """Return whether drawn ink crosses the paint mask's edge on plain ground (delegates to `outcome.mask_edge_ink`)."""
     x0, y0, x1, y1 = box
@@ -862,6 +910,28 @@ def _ink_crosses_edge(page: Image.Image, box: images.Box, mask: str) -> bool:
     crop = np.asarray(page.crop((cx0, cy0, cx1, cy1)).convert("RGB"), dtype=np.uint8)
     shifted = (x0 - cx0, y0 - cy0, x1 - cx0, y1 - cy0)
     return outcome.mask_edge_ink(crop, shifted, mask)
+
+
+def _letter_mask(page: Image.Image, box: images.Box, mask: str, lines: Sequence[_NativeBox]) -> str | None:
+    """Return the part of the line mask on dark letters and their light rim, or None when a line's letters are not dark.
+
+    Each of `_LETTER_SLICES` equal slices along a line must hold dark pixels, so dark art or dark words at 1 end do not
+    pass light letters at the other.
+
+    `lines` starts with the address line, whose character width scales the rim. Dark art inside the mask is painted
+    with the letters: on a dark page the whole line mask stays.
+    """
+    dark = np.asarray(page.crop(box).convert("L"), dtype=np.uint8) < _LETTER_LUMA_MAX
+    for line in lines:
+        x0, y0, x1, y1 = line.box
+        on_line = dark[max(0, y0 - box[1]) : y1 - box[1], max(0, x0 - box[0]) : x1 - box[0]]
+        if min(part.mean() for part in np.array_split(on_line, _LETTER_SLICES, axis=1)) < _LETTER_SHARE_MIN:
+            return None
+    rim = max(_LETTER_RIM_MIN_PX, round(_LETTER_RIM_CW * _char_width(lines[0])))
+    line_mask = images.mask_of(mask, box)
+    seed = (dark & line_mask).astype(np.uint8)
+    grown = cv2.dilate(seed, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * rim + 1, 2 * rim + 1)))
+    return images.mask_text((grown > 0) & line_mask)
 
 
 def _with_banner_caps(profile: StampProfile, companions: Sequence[_NativeBox]) -> StampProfile | str:
@@ -888,23 +958,18 @@ def _build_one_stamp(
     if isinstance(built, str):
         return built
     box, mask_str = built
-    cap_err = _stamp_cap_error(profile, lp, box, int(images.mask_of(mask_str, box).sum()))
-    if cap_err is not None:
-        return cap_err
-    for other in ctx.page_items:
-        if (
-            other.pos == anchor.pos
-            and other.idx not in used_indices
-            and _boxes_overlap(box, other.box, STORY_OCR_MARGIN)
-        ):
-            return f"{profile.name} stamp overlaps non-stamp OCR text"
-    ok, why = outcome.infill_safety_for_size(
-        lp["w"], lp["h"], box, mask_str, exact=profile.max_w_frac > outcome.INFILL_MAX_W_FRAC
-    )
-    if not ok:
-        return why or "infill safety check failed"
-    if _ink_crosses_edge(_native_page(lp, ctx.native_cache), box, mask_str):
+    others = [o.box for o in ctx.page_items if o.pos == anchor.pos and o.idx not in used_indices]
+    misplaced = _placement_error(profile, lp, built, others)
+    if misplaced is not None:
+        return misplaced
+    page = _native_page(lp, ctx.native_cache)
+    if _ink_crosses_edge(page, box, mask_str):
         return f"{profile.name} stamp edge crosses ink on plain ground"
+    if profile.dark_letters:
+        letters = _letter_mask(page, box, mask_str, (anchor, *companions))
+        if letters is None:
+            return f"{profile.name} letters are not dark"
+        mask_str = letters
     sy = lp["th"] / lp["h"]
     c0 = lp["top"] + math.floor(box[1] * sy)
     c1 = lp["top"] + min(lp["th"], math.ceil(box[3] * sy))
@@ -973,6 +1038,8 @@ def find_stamps(
     build_ctx = _StampBuildCtx(cv, items, ctx.native_cache)
     matches: list[StampMatch] = []
     for anchor, prof, comps in clusters:
+        if prof.require_companion and not comps:
+            return StampResult((), f"{prof.name} companion line not read", lines)
         capped = _with_banner_caps(prof, comps)
         built = capped if isinstance(capped, str) else _build_one_stamp(anchor, comps, capped, used_indices, build_ctx)
         if isinstance(built, str):

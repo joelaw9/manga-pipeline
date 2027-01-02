@@ -67,7 +67,7 @@ def _ctx(
     [
         ("asura", [((4, 100, 180, 134), "ASURACOMIC.NET")], False),
         ("asura", [((400, 100, 580, 134), "asurascans.com")], False),
-        ("asura", [((300, 100, 428, 132), "ASURA.GG")], False),
+        ("asura", [((300, 100, 460, 132), "ASURA.GG")], False),
         ("lua", [((400, 110, 580, 140), "LUACOMIC.NET"), ((420, 82, 510, 104), "READ AT")], False),
         ("luascans", [((400, 110, 580, 140), "LUASCANS.COM"), ((420, 82, 510, 104), "READ AT")], False),
         (
@@ -292,6 +292,45 @@ def test_asura_plate_colour_picks_the_shape_and_a_bars_side(
         _draw_stripes(arr, x0 - 74, y0 - 6, x0 - 30, y1 + 6)
     seg = _make_seg_arr(tmp_path, arr, layout="pages")
     (m,) = ocr_stamps.find_stamps(seg.cv, seg.units[0], [(_ASURA_LINE, "ASURASCANS.COM")], _ctx()).matches
+    assert m.box == op_box
+
+
+@budget(load="fs")
+def test_asura_bar_at_the_pages_right_edge_keeps_its_left_logo_in_the_mask(tmp_path: Path):
+    """The plate's own end, all that is left of the page past the address, is not taken for a logo at the right."""
+    arr = np.full((700, 800, 3), 255, dtype=np.uint8)
+    arr[450:650, 50:750] = np.random.default_rng(7).integers(40, 200, size=(200, 700, 3), dtype=np.uint8)
+    arr[140:180, 548:800] = (110, 40, 170)
+    _draw_stripes(arr, 548, 143, 590, 177)
+    _draw_stripes(arr, 594, 147, 786, 173)
+    seg = _make_seg_arr(tmp_path, arr, layout="pages")
+    (m,) = ocr_stamps.find_stamps(seg.cv, seg.units[0], [((594, 143, 786, 177), "ASURASCANS.COM")], _ctx()).matches
+    mask = images.mask_of(m.mask, m.box)
+    assert m.box[0] <= 544, "the logo's left end, 4 px clear"
+    assert m.box[2] == 800, "the plate's end"
+    assert mask[160 - m.box[1], 548 - m.box[0] : 800 - m.box[0]].all(), "the whole bar, logo included"
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("text", "box", "op_box"),
+    [
+        ("www.asurascans.com", (248, 300, 482, 332), (240, 286, 535, 347)),
+        ("asura.gg", (300, 300, 404, 332), (280, 286, 457, 347)),
+    ],
+    ids=["prefixed", "short"],
+)
+def test_asura_shape_follows_the_address_to_a_logo_at_its_right(
+    tmp_path: Path, text: str, box: images.Box, op_box: images.Box
+):
+    """A logo at the right stands past the address's end, whatever precedes the site's name and however long it is."""
+    arr = np.full((700, 800, 3), 255, dtype=np.uint8)
+    arr[450:650, 50:750] = np.random.default_rng(7).integers(40, 200, size=(200, 700, 3), dtype=np.uint8)
+    x0, y0, x1, y1 = box
+    arr[y0 - 4 : y1 + 4, x0 - 6 : x1 + 44] = (110, 40, 170)
+    _draw_stripes(arr, x0, y0 + 4, x1 + 44, y1 - 4)
+    seg = _make_seg_arr(tmp_path, arr, layout="pages")
+    (m,) = ocr_stamps.find_stamps(seg.cv, seg.units[0], [(box, text)], _ctx()).matches
     assert m.box == op_box
 
 
@@ -1117,7 +1156,7 @@ _BANNER_URL: ocr.TextBox = ((250, 324, 550, 374), "MANHUAPLUS.COM")
 
 @budget(load="fs")
 def test_whole_banner_is_painted_past_the_usual_width_and_area(tmp_path: Path):
-    """A banner read whole may be up to 90 % of the page's width and 18 % in area; no other stamp may."""
+    """A banner read whole may be up to 90 % of the page's width and 18 % in area; a lone address may not."""
     seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
     res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [_BANNER_1, _BANNER_2, _BANNER_URL], _ctx())
     assert res.refused is None
@@ -1202,3 +1241,111 @@ def test_banner_line_beside_the_address_is_not_its_banner(tmp_path: Path):
     assert res.matches == ()
     assert res.refused is not None
     assert "width" in res.refused
+
+
+_LUA_URL: ocr.TextBox = ((60, 200, 740, 250), "READ AT LUACOMIC.NET")
+_LUA_SUPPORT: ocr.TextBox = ((160, 262, 640, 312), "TO SUPPORT US!")
+_LUA_FASTEST: ocr.TextBox = ((100, 262, 700, 312), "FOR THE FASTEST RELEASES!")
+
+
+@budget(load="fs")
+@pytest.mark.parametrize("url", ["READ AT LUACOMIC.NET", "READ ATLUACOMIC.ORG", "Read at: luacomic,com"])
+@pytest.mark.parametrize("companion", [_LUA_SUPPORT, _LUA_FASTEST], ids=["support", "fastest"])
+def test_lua_text_is_painted_with_its_companion_past_the_usual_width(tmp_path: Path, url: str, companion: ocr.TextBox):
+    """The address line and the line below it are painted together, each by its own box, up to 90 % of the width."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], [(_LUA_URL[0], url), companion], _ctx())
+    assert res.refused is None
+    (m,) = res.matches
+    assert (m.profile, m.box) == ("lua_text", (52, 192, 748, 320))
+    mask = images.mask_of(m.mask, m.box)
+    assert mask[:66].all()
+    assert not mask[70:, : companion[0][0] - 52 - 8].any()
+    assert ocr_stamps.MAX_STAMP_AREA_FRAC < mask.sum() / 800**2 < ocr_stamps.BANNER_MAX_AREA_FRAC
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("lines", "reason"),
+    [
+        ([_LUA_URL], "lua_text companion line not read"),
+        ([_LUA_URL, ((160, 262, 640, 312), "TO SUPPORT")], "lua_text companion line not read"),
+        ([_LUA_URL, ((160, 500, 640, 550), "TO SUPPORT US!")], "lua_text companion line not read"),
+        ([((20, 200, 780, 250), _LUA_URL[1]), _LUA_SUPPORT], "width"),
+        ([((60, 190, 740, 260), _LUA_URL[1]), ((60, 270, 740, 340), _LUA_SUPPORT[1])], "area"),
+    ],
+    ids=["no-companion", "companion-short", "companion-far", "width", "area"],
+)
+def test_lua_text_is_refused_without_its_companion_and_over_its_caps(
+    tmp_path: Path, lines: list[ocr.TextBox], reason: str
+):
+    """An unread second line would stay on the page, and the wider caps still hold."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], lines, _ctx())
+    assert res.matches == ()
+    assert res.refused is not None
+    assert reason in res.refused
+
+
+@budget(load="fs")
+def test_lua_text_companion_on_the_next_page_is_refused(tmp_path: Path):
+    """The companion is painted only on the address's own page, so nothing is painted."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 262)), ("002.png", (800, 900))])
+    unit = seg.units[0]
+    unit["rows"] = (0, 1162)
+    res = ocr_stamps.find_stamps(seg.cv, unit, [_LUA_URL, ((160, 272, 640, 312), _LUA_SUPPORT[1])], _ctx())
+    assert res.matches == ()
+    assert res.refused == "lua_text companion line not read"
+
+
+@budget(load="fs")
+def test_lua_text_mask_holds_the_letters_and_spares_the_art_between_them(tmp_path: Path):
+    """Each dark letter is painted with its light rim; the rest of the line box keeps the page's art."""
+    arr = np.full((1200, 800, 3), 220, dtype=np.uint8)
+    for (x0, y0, x1, y1), _ in (_LUA_URL, _LUA_SUPPORT):
+        for x in range(x0, x1, 80):
+            arr[y0:y1, x : x + 20] = 20
+    seg = _make_seg_arr(tmp_path, arr)
+    unit = seg.units[0]
+    unit["rows"] = (0, seg.cv.height)
+    res = ocr_stamps.find_stamps(seg.cv, unit, [_LUA_URL, _LUA_SUPPORT], _ctx())
+    assert res.refused is None
+    (m,) = res.matches
+    page_mask = np.zeros(arr.shape[:2], dtype=bool)
+    page_mask[m.box[1] : m.box[3], m.box[0] : m.box[2]] = images.mask_of(m.mask, m.box)
+    assert page_mask[arr[..., 0] == 20].all(), "every dark pixel of the lines is painted"
+    assert page_mask[225, 60 + 80 + 20 + 9], "the rim beside a letter is painted, 0.3 character widths (10 px) wide"
+    assert not page_mask[225, 60 + 80 + 50], "the art between 2 letters is kept"
+
+
+@budget(load="fs")
+@pytest.mark.parametrize("light", [_LUA_URL, _LUA_SUPPORT], ids=["address", "companion"])
+def test_lua_text_with_a_line_of_light_letters_is_refused(tmp_path: Path, light: ocr.TextBox):
+    """A line whose letters are not dark would be left on the page, so nothing is painted."""
+    arr = np.full((1200, 800, 3), 220, dtype=np.uint8)
+    for line in (_LUA_URL, _LUA_SUPPORT):
+        x0, y0, x1, y1 = line[0]
+        arr[y0:y1, x0:x1:4] = 180 if line is light else 20
+    seg = _make_seg_arr(tmp_path, arr)
+    unit = seg.units[0]
+    unit["rows"] = (0, seg.cv.height)
+    res = ocr_stamps.find_stamps(seg.cv, unit, [_LUA_URL, _LUA_SUPPORT], _ctx())
+    assert res.matches == ()
+    assert res.refused == "lua_text letters are not dark"
+
+
+@budget(load="fs")
+@pytest.mark.parametrize("dark", [(60, 260), (540, 740)], ids=["dark-start", "dark-end"])
+def test_lua_text_with_light_letters_beside_a_dark_part_is_refused(tmp_path: Path, dark: tuple[int, int]):
+    """Dark art or dark words under 1 end of a line do not pass the light letters of the rest."""
+    arr = np.full((1200, 800, 3), 220, dtype=np.uint8)
+    for (x0, y0, x1, y1), _ in (_LUA_URL, _LUA_SUPPORT):
+        arr[y0:y1, x0:x1:4] = 180
+    arr[200:250, dark[0] : dark[1]] = 20
+    arr[262:312, 160:640:4] = 20
+    seg = _make_seg_arr(tmp_path, arr)
+    unit = seg.units[0]
+    unit["rows"] = (0, seg.cv.height)
+    res = ocr_stamps.find_stamps(seg.cv, unit, [_LUA_URL, _LUA_SUPPORT], _ctx())
+    assert res.matches == ()
+    assert res.refused == "lua_text letters are not dark"
