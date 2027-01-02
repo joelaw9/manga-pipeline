@@ -4,10 +4,10 @@ A worklist item holds a key and a published file, not a position. Each item's sa
 every unit matching the item (when none does, the rows where its kept picture is found) is read with the primary OCR,
 and the lines naming a site are checked against the series' active search templates (filtering out lines already
 covered); remaining lines become places: a page, a box in that page's own pixels, grown over the banner's other lines
-between them, and a picture. When every matching unit has site lines and all are covered, no pictures are drawn and
-`covered_by` lists the covering decision IDs. When the built-in stamp rules (`ocr_stamps.py`) paint every matching unit
-on the file's next junk run (`_painted_by_rules`), `covered_by` holds the item's own decision. `locate.py` changes no
-decision.
+between them, and a picture. When every matching unit (or the rows of its kept picture) has site lines and all are
+covered, no pictures are drawn and `covered_by` lists the covering decision IDs. When the built-in stamp rules
+(`ocr_stamps.py`) paint every matching unit on the file's next junk run (`_painted_by_rules`), `covered_by` holds the
+item's own decision. `locate.py` changes no decision.
 """
 
 import logging
@@ -538,7 +538,9 @@ def _find(
 ) -> Found:
     """Return an item's uncovered places in its matching units, else in the rows of its kept picture.
 
-    An item whose units the built-in stamp rules paint is covered by its own decision.
+    When every site line of either path is covered by active search templates, returns `covered_by` and
+    `from_original` with no pictures. A unit-matched item whose units the built-in stamp rules paint is covered by
+    its own decision.
     """
     cv = file.seg.cv
     units = _matches(file.seg, item)
@@ -558,13 +560,12 @@ def _find(
     if rows is None:
         return _not_found("no unit of its file matches its key")
     found = _places(file, item, stem, cov_ctx, _projected_lines(cfg["junk"], cv, [_read(cfg, cv, rows)]))
-    if found.places:
+    if found.reason is None:
         return found
-    # `covered_by` settles the item with nobody looking: a picture's place is not certain enough for that.
-    reason = found.reason or "every site line of its kept picture is already covered"
     at = canvas.box_to_pages(cv, (0, rows[0], cv.width, rows[1]))[0]
     return _not_found(
-        f"{reason}; its kept picture was found on page {file.indexes[at.page]} from page row {at.box[1]} to {at.box[3]}"
+        f"{found.reason}; its kept picture was found on page {file.indexes[at.page]}"
+        f" from page row {at.box[1]} to {at.box[3]}"
     )
 
 
