@@ -156,7 +156,9 @@ def test_calibration_spread_and_source_sample_restitched(tmp_path: Path, monkeyp
         fake_enc = cast(
             "convert_image.Encoder",
             SimpleNamespace(
-                pool=pool, avif_pages=lambda tasks: ([{"score": 0.99, "bytes_out": 100} for _ in tasks], [])
+                pool=pool,
+                on_progress=None,
+                avif_pages=lambda tasks: ([{"score": 0.99, "bytes_out": 100} for _ in tasks], []),
             ),
         )
         cal_res = calibration_spread.calibrate_series(cbz_paths, layout, fake_enc, tmp_path / "cal", lambda: True)
