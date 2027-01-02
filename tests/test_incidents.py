@@ -760,3 +760,80 @@ def test_kavita_write_failing_incident_lifecycle_and_watch(cfg, discord, monkeyp
         incidents.queue_kavita_write_failing(conn)
     watch(cfg)
     assert len(discord.posts) == 2, "re-alerts on a second outage after clear_sent"
+
+
+@budget(load="db")
+def test_watch_paused_skips_when_incident_settings_invalid(cfg, discord, caplog):
+    cfg["incidents"]["pause_max_hours"] = 0
+    with closing(db.connect(cfg)) as conn:
+        with db.transaction(conn):
+            db.meta_set(conn, pause.KEY, f"{ago(conn, 30)} lxc")
+        with caplog.at_level("ERROR", logger="manga_pipeline"):
+            incidents.watch_paused(cfg, conn)
+    assert "skipping watch while paused" in caplog.text
+    assert rows(cfg, "SELECT count(*) FROM notification WHERE kind = 'incident'") == [(0,)]
+    assert discord.posts == []
+
+
+@budget(load="db")
+def test_watch_and_export_honour_distinct_non_default_incident_thresholds(cfg, discord, monkeypatch):
+    cfg["incidents"].update(
+        {
+            "stall_hours": 10,
+            "unmatched_hours": 15,
+            "pause_max_hours": 20,
+            "metadata_overdue_hours": 30,
+            "kavita_write_fail_threshold": 3,
+        }
+    )
+    stall_old = succeeded(cfg, "export", 11)
+    succeeded(cfg, "intake", 9)
+    not_taken(cfg, "mangas/Old/ch1.cbz", 16)
+    not_taken(cfg, "mangas/New/ch1.cbz", 14)
+    library_id = cfg["kavita"]["library_id"]
+    with closing(db.connect(cfg)) as conn:
+        sid_old = add_series(conn, "OldDue", origin="kavita", kavita_library_id=library_id)
+        sid_new = add_series(conn, "NewDue", origin="kavita", kavita_library_id=library_id)
+        with db.transaction(conn):
+            db.meta_set(conn, pause.KEY, f"{ago(conn, 21)} lxc")
+            conn.execute("UPDATE series SET kavita_series_id = 101 WHERE id = %s", (sid_old,))
+            conn.execute("UPDATE series SET kavita_series_id = 102 WHERE id = %s", (sid_new,))
+            conn.execute(
+                """INSERT INTO series_check (series_id, data_version, next_check_at)
+                VALUES (%s, 1, %s), (%s, 1, %s)""",
+                (sid_old, ago(conn, 31), sid_new, ago(conn, 29)),
+            )
+    watch(cfg)
+    joined = "\n".join(discord.posts)
+    assert f"export: no successful run since {stall_old}" in joined
+    assert "intake: no successful run" not in joined
+    assert "downloads not taken in mangas/Old since" in joined
+    assert "mangas/New" not in joined
+    assert "automation paused since" in joined
+    assert "OldDue" in joined
+    assert "NewDue" not in joined
+
+    seen_thresholds: list[int] = []
+    queued: list[str] = []
+
+    def fake_run(_ctx, *, on_threshold=None, threshold=0):
+        seen_thresholds.append(threshold)
+        if on_threshold is not None and threshold == 3:
+            on_threshold()
+        return 3
+
+    monkeypatch.setattr(export.kavita_write, "run", fake_run)
+    monkeypatch.setattr(export, "scan_awaited", lambda _ctx: None)
+    monkeypatch.setattr(export.incidents, "queue_kavita_write_failing", lambda _c: queued.append("q"))
+    monkeypatch.setattr(export, "new_series", lambda _ctx: None)
+    monkeypatch.setattr(export.rewrite, "restore_all", lambda _ctx, **_kw: None)
+    monkeypatch.setattr(export, "_purge_retention", lambda _ctx: None)
+    monkeypatch.setattr(export, "clean_dossiers", lambda _ctx: None)
+    monkeypatch.setattr(export.rewrite, "compare", lambda _ctx: None)
+    monkeypatch.setattr(export, "drain_reach", lambda _ctx: None)
+    monkeypatch.setattr(export.joins, "queue", lambda _ctx: None)
+    monkeypatch.setattr(export.rewrite, "finish_all", lambda _ctx: set())
+    monkeypatch.setattr(export, "request_scan", lambda _ctx, **_kw: None)
+    with closing(db.connect(cfg)) as conn:
+        export.run(cfg, conn)
+    assert (seen_thresholds, queued) == ([3], ["q"])

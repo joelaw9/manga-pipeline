@@ -2,8 +2,9 @@
 
 The library path is config `tools.vship` (the Linux libvship.so or the Windows DLL; the binding loads either unchanged).
 
-Scorer(path) loads the library and checks the GPU (Vship_GPUFullCheck); a failure raises VshipError naming Vship's own
-message. Use it in 1 process only (the parent): every process holding a handle opens its own CUDA context (~390 MiB).
+Scorer(path, *, gpu, threads) loads the library and checks the GPU (Vship_GPUFullCheck); a failure raises VshipError
+naming Vship's own message. Use it in 1 process only (the parent): every process holding a handle opens its own CUDA
+context (~390 MiB).
 Each scoring thread holds 1 handle, made again when the image size changes, so video memory stays bounded by the
 thread count.
 

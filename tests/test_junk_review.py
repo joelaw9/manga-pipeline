@@ -1107,3 +1107,19 @@ def test_child_config_env_guards(tmp_path, monkeypatch, capsys):
     assert cli.main(["junk", "list"]) == 4
     assert seen == [other]
     assert "stub" in capsys.readouterr().err
+
+
+@budget(load="db", seconds=15)
+def test_review_run_forwards_configured_timeout_minutes_in_seconds(world, tmp_path, monkeypatch):
+    world.cfg["junk"]["claude_path"] = str(fake_claude(tmp_path / "claude", world.cfg, []))
+    world.cfg["junk"]["review_timeout_minutes"] = 23
+    seen_timeouts: list[int] = []
+
+    def fake_launch(call: review_run.Call) -> review_run.Outcome:
+        seen_timeouts.append(call.timeout_s)
+        return review_run.Outcome("ok: 1 turn(s)", ran=True, text="ok")
+
+    monkeypatch.setattr(review_run, "launch", fake_launch)
+    with closing(db.connect(world.cfg)) as conn:
+        review_run.run(world.cfg, conn)
+    assert seen_timeouts == [23 * 60]

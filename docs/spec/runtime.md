@@ -70,7 +70,7 @@ The merged per-machine settings are checked, so a key may be left out of `config
 | `tools.vship` | `config.yaml` | the Vship scorer library (`libvship.so`, or the Windows DLL), per machine |
 | `convert.workers` | `config.yaml` | processes that render, scan, encode and decode a chapter's pages, kept until the run's process ends; threads on which `junk cut` and `junk blank` read a series' files |
 | `convert.gpu` | `config.yaml` | GPU device index passed to Vship (`>= 0`) |
-| `convert.score_threads` | `config.yaml` | Vship SSIMULACRA2 scoring threads per worker (`>= 1`) |
+| `convert.score_threads` | `config.yaml` | Vship SSIMULACRA2 scoring threads per process run (`>= 1`) |
 | `convert.page_threads` | `config.yaml` | concurrent threads painting/rebuilding pages during `convert` and `rework` (`>= 1`) |
 | `convert.inpaint_threads` | `config.yaml` | ONNX Runtime `intra_op_num_threads` for local LaMa inpainting (`>= 1`) |
 | `convert.run_budget_minutes` | `config.yaml` | minutes after which `process` stops claiming new chapters (`1..230`, under the 4-hour machine kill limit) |

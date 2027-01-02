@@ -414,12 +414,14 @@ def test_a_new_series_is_taken_once_admitted_and_a_listed_one_not_taken_is_named
 
 @budget(load="pool")
 def test_a_failed_preflight_check_exits_4_before_anything(site, tmp_path):
-    assert calibrate_spread.CHECKS == (
+    want = (
         preflight.SHARE_FOLDERS_PRESENT,
         preflight.IMAGE_TOOLS,
+        preflight.MachineCheck("scorer settings", preflight.HARD, preflight.scorer_settings),
         preflight.SCRATCH_SPACE,
         preflight.LONG_PATHS,
     )
+    assert want == calibrate_spread.CHECKS
     series_id = site.series()
     site.file(series_id, 1, pages(8, seed=1))
     # Trigger a real preflight check (SHARE_FOLDERS_PRESENT) without overwriting CHECKS.
@@ -672,3 +674,13 @@ def test_a_page_series_with_a_stored_aspect_reads_only_its_picked_files_each_onc
     assert result.picked == ["Ch 1.cbz", "Ch 3.cbz", "Ch 5.cbz"]
     assert sorted(read) == ["Ch 1.cbz", "Ch 3.cbz", "Ch 5.cbz"], "only the picked files, each opened once"
     assert measured == [True, True, True], "measured from the members read, not a 2nd open"
+
+
+@budget(load="pool")
+@pytest.mark.parametrize(("key", "value"), [("gpu", -1), ("score_threads", 0)])
+def test_invalid_scorer_settings_exit_4_before_locking_or_reading(site, monkeypatch, key, value):
+    site.cfg["convert"][key] = value
+    called = []
+    monkeypatch.setattr(convert, "encoder", lambda _cfg: called.append("encoder"))
+    assert site.main() == 4
+    assert called == []

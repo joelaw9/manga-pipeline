@@ -2117,3 +2117,18 @@ def test_a_row_answered_while_the_pages_are_painted_gets_no_pictures(site, monke
     audits.paint_with(monkeypatch, 90, during=answered)
     staged_result(site, chapter_id)
     assert audits.written(site.cfg) == [f"ch-{chapter_id}-11/after.png", f"ch-{chapter_id}-11/before.png"]
+
+
+@budget(load="pool")
+def test_encoder_forwards_distinct_gpu_and_score_threads(site):
+    convert.loaded_scorer.cache_clear()
+    try:
+        site.cfg["convert"]["gpu"] = 1
+        site.cfg["convert"]["score_threads"] = 5
+        with convert.encoder(site.cfg) as enc:
+            assert isinstance(enc.scorer, fake.FakeScorer)
+            assert enc.scorer.gpu == 1
+            assert enc.scorer.threads_count == 5
+    finally:
+        convert.loaded_scorer.cache_clear()
+        convert.close_pool()

@@ -882,7 +882,7 @@ def test_resolve_run_uses_resolve_batch_independently_of_review_batch(site, monk
     )
     run_cfg = copy.deepcopy(site.cfg)
     run_cfg["junk"]["claude_path"] = sys.executable
-    run_cfg["junk"]["review_batch"] = 20
+    run_cfg["junk"]["review_batch"] = 2
     run_cfg["junk"]["resolve_batch"] = 5
     with closing(db.connect(run_cfg)) as conn:
         resolve_run.run(run_cfg, conn)

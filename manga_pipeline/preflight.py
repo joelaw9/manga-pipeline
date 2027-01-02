@@ -369,16 +369,22 @@ def _pillow_avif() -> str | None:
     return None if pil_features.check("avif") else "Pillow lacks AVIF support"
 
 
-def scorer(cfg: config.MachineConfig) -> str | None:
-    """Check convert.gpu / convert.score_threads and that the vship scorer loads from tools.vship."""
+def scorer_settings(cfg: config.MachineConfig) -> str | None:
+    """Check convert.gpu (>= 0) and convert.score_threads (>= 1) without loading the Vship library."""
     gpu, threads = cfg["convert"]["gpu"], cfg["convert"]["score_threads"]
     problems: list[str] = []
     if gpu < 0:
         problems.append(f"convert.gpu must be 0 or more, got {gpu}")
     if threads < 1:
         problems.append(f"convert.score_threads must be at least 1, got {threads}")
-    if problems:
-        return "; ".join(problems)
+    return "; ".join(problems) or None
+
+
+def scorer(cfg: config.MachineConfig) -> str | None:
+    """Check convert.gpu / convert.score_threads and that the vship scorer loads from tools.vship."""
+    if problem := scorer_settings(cfg):
+        return problem
+    gpu, threads = cfg["convert"]["gpu"], cfg["convert"]["score_threads"]
     try:
         vship.Scorer(config.abs_path(cfg["tools"]["vship"]), gpu=gpu, threads=threads)
     except (OSError, vship.VshipError) as e:
