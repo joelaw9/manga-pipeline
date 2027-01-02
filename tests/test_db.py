@@ -1651,3 +1651,188 @@ def test_step_0118_drops_legacy_junk_tables_chapter_edit_and_dossier_published_f
             )
         }
         assert "published_file_id" not in dossier_cols
+
+
+FAN, OFFICIAL, OLD = '["Src", "fan"]', '["Src", "official"]', '[null, ""]'
+BEFORE, TAKEN, AFTER = "2026-12-01T00:00:00+00:00", "2026-12-10T00:00:00+00:00", "2026-12-20T00:00:00+00:00"
+BETWEEN, LATER = "2026-12-15T00:00:00+00:00", "2026-12-25T00:00:00+00:00"
+
+
+def _copy_columns(copy):
+    """Return a copy's (source, identity) as a chapter or file row holds them."""
+    source, group = json.loads(copy)
+    return source, json.dumps([group, None, "", "1", ""])
+
+
+def _file_0118(conn, copy, *, before=None, pending=None, origin="pipeline"):
+    """Add a published file; before: the copy of its stored previous version; pending: the copy queued over it."""
+    source, identity = _copy_columns(copy)
+    stored = (
+        None if before is None else {"before": dict(zip(("source", "identity"), _copy_columns(before), strict=True))}
+    )
+    queued = None
+    if pending is not None:
+        queued = {"values": dict(zip(("source", "identity"), _copy_columns(pending), strict=True)), "digest": "d"}
+    return db.one_row(
+        conn,
+        """INSERT INTO published_file (series_id, library_path, identity, source, state, origin, previous_values,
+            pending_copy, pending_path, pending_staged, pending_size, pending_step)
+        VALUES (1, 'library/S/' || (SELECT count(*) FROM published_file), %s, %s, 'confirmed', %s, %s, %s,
+            %s, %s, %s, %s)
+        RETURNING id""",
+        (
+            identity,
+            source,
+            origin,
+            stored and json.dumps(stored),
+            queued and json.dumps(queued),
+            *((None,) * 4 if queued is None else ("library/S/q.cbz", "staging/q.cbz", 1, 0)),
+        ),
+    )[0]
+
+
+def _chapter_0118(conn, copy, file_id, *, path="downloads/a.cbz", at=TAKEN):
+    source, identity = _copy_columns(copy)
+    return db.one_row(
+        conn,
+        """INSERT INTO chapter (series_id, kind, identity, source, number, stage, status, published_file_id,
+            download_path, content_digest, discovered_at, updated_at)
+        VALUES (1, 'download', %s, %s, 1, 'confirm', 'done', %s, %s, 'd', %s, %s) RETURNING id""",
+        (identity, source, file_id, path, at, at),
+    )[0]
+
+
+def _seed_marks_0118(conn):
+    """Add files and chapters in each state a mark's target can be in.
+
+    Returns ({marks' images: (decided_at, the copy it was learned on)},
+    {file id: (replaced, its queued copy's, its previous version's)}).
+    """
+    untouched, converted = _file_0118(conn, OLD, origin="library"), _file_0118(conn, OLD)
+    _chapter_0118(conn, OLD, converted, path="staging/adopted/2/a.cbz")
+    dropped = _chapter_0118(conn, FAN, converted)
+    conn.execute("UPDATE chapter SET last_error = 'dropped by a person' WHERE id = %s", (dropped,))
+    taken = _file_0118(conn, FAN, before=OLD)
+    chapter = _chapter_0118(conn, FAN, taken)
+    lost = _file_0118(conn, FAN)
+    _chapter_0118(conn, FAN, lost)
+    same = _file_0118(conn, FAN, before=FAN)
+    _chapter_0118(conn, FAN, same)
+    rebuilt = _file_0118(conn, FAN, before=FAN)
+    _chapter_0118(conn, FAN, rebuilt)
+    _chapter_0118(conn, FAN, rebuilt, path="staging/adopted/6/a.cbz", at=AFTER)
+    restored = _file_0118(conn, OLD, before=FAN)
+    _chapter_0118(conn, FAN, restored)
+    queued = _file_0118(conn, FAN, pending=OFFICIAL)
+    _chapter_0118(conn, OFFICIAL, queued)
+    twice = _file_0118(conn, FAN, before=OFFICIAL)
+    _chapter_0118(conn, OFFICIAL, twice)
+    _chapter_0118(conn, FAN, twice, at=AFTER)
+    twice_same = _file_0118(conn, FAN, before=FAN)
+    _chapter_0118(conn, FAN, twice_same)
+    _chapter_0118(conn, FAN, twice_same, at=AFTER)
+    swap_back = _file_0118(conn, OLD, before=FAN, pending=FAN)
+    _chapter_0118(conn, FAN, swap_back)
+    swap_old = _file_0118(conn, FAN, before=OLD, pending=OLD)
+    _chapter_0118(conn, FAN, swap_old)
+    conn.execute(
+        """UPDATE published_file SET pending_copy = pending_copy || '{"restore": true}' WHERE id IN (%s, %s)""",
+        (swap_back, swap_old),
+    )
+    rebuild_queued = _file_0118(conn, FAN, before=FAN, pending=FAN)
+    _chapter_0118(conn, FAN, rebuild_queued)
+    _chapter_0118(conn, FAN, rebuild_queued, path="staging/adopted/13/a.cbz", at=AFTER)
+    rebuild_dropped = _file_0118(conn, FAN, before=FAN)
+    _chapter_0118(conn, FAN, rebuild_dropped)
+    dropped = _chapter_0118(conn, FAN, rebuild_dropped, path="staging/adopted/14/a.cbz", at=AFTER)
+    conn.execute("UPDATE chapter SET last_error = 'dropped by a person' WHERE id = %s", (dropped,))
+    rework_empty = _file_0118(conn, FAN, before=FAN)
+    _chapter_0118(conn, FAN, rework_empty)
+    unchanged = _chapter_0118(conn, FAN, rework_empty, at=AFTER)
+    conn.execute("UPDATE chapter SET kind = 'rewrite', stage = 'junk' WHERE id = %s", (unchanged,))
+    marks = {
+        f"d-template-f{untouched}-aa-1": (BEFORE, OLD),
+        f"d-template-f{converted}-aa-1": (BEFORE, OLD),
+        f"d-template-f{taken}-aa-1": (BEFORE, OLD),
+        f"d-template-f{taken}-bb-1": (AFTER, FAN),
+        f"d-template-f{lost}-aa-1": (BEFORE, None),
+        f"d-template-f{lost}-bb-1": (AFTER, FAN),
+        f"d-template-f{same}-aa-1": (BEFORE, FAN),
+        f"d-template-f{rebuilt}-aa-1": (BEFORE, None),
+        f"d-template-f{restored}-aa-1": (BEFORE, OLD),
+        f"d-template-f{queued}-aa-1": (BEFORE, FAN),
+        f"d-template-f{twice}-aa-1": (BEFORE, None),
+        f"d-template-f{twice}-bb-1": (BETWEEN, OFFICIAL),
+        f"d-template-f{twice}-cc-1": (LATER, FAN),
+        f"d-template-f{twice_same}-aa-1": (BEFORE, None),
+        f"d-template-f{twice_same}-bb-1": (BETWEEN, FAN),
+        f"d-template-f{rebuild_dropped}-aa-1": (BEFORE, FAN),
+        f"d-template-f{rework_empty}-aa-1": (BEFORE, FAN),
+        f"d-template-c{chapter}-aa-1": (BEFORE, FAN),
+        f"0a1b2c-c{chapter}-aa-1": (BEFORE, FAN),
+        f"0a1b2c-{chapter}-aa-1": (BEFORE, FAN),
+        "d-template-f9999-aa-1": (BEFORE, None),
+        "d-template-f1x-aa-1": (BEFORE, None),
+        f"Alpha-{chapter}-aa-1": (BEFORE, None),
+        "f1": (BEFORE, None),
+    }
+    files = {
+        untouched: (False, None, None),
+        converted: (False, None, None),
+        taken: (True, None, None),
+        lost: (True, None, None),
+        same: (True, None, None),
+        rebuilt: (True, None, True),
+        restored: (False, None, True),
+        queued: (False, True, None),
+        twice: (True, None, True),
+        twice_same: (True, None, True),
+        swap_back: (False, True, True),
+        swap_old: (True, None, None),
+        rebuild_queued: (True, True, None),
+        rebuild_dropped: (True, None, None),
+        rework_empty: (True, None, None),
+    }
+    return marks, files
+
+
+@budget(BUILD, load="db")
+def test_step_0119_fills_the_copy_each_mark_was_made_on_and_the_replaced_files(tmp_path, monkeypatch):
+    older = tmp_path / "schema"
+    older.mkdir()
+    for step in SHIPPED.glob("*.sql"):
+        if step.stem < "0119":
+            shutil.copy(step, older)
+    cfg = db_cfg(tmp_path, built=False)
+    with monkeypatch.context() as m:
+        m.setattr(db, "SCHEMA", older)
+        with closing(db.connect(cfg)) as conn, db.transaction(conn):
+            conn.execute("INSERT INTO series (name, origin) VALUES ('S', 'new')")
+            marks, files = _seed_marks_0118(conn)
+            rows = [(at, images) for images, (at, _) in marks.items()]
+            # the mark re-decided later keeps the time it was made
+            rows.append(
+                (AFTER, next(i for i, (_, copy) in marks.items() if i.startswith("d-template-f3-") and copy == OLD))
+            )
+            db.executemany(
+                conn,
+                """INSERT INTO decision (series_key, nature, determiner, decided_at, found_by, geometry, images)
+                VALUES ('S', 'junk', 'human', %s, 'search', '{"kind":"cut","pad_top":0,"pad_bottom":0}', %s)""",
+                rows,
+            )
+            conn.execute(
+                "INSERT INTO decision (series_key, nature, determiner, decided_at, images) VALUES"
+                " ('S', 'junk', 'human', %s, 'd-template-f1-cc-1')",
+                (BEFORE,),
+            )
+    with closing(db.connect(cfg)) as conn:
+        got = [tuple(r) for r in conn.execute("SELECT images, learned_on FROM decision WHERE found_by = 'search'")]
+        unit = db.one_row(conn, "SELECT learned_on FROM decision WHERE found_by IS DISTINCT FROM 'search'")[0]
+        held = conn.execute(
+            """SELECT id, replaced, pending_copy #> '{values,replaced}', previous_values #> '{before,replaced}'
+            FROM published_file"""
+        ).fetchall()
+    assert {(i, c) for i, c in got} == {(i, copy) for i, (_, copy) in marks.items()}
+    assert len(got) == len(marks) + 1
+    assert unit is None, "a unit's verdict is learned on no copy"
+    assert {r[0]: (r[1], r[2], r[3]) for r in held} == files

@@ -11,7 +11,7 @@ import shutil
 from collections.abc import Sequence
 from pathlib import Path
 
-from manga_pipeline import config, db, edit, errors, page_store, volumes, workflow
+from manga_pipeline import config, db, edit, errors, library_copy, page_store, volumes, workflow
 from manga_pipeline.db import sql
 from manga_pipeline.junk import decision_store, runner, scan_store, segment
 from manga_pipeline.stages import junk as junk_stage
@@ -138,7 +138,10 @@ def _chapter(cfg: config.Config, conn: db.Connection, chapter_id: int, work: Pat
                     return [f"{head}: stays waiting: no question or waiting unit it waits on is decided"]
             known = page_store.load(conn, chapter_id)
             series_row = db.one_row(conn, "SELECT * FROM series WHERE id = %s", (row["series_id"],))
-        res = junk_stage.predict_scan(cfg, conn, junk_stage.PredictTarget(row, series_row, scan_row, known, work))
+            files = library_copy.confirmed_files(conn, row["series_id"])
+        with workflow.share_errors():
+            copy = library_copy.copy_limit(cfg, row, files)
+        res = junk_stage.predict_scan(cfg, conn, junk_stage.PredictTarget(row, series_row, scan_row, known, work, copy))
     except errors.Unreachable:
         raise
     except db.Error:

@@ -32,7 +32,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple
 
 from PIL import Image, ImageDraw
 
-from manga_pipeline import archive, config, db, errors, images, names, settings, strip, workflow
+from manga_pipeline import archive, config, db, errors, images, library_copy, names, settings, strip, workflow
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.convert import plan
 from manga_pipeline.junk import (
@@ -91,6 +91,7 @@ class Chapter:
     aspects: list[float] | None = None  # None on a `pages` chapter: computed from its series' live chapters
     asked: bool = True
     source: str = ""
+    copy: str | None = None  # the only copy whose search templates apply to it; None: all do
 
 
 def _stand_in(series_id: int, identity: str, digest: str, *, rework: bool = False) -> db.Row:
@@ -163,11 +164,14 @@ def live_chapter(cfg: config.Config, conn: db.Connection, target_id: int, *, is_
     """Return a live chapter or published file by its id; errors.Refused when it cannot be run."""
     label = geometry_cmd.target_label(target_id, is_file=is_file)
     row, series, stored_layout, published = geometry_cmd.load_target(conn, target_id, is_file=is_file, verb="run")
+    files = library_copy.confirmed_files(conn, series["id"])
     if not is_file and workflow.is_rework(row):
+        copy = library_copy.copy_limit(cfg, row, files)
         published = db.one_row(conn, "SELECT * FROM published_file WHERE id = %s", (row["published_file_id"],))
         cbz: Path | None = config.to_local(cfg, published["library_path"])
     else:
-        cbz = geometry_cmd.resolve_target_cbz(cfg, row, published, is_file=is_file)
+        opened = geometry_cmd.target_archive(cfg, row, published, files, is_file=is_file)
+        cbz, copy = (None, None) if opened is None else (opened.cbz, opened.limit)
     if cbz is None:
         msg = f"{label}: no file of it can be read here"
         raise errors.Refused(msg)
@@ -193,6 +197,7 @@ def live_chapter(cfg: config.Config, conn: db.Connection, target_id: int, *, is_
         key=decision_store.series_key(series),
         layout=junk_stage.wanted_override_layout(cfg, series["rules_key"]) or stored_layout,
         source=source,
+        copy=copy,
     )
 
 
@@ -248,6 +253,7 @@ class Scanned(NamedTuple):
     pages: junk_stage.PageFiles
     rcfg: junk_stage.RunConfig
     scan_row: scan_store.ScanRow
+    copy: str | None
 
 
 class Decided(NamedTuple):
@@ -299,18 +305,18 @@ class Session:
         if ch.layout == "pages" and aspects is None:
             aspects = junk_stage.series_aspects(self.conn, ch.row["series_id"], pages.sizes)[0] or None
         rcfg = junk_stage.RunConfig(ch.row, ch.key, aspects, junk_stage.want_clip_sha(self.cfg) or None)
-        decisions = decision_store.Decisions(self.conn, ch.key)
+        decisions = decision_store.Decisions(self.conn, ch.key, ch.copy)
         opts = self.options(rcfg, with_semantic=False)
         templates = list(decisions.search_templates().values())
         segmented = junk_stage.segment_pages(pages, ch.layout, aspects, templates)
         scan_row, res = junk_stage.scan_pages(segmented, decisions, opts, rcfg)
         self._keep(rcfg, res.sightings, res.repeating.repeating_keys)
-        return Scanned(pages, rcfg, scan_row)
+        return Scanned(pages, rcfg, scan_row, ch.copy)
 
     def decide(self, scanned: Scanned) -> Decided:
         """Run the decide pass on a scanned chapter, recording the stage calls."""
         opts = self.options(scanned.rcfg, with_semantic=True)
-        decisions = decision_store.Decisions(self.conn, scanned.rcfg.key)
+        decisions = decision_store.Decisions(self.conn, scanned.rcfg.key, scanned.copy)
         events: list[Event] = []
         with recording(events):
             seg, res = junk_stage.decide_pages(scanned.scan_row, scanned.pages, decisions, opts)

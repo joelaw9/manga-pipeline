@@ -298,6 +298,7 @@ def test_rework_byte_for_byte_format_preserving_and_settle_restore(tmp_path: Pat
     )
     old_dossier = int(site.rows("SELECT junk_dossier FROM published_file WHERE id = %s", pf_id)[0][0])
     with closing(db.connect(site.cfg)) as conn:
+        conn.execute("UPDATE published_file SET replaced = true WHERE id = %s", (pf_id,))
         (ch_id,) = rework.queue(site.cfg, conn, [pf_id])
         ch = db.one_row(conn, "SELECT * FROM chapter WHERE id = %s", (ch_id,))
         assert rework.is_rework(ch)
@@ -321,6 +322,7 @@ def test_rework_byte_for_byte_format_preserving_and_settle_restore(tmp_path: Pat
         assert settled["junk"] == 1.0
         assert settled["pages_out"] == 3
         assert settled["joined_parts"] == 2
+        assert settled["replaced"], "a rework is the same copy"
         assert settled["unedited"] == {"volume": "0"}
         assert settled["cover_state"] == "none"
         assert settled["previous"] is not None

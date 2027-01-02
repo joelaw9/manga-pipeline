@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
-from manga_pipeline import archive, config, db, edit, errors, images, rewrite, strip, volumes, workflow
+from manga_pipeline import archive, config, db, edit, errors, images, library_copy, rewrite, strip, volumes, workflow
 from manga_pipeline.convert import plan
 from manga_pipeline.db import sql
 from manga_pipeline.junk import (
@@ -39,7 +39,7 @@ if TYPE_CHECKING:
 
 FOLDER = "junk-sweep"
 SHEETS = "junk-sweep-sheets"
-_FILE_COLS = ("id", "series_id", "origin", "state", "library_path")
+_FILE_COLS = ("id", "series_id", "origin", "state", "library_path", "source", "identity", "replaced")
 _EMPTY_WORDS: ocr.WordLists = {"keywords": [], "weak": [], "paired": [], "suppress": []}
 
 
@@ -50,6 +50,7 @@ class SweepFile(NamedTuple):
     library_path: str
     origin: str
     busy: bool
+    limit: str | None = None  # the only copy whose templates apply to it; None: all do
 
 
 class SeriesInfo(NamedTuple):
@@ -128,7 +129,7 @@ def open_sweep(
 
         return series, _empty()
     with db.snapshot(conn):
-        decisions = decision_store.Decisions.of_index(decision_store.index(conn), series.rules_key)
+        index = decision_store.index(conn)
     work = config.abs_path(cfg["paths"]["scratch"]) / FOLDER / str(os.getpid())
 
     def _entries() -> Generator[SweepEntry]:
@@ -137,6 +138,7 @@ def open_sweep(
                 if workflow.unusable_here(f.library_path):
                     yield SweepEntry(f, unusable=True)
                     continue
+                decisions = decision_store.Decisions.of_index(index, series.rules_key, f.limit)
                 yield _sweep_file(cfg, series, f, decisions, (work / str(f.id), sheets))
         finally:
             shutil.rmtree(work, ignore_errors=True)
@@ -198,6 +200,11 @@ def _read(cfg: config.Config, conn: db.Connection, series_id: int, requested: Se
     return SeriesInfo(series_id, row["name"], row["layout"], decision_store.series_key(row), aspects, files)
 
 
+def _sweep_row(r: db.Row) -> SweepFile:
+    limit = library_copy.file_copy_limit(r)
+    return SweepFile(int(r["id"]), str(r["library_path"]), str(r["origin"]), bool(r["busy"]), limit)
+
+
 def _read_files(conn: db.Connection, series_id: int, requested: Sequence[int]) -> list[SweepFile]:
     cols_sql = sql.SQL(", ").join(sql.SQL("f.{}").format(sql.Identifier(c)) for c in _FILE_COLS)
     busy_sql = rewrite.BUSY.format(p=sql.Identifier("f"))
@@ -209,7 +216,7 @@ def _read_files(conn: db.Connection, series_id: int, requested: Sequence[int]) -
             ).format(cols=cols_sql, busy=busy_sql),
             (series_id,),
         ).fetchall()
-        return [SweepFile(int(r["id"]), str(r["library_path"]), str(r["origin"]), bool(r["busy"])) for r in rows]
+        return [_sweep_row(r) for r in rows]
     rows = conn.execute(
         sql.SQL("SELECT {cols}, {busy} AS busy FROM published_file f WHERE f.id = ANY(%s)").format(
             cols=cols_sql, busy=busy_sql
@@ -229,7 +236,7 @@ def _read_files(conn: db.Connection, series_id: int, requested: Sequence[int]) -
         if r["state"] != "confirmed":
             msg = f"file {fid} is {r['state']}, not confirmed"
             raise workflow.Refused(msg)
-        files.append(SweepFile(int(r["id"]), str(r["library_path"]), str(r["origin"]), bool(r["busy"])))
+        files.append(_sweep_row(r))
     return files
 
 

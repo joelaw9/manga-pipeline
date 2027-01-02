@@ -110,6 +110,7 @@ def _written(
         resolves=row.resolves,
         images=row.images,
         geometry=row.geometry,
+        learned_on=row.learned_on,
     )
 
 

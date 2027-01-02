@@ -227,6 +227,7 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
             "pending_error": None,
             "pending_attempts": 0,
             "take_chapter": None,
+            "replaced": False,
             **dict.fromkeys((*workflow.FILE_PENDING, *workflow.FILE_CARRY)),
             "unedited": None if chapter["naming_unedited"] is None else json.dumps(chapter["naming_unedited"]),
         }

@@ -1217,6 +1217,11 @@ def move_chapters(conn: db.Connection, from_series: int, to_series: int) -> None
 REWORK = sql.SQL("({c}.kind = 'rewrite' AND {c}.join_parts IS NULL AND {c}.content_digest IS NOT NULL)")
 
 
+def is_linked(row: db.Row) -> bool:
+    """Return whether a chapter's download is a conversion's or rebuild's link to its own published file (LINKED)."""
+    return (row["download_path"] or "").startswith(f"staging/{LINK_FOLDER}/")
+
+
 def is_rework(row: db.Row) -> bool:
     """Return whether a chapter row is a junk rework chapter (kind='rewrite', no join_parts, non-null digest)."""
     return bool(row["kind"] == "rewrite" and row["join_parts"] is None and row["content_digest"] is not None)

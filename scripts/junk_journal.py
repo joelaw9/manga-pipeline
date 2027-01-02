@@ -31,7 +31,7 @@ JOURNAL_VERSION = 1
 type Json = bool | int | float | str | list["Json"] | dict[str, "Json"] | None
 
 _ACTIVE_SQL = """SELECT id, series_key, nature, determiner, subject, origin, tags, command,
-        found_by, resolves, images, decided_at, geometry
+        found_by, resolves, images, decided_at, geometry, learned_on
     FROM decision
     WHERE active AND id > %s AND (%s::text[] IS NULL OR series_key = ANY(%s::text[]))
     ORDER BY (geometry IS NOT NULL), id"""
@@ -111,6 +111,7 @@ class _DecideEntry:
     resolves_key: _ResolvesKey | None
     images: str | None
     decided_at: str | None = None
+    learned_on: str | None = None
 
 
 @dataclass(frozen=True)
@@ -288,6 +289,7 @@ def export_journal(conn: db.Connection, opts: ExportOptions | None = None) -> di
                 "command": None if r["command"] is None else str(r["command"]),
                 "found_by": None if r["found_by"] is None else str(r["found_by"]),
                 "geometry": geom_obj,
+                "learned_on": None if r["learned_on"] is None else str(r["learned_on"]),
                 "keys": [_key_to_json(k) for k in keys],
                 "resolves_key": _resolves_key_json(conn, None if r["resolves"] is None else int(r["resolves"])),
                 "images": images_dir,
@@ -422,6 +424,7 @@ def _parse_decide_entry(raw: dict[object, object], idx: int) -> _DecideEntry:
         resolves_key=_parse_resolves_key(raw.get("resolves_key"), f"{label}.resolves_key"),
         images=images_dir,
         decided_at=_opt_str(raw.get("decided_at"), f"{label}.decided_at"),
+        learned_on=_opt_str(raw.get("learned_on"), f"{label}.learned_on"),
     )
 
 
@@ -543,6 +546,7 @@ def _matches_entry_identically(
         and _norm_geom(existing.geometry) == _norm_geom(entry.geometry)
         and _keys_signature(existing_keys) == _keys_signature(entry.keys)
         and existing.resolves == resolves_id
+        and entry.learned_on in (None, existing.learned_on)
         and (existing.subject, existing.origin, existing.tags) == (entry.subject, entry.origin, entry.tags)
         and existing.images == entry.images
         and (entry.decided_at is None or existing.decided_at == entry.decided_at)
@@ -579,6 +583,7 @@ def _try_in_place_update(
         and _norm_geom(existing.geometry) == _norm_geom(entry.geometry)
         and _keys_signature(existing_keys) == _keys_signature(entry.keys)
         and existing.resolves == resolves_id
+        and entry.learned_on in (None, existing.learned_on)
     )
     if not same_struct:
         return False
@@ -678,6 +683,7 @@ def _apply_one_decide(
         resolves=resolves_id,
         images=entry.images,
         geometry=entry.geometry,
+        learned_on=entry.learned_on,
     )
     res = decision_store.upsert(conn, write, act_id=act_id, supersede=True)
     if res.decision_id is None:

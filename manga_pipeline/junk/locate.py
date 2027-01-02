@@ -22,7 +22,7 @@ import numpy as np
 from numpy.typing import NDArray
 from PIL import Image, ImageDraw
 
-from manga_pipeline import config, db, errors, images, rework, strip, workflow
+from manga_pipeline import config, db, errors, images, library_copy, rework, strip, workflow
 from manga_pipeline.convert import plan
 from manga_pipeline.junk import (
     auto_rules,
@@ -94,6 +94,7 @@ class _File(NamedTuple):
     undoable: bool
     removed_by_page: Mapping[int, Sequence[tuple[int, int]]]
     greys: list[NDArray[np.uint8]]  # its pages as `_grey` gives them, filled at the first picture search
+    limit: str | None  # the only copy whose templates apply to it; None: all do
 
 
 class _Read(NamedTuple):
@@ -127,7 +128,7 @@ class _Region(NamedTuple):
 
 
 class _CoverageCtx(NamedTuple):
-    """Active search templates per series and per-file cache of applicable page regions."""
+    """Search templates per series that apply to 1 file, and its cache of applicable page regions."""
 
     templates_by_key: Mapping[str, tuple[decision_store.SearchTemplate, ...]]
     cache: dict[tuple[str, int], tuple[_Region, ...] | None]  # None: the template search failed on the page
@@ -358,7 +359,8 @@ def _draw(page: Image.Image, box: Box, dest: Path) -> None:
 def _open(cfg: config.Config, conn: db.Connection, file_id: int, work: Path) -> _File | str:
     """Cut a published file into units as the junk stage does; the reason when it cannot be."""
     row = conn.execute(
-        """SELECT id, series_id, original, library_path, junk_dossier, origin, joined_parts, source_name
+        """SELECT id, series_id, original, library_path, junk_dossier, origin, joined_parts, source_name,
+            source, identity, replaced
         FROM published_file WHERE id = %s AND state = 'confirmed'""",
         (file_id,),
     ).fetchone()
@@ -397,7 +399,7 @@ def _open(cfg: config.Config, conn: db.Connection, file_id: int, work: Path) -> 
         if errors.is_share_error(e):
             raise
         return f"a page cannot be decoded: {type(e).__name__}"
-    return _File(seg, pages.indexes, from_original, undoable, removed_by_page, [])
+    return _File(seg, pages.indexes, from_original, undoable, removed_by_page, [], library_copy.file_copy_limit(row))
 
 
 def _read(cfg: config.Config, cv: canvas.Canvas, rows: strip.Rows) -> _Read:
@@ -641,15 +643,19 @@ def locate(
     for sk in {items[i].series_key for positions in by_file.values() for i in positions}:
         templates_by_key[sk] = tuple(decision_store.search_templates(conn, sk).values())
     for file_id, positions in by_file.items():
-        cov_ctx = _CoverageCtx(templates_by_key, {})
         try:
             file = _open(cfg, conn, file_id, work)
+            if isinstance(file, str):
+                for i in positions:
+                    out[i] = _not_found(file)
+                continue
+            usable = {
+                sk: tuple(t for t in templates if decision_store.applies(t.decision, file.limit))
+                for sk, templates in templates_by_key.items()
+            }
+            cov_ctx = _CoverageCtx(usable, {})
             for i in positions:
-                out[i] = (
-                    _not_found(file)
-                    if isinstance(file, str)
-                    else _find(cfg, file, items[i], dest / f"place-{i + 1}", cov_ctx)
-                )
+                out[i] = _find(cfg, file, items[i], dest / f"place-{i + 1}", cov_ctx)
         finally:
             shutil.rmtree(work / "x", ignore_errors=True)
     for i, found in enumerate(out, 1):

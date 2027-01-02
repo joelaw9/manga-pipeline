@@ -31,7 +31,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw
 
-from manga_pipeline import archive, config, db, errors, images, inpaint, rework, strip, workflow
+from manga_pipeline import archive, config, db, errors, images, inpaint, library_copy, rework, strip, workflow
 from manga_pipeline.junk import badges, decision_store, geometry_cmd, outcome, resolver_store
 from manga_pipeline.replies import Json
 
@@ -163,9 +163,10 @@ def command_text(args: BlankArgs) -> str:
 
 
 class _Inputs(NamedTuple):
-    """What a call reads from the database: target, series key, layout, paint templates, state, pub_fallback.
+    """What a call reads from the database: target, series key, layout, paint templates, state, files, pub_fallback.
 
-    paints: the series' active paint templates, in template-id order as a scan searches them.
+    paints: the series' active paint templates, in template-id order as a scan searches them. files: its confirmed
+    published files.
     """
 
     chapter: db.Row
@@ -173,6 +174,7 @@ class _Inputs(NamedTuple):
     layout: str
     paints: dict[str, decision_store.SearchTemplate]
     state: Json
+    files: list[db.Row]
     pub_fallback: db.Row | None = None
 
 
@@ -208,18 +210,19 @@ def _inputs(conn: db.Connection, args: BlankArgs) -> _Inputs:
     _check_resolver_args(conn, args)
     all_tpls = decision_store.search_templates(conn, key)
     paints = {tid: t for tid, t in sorted(all_tpls.items()) if t.kind == "paint"}
-    return _Inputs(target, key, layout, paints, state(conn, key), pub_fallback)
+    files = library_copy.confirmed_files(conn, target["series_id"])
+    return _Inputs(target, key, layout, paints, state(conn, key), files, pub_fallback)
 
 
-def _download(cfg: config.Config, target: db.Row, pub_fallback: db.Row | None, *, is_file: bool) -> Path:
+def _download(cfg: config.Config, inp: _Inputs, *, is_file: bool) -> geometry_cmd.TargetArchive:
     """Return the target's CBZ here (download, retention, or published file); Refused when none is usable."""
     with workflow.share_errors():
-        path = geometry_cmd.resolve_target_cbz(cfg, target, pub_fallback, is_file=is_file)
-    if path is None:
-        label = geometry_cmd.target_label(int(target["id"]), is_file=is_file)
+        opened = geometry_cmd.target_archive(cfg, inp.chapter, inp.pub_fallback, inp.files, is_file=is_file)
+    if opened is None:
+        label = geometry_cmd.target_label(int(inp.chapter["id"]), is_file=is_file)
         msg = f"{label}: no usable download, retention original, or published file found"
         raise workflow.Refused(msg)
-    return path
+    return opened
 
 
 class _Pages(NamedTuple):
@@ -231,12 +234,12 @@ class _Pages(NamedTuple):
     laid: list[strip.LaidPage]
 
 
-def _pages(cfg: config.Config, target: db.Row, pub_fallback: db.Row | None, *, is_file: bool) -> tuple[Path, _Pages]:
-    """Return `(cbz_path, _Pages)` for the target's content pages; Refused when unreadable."""
-    label = geometry_cmd.target_label(int(target["id"]), is_file=is_file)
-    path = _download(cfg, target, pub_fallback, is_file=is_file)
+def _pages(cfg: config.Config, inp: _Inputs, *, is_file: bool) -> tuple[geometry_cmd.TargetArchive, _Pages]:
+    """Return the target's archive and its content pages; Refused when unreadable."""
+    label = geometry_cmd.target_label(int(inp.chapter["id"]), is_file=is_file)
+    opened = _download(cfg, inp, is_file=is_file)
     try:
-        with zipfile.ZipFile(path) as z:
+        with zipfile.ZipFile(opened.cbz) as z:
             names = archive.archive_pages(z.namelist())
             content = strip.content_indexes(names)
             raws = [z.read(names[i]) for i in content]
@@ -250,7 +253,7 @@ def _pages(cfg: config.Config, target: db.Row, pub_fallback: db.Row | None, *, i
         msg = f"{label}: it has no content page"
         raise workflow.Refused(msg)
     width, laid, _ = strip.strip_layout(sizes)
-    return path, _Pages(content, raws, width, laid)
+    return opened, _Pages(content, raws, width, laid)
 
 
 def _on_page(args: BlankArgs, pages: _Pages) -> tuple[int, images.Box, Points]:
@@ -293,13 +296,14 @@ class _Proposed(NamedTuple):
     """A proposed badge among the series' paint templates, as a scan lists them once it is recorded.
 
     listed: all their badges and the proposed one, in template-id order; place: its index there; infill: whether it
-    infills on art.
+    infills on art. series: every paint template of the series; those that do not apply to the copy are not listed.
     """
 
     badge: badges.Badge
     listed: list[badges.Badge]
     place: int
     infill: bool
+    series: Sequence[decision_store.SearchTemplate]
 
 
 class _Plan(NamedTuple):
@@ -313,6 +317,8 @@ class _Plan(NamedTuple):
     points: Points
     found: list[badges.Finds]
     digest: str
+    learned_on: str
+    limit: str | None
     summary: geometry_cmd.CheckSummary | None = None
 
 
@@ -402,12 +408,15 @@ def _pick_own_match(
     raise workflow.Refused(msg)
 
 
-def _proposed(badge: badges.Badge, held: Sequence[decision_store.SearchTemplate], *, infill: bool) -> _Proposed:
-    """Return the proposed badge among `held` (in template-id order)."""
+def _proposed(
+    badge: badges.Badge, series: Sequence[decision_store.SearchTemplate], *, infill: bool, limit: str | None = None
+) -> _Proposed:
+    """Return the proposed badge among those of `series` (in template-id order) that apply to a copy's `limit`."""
+    held = [t for t in series if decision_store.applies(t.decision, limit)]
     new_id = decision_store.search_template_id(badges.search_key(badge))
     place = sum(t.template_id < new_id for t in held)
     listed = [t.badge for t in held]
-    return _Proposed(badge, [*listed[:place], badge, *listed[place:]], place, infill)
+    return _Proposed(badge, [*listed[:place], badge, *listed[place:]], place, infill, series)
 
 
 def _won(rgb: np.ndarray, new: _Proposed, width: int) -> badges.Finds:
@@ -592,23 +601,26 @@ def _scan_one_paint_cbz(
     return geometry_cmd.Scan(hits, rejected), look
 
 
+def _in_file(new: _Proposed, files: geometry_cmd.SeriesFiles, label: str) -> _Proposed:
+    """Return the proposed badge among the templates that apply to the file `label` names."""
+    return _proposed(new.badge, new.series, infill=new.infill, limit=files.limits[label])
+
+
 def _run_paint_check(
     cfg: config.Config,
-    open_rows: Sequence[db.Row],
-    pub_rows: Sequence[db.Row],
+    files: geometry_cmd.SeriesFiles,
     new: _Proposed,
 ) -> geometry_cmd.CheckSummary:
-    def _scan(_label: str, cbz: Path) -> geometry_cmd.Scan | None:
-        res = _scan_one_paint_cbz(cbz, new)
+    def _scan(label: str, cbz: Path) -> geometry_cmd.Scan | None:
+        res = _scan_one_paint_cbz(cbz, _in_file(new, files, label))
         return None if res is None else res[0]
 
-    return geometry_cmd.scan_series_cbzs(cfg, open_rows, pub_rows, _scan)
+    return geometry_cmd.scan_series_cbzs(cfg, files.open_rows, files.pub_rows, _scan)
 
 
 def _run_resolve_paint_check(
     cfg: config.Config,
-    open_rows: Sequence[db.Row],
-    pub_rows: Sequence[db.Row],
+    files: geometry_cmd.SeriesFiles,
     new: _Proposed,
     own_label: str,
 ) -> tuple[geometry_cmd.CheckSummary, list[PaintLook]]:
@@ -617,7 +629,7 @@ def _run_resolve_paint_check(
     lock = threading.Lock()
 
     def _scan(label: str, cbz: Path) -> geometry_cmd.Scan | None:
-        res = _scan_one_paint_cbz(cbz, new, label=label, collect_look=label != own_label)
+        res = _scan_one_paint_cbz(cbz, _in_file(new, files, label), label=label, collect_look=label != own_label)
         if res is None:
             return None
         scan, look = res
@@ -626,7 +638,7 @@ def _run_resolve_paint_check(
                 looks_by_label[label] = look
         return scan
 
-    summary = geometry_cmd.scan_series_cbzs(cfg, open_rows, pub_rows, _scan)
+    summary = geometry_cmd.scan_series_cbzs(cfg, files.open_rows, files.pub_rows, _scan)
     flagged_looks = [lk for lk in looks_by_label.values() if lk.flagged_count > 0]
     if flagged_looks:
         looks = sorted(
@@ -691,9 +703,6 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
     label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
     with db.read_only_snapshot(cfg) as conn:
         inp = _inputs(conn, args)
-        open_rows, pub_rows = (
-            geometry_cmd.load_series_chapters(conn, inp.chapter["series_id"]) if run_check else ([], [])
-        )
         db_digest: str | None = (
             str(inp.chapter["content_digest"]) if (not args.is_file and inp.chapter["content_digest"]) else None
         )
@@ -704,9 +713,13 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
             ).fetchone()
             if drow is not None and drow[0]:
                 db_digest = str(drow[0])
-    cbz_path, pages = _pages(cfg, inp.chapter, inp.pub_fallback, is_file=args.is_file)
+    opened, pages = _pages(cfg, inp, is_file=args.is_file)
+    series = list(inp.paints.values())
+    inp = inp._replace(
+        paints={tid: t for tid, t in inp.paints.items() if decision_store.applies(t.decision, opened.limit)}
+    )
     with workflow.share_errors():
-        content_digest = db_digest if db_digest is not None else (archive.pages_digest(cbz_path) or "")
+        content_digest = db_digest if db_digest is not None else (archive.pages_digest(opened.cbz) or "")
     n, box, points = _on_page(args, pages)
     rgb = geometry_cmd.decode_page(label, pages.raws[n])
     try:
@@ -722,16 +735,20 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
     if badge.exact:
         _check_exact_scope(args, inp.key)
         _check_undoable(cfg, [] if inp.pub_fallback is None else [inp.pub_fallback])
-    new = _proposed(badge, list(inp.paints.values()), infill=args.infill)
+    new = _proposed(badge, series, infill=args.infill, limit=opened.limit)
     _check_paint_overlap(args, inp, rgb, new, own)
     found = geometry_cmd.in_threads(
         cfg, lambda raw: _won(geometry_cmd.decode_page(label, raw), new, pages.width), pages.raws
     )
-    summary = _run_paint_check(cfg, open_rows, pub_rows, new) if run_check else None
+    summary = (
+        _run_paint_check(cfg, geometry_cmd.load_series_chapters(cfg, inp.chapter["series_id"], opened.copy), new)
+        if run_check
+        else None
+    )
     form = _plan_form(args, pages.indexes[n], box, points, badge)
     value: Json = [form, inp.state, [args.chapter, content_digest]]
     digest = hashlib.sha256(json.dumps(value, separators=(",", ":")).encode()).hexdigest()[: geometry_cmd.DIGEST_HEX]
-    return _Plan(inp, new, rgb, pages.indexes[n], box, points, found, digest, summary), pages
+    return _Plan(inp, new, rgb, pages.indexes[n], box, points, found, digest, opened.copy, opened.limit, summary), pages
 
 
 def _draw_mask_outline(
@@ -1234,6 +1251,8 @@ def _meta(args: BlankArgs, plan: _Plan) -> geometry_cmd.ProposalMeta:
         inp.chapter,
         plan.digest,
         args.resolves,
+        plan.learned_on,
+        plan.limit,
     )
 
 
@@ -1290,7 +1309,7 @@ def record(cfg: config.Config, conn: db.Connection, args: BlankArgs, given: str)
         cfg,
         _meta(args, plan),
         given,
-        lambda open_rows, pub_rows: _run_paint_check(cfg, open_rows, pub_rows, plan.new),
+        lambda files: _run_paint_check(cfg, files, plan.new),
     )
     return _write_blank(cfg, conn, args, _WriteCtx(plan, pages, matched))
 
@@ -1343,9 +1362,8 @@ def _confirm_full_blank(
     plan: _Plan,
     pages: _Pages,
 ) -> tuple[int, list[str]]:
-    with db.read_only_snapshot(cfg) as ro:
-        open_rows, pub_rows = geometry_cmd.load_series_chapters(ro, plan.inputs.chapter["series_id"])
-    summary = _run_paint_check(cfg, open_rows, pub_rows, plan.new)
+    files = geometry_cmd.load_series_chapters(cfg, plan.inputs.chapter["series_id"], plan.learned_on)
+    summary = _run_paint_check(cfg, files, plan.new)
     return _write_blank(cfg, conn, args, _WriteCtx(plan._replace(summary=summary), pages, summary.matched_pub_ids))
 
 
@@ -1356,14 +1374,14 @@ def _confirm_cached_blank(
     state_ctx: tuple[_Plan, _Pages, geometry_cmd.ProposalCache],
 ) -> tuple[int, list[str]]:
     plan, pages, cached = state_ctx
-    delta = geometry_cmd.delta_series_rows(cfg, int(plan.inputs.chapter["series_id"]), cached)
+    delta = geometry_cmd.delta_series_rows(cfg, int(plan.inputs.chapter["series_id"]), plan.learned_on, cached)
     if delta is None:
         return _confirm_full_blank(cfg, conn, args, plan, pages)
-    delta_open, delta_pub, current_pub_ids = delta
+    files, current_pub_ids = delta
     delta_checked = 0
     delta_matched: set[int] = set()
-    if delta_open or delta_pub:
-        delta_summary = _run_paint_check(cfg, delta_open, delta_pub, plan.new)
+    if files.open_rows or files.pub_rows:
+        delta_summary = _run_paint_check(cfg, files, plan.new)
         delta_checked = delta_summary.open_checked + delta_summary.pub_checked
         delta_matched = set(delta_summary.matched_pub_ids)
         plan = plan._replace(summary=delta_summary)
@@ -1412,10 +1430,9 @@ def _apply_previewed(
         geometry_cmd.clear_resolve_markers(marker, shown, cache_file)
         return act, out
     if marker.is_file():
-        with db.read_only_snapshot(cfg) as ro:
-            open_rows, pub_rows = geometry_cmd.load_series_chapters(ro, plan.inputs.chapter["series_id"])
+        files = geometry_cmd.load_series_chapters(cfg, plan.inputs.chapter["series_id"], plan.learned_on)
         own_label = geometry_cmd.scan_label(args.chapter, is_file=args.is_file)
-        summary, looks = _run_resolve_paint_check(cfg, open_rows, pub_rows, plan.new, own_label)
+        summary, looks = _run_resolve_paint_check(cfg, files, plan.new, own_label)
         _check_matched_undoable(cfg, plan.new.badge, summary.matched_pub_ids)
         if looks:
             other_paths = _save_resolve_other_sheets(cfg, args, plan.page, looks)

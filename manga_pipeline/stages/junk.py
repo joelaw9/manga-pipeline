@@ -82,8 +82,10 @@ class Finished:
     claim_dir: Path | None = None
 
 
-def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES | Finished:
+def run(ctx: workflow.Context, chapter: db.Row, copy: str | None = None) -> workflow.OUTCOMES | Finished:
     """Scan the chapter (Pass 1), or decide it from its current `scan` row (Pass 2).
+
+    copy: a replacement copy (`library_copy.copy_limit`), which only the search templates learned on it apply to.
 
     Non-junk checks live in `chapter_checks`. A chapter with no content digest fails fast before scanning or deciding.
     """
@@ -107,8 +109,8 @@ def run(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES | Finished:
     if is_current:
         scan_row = scan_store.load_scan(ctx.conn, chapter["id"])
         if scan_row is not None:
-            return _decide_pass(ctx, chapter, series, _DecideInput(key, scan_row, emb_ver, synced_layout))
-    return _scan_pass(ctx, chapter, series, _ScanInput(key, emb_ver, synced_layout))
+            return _decide_pass(ctx, chapter, series, _DecideInput(key, copy, scan_row, emb_ver, synced_layout))
+    return _scan_pass(ctx, chapter, series, _ScanInput(key, copy, emb_ver, synced_layout))
 
 
 def want_clip_sha(cfg: config.Config) -> str:
@@ -741,6 +743,7 @@ def run_options(cfg: config.Config, conn: db.Connection, rcfg: RunConfig, *, wit
 
 class _ScanInput(NamedTuple):
     key: str
+    copy: str | None
     emb_ver: str | None
     override_layout: str | None
 
@@ -824,7 +827,7 @@ def scan_pages(
 
 def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _ScanInput) -> workflow.OUTCOMES:
     """Pass 1 (scan-only): segment, run `runner.scan_chapter`, cache base-unit evidence in `scan`, return `Ready`."""
-    key, emb_ver, override_layout = inp
+    key, copy, emb_ver, override_layout = inp
     work = _scratch(ctx, chapter)
     pages_dir = work / "pages"
     try:
@@ -836,7 +839,7 @@ def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _Sca
         except volumes.VolumeError as e:
             return workflow.NeedsHuman(str(e), record=lambda conn: _delete_open_scans(conn, chapter["id"]))
         aspects = (_aspects(ctx, series, pages.sizes) or None) if layout == "pages" else None
-        decisions = decision_store.Decisions(ctx.conn, key)
+        decisions = decision_store.Decisions(ctx.conn, key, copy)
         rcfg = RunConfig(chapter, key, aspects, emb_ver)
         opts = run_options(ctx.cfg, ctx.conn, rcfg, with_semantic=False)
         templates = list(decisions.search_templates().values())
@@ -1268,6 +1271,7 @@ def _decide_outcome(
 
 class _DecideInput(NamedTuple):
     key: str
+    copy: str | None
     scan_row: scan_store.ScanRow
     emb_ver: str | None
     override_layout: str | None
@@ -1340,13 +1344,13 @@ def _decide_pass(
     ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _DecideInput
 ) -> workflow.OUTCOMES | Finished:
     """Pass 2: deserialize cached segment, search active templates fresh, run `runner.run_chapter`."""
-    key, scan_row, emb_ver, override_layout = inp
+    key, copy, scan_row, emb_ver, override_layout = inp
     layout = scan_row.layout
     aspects = (plan.series_layout(ctx.conn, series["id"]).page_aspect or None) if layout == "pages" else None
     stored_aspects = scan_row.document.get("aspects") or None
     if layout == "pages" and aspects != stored_aspects:
         # Series page_aspect changed since Pass 1 (e.g. a sibling's Pass 1 updated it): rescan so unit IDs align.
-        return _scan_pass(ctx, chapter, series, _ScanInput(key, emb_ver, override_layout))
+        return _scan_pass(ctx, chapter, series, _ScanInput(key, copy, emb_ver, override_layout))
     work = _scratch(ctx, chapter)
     pages_dir = work / "pages"
     keep_claim_dir = False
@@ -1356,7 +1360,7 @@ def _decide_pass(
         rcfg = RunConfig(chapter, key, aspects, emb_ver)
         opts = run_options(ctx.cfg, ctx.conn, rcfg, with_semantic=True)
         # After `opts`, whose `decided_at` the dossier keeps: `reach` looks back for the decisions stored since then.
-        decisions = decision_store.Decisions(ctx.conn, key)
+        decisions = decision_store.Decisions(ctx.conn, key, copy)
         seg, res = decide_pages(scan_row, pages, decisions, opts)
         outcome = _decide_outcome(ctx, chapter, _DecideTarget(key, scan_row, work.parent, seg), res)
         keep_claim_dir = (isinstance(outcome, Finished) and outcome.claim_dir is not None) or (
@@ -1463,11 +1467,12 @@ class PredictTarget(NamedTuple):
     scan_row: scan_store.ScanRow
     known: Mapping[int, images.KnownPage]
     work: Path
+    copy: str | None = None  # `library_copy.copy_limit`
 
 
 def predict_scan(cfg: config.Config, conn: db.Connection, target: PredictTarget) -> runner.RunResult:
     """Run `runner.run_chapter(..., write_nothing=True)` from a stored `scan` row without writing DB or share files."""
-    chapter, series, scan_row, known, work = target
+    chapter, series, scan_row, known, work, copy = target
     layout = scan_row.layout
     aspects = (plan.series_layout(conn, series["id"]).page_aspect or None) if layout == "pages" else None
     if layout == "pages" and aspects != (scan_row.document.get("aspects") or None):
@@ -1478,7 +1483,7 @@ def predict_scan(cfg: config.Config, conn: db.Connection, target: PredictTarget)
     try:
         cbz, use_known = _chapter_source(cfg, conn, chapter, known)
         paths, names, sizes, _ = extract(cbz, use_known, pages_dir, measure=not workflow.is_rework(chapter))
-        decisions = decision_store.Decisions(conn, key)
+        decisions = decision_store.Decisions(conn, key, copy)
         seg, scan_obj = _load_cached_scan(_CachedScanInput(scan_row, paths, names, sizes, aspects, decisions))
         semantic_fn = _semantic_fn(cfg, conn, key) if scan_row.embedding_version else None
         opts = runner.RunOptions(

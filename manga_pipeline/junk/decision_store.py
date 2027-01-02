@@ -122,6 +122,7 @@ class DecisionRow(NamedTuple):
     active: bool
     geometry: str | None
     agreeing: tuple[int, ...] = ()
+    learned_on: str | None = None  # the copy a search template was made on (`library_copy.copy_of`), None when unknown
 
 
 class DecisionMatch(NamedTuple):
@@ -149,6 +150,7 @@ class DecisionWrite(NamedTuple):
     resolves: int | None = None
     images: str | None = None
     geometry: str | None = None
+    learned_on: str | None = None
 
 
 class UpsertResult(NamedTuple):
@@ -375,13 +377,19 @@ def _row_from_db(raw: db.Row) -> DecisionRow:
         superseded_by=None if raw[13] is None else int(raw[13]),
         active=bool(raw[14]),
         geometry=None if raw[15] is None else str(raw[15]),
+        learned_on=None if raw[16] is None else str(raw[16]),
     )
 
 
 _DECISION_COLS = (
     "id, series_key, nature, determiner, subject, origin, tags, command, found_by,"
-    " resolves, images, decided_at, retired_by, superseded_by, active, geometry"
+    " resolves, images, decided_at, retired_by, superseded_by, active, geometry, learned_on"
 )
+
+
+def applies(row: DecisionRow, copy: str | None) -> bool:
+    """Return whether a search template applies to a copy (`library_copy.copy_limit`; None: every template does)."""
+    return copy is None or row.learned_on == copy
 
 
 class _UnsureKey(NamedTuple):
@@ -504,12 +512,15 @@ class Index:
         """Return active own-series `spot` template decisions."""
         return self._own_spots.get(series_key, [])
 
-    def search_templates(self, series_key: str) -> dict[str, SearchTemplate]:
-        """Return active own-series `search` templates keyed by `template_id`, parsed at the first call for a series."""
+    def search_templates(self, series_key: str, copy: str | None = None) -> dict[str, SearchTemplate]:
+        """Return active own-series `search` templates keyed by `template_id`, parsed at the first call for a series.
+
+        copy: a replacement copy, which only the templates learned on it apply to; None: all of them.
+        """
         if series_key not in self._own_search:
             parsed = [parse_search_template(row, key) for row, key in self._search_keys.get(series_key, [])]
             self._own_search[series_key] = {t.template_id: t for t in parsed}
-        return dict(self._own_search[series_key])
+        return {tid: t for tid, t in self._own_search[series_key].items() if applies(t.decision, copy)}
 
     def binned_sigs(self, tiles: int, aspect: float) -> list[BinnedSig]:
         """Return binned signature entries matching `tiles` in `aspect`'s bin and neighbours."""
@@ -682,22 +693,27 @@ def _qualify_sig_agreement(
 class Decisions:
     """Lookup facade over 1 series' own decisions, unanimous agreement, and `near` matches."""
 
-    def __init__(self, conn: db.Connection, series_key: str) -> None:
-        """Build `Decisions` for `series_key` from the version-cached store index."""
+    def __init__(self, conn: db.Connection, series_key: str, copy: str | None = None) -> None:
+        """Build `Decisions` for `series_key` from the version-cached store index.
+
+        copy: a replacement copy, which only the search templates learned on it apply to; None: all of them.
+        """
         self.series_key = series_key
+        self._copy = copy
         self._index = index(conn)
 
     @classmethod
-    def of_index(cls, idx: Index, series_key: str) -> "Decisions":
-        """Build `Decisions` for `series_key` over an already-loaded `Index`."""
+    def of_index(cls, idx: Index, series_key: str, copy: str | None = None) -> "Decisions":
+        """Build `Decisions` for `series_key` (and `copy`, as `__init__` takes it) over an already-loaded `Index`."""
         self = cls.__new__(cls)
         self.series_key = series_key
+        self._copy = copy
         self._index = idx
         return self
 
     def search_templates(self) -> dict[str, SearchTemplate]:
-        """Return active `found_by='search'` templates for this series keyed by `template_id`."""
-        return self._index.search_templates(self.series_key)
+        """Return the active `found_by='search'` templates that apply to this copy, keyed by `template_id`."""
+        return self._index.search_templates(self.series_key, self._copy)
 
     def row_by_id(self, decision_id: int) -> DecisionRow | None:
         """Return an active `DecisionRow` from this index by id, or None."""
@@ -1048,8 +1064,8 @@ def _insert_decision_row(conn: db.Connection, w: DecisionWrite, tags: tuple[str,
             conn,
             """INSERT INTO decision
                 (series_key, nature, determiner, subject, origin, tags, command, found_by,
-                 resolves, images, decided_at, written_by, geometry)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 resolves, images, decided_at, written_by, geometry, learned_on)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING id""",
             (
                 w.series_key,
@@ -1065,6 +1081,7 @@ def _insert_decision_row(conn: db.Connection, w: DecisionWrite, tags: tuple[str,
                 w.decided_at,
                 act_id,
                 w.geometry,
+                w.learned_on,
             ),
         )[0]
     )
@@ -1284,8 +1301,8 @@ def set_infill(conn: db.Connection, decision_id: int, *, on: bool, act_id: int) 
             conn,
             """INSERT INTO decision
                 (series_key, nature, determiner, subject, origin, tags, command, found_by,
-                 resolves, images, decided_at, written_by, geometry)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 resolves, images, decided_at, written_by, geometry, learned_on)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING id""",
             (
                 old.series_key,
@@ -1301,6 +1318,7 @@ def set_infill(conn: db.Connection, decision_id: int, *, on: bool, act_id: int) 
                 old.decided_at,
                 act_id,
                 new_geometry,
+                old.learned_on,
             ),
         )[0]
     )
@@ -1336,8 +1354,8 @@ def set_no_train(conn: db.Connection, decision_id: int, *, on: bool, act_id: int
             conn,
             """INSERT INTO decision
                 (series_key, nature, determiner, subject, origin, tags, command, found_by,
-                 resolves, images, decided_at, written_by, geometry)
-            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                 resolves, images, decided_at, written_by, geometry, learned_on)
+            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
             RETURNING id""",
             (
                 old.series_key,
@@ -1353,6 +1371,7 @@ def set_no_train(conn: db.Connection, decision_id: int, *, on: bool, act_id: int
                 old.decided_at,
                 act_id,
                 old.geometry,
+                old.learned_on,
             ),
         )[0]
     )
@@ -1499,8 +1518,10 @@ def ml_retired_matching(conn: db.Connection, series_key: str, sig: images.Signat
     )
 
 
-def search_templates(conn: db.Connection, series_key: str) -> dict[str, SearchTemplate]:
+def search_templates(conn: db.Connection, series_key: str, copy: str | None = None) -> dict[str, SearchTemplate]:
     """Return active `found_by='search'` templates for `series_key` keyed by `template_id`, in decision order.
+
+    copy: a replacement copy, which only the templates learned on it apply to; None: all of them.
 
     Builds an `Index` of this series' template decisions alone; `index` reads every series' decisions.
     """
@@ -1513,7 +1534,7 @@ def search_templates(conn: db.Connection, series_key: str) -> dict[str, SearchTe
         (series_key,),
     ).fetchall()
     key_rows = [(int(r["id"]), "template", str(r["key_value"]), None) for r in rows]
-    return index_of(map(_row_from_db, rows), key_rows).search_templates(series_key)
+    return index_of(map(_row_from_db, rows), key_rows).search_templates(series_key, copy)
 
 
 class EmbeddingBank(NamedTuple):

@@ -445,7 +445,7 @@ def test_exact_template_key_collision_with_cut_refuses_cleanly(site):
     decided_root = config.abs_path(site.cfg["paths"]["candidates"]) / question_store.DECIDED
     before_dirs = set(decided_root.iterdir()) if decided_root.exists() else set()
     with closing(db.connect(site.cfg)) as conn:
-        with pytest.raises(workflow.Refused, match=f"decision {cut_id} already owns this exact template key"):
+        with pytest.raises(workflow.Refused, match=f"decision {cut_id} already owns this exact template key$"):
             blank.record(site.cfg, conn, args, digest)
         assert db.one_row(conn, "SELECT count(*) FROM act")[0] == 1, "no orphan act committed"
     after_dirs = set(decided_root.iterdir()) if decided_root.exists() else set()
