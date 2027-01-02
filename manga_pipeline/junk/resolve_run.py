@@ -37,7 +37,7 @@ log = logging.getLogger(__name__)
 
 PROMPT = Path(__file__).with_name("resolve_prompt.md")
 SCRATCH = "junk-resolve"
-OWNER = "junk-resolve"
+OWNER = resolver_store.OWNER
 _clock = time.monotonic  # drain budget clock (a test patches it)
 BASH_TIMEOUT_MS = "1800000"  # 30 min foreground Bash limit; prevents 120s auto-backgrounding
 
@@ -356,7 +356,12 @@ def _record_covered(
     return recorded, skipped_stale
 
 
-def _run_session(cfg: config.Config, conn: db.Connection, session: _SessionCtx) -> _SessionResult:
+def _run_session(
+    cfg: config.Config,
+    conn: db.Connection,
+    session: _SessionCtx,
+    hb: workflow.Heartbeat,
+) -> _SessionResult:
     items, folder, resolve_id, resolve_dir = session
     resolve_dir.mkdir(parents=True, exist_ok=True)
     # Keep redacted child YAML in parent `folder` so Read(<resolve_dir>/**) sees only sheets, pictures & scope.json.
@@ -368,7 +373,9 @@ def _run_session(cfg: config.Config, conn: db.Connection, session: _SessionCtx) 
         return _SessionResult(f"error: {e}", unreachable=False, scope_items=())
     try:
         t0 = time.perf_counter()
+        hb.beat()
         places = locate.locate(cfg, conn, items, folder, resolve_dir)
+        hb.beat()
     except workflow.Unreachable as e:
         log.warning("junk resolve: unreachable (%s), session ended", e)
         return _SessionResult(f"unreachable: {e.service}", unreachable=True, scope_items=())
@@ -414,6 +421,8 @@ def _run_session(cfg: config.Config, conn: db.Connection, session: _SessionCtx) 
         folder,
         resolve_dir,
         timeout_s=cfg["junk"]["resolve_timeout_minutes"] * 60,
+        on_progress=hb.beat,
+        check_alive=review_run.check_conn_alive(conn),
     )
     outcome = review_run.launch(call)
     return _SessionResult(outcome.status, unreachable=False, scope_items=scope_items, had_stale=had_stale)
@@ -424,17 +433,16 @@ def _run_one_batch(
     conn: db.Connection,
     folder: Path,
     items: Sequence[resolver_store.WorklistItem],
+    hb: workflow.Heartbeat,
 ) -> bool:
     """Run 1 session over `items`, updating meta and cleaning scratch; return whether the drain may continue."""
-    start = db.now(conn)
-    review_run.record_run_meta(conn, OWNER, [("last_start", start)], first_start=start)
     resolve_id = uuid.uuid4().hex
     resolve_dir = folder / resolve_id
     scope_items: tuple[resolver_store.ScopeItem, ...] = ()
     result, unreachable, had_stale, terminated, ok = "error: not run", False, False, False, False
     try:
         result, unreachable, scope_items, had_stale = _run_session(
-            cfg, conn, _SessionCtx(items, folder, resolve_id, resolve_dir)
+            cfg, conn, _SessionCtx(items, folder, resolve_id, resolve_dir), hb
         )
     except SystemExit:
         terminated = True
@@ -447,11 +455,37 @@ def _run_one_batch(
         if not terminated:
             if result.startswith("ok"):
                 _record_missing_attempts(conn, scope_items)
-            ok = review_run.record_session_end(conn, OWNER, result)
+            ok = review_run.record_session_end(conn, OWNER, result, write_end=False)
         log.info("junk resolve %s: %s; %d item(s)", resolve_id, "terminated" if terminated else result, len(items))
     if not unreachable and not ok:
         raise review_run.ReviewError(result)
     return not unreachable and not had_stale
+
+
+def _record_run_end(conn: db.Connection, hb: workflow.Heartbeat) -> None:
+    """Stamp `last_end` and `last_heartbeat` once when `run()` exits."""
+    with db.transaction(conn):
+        end = db.now(conn)
+        db.meta_set(conn, f"{OWNER}.last_end", end)
+        hb.in_tx(end)
+
+
+def _stop_after_batch(
+    conn: db.Connection,
+    *,
+    scheduled: bool,
+    sessions: int,
+    run_start: float,
+    budget_min: int,
+) -> bool:
+    """Log and return True if the drain should stop before starting another session."""
+    if scheduled and (since := pause.paused(conn)) is not None:
+        log.info("junk resolve: automation paused since %s: stopping after %d session(s)", since, sessions)
+        return True
+    if _clock() - run_start >= budget_min * 60:
+        log.info("junk resolve: run budget of %d min spent: stopping after %d session(s)", budget_min, sessions)
+        return True
+    return False
 
 
 def run(
@@ -469,35 +503,41 @@ def run(
         log.info("junk resolve: automation paused since %s: stopping before starting", since)
         return
     budget_min = cfg["junk"]["resolve_budget_minutes"]
-    budget_s = budget_min * 60
     run_start = _clock()
     folder = config.abs_path(cfg["paths"]["scratch"]) / SCRATCH
     shutil.rmtree(folder, ignore_errors=True)
     start = db.now(conn)
-    review_run.record_run_meta(conn, OWNER, [("last_start", start)], first_start=start)
+    hb = workflow.Heartbeat(conn, OWNER)
+    with db.transaction(conn):
+        db.meta_set(conn, f"{OWNER}.last_start", start)
+        db.meta_set_if_absent(conn, f"{OWNER}.first_start", start)
+        hb.in_tx(start)
     sessions = 0
-    while True:
-        if sessions > 0:
-            if scheduled and (since := pause.paused(conn)) is not None:
-                log.info("junk resolve: automation paused since %s: stopping after %d session(s)", since, sessions)
+    terminated = False
+    ended = False
+    try:
+        while True:
+            if sessions > 0 and _stop_after_batch(
+                conn, scheduled=scheduled, sessions=sessions, run_start=run_start, budget_min=budget_min
+            ):
                 return
-            if _clock() - run_start >= budget_s:
-                log.info(
-                    "junk resolve: run budget of %d min spent: stopping after %d session(s)",
-                    budget_min,
-                    sessions,
-                )
+            items = _select_batch(conn, cfg, series_keys)
+            if not items:
+                if sessions == 0:
+                    log.info("junk resolve: nothing on worklist")
+                    review_run.record_session_end(conn, OWNER, "ok: nothing to resolve")
+                    ended = True
+                else:
+                    log.info("junk resolve: worklist drained after %d session(s)", sessions)
                 return
-        items = _select_batch(conn, cfg, series_keys)
-        if not items:
-            if sessions == 0:
-                log.info("junk resolve: nothing on worklist")
-                review_run.record_session_end(conn, OWNER, "ok: nothing to resolve")
-            else:
-                log.info("junk resolve: worklist drained after %d session(s)", sessions)
-            return
-        keep_going = _run_one_batch(cfg, conn, folder, items)
-        sessions += 1
-        if not keep_going:
-            log.info("junk resolve: stopping drain after %d session(s)", sessions)
-            return
+            keep_going = _run_one_batch(cfg, conn, folder, items, hb)
+            sessions += 1
+            if not keep_going:
+                log.info("junk resolve: stopping drain after %d session(s)", sessions)
+                return
+    except SystemExit:
+        terminated = True
+        raise
+    finally:
+        if not terminated and not ended:
+            _record_run_end(conn, hb)

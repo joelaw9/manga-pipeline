@@ -8,7 +8,7 @@ import time
 import uuid
 import zipfile
 from collections.abc import Callable, Generator, Sequence
-from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
 from typing import Literal, NamedTuple
 
@@ -571,19 +571,32 @@ def summary_lines(summary: CheckSummary, *, rejected_label: str = "non-blank ski
     return lines
 
 
-def in_threads[T, R](cfg: config.Config, fn: Callable[[T], R], items: Sequence[T]) -> list[R]:
+def in_threads[T, R](
+    cfg: config.Config,
+    fn: Callable[[T], R],
+    items: Sequence[T],
+    *,
+    on_progress: Callable[[], object] | None = None,
+) -> list[R]:
     """Return `fn` of each item, in input order, run on `convert.workers` threads at once.
 
     Once a call fails (or the wait is interrupted), the calls not started are cancelled; the first failed item's error
-    is raised. OpenCV's own threads are off meanwhile: each worker's core is its own.
+    is raised. `on_progress`, when given, runs on the calling thread after each completed batch. OpenCV's own threads
+    are off meanwhile: each worker's core is its own.
     """
     own_threads = cv2.getNumThreads()
     cv2.setNumThreads(1)
     try:
         with ThreadPoolExecutor(cfg["convert"]["workers"]) as pool:
             futures = [pool.submit(fn, item) for item in items]
+            pending = set(futures)
             try:
-                wait(futures, return_when=FIRST_EXCEPTION)
+                while pending:
+                    done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                    if any(f.exception() is not None for f in done):
+                        break
+                    if on_progress is not None:
+                        on_progress()
             finally:
                 for f in futures:
                     f.cancel()
@@ -600,6 +613,8 @@ def scan_series_cbzs(
     open_rows: Sequence[db.Row],
     pub_rows: Sequence[db.Row],
     scan_one: Callable[[str, Path], Scan | None],
+    *,
+    on_progress: Callable[[], object] | None = None,
 ) -> CheckSummary:
     """Scan all open chapters and confirmed published files of a series via `scan_one`, several at once."""
 
@@ -618,6 +633,7 @@ def scan_series_cbzs(
             *((_chapter_cbz, False, row) for row in open_rows),
             *((published_cbz, True, row) for row in pub_rows),
         ],
+        on_progress=on_progress,
     )
     open_checked = open_hits = open_rejected = 0
     pub_checked = pub_hits = pub_rejected = 0

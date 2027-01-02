@@ -18,8 +18,9 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import uuid
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import timedelta
 from pathlib import Path, PurePath
 from typing import IO, Literal, NamedTuple, TypedDict
@@ -35,9 +36,11 @@ transcript = logging.getLogger("manga_pipeline.transcript")  # the transcript fi
 type Json = dict[str, Json] | list[Json] | str | int | float | bool | None
 
 STDERR_TAIL = 500  # max characters of Claude's stderr appended to an error result
+CLAUDE_POLL_S = 60.0  # max seconds between Claude poll wakes for progress/liveness checks
 PROMPT = Path(__file__).with_name("review_prompt.md")
 CHILD_CONFIG_VARIABLE = "MANGA_JUNK_CHILD_CONFIG"
 PATH_KEYS: tuple[tuple[Literal["logging"], Literal["dir"]], ...] = (("logging", "dir"),)
+_clock = time.monotonic  # Claude poll deadline clock (patched in tests)
 
 
 class ReviewError(errors.CommandError):
@@ -221,11 +224,29 @@ def record_run_meta(
             db.meta_delete(conn, f"{owner}.first_start")
 
 
-def record_session_end(conn: db.Connection, owner: str, result: str, *, ok: bool | None = None) -> bool:
-    """Record `last_end`, `last_result` (and `last_success` + clear `first_start` when ok); return `is_ok`."""
+def check_conn_alive(conn: db.Connection) -> Callable[[], None]:
+    """Return a lock-free liveness check so a terminated DB session interrupts silent Claude polls."""
+
+    def _check() -> None:
+        conn.execute("SELECT 1")
+
+    return _check
+
+
+def record_session_end(
+    conn: db.Connection,
+    owner: str,
+    result: str,
+    *,
+    ok: bool | None = None,
+    write_end: bool = True,
+) -> bool:
+    """Record `last_heartbeat`, `last_result` (optional `last_end`, and `last_success` when ok); return `is_ok`."""
     end = db.now(conn)
     is_ok = result.startswith("ok") if ok is None else ok
-    pairs = [("last_end", end), ("last_result", result)]
+    pairs = [("last_heartbeat", end), ("last_result", result)]
+    if write_end:
+        pairs.append(("last_end", end))
     if is_ok:
         pairs.append(("last_success", end))
     record_run_meta(conn, owner, pairs, clear_first_start=is_ok)
@@ -253,6 +274,8 @@ class Call(NamedTuple):
     out: Path
     cwd: Path
     timeout_s: int
+    on_progress: Callable[[], object] | None = None
+    check_alive: Callable[[], object] | None = None
 
 
 class Outcome(NamedTuple):
@@ -277,7 +300,13 @@ def _build_manifest(
     return "## Questions to review\n\n" + "\n".join(list_lines) + "\n\n## Question details\n\n" + "\n\n".join(details)
 
 
-def _run_session(cfg: config.Config, conn: db.Connection, folder: Path, review_id: str) -> tuple[str, bool, bool]:
+def _run_session(
+    cfg: config.Config,
+    conn: db.Connection,
+    folder: Path,
+    review_id: str,
+    hb: workflow.Heartbeat,
+) -> tuple[str, bool, bool]:
     """Build config, list questions, build manifest, and invoke Claude; returns `(result, ran, unreachable)`."""
     prefix, child_cfg = prepare_child_cli(cfg, folder, review_id)
     try:
@@ -296,7 +325,21 @@ def _run_session(cfg: config.Config, conn: db.Connection, folder: Path, review_i
         return f"unreachable: {e.service}", False, True
     cwd = config.abs_path(cfg["paths"]["candidates"])
     timeout_s = cfg["junk"]["review_timeout_minutes"] * 60
-    outcome = launch(Call(cmd, env, PROMPT, prefix, review_id, manifest, folder, cwd, timeout_s=timeout_s))
+    outcome = launch(
+        Call(
+            cmd,
+            env,
+            PROMPT,
+            prefix,
+            review_id,
+            manifest,
+            folder,
+            cwd,
+            timeout_s=timeout_s,
+            on_progress=hb.beat,
+            check_alive=check_conn_alive(conn),
+        )
+    )
     return outcome.status, outcome.ran, False
 
 
@@ -329,19 +372,30 @@ def _run_cleanup(cfg: config.Config, conn: db.Connection) -> bool:
             gone_q = question_store.cleanup(cfg, conn)
     except workflow.Unreachable as e:
         log.warning("junk review: unreachable (%s), review ended", e)
-        record_run_meta(conn, "junk-review", [("last_end", db.now(conn)), ("last_result", f"unreachable: {e.service}")])
+        stamp = db.now(conn)
+        record_run_meta(
+            conn,
+            "junk-review",
+            [("last_end", stamp), ("last_heartbeat", stamp), ("last_result", f"unreachable: {e.service}")],
+        )
         return False
     if gone_q:
         log.info("junk review: %d closed question(s) cleaned up", gone_q)
     return True
 
 
-def _sync_embeddings(cfg: config.Config, conn: db.Connection) -> None:
+def _sync_embeddings(cfg: config.Config, conn: db.Connection, hb: workflow.Heartbeat | None = None) -> None:
     """Best-effort embedding sync for active non-ML `decided/` images (matches `ML_MODEL_SOFT`)."""
     if not cfg["junk"]["ml_model"].strip():
         return
+
+    def _beat(*_a: int) -> None:
+        if hb is not None:
+            hb.beat()
+
+    options = ml_embeddings.DEFAULT_OPTIONS if hb is None else ml_embeddings.SyncOptions(on_progress=_beat)
     try:
-        added = ml_embeddings.sync_missing(cfg, conn)
+        added = ml_embeddings.sync_missing(cfg, conn, options)
         if added:
             log.info("junk review: embedded %d missing decision image(s)", added)
     except (errors.Unreachable, OSError, ValueError) as e:
@@ -351,12 +405,16 @@ def _sync_embeddings(cfg: config.Config, conn: db.Connection) -> None:
 def run(cfg: config.Config, conn: db.Connection) -> None:
     """Run 1 review. Raises ReviewError when Claude's run failed; reviews count on ok or permission denials only."""
     start = db.now(conn)
-    record_run_meta(conn, "junk-review", [("last_start", start)], first_start=start)
+    hb = workflow.Heartbeat(conn, "junk-review")
+    with db.transaction(conn):
+        db.meta_set(conn, "junk-review.last_start", start)
+        db.meta_set_if_absent(conn, "junk-review.first_start", start)
+        hb.in_tx(start)
     with db.transaction(conn):
         conn.execute("UPDATE question SET review_open = 0 WHERE review_open = 1")  # left by a killed review
     if not _run_cleanup(cfg, conn):
         return
-    _sync_embeddings(cfg, conn)
+    _sync_embeddings(cfg, conn, hb)
     folder = config.abs_path(cfg["paths"]["scratch"]) / "junk-review"
     shutil.rmtree(folder, ignore_errors=True)
     groups.remove_all(cfg)
@@ -369,7 +427,7 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
     result, ran, unreachable, terminated, ok = "error: not run", False, False, False, False
     limit = int(cfg["junk"]["review_limit"])
     try:
-        result, ran, unreachable = _run_session(cfg, conn, folder, review_id)
+        result, ran, unreachable = _run_session(cfg, conn, folder, review_id, hb)
     except SystemExit:
         terminated = True
         raise
@@ -382,7 +440,7 @@ def run(cfg: config.Config, conn: db.Connection) -> None:
             ok = record_session_end(conn, "junk-review", result)
             log.info("junk review %s: %s; %d question(s) reviewed, %d unsure", review_id, result, counted, unsure)
     if ran:
-        _sync_embeddings(cfg, conn)
+        _sync_embeddings(cfg, conn, hb)
     if not unreachable and not ok:
         raise ReviewError(result)
 
@@ -413,6 +471,33 @@ def _kill_group(proc: subprocess.Popen[bytes]) -> None:
         proc.kill()
 
 
+def _poll_claude(
+    proc: subprocess.Popen[bytes],
+    call: Call,
+    stdout: IO[bytes],
+    stderr: IO[bytes],
+    deadline: float,
+) -> None:
+    """Wait for `proc`, calling `on_progress` on output growth and `check_alive` on silent wakes."""
+    last_sizes = (os.fstat(stdout.fileno()).st_size, os.fstat(stderr.fileno()).st_size)
+    while True:
+        remaining = deadline - _clock()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(call.cmd, call.timeout_s)
+        try:
+            proc.wait(timeout=min(remaining, CLAUDE_POLL_S))
+        except subprocess.TimeoutExpired:
+            sizes = (os.fstat(stdout.fileno()).st_size, os.fstat(stderr.fileno()).st_size)
+            if sizes != last_sizes:
+                last_sizes = sizes
+                if call.on_progress is not None:
+                    call.on_progress()
+            elif call.check_alive is not None:
+                call.check_alive()
+        else:
+            return
+
+
 def _run_claude(
     call: Call,
     prompt_bytes: bytes,
@@ -422,26 +507,33 @@ def _run_claude(
     cwd: Path,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run Claude in its own process group (POSIX) so a timeout kills its Bash children too."""
-    with subprocess.Popen(
-        call.cmd,
-        stdin=subprocess.PIPE,
-        stdout=stdout,
-        stderr=stderr,
-        env=call.env,
-        cwd=cwd,
-        start_new_session=sys.platform != "win32",
-    ) as proc:
-        try:
-            proc.communicate(input=prompt_bytes, timeout=call.timeout_s)
-        except subprocess.TimeoutExpired:
-            _kill_group(proc)
-            proc.communicate()
-            raise
-        except BaseException:
-            _kill_group(proc)
-            proc.wait()
-            raise
-        return subprocess.CompletedProcess(call.cmd, proc.returncode)
+    in_path = call.out / f"{call.session_id}.stdin"
+    try:
+        in_path.write_bytes(prompt_bytes)
+        with (
+            in_path.open("rb") as stdin,
+            subprocess.Popen(
+                call.cmd,
+                stdin=stdin,
+                stdout=stdout,
+                stderr=stderr,
+                env=call.env,
+                cwd=cwd,
+                start_new_session=sys.platform != "win32",
+            ) as proc,
+        ):
+            try:
+                if call.on_progress is None and call.check_alive is None:
+                    proc.wait(timeout=call.timeout_s)
+                else:
+                    _poll_claude(proc, call, stdout, stderr, _clock() + call.timeout_s)
+            except BaseException:
+                _kill_group(proc)
+                proc.wait()
+                raise
+            return subprocess.CompletedProcess(call.cmd, proc.returncode)
+    finally:
+        in_path.unlink(missing_ok=True)
 
 
 def launch(call: Call) -> Outcome:

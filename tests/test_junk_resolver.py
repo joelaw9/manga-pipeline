@@ -478,7 +478,7 @@ def test_resolver_cut_previews_every_own_place_before_the_scan(site, monkeypatch
     pf_id, folder = _cut_session(site, monkeypatch, tmp_path, [page, page])
     checks = []
     real = geometry_cmd.scan_series_cbzs
-    monkeypatch.setattr(geometry_cmd, "scan_series_cbzs", lambda *a: checks.append(1) or real(*a))
+    monkeypatch.setattr(geometry_cmd, "scan_series_cbzs", lambda *a, **kw: checks.append(1) or real(*a, **kw))
     args = cut.parse(f"{pf_id}:0", "90:190", is_file=True)
     with closing(db.connect(site.cfg)) as conn:
         act, out = cut.apply_if_clean(site.cfg, conn, args)
@@ -587,7 +587,7 @@ def test_junk_resolve_series_drains_only_those_series(site, monkeypatch):
                 _seed_dossier_with_kept(conn, key, pf_id, "signature", sig, decision_id=dec)
         batches: list[list[str]] = []
 
-        def batch(_cfg, _conn, _folder, items):
+        def batch(_cfg, _conn, _folder, items, _hb):
             batches.append([it.series_key for it in items])
             return False
 
@@ -1891,3 +1891,80 @@ def test_worklist_rebinds_active_contains_junk_replacements(site):
                 "contains junk",
                 "human",
             )
+
+
+@budget(load="db", seconds=20)
+def test_resolve_run_keeps_last_start_fixed_and_writes_last_end_only_on_exit(site, monkeypatch):
+    """Multi-session `resolve_run.run` stamps `last_start` once, leaves `last_end` unset between batches, ends once."""
+    site.cfg["junk"]["resolve_batch"] = 1
+    with closing(db.connect(site.cfg)) as conn:
+        with db.transaction(conn):
+            for n, key in enumerate(("Alpha", "Beta")):
+                _, pf_id, _ = _seed_series_and_file(conn, site.cfg, series_key=key)
+                sig = images.sig_to_str(images.signature(Image.fromarray(_banner_page(y=20 + 60 * n))))
+                dec = _seed_decision(conn, key, sig)
+                _seed_dossier_with_kept(conn, key, pf_id, "signature", sig, decision_id=dec)
+        seen: list[tuple[str | None, str | None, str | None, str | None]] = []
+
+        def fake_session(_cfg, c, session, hb):
+            seen.append(
+                (
+                    db.meta_get(c, "junk-resolve.last_start"),
+                    db.meta_get(c, "junk-resolve.last_end"),
+                    db.meta_get(c, "junk-resolve.last_heartbeat"),
+                    session.items[0].series_key,
+                )
+            )
+            hb.beat()
+            for it in session.items:
+                resolver_store.record_attempt(c, it.series_key, it.key_kind, it.key_value, "resolved")
+            return ("ok: 1 turn(s)", False, (), False)
+
+        monkeypatch.setattr(resolve_run, "_run_session", fake_session)
+        resolve_run.run(site.cfg, conn)
+        assert len(seen) == 2
+        assert seen[0][0] is not None
+        assert seen[0][0] == seen[1][0], "last_start stays fixed across back-to-back sessions"
+        assert seen[0][1] is None, "last_end is not stamped between batches"
+        assert seen[1][1] is None, "last_end is not stamped between batches"
+        assert seen[0][2] is not None
+        assert seen[1][2] is not None
+        assert db.meta_get(conn, "junk-resolve.last_end") is not None
+        assert db.meta_get(conn, "junk-resolve.last_heartbeat") is not None
+
+
+@budget(load="db", seconds=20)
+def test_cut_and_blank_beat_resolver_heartbeat_only_inside_resolve(site, monkeypatch, tmp_path):
+    """`cut` and flat `blank` beat `junk-resolve.last_heartbeat` inside `junk resolve`, and not outside."""
+    page_cut = _banner_page()
+    page_blank = _badge_page()
+    pf_id, folder = _cut_session(site, monkeypatch, tmp_path, [page_cut, page_blank])
+    with closing(db.connect(site.cfg)) as conn:
+        # 1. Outside junk resolve: flat blank and cut do not touch junk-resolve.last_heartbeat.
+        monkeypatch.delenv(resolver_store.RESOLVE_ID_VARIABLE)
+        monkeypatch.delenv(resolver_store.RESOLVE_DIR_VARIABLE)
+        with db.transaction(conn):
+            db.meta_delete(conn, "junk-resolve.last_heartbeat")
+        blank_args = blank.parse(f"{pf_id}:1", "20,20,60,60", None, None, blank.BlankOptions(is_file=True))
+        cut_args = cut.parse(f"{pf_id}:0", "90:190", is_file=True)
+        b_out_act, _ = blank.apply_if_clean(site.cfg, conn, blank_args)
+        c_act, _ = cut.apply_if_clean(site.cfg, conn, cut_args)
+        assert b_out_act is not None
+        assert c_act is not None
+        assert db.meta_get(conn, "junk-resolve.last_heartbeat") is None
+
+        # Undo the decisions recorded outside resolve so the same file can be tested inside resolve.
+        redecide.undo(site.cfg, conn, b_out_act, db.now(conn))
+        redecide.undo(site.cfg, conn, c_act, db.now(conn))
+
+        # 2. Inside junk resolve: cut and flat blank --apply-if-clean both stamp junk-resolve.last_heartbeat.
+        monkeypatch.setenv(resolver_store.RESOLVE_ID_VARIABLE, "res-cut")
+        monkeypatch.setenv(resolver_store.RESOLVE_DIR_VARIABLE, str(folder))
+        b_act, _ = blank.apply_if_clean(site.cfg, conn, blank_args)
+        assert b_act is not None
+        assert db.meta_get(conn, "junk-resolve.last_heartbeat") is not None
+
+        with db.transaction(conn):
+            db.meta_delete(conn, "junk-resolve.last_heartbeat")
+        cut.apply_if_clean(site.cfg, conn, cut_args)
+        assert db.meta_get(conn, "junk-resolve.last_heartbeat") is not None

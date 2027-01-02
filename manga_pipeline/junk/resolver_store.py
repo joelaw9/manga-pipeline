@@ -25,6 +25,7 @@ from manga_pipeline.junk import decision_store, dossier_store
 from manga_pipeline.replies import Json
 
 METHOD_VERSION = 1
+OWNER = "junk-resolve"
 RESOLVE_ID_VARIABLE = "MANGA_JUNK_RESOLVE_ID"
 RESOLVE_DIR_VARIABLE = "MANGA_JUNK_RESOLVE_DIR"
 SCOPE_FILE = "scope.json"

@@ -23,7 +23,7 @@ import hashlib
 import json
 import threading
 import zipfile
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from pathlib import Path
 from typing import NamedTuple
 
@@ -610,12 +610,14 @@ def _run_paint_check(
     cfg: config.Config,
     files: geometry_cmd.SeriesFiles,
     new: _Proposed,
+    *,
+    on_progress: Callable[[], object] | None = None,
 ) -> geometry_cmd.CheckSummary:
     def _scan(label: str, cbz: Path) -> geometry_cmd.Scan | None:
         res = _scan_one_paint_cbz(cbz, _in_file(new, files, label))
         return None if res is None else res[0]
 
-    return geometry_cmd.scan_series_cbzs(cfg, files.open_rows, files.pub_rows, _scan)
+    return geometry_cmd.scan_series_cbzs(cfg, files.open_rows, files.pub_rows, _scan, on_progress=on_progress)
 
 
 def _run_resolve_paint_check(
@@ -623,6 +625,8 @@ def _run_resolve_paint_check(
     files: geometry_cmd.SeriesFiles,
     new: _Proposed,
     own_label: str,
+    *,
+    on_progress: Callable[[], object] | None = None,
 ) -> tuple[geometry_cmd.CheckSummary, list[PaintLook]]:
     """Run the series paint check and collect flagged cross-file looks (or 1 lowest-grad sanity-check look)."""
     looks_by_label: dict[str, PaintLook] = {}
@@ -638,7 +642,7 @@ def _run_resolve_paint_check(
                 looks_by_label[label] = look
         return scan
 
-    summary = geometry_cmd.scan_series_cbzs(cfg, files.open_rows, files.pub_rows, _scan)
+    summary = geometry_cmd.scan_series_cbzs(cfg, files.open_rows, files.pub_rows, _scan, on_progress=on_progress)
     flagged_looks = [lk for lk in looks_by_label.values() if lk.flagged_count > 0]
     if flagged_looks:
         looks = sorted(
@@ -699,7 +703,13 @@ def _plan_form(args: BlankArgs, page: int, box: images.Box, points: Points, badg
     return form
 
 
-def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tuple[_Plan, _Pages]:
+def _plan(
+    cfg: config.Config,
+    args: BlankArgs,
+    *,
+    run_check: bool = True,
+    on_progress: Callable[[], object] | None = None,
+) -> tuple[_Plan, _Pages]:
     label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
     with db.read_only_snapshot(cfg) as conn:
         inp = _inputs(conn, args)
@@ -738,10 +748,18 @@ def _plan(cfg: config.Config, args: BlankArgs, *, run_check: bool = True) -> tup
     new = _proposed(badge, series, infill=args.infill, limit=opened.limit)
     _check_paint_overlap(args, inp, rgb, new, own)
     found = geometry_cmd.in_threads(
-        cfg, lambda raw: _won(geometry_cmd.decode_page(label, raw), new, pages.width), pages.raws
+        cfg,
+        lambda raw: _won(geometry_cmd.decode_page(label, raw), new, pages.width),
+        pages.raws,
+        on_progress=on_progress,
     )
     summary = (
-        _run_paint_check(cfg, geometry_cmd.load_series_chapters(cfg, inp.chapter["series_id"], opened.copy), new)
+        _run_paint_check(
+            cfg,
+            geometry_cmd.load_series_chapters(cfg, inp.chapter["series_id"], opened.copy),
+            new,
+            on_progress=on_progress,
+        )
         if run_check
         else None
     )
@@ -1362,8 +1380,9 @@ def _confirm_full_blank(
     plan: _Plan,
     pages: _Pages,
 ) -> tuple[int, list[str]]:
+    beat = workflow.Heartbeat(conn, resolver_store.OWNER).beat
     files = geometry_cmd.load_series_chapters(cfg, plan.inputs.chapter["series_id"], plan.learned_on)
-    summary = _run_paint_check(cfg, files, plan.new)
+    summary = _run_paint_check(cfg, files, plan.new, on_progress=beat)
     return _write_blank(cfg, conn, args, _WriteCtx(plan._replace(summary=summary), pages, summary.matched_pub_ids))
 
 
@@ -1381,7 +1400,8 @@ def _confirm_cached_blank(
     delta_checked = 0
     delta_matched: set[int] = set()
     if files.open_rows or files.pub_rows:
-        delta_summary = _run_paint_check(cfg, files, plan.new)
+        beat = workflow.Heartbeat(conn, resolver_store.OWNER).beat
+        delta_summary = _run_paint_check(cfg, files, plan.new, on_progress=beat)
         delta_checked = delta_summary.open_checked + delta_summary.pub_checked
         delta_matched = set(delta_summary.matched_pub_ids)
         plan = plan._replace(summary=delta_summary)
@@ -1417,7 +1437,8 @@ def _apply_previewed(
     cfg: config.Config, conn: db.Connection, args: BlankArgs, folder: Path
 ) -> tuple[int | None, list[str]]:
     """Preview own file first; on Call 2 preview flagged (or 1 sanity-check) other-file hit before Call 3 records."""
-    plan, pages = _plan(cfg, args, run_check=False)
+    beat = workflow.Heartbeat(conn, resolver_store.OWNER).beat
+    plan, pages = _plan(cfg, args, run_check=False, on_progress=beat)
     marker = geometry_cmd.marker_path(folder, plan.digest, "preview")
     shown = geometry_cmd.marker_path(folder, plan.digest, "others")
     cache_file = geometry_cmd.proposal_cache_path(cfg, plan.digest)
@@ -1432,7 +1453,7 @@ def _apply_previewed(
     if marker.is_file():
         files = geometry_cmd.load_series_chapters(cfg, plan.inputs.chapter["series_id"], plan.learned_on)
         own_label = geometry_cmd.scan_label(args.chapter, is_file=args.is_file)
-        summary, looks = _run_resolve_paint_check(cfg, files, plan.new, own_label)
+        summary, looks = _run_resolve_paint_check(cfg, files, plan.new, own_label, on_progress=beat)
         _check_matched_undoable(cfg, plan.new.badge, summary.matched_pub_ids)
         if looks:
             other_paths = _save_resolve_other_sheets(cfg, args, plan.page, looks)
@@ -1482,9 +1503,11 @@ def _apply_previewed(
 
 def apply_if_clean(cfg: config.Config, conn: db.Connection, args: BlankArgs) -> tuple[int | None, list[str]]:
     """Check and record immediately when clean; inside `junk resolve`, `--infill` requires a prior preview sheet."""
-    if args.infill and (active := resolver_store.active_resolve()) is not None:
+    active = resolver_store.active_resolve()
+    if args.infill and active is not None:
         return _apply_previewed(cfg, conn, args, active[1])
-    plan, pages = _plan(cfg, args, run_check=True)
+    beat = workflow.Heartbeat(conn, resolver_store.OWNER).beat if active is not None else None
+    plan, pages = _plan(cfg, args, run_check=True, on_progress=beat)
     matched = plan.summary.matched_pub_ids if plan.summary is not None else []
     if plan.summary is None or plan.summary.stage2_failures:
         geometry_cmd.save_proposal_cache(
