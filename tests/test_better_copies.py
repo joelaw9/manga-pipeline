@@ -13,10 +13,12 @@ import pytest
 from PIL import Image
 
 from manga_pipeline import (
+    archive,
     cli,
     config,
     db,
     export,
+    handled,
     intake,
     library_copy,
     process,
@@ -31,7 +33,7 @@ from tests.convert_pages import NO_EDIT
 from tests.test_cover_rewrites import bulk_file, recorded_covers, refreshes
 from tests.test_rewrites import SERIES, crash_after, files, progress, read, scan
 from tests.timing import budget
-from tests.world import World, cbz
+from tests.world import World, cbz, settle
 
 
 @pytest.fixture
@@ -419,7 +421,111 @@ def test_a_chosen_copy_the_rule_finds_a_duplicate_replaces_its_file(world):
     r = row(world)
     assert (r["origin"], r["median_page_width"], r["source_name"]) == ("pipeline", 15, "Chapter 2"), "taken"
     assert not download.exists(), "the download put aside at publish"
-    assert r["take_chapter"] is not None, "a replace keeps the choice (a conversion's or rebuild's must)"
+    assert r["take_chapter"] is None, "the chosen copy clears its choice once taken"
+
+
+@budget(load="db", seconds=10)
+@pytest.mark.parametrize("outcome", ["published", "duplicate"])
+def test_a_chosen_copy_matching_handled_chapter_replaces_and_clears_then_repeat_is_put_aside(world, outcome):
+    """A chosen copy skips handled.put_aside, clears take_chapter on settle, and a repeat copy is then put aside."""
+    library(world)
+    download = chosen(world)
+    ((sid, take_id),) = world.rows(
+        "SELECT series_id, take_chapter FROM published_file WHERE library_path LIKE '%%Ch.2.cbz'"
+    )
+    digest = archive.pages_digest(download)
+    with closing(db.connect(world.cfg)) as conn, db.transaction(conn):
+        handled.record(conn, sid, '["", null, "", "2", ""]', outcome, digest)
+    through(world)
+    r = row(world)
+    assert (r["origin"], r["median_page_width"], r["take_chapter"]) == ("pipeline", 15, None)
+    assert not download.exists(), "the download put aside at publish"
+    download.write_bytes(pages(15, 4, "Chapter 2"))
+    settle(download)
+    world.suwayomi.chapter_rows[take_id]["isDownloaded"] = True
+    world.run(intake)
+    world.run(intake)
+    assert world.rows("SELECT count(*) FROM chapter WHERE kind = 'download'") == [(2,)]
+    ((stage, status, error),) = world.rows(
+        "SELECT stage, status, last_error FROM chapter WHERE kind = 'download' ORDER BY id DESC LIMIT 1"
+    )
+    assert stage == "discover"
+    assert status == "done"
+    assert "handled chapter" in error
+    assert not download.exists(), "repeat download put aside at discover once take_chapter cleared"
+
+
+@budget(load="db", seconds=10)
+def test_repeating_take_on_a_file_already_holding_those_pages_is_put_aside(world):
+    """A 2nd --take naming a file whose current dossier already holds the download's digest is put aside at discover."""
+    library(world)
+    download = chosen(world)
+    ((take_id,),) = world.rows("SELECT take_chapter FROM published_file WHERE library_path LIKE '%%Ch.2.cbz'")
+    through(world)
+    first = row(world)
+    assert first["junk_dossier"] is not None
+    prev_before = first["previous"]
+    world.rows("UPDATE published_file SET take_chapter = %s WHERE library_path LIKE '%%Ch.2.cbz' RETURNING id", take_id)
+    download.write_bytes(pages(15, 4, "Chapter 2"))
+    settle(download)
+    world.suwayomi.chapter_rows[take_id]["isDownloaded"] = True
+    world.run(intake)
+    world.run(intake)
+    assert world.rows("SELECT count(*) FROM chapter WHERE kind = 'download'") == [(2,)]
+    ((stage, status, error),) = world.rows(
+        "SELECT stage, status, last_error FROM chapter WHERE kind = 'download' ORDER BY id DESC LIMIT 1"
+    )
+    assert stage == "discover"
+    assert status == "done"
+    assert "handled chapter" in error
+    assert not download.exists()
+    assert row(world)["previous"] == prev_before
+
+
+@budget(load="db", seconds=10)
+def test_repeat_chosen_copy_during_pending_replace_is_put_aside_at_discover(world, monkeypatch):
+    """A repeat download between publish_run and _settle is put aside instead of hitting needs_human."""
+    library(world)
+    download = chosen(world)
+    ((take_id,),) = world.rows("SELECT take_chapter FROM published_file WHERE library_path LIKE '%%Ch.2.cbz'")
+    for part in (intake, intake, process):
+        world.run(part)
+    with monkeypatch.context() as m:
+        crash_after(m, 1, "Vol.1 Ch.2.cbz")
+        with pytest.raises(KeyboardInterrupt):
+            world.run(export)
+    mid = row(world)
+    assert mid["pending_copy"] is not None
+    assert mid["take_chapter"] == take_id
+    download.write_bytes(pages(15, 4, "Chapter 2"))
+    settle(download)
+    world.suwayomi.chapter_rows[take_id]["isDownloaded"] = True
+    world.run(intake)
+    world.run(intake)
+    assert world.rows("SELECT count(*) FROM chapter WHERE kind = 'download'") == [(2,)]
+    ((stage, status, error),) = world.rows(
+        "SELECT stage, status, last_error FROM chapter WHERE kind = 'download' ORDER BY id DESC LIMIT 1"
+    )
+    assert stage == "discover"
+    assert status == "done"
+    assert "handled chapter" in error
+    assert not download.exists()
+
+
+@budget(load="db", seconds=10)
+def test_a_different_chapter_replacing_a_file_keeps_take_chapter(world):
+    """A better copy from another Suwayomi chapter leaves the file's chosen copy intact."""
+    library(world)
+    manga = next((i for i, m in world.suwayomi.manga_rows.items() if m["title"] == SERIES), None)
+    manga = manga or world.manga(SERIES)
+    suwayomi_id, _path = world.download(manga, "Chapter 2", data=pages(20, 4, "Chapter 2"))
+    world.rows(
+        "UPDATE published_file SET take_chapter = %s WHERE library_path LIKE '%%Ch.2.cbz' RETURNING id",
+        suwayomi_id + 1000,
+    )
+    through(world)
+    r = row(world)
+    assert (r["origin"], r["median_page_width"], r["take_chapter"]) == ("pipeline", 20, suwayomi_id + 1000)
 
 
 @budget(load="db", seconds=10)

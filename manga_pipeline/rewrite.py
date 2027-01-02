@@ -887,8 +887,12 @@ def publish_run(ctx: workflow.Context, chapter: db.Row) -> workflow.Done | workf
     elif copy:
         values = publish.row_values(conn, chapter)
         cover, shift = values["cover_state"], copy_shift(read, old_pages, new_pages)
-        # a conversion or rebuild is the file's own copy again: it leaves the row's `replaced`
-        replaced = {} if workflow.is_linked(chapter) else {"replaced": True}
+        # a conversion or rebuild is the file's own copy again: it leaves the row's `replaced` and `take_chapter`
+        replaced: dict[str, object] = {}
+        if not workflow.is_linked(chapter):
+            replaced["replaced"] = True
+            if file["take_chapter"] is not None and file["take_chapter"] == chapter["suwayomi_chapter_id"]:
+                replaced["take_chapter"] = None
         workflow.holds_claim(ctx, chapter)
         original = _keep_copy_download(ctx.cfg, file, chapter)
         pending_copy = json.dumps(

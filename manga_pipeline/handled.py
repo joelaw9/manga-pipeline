@@ -49,7 +49,10 @@ def renamed(cfg: config.Config, conn: db.Connection, chapter: db.Row) -> str | N
 def put_aside(ctx: workflow.Context, chapter: db.Row, digest: str) -> str | None:
     """Put a download aside when a handled chapter of its series has this content digest.
 
-    Then move the download the retention way and return why (the stage then drops the chapter); else None.
+    A download whose Suwayomi chapter is a confirmed published file's chosen copy (`source replace --take`) is spared
+    unless that file already holds this digest in its current dossier or its queued replace already clears
+    `take_chapter`. Otherwise move the download the retention way and return why (the stage then drops the chapter);
+    else None.
     """
     row = ctx.conn.execute(
         """SELECT identity, outcome FROM handled_chapter WHERE series_id = %s AND content_digest = %s
@@ -57,6 +60,25 @@ def put_aside(ctx: workflow.Context, chapter: db.Row, digest: str) -> str | None
         (chapter["series_id"], digest),
     ).fetchone()
     if row is None:
+        return None
+    chosen = chapter["suwayomi_chapter_id"]
+    if (
+        chosen is not None
+        and ctx.conn.execute(
+            """SELECT 1 FROM published_file f
+            LEFT JOIN dossier d ON d.id = f.junk_dossier
+            WHERE f.series_id = %s AND f.state = 'confirmed' AND f.take_chapter = %s
+              AND d.content_digest IS DISTINCT FROM %s
+              AND NOT coalesce(
+                  (f.pending_copy -> 'values' ? 'take_chapter')
+                  AND f.pending_copy -> 'values' -> 'take_chapter' = 'null'::jsonb,
+                  false
+              )
+            LIMIT 1""",
+            (chapter["series_id"], chosen, digest),
+        ).fetchone()
+        is not None
+    ):
         return None
     workflow.holds_claim(ctx, chapter)
     retention.put(ctx.cfg, config.to_local(ctx.cfg, chapter["download_path"]))
