@@ -124,6 +124,15 @@ def _ctx(
         ("valir", [((300, 100, 440, 126), "VALIRSCANS.COM")], True),
         ("valir", [((300, 100, 440, 126), "https://valirscans,com")], True),
         ("vortex", [((300, 100, 450, 130), "VORTEXSCANS.COM")], True),
+        ("sirenscans", [((300, 100, 496, 152), "SIRENSCANS.COM")], False),
+        ("sirenscans", [((300, 100, 496, 152), "SIRENSCANS.ORG")], False),
+        ("sirenscans", [((300, 100, 496, 152), "SIRENSCANS COM")], False),
+        ("utoon", [((300, 100, 480, 138), "UTOON.NET")], True),
+        ("utoon", [((300, 100, 480, 138), "JTOONNET")], True),
+        ("reset_scan", [((300, 100, 500, 136), "RESET-SCAN.CO")], True),
+        ("reset_scan", [((300, 100, 500, 136), "RESET-SCAN.ORG")], True),
+        ("reset_scan", [((300, 100, 500, 136), "RESET SCAN.CO")], True),
+        ("hivetoon", [((300, 100, 468, 138), "HIVETOON.COM")], False),
         (
             "manhuaplus",
             [
@@ -174,6 +183,15 @@ def _ctx(
         "valir-pill",
         "valir-url-comma",
         "vortex-pill",
+        "sirenscans-com",
+        "sirenscans-org",
+        "sirenscans-space-com",
+        "utoon-pill",
+        "utoon-jtoonnet",
+        "reset-scan-co",
+        "reset-scan-org",
+        "reset-scan-space-co",
+        "hivetoon-com",
         "manhuaplus-banner",
     ],
 )
@@ -698,8 +716,10 @@ def test_likemanga_seam_prev_page_width_scaling(tmp_path: Path, *, inside_plain:
         (1000, (692, 4421, 995, 4470), "drakescans.com", (608, 4398, 1000, 4480)),
         (720, (539, 3024, 665, 3048), "valirscans.com", (484, 3013, 681, 3059)),
         (800, (86, 1178, 265, 1222), "vortexscans.com", (0, 1162, 307, 1236)),
+        (800, (78, 343, 269, 390), "utoon.net", (7, 324, 300, 399)),
+        (1200, (802, 9089, 1054, 9134), "reset-scan.org", (762, 9082, 1061, 9140)),
     ],
-    ids=["violet", "nightscans", "bibimanga", "rinkocomics", "drake", "valir", "vortex"],
+    ids=["violet", "nightscans", "bibimanga", "rinkocomics", "drake", "valir", "vortex", "utoon", "reset_scan"],
 )
 def test_pill_mask_clears_the_whole_mark(tmp_path: Path, page_w: int, box: images.Box, text: str, mark: images.Box):
     """The mask of an address read on a real page holds its site's whole mark, logo and arrow tip, with clearance."""
@@ -806,6 +826,18 @@ _VIOLET_LINE = "READ THIS SERIES ONLY AT:"
             [(14, 499), (59, 445), (59, 537), (355, 472), (355, 505)],
             (9, 439, 366, 545),
         ),
+        (
+            (760, 1080),
+            [((83, 837, 280, 889), "sirenscans.com")],
+            [(0, 863), (44, 823), (44, 909), (300, 863)],
+            (0, 810, 310, 917),
+        ),
+        (
+            (800, 900),
+            [((589, 346, 758, 384), "hivetoon.com")],
+            [(506, 365), (544, 329), (544, 400), (795, 365)],
+            (495, 316, 800, 415),
+        ),
     ],
     ids=[
         "lua",
@@ -820,6 +852,8 @@ _VIOLET_LINE = "READ THIS SERIES ONLY AT:"
         "drake",
         "nightscans",
         "artlapsa",
+        "sirenscans",
+        "hivetoon",
     ],
 )
 def test_shape_mask_holds_the_mark_and_spares_the_corner_beside_its_logo(
@@ -871,6 +905,8 @@ def test_shape_is_placed_by_the_site_name_and_holds_the_whole_address(tmp_path: 
         ("drake", "drakescans.com"),
         ("nightscans", "nightscans.org"),
         ("artlapsa", "artlapsa.com"),
+        ("sirenscans", "sirenscans.com"),
+        ("hivetoon", "hivetoon.com"),
     ],
 )
 def test_shape_that_crosses_onto_a_neighbour_page_is_refused(tmp_path: Path, profile: str, text: str):
@@ -1249,7 +1285,16 @@ _LUA_FASTEST: ocr.TextBox = ((100, 262, 700, 312), "FOR THE FASTEST RELEASES!")
 
 
 @budget(load="fs")
-@pytest.mark.parametrize("url", ["READ AT LUACOMIC.NET", "READ ATLUACOMIC.ORG", "Read at: luacomic,com"])
+@pytest.mark.parametrize(
+    "url",
+    [
+        "READ AT LUACOMIC.NET",
+        "READ ATLUACOMIC.ORG",
+        "Read at: luacomic,com",
+        "READ AT LUASCANS.COM",
+        "Read at: luascans.net",
+    ],
+)
 @pytest.mark.parametrize("companion", [_LUA_SUPPORT, _LUA_FASTEST], ids=["support", "fastest"])
 def test_lua_text_is_painted_with_its_companion_past_the_usual_width(tmp_path: Path, url: str, companion: ocr.TextBox):
     """The address line and the line below it are painted together, each by its own box, up to 90 % of the width."""
@@ -1349,3 +1394,67 @@ def test_lua_text_with_light_letters_beside_a_dark_part_is_refused(tmp_path: Pat
     res = ocr_stamps.find_stamps(seg.cv, unit, [_LUA_URL, _LUA_SUPPORT], _ctx())
     assert res.matches == ()
     assert res.refused == "lua_text letters are not dark"
+
+
+def _boxes_overlap(a: images.Box, b: images.Box) -> bool:
+    return a[0] < b[2] and b[0] < a[2] and a[1] < b[3] and b[1] < a[3]
+
+
+@budget(load="fs")
+def test_reset_scan_and_jtoonnet_costamp_paint_together(tmp_path: Path):
+    """On a `RESET-SCAN.CO` page where OCR reads `UTOON.NET` as `JTOONNET`, both stamps paint together."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    boxes: list[ocr.TextBox] = [
+        ((42, 400, 202, 430), "RESET-SCAN.CO"),
+        ((657, 399, 780, 430), "JTOONNET"),
+    ]
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], boxes, _ctx())
+    assert res.refused is None
+    assert [(m.profile, m.page) for m in res.matches] == [("reset_scan", 0), ("utoon", 0)]
+    assert not _boxes_overlap(res.matches[0].box, res.matches[1].box)
+
+
+@budget(load="fs")
+def test_utoon_reset_scan_and_hivetoon_costamp_paint_together(tmp_path: Path):
+    """Co-stamped `UTOON.NET`, whitespace `RESET SCAN.CO`, and `HIVETOON.COM` all paint together."""
+    seg = _make_seg(tmp_path, [("001.png", (1000, 1200))])
+    boxes: list[ocr.TextBox] = [
+        ((120, 200, 300, 240), "UTOON.NET"),
+        ((120, 500, 320, 536), "RESET SCAN.CO"),
+        ((680, 500, 848, 538), "HIVETOON.COM"),
+    ]
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], boxes, _ctx())
+    assert res.refused is None
+    assert [(m.profile, m.page) for m in res.matches] == [("utoon", 0), ("reset_scan", 0), ("hivetoon", 0)]
+    m_boxes = [m.box for m in res.matches]
+    for i in range(len(m_boxes)):
+        for j in range(i + 1, len(m_boxes)):
+            assert not _boxes_overlap(m_boxes[i], m_boxes[j])
+
+
+@budget(load="fs")
+@pytest.mark.parametrize(
+    ("garbled", "matched", "expected"),
+    [
+        ("RESET-SCAN.COO", "UTOON.NET", "residual stamp site: reset-scan"),
+        ("UTOONETA", "RESET-SCAN.CO", "residual stamp site: utoon"),
+        ("RESET-SCANS.ORG", "UTOON.NET", "residual junk keyword: .org"),
+    ],
+    ids=["reset-scan-coo", "utooneta", "reset-scans-plural"],
+)
+def test_residual_stamp_site_refuses_garbled_costamp(tmp_path: Path, garbled: str, matched: str, expected: str):
+    """A garbled co-stamp or plural `RESET-SCANS.ORG` banner left in residual text refuses the whole unit."""
+    seg = _make_seg(tmp_path, [("001.png", (800, 1200))])
+    boxes: list[ocr.TextBox] = [
+        ((42, 400, 220, 430), garbled),
+        ((600, 400, 760, 430), matched),
+    ]
+    res = ocr_stamps.find_stamps(seg.cv, seg.units[0], boxes, _ctx())
+    assert res.matches == ()
+    assert res.refused == expected
+
+
+@budget(load="pure")
+def test_reset_scans_plural_is_not_matched_as_pill_anchor():
+    """Plural `RESET-SCANS.ORG` header banners do not match the compact `reset_scan` pill anchor."""
+    assert not ocr_stamps.might_contain_stamp("RESET-SCANS.ORG")
