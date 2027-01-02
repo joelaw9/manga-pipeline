@@ -1,6 +1,6 @@
 """Deterministic cross-series OCR-anchored stamp inpainting (SPEC "Junk decisions").
 
-Matches 24 scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
+Matches 28 scanlator/aggregator stamp profiles from 2D `PP-OCRv6` boxes projected to native page coordinates,
 building filled-pill masks, per-site shapes (`StampShape`), or sparse per-line dilated masks, ready for LaMa ONNX
 inpainting.
 
@@ -18,7 +18,8 @@ unpaired address (including translucent `READ THIS SERIES ON:` stamps) is ignore
 All-or-nothing refusal per unit: refuses the entire unit if any other anchor splits across pages (including
 <20% slivers via `canvas.box_to_pages(..., min_share=0.0)`), any padded or shaped stamp crosses onto a neighboring page
 (the top of an anchor line whose profile sets `seam_rows` excepted), any non-stamp OCR line hits a junk keyword
-(`ocr.text_hits(residual, 0, words)`), pure-junk domain, or unsuppressed promo phrase, any stamp overlaps a non-stamp
+(`ocr.text_hits(residual, 0, words)`), pure-junk domain, unsuppressed promo phrase, or residual stamp-site name
+(`_RESIDUAL_STAMP_SITE`), any stamp overlaps a non-stamp
 OCR box within `STORY_OCR_MARGIN` px, exceeds its profile's size/area cap, fails `outcome.infill_safety_for_size`, or
 has drawn ink crossing its mask's edge on plain ground (`_ink_crosses_edge`).
 """
@@ -70,6 +71,7 @@ _LETTER_RIM_MIN_PX = 7
 _LETTER_SLICES = 5
 _LETTER_SHARE_MIN = 0.10  # of each slice of a text box: dark letters fill 0.15 or more
 _YCR_COMPANION = re.compile(r"^[\W_]*you\s*can\s*read\s*the\s*chapter\s*on[\W_i1l!]*$", re.IGNORECASE)
+_RESIDUAL_STAMP_SITE = re.compile(r"reset[\s-]?scan|[uj]toon|hivetoon", re.IGNORECASE)
 
 
 class StampShape(NamedTuple):
@@ -436,9 +438,64 @@ PROFILES: tuple[StampProfile, ...] = (
         pad_b=1.7,
     ),
     StampProfile(
+        name="sirenscans",
+        anchor=re.compile(
+            r"^[\W_]*(?:https?://)?(?:www\.)?(?P<site>sirenscans)[.,:\s]?(?:com|org)[\W_]*$",
+            re.IGNORECASE,
+        ),
+        companions=(),
+        mode="pill",
+        shape=StampShape(
+            line_h=4.0,
+            clear=0.5,
+            outline=(
+                _ring(-2.8, 0.0, 3.2),
+                ((-2.8, -2.25), (13.6, -2.25), (15.5, 0.0), (13.6, 2.3), (-2.8, 2.3)),
+            ),
+        ),
+    ),
+    StampProfile(
+        name="utoon",
+        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?[uj]toon[.,:\s]?net[\W_]*$", re.IGNORECASE),
+        companions=(),
+        mode="pill",
+        pad_l=4.5,
+        pad_r=2.6,
+        pad_t=1.3,
+        pad_b=1.3,
+    ),
+    StampProfile(
+        name="reset_scan",
+        anchor=re.compile(r"^[\W_]*(?:https?://)?(?:www\.)?reset[\s-]?scan[.,:\s]?(?:co|org)[\W_]*$", re.IGNORECASE),
+        companions=(),
+        mode="pill",
+        pad_l=3.3,
+        pad_r=1.0,
+        pad_t=1.3,
+        pad_b=1.3,
+    ),
+    StampProfile(
+        name="hivetoon",
+        anchor=re.compile(
+            r"^[\W_]*(?:https?://)?(?:www\.)?(?P<site>hivetoon)[.,:\s]?(?:com|org|net)[\W_]*$",
+            re.IGNORECASE,
+        ),
+        companions=(),
+        mode="pill",
+        shape=StampShape(
+            line_h=2.8,
+            clear=0.5,
+            outline=(
+                _ring(-3.2, 0.0, 2.9),
+                ((-3.2, -1.8), (13.0, -1.8), (15.6, 0.0), (13.0, 1.8), (-3.2, 1.8)),
+            ),
+        ),
+    ),
+    StampProfile(
         name="lua_text",
         anchor=re.compile(
-            r"^[\W_]*read\s*at[\s:-]*(?:https?://)?(?:www\.)?luacomic[.,:]?(?:net|com|org)[\W_]*$", re.IGNORECASE
+            r"^[\W_]*read\s*at[\s:-]*(?:https?://)?(?:www\.)?(?:luacomic|luascans)[.,:\s]?(?:net|com|org)[\W_]*$",
+            re.IGNORECASE,
         ),
         companions=(
             re.compile(r"^[\W_]*to\s*support\s*us[\W_]*$", re.IGNORECASE),
@@ -992,6 +1049,8 @@ def _check_residual(
         return f"residual junk domain: {dom_rule}"
     if not ocr.is_suppressed(residual_text, words) and propose.has_promo_phrase(propose.join_split_tlds(residual_text)):
         return "residual junk promo phrase"
+    if (site_hit := _RESIDUAL_STAMP_SITE.search(residual_text)) is not None:
+        return f"residual stamp site: {site_hit.group(0).lower()}"
     return None
 
 
@@ -1125,7 +1184,7 @@ def residual_clean(
     ocr_boxes: Sequence[ocr.TextBox],
     ctx: StampContext,
 ) -> bool:
-    """Return whether `unit`'s non-taken, non-overlaid OCR boxes hold no junk keyword, domain, or promo phrase."""
+    """Return whether `unit`'s non-taken, non-overlaid OCR boxes hold no junk word, domain, promo, or stamp site."""
     items, _, proj_err = _project_unit_boxes(
         cv,
         unit["rows"][0],
