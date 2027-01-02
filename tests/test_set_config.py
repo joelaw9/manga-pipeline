@@ -555,3 +555,28 @@ def test_a_shared_setting_is_refused_naming_the_command_that_changes_it(cfg_file
     assert run(cfg_file, "export.rewrites_open=0") == 2, "bad input"
     assert cfg_file.read_bytes() == before, "the file is untouched"
     assert "settings set KEY=VALUE" in capsys.readouterr().err
+
+
+@budget(load="fs")
+def test_adds_all_8_phase_3_machine_keys_atomically(cfg_file, capsys):
+    keys = (
+        ("convert.gpu", "  gpu:", 0),
+        ("convert.score_threads", "  score_threads:", 2),
+        ("convert.page_threads", "  page_threads:", 4),
+        ("convert.inpaint_threads", "  inpaint_threads:", 4),
+        ("convert.run_budget_minutes", "  run_budget_minutes:", 180),
+        ("junk.review_timeout_minutes", "  review_timeout_minutes:", 15),
+        ("junk.resolve_timeout_minutes", "  resolve_timeout_minutes:", 180),
+        ("junk.resolve_budget_minutes", "  resolve_budget_minutes:", 50),
+    )
+    text = cfg_file.read_text(encoding="utf-8")
+    for _key, prefix, _val in keys:
+        text = replace_line(text, prefix, None)
+    cfg_file.write_bytes(text.encode())
+    assert run(cfg_file, *(f"{key}={val}" for key, _prefix, val in keys)) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out == [f"added {key}" for key, _prefix, _val in keys]
+    cfg = loaded(cfg_file)
+    for key, _prefix, val in keys:
+        section, name = key.split(".")
+        assert cfg[section][name] == val

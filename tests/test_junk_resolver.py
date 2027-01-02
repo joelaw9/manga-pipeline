@@ -828,8 +828,8 @@ def test_resolve_run_timeout_batch_slice_outside_decided_and_unreachable(site, m
             seen_calls[1].manifest.count("series=Alpha"),
             seen_calls[1].manifest.count("  place: not found (its file is not on this machine)"),
             resolver_store.worklist(conn, include_attempted=False),
-        ) == (2, resolve_run.RESOLVE_TIMEOUT_S, False, 1, 2, 3, 1, 0, 1, [])
-        assert resolve_run.RESOLVE_TIMEOUT_S > review_run.TIMEOUT_S
+        ) == (2, run_cfg["junk"]["resolve_timeout_minutes"] * 60, False, 1, 2, 3, 1, 0, 1, [])
+        assert run_cfg["junk"]["resolve_timeout_minutes"] > run_cfg["junk"]["review_timeout_minutes"]
 
     with closing(db.connect(run_cfg)) as conn, db.transaction(conn):
         conn.execute("DELETE FROM resolver_attempt")
@@ -921,16 +921,14 @@ def test_resolve_command_model_override_and_inheritance(tmp_path, claude_model, 
 
 
 @budget(load="subprocess", seconds=10)
-def test_review_run_call_timeout_reads_patched_default_dynamically(tmp_path, monkeypatch):
+def test_review_run_call_timeout_kills_and_cleans_prompt(tmp_path):
     script = tmp_path / "sleep.py"
     script.write_text("import time; time.sleep(10)\n", encoding="utf-8")
     prompt = tmp_path / "prompt.md"
     prompt.write_text("hi", encoding="utf-8")
-    monkeypatch.setattr(review_run, "TIMEOUT_S", 1)
     call = review_run.Call(
-        [sys.executable, str(script)], {}, prompt, "junk", "s1", "", tmp_path / "out", tmp_path / "cwd"
+        [sys.executable, str(script)], {}, prompt, "junk", "s1", "", tmp_path / "out", tmp_path / "cwd", timeout_s=1
     )
-    assert call.timeout_s is None
     outcome = review_run.launch(call)
     assert "killed after 1 s" in outcome.status
     assert not (tmp_path / "out" / "s1.system.md").exists(), "temp system prompt unlinked even on timeout"
@@ -1612,14 +1610,17 @@ def test_resolve_run_unscheduled_ignores_pause(site, monkeypatch):
 
 @budget(load="db")
 @pytest.mark.parametrize(
-    ("spent", "want_calls"),
-    [(resolve_run.RUN_BUDGET_S, 1), (resolve_run.RUN_BUDGET_S - 1, 2)],
+    ("delta_s", "want_calls"),
+    [(0, 1), (-1, 2)],
     ids=["budget-spent", "under-budget"],
 )
-def test_resolve_run_stops_after_run_budget_and_ends_ok(site, monkeypatch, caplog, spent, want_calls):
-    """Drain stops before starting another session once RUN_BUDGET_S elapses, leaving last_result ok."""
+def test_resolve_run_stops_after_run_budget_and_ends_ok(site, monkeypatch, caplog, delta_s, want_calls):
+    """Drain stops before starting another session once junk.resolve_budget_minutes elapses, leaving last_result ok."""
     with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
         _seed_distinct_alpha(conn, site.cfg, 6)
+    run_cfg = copy.deepcopy(site.cfg)
+    run_cfg["junk"]["claude_path"] = sys.executable
+    spent = run_cfg["junk"]["resolve_budget_minutes"] * 60 + delta_s
     clock = [0.0]
     seen_calls: list[review_run.Call] = []
 
@@ -1630,8 +1631,6 @@ def test_resolve_run_stops_after_run_budget_and_ends_ok(site, monkeypatch, caplo
 
     monkeypatch.setattr(resolve_run, "_clock", lambda: clock[0])
     monkeypatch.setattr(review_run, "launch", _launch)
-    run_cfg = copy.deepcopy(site.cfg)
-    run_cfg["junk"]["claude_path"] = sys.executable
     with caplog.at_level("INFO", logger="manga_pipeline.junk.resolve_run"), closing(db.connect(run_cfg)) as conn:
         resolve_run.run(run_cfg, conn)
         assert len(seen_calls) == want_calls

@@ -34,7 +34,6 @@ transcript = logging.getLogger("manga_pipeline.transcript")  # the transcript fi
 
 type Json = dict[str, Json] | list[Json] | str | int | float | bool | None
 
-TIMEOUT_S = 15 * 60  # the Claude process is killed after this
 STDERR_TAIL = 500  # max characters of Claude's stderr appended to an error result
 PROMPT = Path(__file__).with_name("review_prompt.md")
 CHILD_CONFIG_VARIABLE = "MANGA_JUNK_CHILD_CONFIG"
@@ -253,11 +252,7 @@ class Call(NamedTuple):
     manifest: str
     out: Path
     cwd: Path
-    timeout_s: int | None = None
-
-
-def _call_timeout(call: Call) -> int:
-    return TIMEOUT_S if call.timeout_s is None else call.timeout_s
+    timeout_s: int
 
 
 class Outcome(NamedTuple):
@@ -300,7 +295,8 @@ def _run_session(cfg: config.Config, conn: db.Connection, folder: Path, review_i
         log.warning("junk review: unreachable (%s), review ended", e)
         return f"unreachable: {e.service}", False, True
     cwd = config.abs_path(cfg["paths"]["candidates"])
-    outcome = launch(Call(cmd, env, PROMPT, prefix, review_id, manifest, folder, cwd))
+    timeout_s = cfg["junk"]["review_timeout_minutes"] * 60
+    outcome = launch(Call(cmd, env, PROMPT, prefix, review_id, manifest, folder, cwd, timeout_s=timeout_s))
     return outcome.status, outcome.ran, False
 
 
@@ -436,7 +432,7 @@ def _run_claude(
         start_new_session=sys.platform != "win32",
     ) as proc:
         try:
-            proc.communicate(input=prompt_bytes, timeout=_call_timeout(call))
+            proc.communicate(input=prompt_bytes, timeout=call.timeout_s)
         except subprocess.TimeoutExpired:
             _kill_group(proc)
             proc.communicate()
@@ -479,7 +475,7 @@ def launch(call: Call) -> Outcome:
     tail = _stderr_tail(err, token)
     suffix = f"; stderr: {tail}" if tail else ""
     if done is None:
-        why = f"error: claude was killed after {_call_timeout(call)} s; {contexts(lines)}, {acts(lines)}{suffix}"
+        why = f"error: claude was killed after {call.timeout_s} s; {contexts(lines)}, {acts(lines)}{suffix}"
         return Outcome(why, ran=False, text=None)
     seen = acts(lines)
     results = [line for line in lines if line.get("type") == "result"]

@@ -726,3 +726,60 @@ def test_workflow_settings_refuse_non_text_elements_in_list_keys(tmp_path, secti
     if section == "junk":
         word_problem = problem_text(preflight.junk_word_lists(cfg))
         assert f"junk.{key}" in word_problem, f"junk_word_lists must report non-text elements cleanly: {word_problem}"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("key", "value", "want"),
+    [
+        ("page_threads", 0, "convert.page_threads must be at least 1, got 0"),
+        ("run_budget_minutes", 0, "convert.run_budget_minutes must be between 1 and 230, got 0"),
+        ("run_budget_minutes", 231, "convert.run_budget_minutes must be between 1 and 230, got 231"),
+    ],
+)
+def test_workflow_settings_validate_page_threads_and_run_budget(key, value, want):
+    cfg = base_cfg()
+    cfg["convert"][key] = value
+    assert preflight.workflow_settings(cfg) == want
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("overrides", "want"),
+    [
+        ({"gpu": -1}, "convert.gpu must be 0 or more, got -1"),
+        ({"score_threads": 0}, "convert.score_threads must be at least 1, got 0"),
+        ({"gpu": -1, "score_threads": 0}, "convert.gpu must be 0 or more, got -1; convert.score_threads must be"),
+    ],
+)
+def test_scorer_validates_gpu_and_score_threads(overrides, want):
+    cfg = base_cfg()
+    cfg["convert"].update(overrides)
+    assert want in problem_text(preflight.scorer(cfg))
+
+
+@budget(load="pure")
+def test_inpaint_model_validates_inpaint_threads():
+    cfg: config.Config = {**base_cfg(), "convert": {**base_cfg()["convert"], "inpaint_threads": 0}}
+    assert preflight.inpaint_model(cfg) == "convert.inpaint_threads must be at least 1, got 0"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("overrides", "want"),
+    [
+        ({"review_timeout_minutes": 0}, "junk.review_timeout_minutes must be between 1 and 230, got 0"),
+        ({"review_timeout_minutes": 231}, "junk.review_timeout_minutes must be between 1 and 230, got 231"),
+        ({"resolve_timeout_minutes": 0}, "junk.resolve_timeout_minutes must be at least 1, got 0"),
+        ({"resolve_budget_minutes": 0}, "junk.resolve_budget_minutes must be at least 1, got 0"),
+        (
+            {"resolve_timeout_minutes": 181, "resolve_budget_minutes": 50},
+            "junk.resolve_timeout_minutes + junk.resolve_budget_minutes must be at most 230, got 231",
+        ),
+    ],
+)
+def test_claude_settings_validates_timeouts_and_budget(overrides, want):
+    cfg = base_cfg()
+    cfg["junk"]["claude_path"] = sys.executable
+    cfg["junk"].update(overrides)
+    assert preflight.claude_settings(cfg) == want

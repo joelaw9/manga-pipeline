@@ -437,7 +437,7 @@ def test_a_part_running_exits_3_and_a_scorer_that_does_not_load_exits_1_before_a
     read = []
     monkeypatch.setattr(images, "measure_pages", lambda *a, **_k: read.append(a) or [])
 
-    def no_gpu(_kind, _path):
+    def no_gpu(_kind, _path, _gpu, _threads):
         msg = "no GPU"
         raise vship.VshipError(msg)
 

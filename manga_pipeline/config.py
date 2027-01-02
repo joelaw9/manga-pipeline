@@ -216,6 +216,11 @@ class ConvertConfig(TypedDict):
 
     workers: int
     min_scratch_free_mb: int
+    gpu: int
+    score_threads: int
+    page_threads: int
+    inpaint_threads: int
+    run_budget_minutes: int
 
 
 class SourcesConfig(TypedDict):
@@ -238,6 +243,9 @@ class MachineJunkConfig(TypedDict):
     claude_path: str
     ocr_device: str
     ocr_workers: int
+    review_timeout_minutes: int
+    resolve_timeout_minutes: int
+    resolve_budget_minutes: int
 
 
 class JunkConfig(MachineJunkConfig):

@@ -20,7 +20,7 @@ from contextlib import closing
 from datetime import UTC, datetime, timedelta
 from typing import Literal, LiteralString, NotRequired, TypedDict
 
-from manga_pipeline import config, conversions, db, errors, lock, pause, process, status, workflow
+from manga_pipeline import config, conversions, db, errors, lock, pause, status, workflow
 from manga_pipeline.junk import decision_store, ml_scorer, reach
 from scripts.human_review import commands
 
@@ -151,7 +151,7 @@ RANGES: dict[str, tuple[timedelta | None, Bucket]] = {
 STALE = timedelta(minutes=30)  # every part's timer fires every 10 minutes (deploy/systemd)
 IDLE = timedelta(days=7)  # not run this long: a retired owner or a machine off by design, grey
 LONG_RUN = timedelta(minutes=90)
-LONG_PROCESS = timedelta(seconds=process.RUN_BUDGET_S) + timedelta(minutes=30)
+LONG_PROCESS = timedelta(minutes=210)  # under the 4-hour machine kill limit
 ML_ACT = "ml auto-junk"  # stages/junk.py's act command for ML auto-junk
 
 

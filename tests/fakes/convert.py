@@ -363,10 +363,12 @@ def _jpeg_grayscale(data: bytes, *, keep_icc: bool = False) -> bytes:
 class FakeScorer:
     made: ClassVar[list[Path]] = []  # every construction's path: a test can count them
 
-    def __init__(self, path):
+    def __init__(self, path, *, gpu: int, threads: int):
         FakeScorer.made.append(Path(path))
         self.path = Path(path)
-        self.threads = ThreadPoolExecutor(vship.SCORE_THREADS, thread_name_prefix="fake-vship")
+        self.gpu = gpu
+        self.threads_count = threads
+        self.threads = ThreadPoolExecutor(threads, thread_name_prefix="fake-vship")
 
     def score_files(self, reference, distorted):
         ref_path, dist_path = Path(reference), Path(distorted)
