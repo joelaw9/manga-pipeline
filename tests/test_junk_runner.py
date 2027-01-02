@@ -3822,3 +3822,93 @@ def test_runner_lists_a_line_no_page_holds_a_fifth_of(tmp_path: Path, monkeypatc
     slices = [_make_art(5, 600, seed=200 + i) for i in range(8)]
     res = _run_line_over_a_seam(tmp_path, slices, (4000, 4040), cover=False)
     assert _unpainted(res) == [{"page": 4, "rows": [0, 5], "reason": "stamp anchor spans multiple pages"}]
+
+
+@budget(load="fs", seconds=5.0)
+@pytest.mark.parametrize(
+    ("phrase", "expect_infilled"),
+    [
+        ("YOU CAN READ THE CHAPTER ON:", True),
+        ("READ THIS SERIES ON:", False),
+    ],
+    ids=["opaque-thunder-painted", "translucent-thunder-ignored"],
+)
+def test_runner_pass3_thunder_opaque_requires_its_companion_across_boxes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phrase: str, *, expect_infilled: bool
+):
+    """Pass 3 joins box texts so `thunder_opaque` paints on a body page while translucent Thunder leaves no noise."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    pages = [_make_art(1200, 800, seed=220 + i) for i in range(8)]
+    pages[3][300:600, 150:650] = 255
+    specs = [_save_page(tmp_path, f"th{i}.png", arr) for i, arr in enumerate(pages)]
+    seg = segment.segment_chapter([x[0] for x in specs], [x[1] for x in specs], [x[2] for x in specs], layout="pages")
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    page3_boxes: list[ocr.TextBox] = [
+        ((300, 420, 500, 442), phrase),
+        ((300, 448, 500, 470), "EN-THUNDERSCANS.COM"),
+    ]
+    opts = _opts(write_nothing=True)._replace(
+        words=_stamp_words(),
+        series_has_ocr_stamp=True,
+        ml_score_fn=lambda _inp: ml_scorer.Score(0.05, "keep"),
+        ocr_boxes_fn=lambda im: page3_boxes if np.array_equal(np.asarray(im), pages[3]) else [],
+    )
+    dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s")
+    res = runner.run_chapter(seg, dec, opts, scan=scan)
+    assert _infilled_pages(res) == ([3] if expect_infilled else [])
+    assert _unpainted(res) == []
+
+
+@budget(load="fs", seconds=5.0)
+@pytest.mark.parametrize(
+    ("phrase", "expect_infilled"),
+    [
+        ("YOU CAN READ THE CHAPTER ON:", True),
+        ("READ THIS SERIES ON:", False),
+    ],
+    ids=["opaque-thunder-painted", "translucent-thunder-ignored"],
+)
+def test_runner_pass3_strip_body_block_thunder_opaque_requires_companion_across_boxes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, phrase: str, *, expect_infilled: bool
+):
+    """Pass 3 body-block branch joins box texts on `strip` chapters for `thunder_opaque`."""
+    monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
+    arr = _make_art(20000, 800, seed=230)
+    arr[8900:9000, :] = 255
+    arr[10000:10100, :] = 255
+    arr[9300:9600, 150:650] = 255
+    spec = _save_page(tmp_path, "strip0.png", arr)
+    seg = segment.segment_chapter([spec[0]], [spec[1]], [spec[2]], layout="strip")
+    body = next(
+        u for u in seg.units if u["zone"] == "body" and u["kind"] == "block" and u["rows"][0] <= 9500 <= u["rows"][1]
+    )
+    top, end = body["rows"]
+    blk_boxes: list[ocr.TextBox] = [
+        ((300, 9420 - top, 500, 9442 - top), phrase),
+        ((300, 9448 - top, 500, 9470 - top), "EN-THUNDERSCANS.COM"),
+    ]
+    scan = runner.ScanChapterResult(
+        seg=seg,
+        extras=propose_lookup.PageScanExtras((), (), (), {}),
+        evidence={},
+        sightings=(),
+        repeating=propose_lookup.RepeatingResult((), None, frozenset()),
+        skipped_ocr_ids=frozenset(),
+    )
+    opts = _opts(write_nothing=True)._replace(
+        words=_stamp_words(),
+        series_has_ocr_stamp=True,
+        ml_score_fn=lambda _inp: ml_scorer.Score(0.05, "keep"),
+        ocr_boxes_fn=lambda im: blk_boxes if im.height == end - top else [],
+    )
+    dec = decision_store.Decisions.of_index(decision_store.index_of([], []), "s")
+    res = runner.run_chapter(seg, dec, opts, scan=scan)
+    assert _infilled_pages(res) == ([0] if expect_infilled else [])
+    assert _unpainted(res) == []
