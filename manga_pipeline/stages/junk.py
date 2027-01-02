@@ -835,6 +835,7 @@ def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _Sca
     try:
         cbz, known = _chapter_source(ctx.cfg, ctx.conn, chapter)
         pages = extract(cbz, known, pages_dir, measure=not workflow.is_rework(chapter))
+        ctx.beat()
         content = strip.content_indexes(pages.names)
         try:
             layout = _layout(ctx, chapter, series, [pages.paths[i] for i in content], override_layout=override_layout)
@@ -846,6 +847,7 @@ def _scan_pass(ctx: workflow.Context, chapter: db.Row, series: db.Row, inp: _Sca
         opts = run_options(ctx.cfg, ctx.conn, rcfg, with_semantic=False)
         templates = list(decisions.search_templates().values())
         segmented = segment_pages(pages, layout, aspects, templates, modal_width=opts.modal_width)
+        ctx.beat()
         try:
             scan_row, scan_res = scan_pages(segmented, decisions, opts, rcfg)
         except (propose.NonConvergenceError, propose.NeedsHumanError) as exc:
@@ -1359,6 +1361,7 @@ def _decide_pass(
     try:
         cbz, known = _chapter_source(ctx.cfg, ctx.conn, chapter)
         pages = extract(cbz, known, pages_dir, measure=not workflow.is_rework(chapter))
+        ctx.beat()
         rcfg = RunConfig(chapter, key, aspects, emb_ver)
         opts = run_options(ctx.cfg, ctx.conn, rcfg, with_semantic=True)
         # After `opts`, whose `decided_at` the dossier keeps: `reach` looks back for the decisions stored since then.

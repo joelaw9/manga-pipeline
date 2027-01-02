@@ -903,12 +903,15 @@ def _run_two_stage_check(
     files: geometry_cmd.SeriesFiles,
     layout: canvas.Layout,
     cutter: _Cutter,
+    *,
+    on_progress: Callable[[], object] | None = None,
 ) -> geometry_cmd.CheckSummary:
     return geometry_cmd.scan_series_cbzs(
         cfg,
         files.open_rows,
         files.pub_rows,
         lambda label, cbz: _scan_one_cbz(label, cbz, layout, cutter),
+        on_progress=on_progress,
     )
 
 
@@ -1173,7 +1176,14 @@ def _write_cut(
     return act, [*_summary_lines(plan, args), *tail]
 
 
-def _series_check(cfg: config.Config, args: CutArgs, plan: _Plan, bands: list[_Band]) -> geometry_cmd.CheckSummary:
+def _series_check(
+    cfg: config.Config,
+    args: CutArgs,
+    plan: _Plan,
+    bands: list[_Band],
+    *,
+    on_progress: Callable[[], object] | None = None,
+) -> geometry_cmd.CheckSummary:
     """Check a planned cut against the series' open chapters and confirmed files as they are now.
 
     `bands` are the target's own cut rows, which the other files' are compared with.
@@ -1181,7 +1191,7 @@ def _series_check(cfg: config.Config, args: CutArgs, plan: _Plan, bands: list[_B
     files = geometry_cmd.load_series_chapters(cfg, plan.inputs.series["id"], plan.learned_on)
     own = geometry_cmd.scan_label(args.chapter, is_file=args.is_file)
     cutter = _Cutter(plan.badge, (plan.pad_top, plan.pad_bottom), own, bands)
-    return _run_two_stage_check(cfg, files, plan.inputs.layout, cutter)
+    return _run_two_stage_check(cfg, files, plan.inputs.layout, cutter, on_progress=on_progress)
 
 
 def record(
@@ -1206,7 +1216,12 @@ def record(
 
 
 def _own_places[R](
-    cfg: config.Config, args: CutArgs, plan: _Plan, use: Callable[[np.ndarray, geometry_cmd.Place], R]
+    cfg: config.Config,
+    args: CutArgs,
+    plan: _Plan,
+    use: Callable[[np.ndarray, geometry_cmd.Place], R],
+    *,
+    on_progress: Callable[[], object] | None = None,
 ) -> list[R]:
     """Return `use` of each place a planned cut's template cuts in its own target, over all its pages.
 
@@ -1223,14 +1238,22 @@ def _own_places[R](
             raise workflow.Refused(msg)
         return [use(rgb, p) for p in places]
 
-    found = geometry_cmd.in_threads(cfg, on_page, list(zip(plan.pages.indexes, plan.pages.raws, strict=True)))
+    found = geometry_cmd.in_threads(
+        cfg, on_page, list(zip(plan.pages.indexes, plan.pages.raws, strict=True)), on_progress=on_progress
+    )
     return [r for on in found for r in on]
 
 
-def _own_tiles(cfg: config.Config, args: CutArgs, plan: _Plan) -> list[tuple[str, Image.Image]]:
+def _own_tiles(
+    cfg: config.Config,
+    args: CutArgs,
+    plan: _Plan,
+    *,
+    on_progress: Callable[[], object] | None = None,
+) -> list[tuple[str, Image.Image]]:
     """Return the tiles of every place the template cuts in its own target."""
     label = geometry_cmd.target_label(args.chapter, is_file=args.is_file)
-    found = _own_places(cfg, args, plan, lambda rgb, p: _place_tiles(label, rgb, p))
+    found = _own_places(cfg, args, plan, lambda rgb, p: _place_tiles(label, rgb, p), on_progress=on_progress)
     return [t for tiles in found for t in tiles]
 
 
@@ -1261,13 +1284,15 @@ def _confirm_cached_cut(
     cfg: config.Config,
     conn: db.Connection,
     args: CutArgs,
-    plan: _Plan,
-    cached: geometry_cmd.ProposalCache,
+    state_ctx: tuple[_Plan, geometry_cmd.ProposalCache],
+    *,
+    on_progress: Callable[[], object] | None = None,
 ) -> tuple[int | None, list[str]]:
     """Confirm a previewed cut on Call 3 using cached series results, scanning only delta/skipped rows."""
+    plan, cached = state_ctx
     delta = geometry_cmd.delta_series_rows(cfg, int(plan.inputs.series["id"]), plan.learned_on, cached)
     if delta is None:
-        return _confirm_full_cut(cfg, conn, args, plan)
+        return _confirm_full_cut(cfg, conn, args, plan, on_progress=on_progress)
     files, current_pub_ids = delta
     delta_checked = 0
     delta_matched: set[int] = set()
@@ -1278,7 +1303,7 @@ def _confirm_cached_cut(
             geometry_cmd.scan_label(args.chapter, is_file=args.is_file),
             [],
         )
-        delta_summary = _run_two_stage_check(cfg, files, plan.inputs.layout, cutter)
+        delta_summary = _run_two_stage_check(cfg, files, plan.inputs.layout, cutter, on_progress=on_progress)
         if delta_summary.stage2_failures:
             return None, [
                 *_summary_lines(plan._replace(summary=delta_summary), args),
@@ -1299,8 +1324,10 @@ def _confirm_full_cut(
     conn: db.Connection,
     args: CutArgs,
     plan: _Plan,
+    *,
+    on_progress: Callable[[], object] | None = None,
 ) -> tuple[int | None, list[str]]:
-    summary = _series_check(cfg, args, plan, [])
+    summary = _series_check(cfg, args, plan, [], on_progress=on_progress)
     plan = plan._replace(summary=summary)
     if not plan.clean:
         return None, [
@@ -1319,10 +1346,11 @@ def _apply_previewed(
     A cut that differs in other files is shown there once more before it is recorded, reusing the series check on
     the 3rd call (scanning only newly added or previously skipped rows).
     """
+    beat = workflow.Heartbeat(conn, resolver_store.OWNER).beat
     plan = _plan(cfg, args, run_check=False)
     marker = geometry_cmd.marker_path(folder, plan.digest, "preview")
     if not marker.is_file():
-        sheets = _save_previews(args, plan, folder, "matches", _own_tiles(cfg, args, plan))
+        sheets = _save_previews(args, plan, folder, "matches", _own_tiles(cfg, args, plan, on_progress=beat))
         if plan.credits:
             tail = "nothing recorded: the rows hold official staff credits: change them or record no_safe_geometry"
         else:
@@ -1337,14 +1365,14 @@ def _apply_previewed(
     if shown.is_file():
         cached = geometry_cmd.load_proposal_cache(cfg, plan.digest, plan.inputs.key, plan.inputs.state)
         act, lines = (
-            _confirm_cached_cut(cfg, conn, args, plan, cached)
+            _confirm_cached_cut(cfg, conn, args, (plan, cached), on_progress=beat)
             if cached is not None
-            else _confirm_full_cut(cfg, conn, args, plan)
+            else _confirm_full_cut(cfg, conn, args, plan, on_progress=beat)
         )
         if act is not None:
             geometry_cmd.clear_resolve_markers(marker, shown, cache_file)
         return act, lines
-    summary = _series_check(cfg, args, plan, _own_places(cfg, args, plan, band))
+    summary = _series_check(cfg, args, plan, _own_places(cfg, args, plan, band, on_progress=beat), on_progress=beat)
     plan = plan._replace(summary=summary)
     if not plan.clean:
         return None, [
@@ -1370,7 +1398,7 @@ def _apply_previewed(
             plan,
             folder,
             "others",
-            [t for tiles in geometry_cmd.in_threads(cfg, _look_tiles, differing) for t in tiles],
+            [t for tiles in geometry_cmd.in_threads(cfg, _look_tiles, differing, on_progress=beat) for t in tiles],
         )
         shown.write_text("ok\n", encoding="utf-8")
         return None, [

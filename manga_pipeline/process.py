@@ -276,6 +276,7 @@ def work(ctx: workflow.Context) -> None:
 def wait_pass(ctx: workflow.Context) -> None:
     """End the junk decision and open copy waits that are over; a pass the share cannot serve is skipped."""
     start = _clock()
+    ctx.beat()
     try:
         decided = 0 if "junk" in ctx.unreachable else workflow.end_waits(ctx, "junk_decision", junk.junk_decision_over)
         copies = workflow.end_waits(ctx, "open_copy", chapter_checks.open_copy_over)

@@ -16,7 +16,7 @@ import time
 from collections import Counter
 from collections.abc import Callable, Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Literal, NamedTuple, TypedDict, final
@@ -34,6 +34,8 @@ from manga_pipeline.replies import kavita as kavita_replies
 from manga_pipeline.replies import suwayomi as suwayomi_replies
 
 log = logging.getLogger(__name__)
+HEARTBEAT_INTERVAL_S = 60.0  # minimum seconds between standalone `<owner>.last_heartbeat` writes
+_hb_clock = time.monotonic  # Heartbeat's monotonic clock (patched in tests)
 STAGES = ("discover", "validate", "junk", "convert", "comicinfo", "publish", "confirm")
 PART_STAGES: dict[str, tuple[str, ...]] = {
     "intake": ("discover", "validate"),
@@ -173,6 +175,38 @@ class SuwayomiCache:
     fetched_chapters: dict[int, list[suwayomi_replies.Chapter]] = field(default_factory=dict)
 
 
+class Heartbeat:
+    """Throttled cooperative check-ins writing `meta["<owner>.last_heartbeat"]` on the run's own connection."""
+
+    def __init__(self, conn: db.Connection, owner: str, *, interval_s: float = HEARTBEAT_INTERVAL_S) -> None:
+        """Create a heartbeat writer for `owner` on `conn`, writing at most once every `interval_s` seconds."""
+        self._conn = conn
+        self._owner = owner
+        self._interval_s = interval_s
+        self._last: float | None = None
+
+    def in_tx(self, stamp: str) -> None:
+        """Record `stamp` as `last_heartbeat` inside the caller's open write transaction and reset the throttle."""
+        db.meta_set(self._conn, f"{self._owner}.last_heartbeat", stamp)
+        self._last = _hb_clock()
+
+    def beat(self) -> bool:
+        """Write `last_heartbeat` if `interval_s` elapsed; skip on `LockNotAvailable`, propagate other `db.Error`."""
+        now_m = _hb_clock()
+        if self._last is not None and now_m - self._last < self._interval_s:
+            return False
+        try:
+            with db.transaction(self._conn):
+                stamp = db.now(self._conn)
+                db.meta_set(self._conn, f"{self._owner}.last_heartbeat", stamp)
+        except db.LockNotAvailable as e:
+            log.warning("%s: heartbeat skipped (write lock busy): %s", self._owner, e)
+            self._last = _hb_clock()
+            return False
+        self._last = _hb_clock()
+        return True
+
+
 @dataclass(frozen=True)
 class Context:
     """A run's state: context builds it from the config.
@@ -213,6 +247,8 @@ class Context:
     # Optional target filter for manual process runs (SPEC "Parts"): mutually exclusive.
     target_series: tuple[int, ...] | None = None
     target_chapters: tuple[int, ...] | None = None
+    # Cooperative progress heartbeat for non-targeted part runs (None in targeted runs and direct test Contexts).
+    heartbeat: Heartbeat | None = None
 
     def __post_init__(self) -> None:
         """Reject conflicting target_series and target_chapters on one Context."""
@@ -224,6 +260,10 @@ class Context:
     def targeted(self) -> bool:
         """Return whether this run targets specific series or chapters."""
         return self.target_series is not None or self.target_chapters is not None
+
+    def beat(self) -> bool:
+        """Record a throttled check-in when this Context carries a Heartbeat."""
+        return False if self.heartbeat is None else self.heartbeat.beat()
 
 
 def suwayomi_library(ctx: Context) -> list[suwayomi_replies.Manga]:
@@ -469,7 +509,7 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None, *, 
             unusable=WINDOWS_UNUSABLE,
             sample_chapters=strip.SAMPLE_CHAPTERS,
         )
-        return ctx.conn.execute(
+        row = ctx.conn.execute(
             sql.SQL("""UPDATE chapter SET status = 'claimed', claimed_by = %(owner)s, claim_count = claim_count + 1,
                 updated_at = %(now)s
             WHERE id = (
@@ -543,6 +583,9 @@ def claim(ctx: Context, stages: Iterable[str], series_id: int | None = None, *, 
             ),
             params,
         ).fetchone()
+        if row is not None and ctx.heartbeat is not None:
+            ctx.heartbeat.in_tx(str(params["now"]))
+        return row
 
 
 def free_dead_claims(conn: db.Connection, *, part: str | None = None, owner: str | None = None) -> int:
@@ -765,6 +808,7 @@ def end_waits(
     limit = ctx.cfg["workflow"]["attempt_limit"]
     made_ready = 0
     for chapter in rows:
+        ctx.beat()
         try:
             with share_errors():
                 ended = holds(ctx, chapter)
@@ -1645,10 +1689,13 @@ def run_part(ctx: Context, body: Callable[[Context], object]) -> None:
     stays 0. Any other exception is recorded as "error" and left to the caller, unlogged.
     """
     if not ctx.targeted:
+        hb = ctx.heartbeat or Heartbeat(ctx.conn, ctx.owner)
+        ctx = replace(ctx, heartbeat=hb)
         start = db.now(ctx.conn)
         with db.transaction(ctx.conn):
             db.meta_set(ctx.conn, f"{ctx.owner}.last_start", start)
             db.meta_set_if_absent(ctx.conn, f"{ctx.owner}.first_start", start)
+            hb.in_tx(start)
     result = "error"
     services: set[str] = set()
     terminated = False
@@ -1693,6 +1740,8 @@ def _record_run_end(ctx: Context, result: str) -> None:
             pairs.append((f"{ctx.owner}.last_success", end))
             db.meta_delete(ctx.conn, f"{ctx.owner}.first_start")
         db.meta_set_many(ctx.conn, pairs)
+        if ctx.heartbeat is not None:
+            ctx.heartbeat.in_tx(end)
 
 
 def _finish(ctx: Context, chapter: db.Row, outcome: OUTCOMES | Unreachable) -> bool:
@@ -1726,6 +1775,8 @@ def _finish(ctx: Context, chapter: db.Row, outcome: OUTCOMES | Unreachable) -> b
             ctx.conn.execute("DELETE FROM scan WHERE chapter_id = %s", (chapter["id"],))
         if isinstance(outcome, RECORDED) and outcome.record:
             outcome.record(ctx.conn)
+        if ctx.heartbeat is not None:
+            ctx.heartbeat.in_tx(stamp)
     if isinstance(outcome, (Done, Waiting, NeedsHuman)) and outcome.after_commit is not None:
         try:
             outcome.after_commit()

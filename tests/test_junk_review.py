@@ -17,7 +17,7 @@ from typing import Any
 import pytest
 import yaml
 
-from manga_pipeline import cli, config, db, errors, intake, logs, preflight, process
+from manga_pipeline import cli, config, db, errors, intake, logs, preflight, process, workflow
 from manga_pipeline.clients import kavita as kavita_client
 from manga_pipeline.clients import suwayomi as suwayomi_client
 from manga_pipeline.junk import groups, ml_embeddings, question_store, resolver_store, review, review_run, show
@@ -795,6 +795,9 @@ def test_run_claude_starts_new_session_and_kills_process_group_on_posix_timeout(
     monkeypatch.setattr(review_run.os, "killpg", lambda pid, sig: killed.append((pid, sig)), raising=False)
     monkeypatch.setattr(review_run.signal, "SIGKILL", 9, raising=False)
 
+    now = [0.0]
+    monkeypatch.setattr(review_run, "_clock", lambda: now[0])
+
     class FakePopen:
         pid = 4242
         returncode = -9
@@ -810,13 +813,10 @@ def test_run_claude_starts_new_session_and_kills_process_group_on_posix_timeout(
         def __exit__(self, *_exc):
             return False
 
-        def communicate(self, *_args, timeout=None, **_kwargs):
-            self.calls += 1
-            if self.calls == 1:
-                raise review_run.subprocess.TimeoutExpired(self.cmd, timeout or 1)
-            return None, None
-
-        def wait(self):
+        def wait(self, timeout=None):
+            if timeout is not None:
+                now[0] += timeout + 1
+                raise review_run.subprocess.TimeoutExpired(self.cmd, timeout)
             return self.returncode
 
     monkeypatch.setattr(review_run.subprocess, "Popen", FakePopen)
@@ -955,8 +955,10 @@ def test_review_run_syncs_embeddings_on_held_and_ran_and_swallows_errors(tmp_pat
     sync_calls: list[int] = []
     mode = "ok"
 
-    def fake_sync(_cfg: config.Config, _conn: db.Connection) -> int:
+    def fake_sync(_cfg: config.Config, _conn: db.Connection, options: ml_embeddings.SyncOptions | None = None) -> int:
         sync_calls.append(1)
+        if options is not None and options.on_progress is not None:
+            options.on_progress(1, 1, 1)
         if mode == "unreachable":
             svc = "ml_model"
             raise errors.Unreachable(svc, "down")
@@ -980,7 +982,9 @@ def test_review_run_syncs_embeddings_on_held_and_ran_and_swallows_errors(tmp_pat
     # 2. Claude-ran path syncs both before and after the session.
     sync_calls.clear()
     monkeypatch.setattr(review_run, "_held", lambda _cfg, _conn: None)
-    monkeypatch.setattr(review_run, "_run_session", lambda _cfg, _conn, _folder, _rid: ("ok: 1 turn(s)", True, False))
+    monkeypatch.setattr(
+        review_run, "_run_session", lambda _cfg, _conn, _folder, _rid, _hb: ("ok: 1 turn(s)", True, False)
+    )
     with closing(db.connect(site.cfg)) as conn:
         review_run.run(site.cfg, conn)
     assert len(sync_calls) == 2
@@ -1123,3 +1127,120 @@ def test_review_run_forwards_configured_timeout_minutes_in_seconds(world, tmp_pa
     with closing(db.connect(world.cfg)) as conn:
         review_run.run(world.cfg, conn)
     assert seen_timeouts == [23 * 60]
+
+
+@budget(load="subprocess", seconds=15)
+def test_run_claude_polls_growth_and_silence_and_cleans_stdin(tmp_path, monkeypatch):
+    """Output growth fires `on_progress`, silence fires `check_alive`, and `.stdin` is removed on exit."""
+    monkeypatch.setattr(review_run, "CLAUDE_POLL_S", 0.05)
+    script = tmp_path / "talk_claude.py"
+    script.write_text(
+        "import json, sys, time\n"
+        "prompt = sys.stdin.read()\n"
+        "time.sleep(0.08)\n"
+        "sys.stdout.write(json.dumps({'type': 'assistant', 'message': {'id': 'm1', 'content': []}}) + '\\n')\n"
+        "sys.stdout.flush()\n"
+        "time.sleep(0.18)\n"
+        "msg = {'type': 'result', 'num_turns': 1, 'is_error': False, 'result': prompt.strip()}\n"
+        "sys.stdout.write(json.dumps(msg) + '\\n')\n"
+        "sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("sys", encoding="utf-8")
+    out_dir = tmp_path / "out"
+    events: list[str] = []
+    outcome = review_run.launch(
+        review_run.Call(
+            [sys.executable, str(script)],
+            {},
+            prompt,
+            "junk",
+            "poll1",
+            "hello",
+            out_dir,
+            tmp_path / "cwd",
+            timeout_s=10,
+            on_progress=lambda: events.append("progress"),
+            check_alive=lambda: events.append("alive"),
+        )
+    )
+    assert outcome.status.startswith("ok:"), outcome.status
+    assert outcome.text == "hello"
+    assert "progress" in events, events
+    assert "alive" in events, events
+    assert not (out_dir / "poll1.stdin").exists()
+
+
+@budget(load="subprocess", seconds=15)
+def test_run_claude_kills_on_db_error_and_survives_lock_not_available(tmp_path, monkeypatch, caplog):
+    """`LockNotAvailable` leaves Claude running; `db.OperationalError` from `check_alive` kills it and cleans stdin."""
+    monkeypatch.setattr(review_run, "CLAUDE_POLL_S", 0.05)
+    script = tmp_path / "wait_claude.py"
+    script.write_text(
+        "import json, sys, time\n"
+        "sys.stdout.write('step\\n'); sys.stdout.flush()\n"
+        "time.sleep(0.18)\n"
+        "sys.stdout.write(json.dumps({'type': 'result', 'num_turns': 1, 'is_error': False}) + '\\n')\n"
+        "sys.stdout.flush()\n",
+        encoding="utf-8",
+    )
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("sys", encoding="utf-8")
+    out_dir = tmp_path / "out"
+
+    # 1. Real Heartbeat hitting LockNotAvailable leaves Claude running to completion.
+    seen_lock: list[int] = []
+
+    def lock_busy(_conn):
+        seen_lock.append(1)
+        msg = "write lock timeout"
+        raise db.LockNotAvailable(msg)
+
+    monkeypatch.setattr(workflow.db, "transaction", lock_busy)
+    fake_conn: Any = None
+    hb = workflow.Heartbeat(fake_conn, "junk-review", interval_s=0.0)
+    with caplog.at_level("WARNING", logger="manga_pipeline.workflow"):
+        ok = review_run.launch(
+            review_run.Call(
+                [sys.executable, str(script)],
+                {},
+                prompt,
+                "junk",
+                "lock1",
+                "hi",
+                out_dir,
+                tmp_path / "cwd",
+                timeout_s=10,
+                on_progress=hb.beat,
+            )
+        )
+    assert ok.status.startswith("ok:"), ok.status
+    assert seen_lock
+    assert "heartbeat skipped (write lock busy)" in caplog.text
+    assert not (out_dir / "lock1.stdin").exists()
+
+    # 2. OperationalError from check_alive kills Claude and cleans up `.stdin`.
+    quiet = tmp_path / "quiet_claude.py"
+    quiet.write_text("import time; time.sleep(10)\n", encoding="utf-8")
+
+    def boom_alive() -> None:
+        msg = "terminating connection"
+        raise db.OperationalError(msg)
+
+    with pytest.raises(db.OperationalError, match="terminating connection"):
+        review_run.launch(
+            review_run.Call(
+                [sys.executable, str(quiet)],
+                {},
+                prompt,
+                "junk",
+                "dead1",
+                "hi",
+                out_dir,
+                tmp_path / "cwd",
+                timeout_s=10,
+                check_alive=boom_alive,
+            )
+        )
+    assert not (out_dir / "dead1.stdin").exists()

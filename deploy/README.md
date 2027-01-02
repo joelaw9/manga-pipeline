@@ -148,7 +148,7 @@ Then switch the fleet, on any machine: `state pause`, `settings set junk.ml_mode
 
 ## Retire a machine or part owner
 
-After permanently removing a worker machine (or retiring an owner name), remove its 5 run-record keys (`last_start`, `last_end`, `last_result`, `last_success`, `first_start`) from `meta` so `watch` stops reporting it as stalled:
+After permanently removing a worker machine (or retiring an owner name), remove its 6 run-record keys (`last_start`, `last_end`, `last_result`, `last_success`, `first_start`, `last_heartbeat`) from `meta` so `watch` stops reporting it as stalled:
 
 ```bash
 python -m manga_pipeline.cli state retire-owner process@old-host --yes

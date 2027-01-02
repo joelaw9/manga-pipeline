@@ -49,15 +49,19 @@ def work(ctx: workflow.Context) -> None:
             log.warning("%s: suwayomi_download wait check skipped: %s", ctx.part, e)
         with workflow.share_errors():
             synced = step.sync_and_sweep(ctx)
+            ctx.beat()
             pending_new = discovery.scan(ctx)
+            ctx.beat()
             if synced:
                 admitted = step.checks_and_admit(ctx, ctx.sources)
+                ctx.beat()
                 if admitted and pending_new:
                     discovery.record_admitted(ctx, pending_new, admitted)
             workflow.end_waits(ctx, "baseline", validate.baseline_over)
         workflow.end_waits(ctx, "metadata_check", check.completed)
         conversions.clean_links(ctx.cfg, ctx.conn)
         conversions.queue(ctx.cfg, ctx.conn)
+        ctx.beat()
         workflow.drain(ctx, STAGES)
     except SystemExit:
         terminated = True

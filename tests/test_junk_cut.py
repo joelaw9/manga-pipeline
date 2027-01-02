@@ -536,13 +536,13 @@ def test_cut_caches_published_scan_populates_reach_and_rescans_on_miss(site, run
     pub_scans = []
     real_scan = geometry_cmd.scan_series_cbzs
 
-    def spy_scan(cfg, open_rows, pub_rows, scan_one):
+    def spy_scan(cfg, open_rows, pub_rows, scan_one, *, on_progress=None):
         def wrapped(label, cbz):
             if label.startswith("published file"):
                 pub_scans.append(label)
             return scan_one(label, cbz)
 
-        return real_scan(cfg, open_rows, pub_rows, wrapped)
+        return real_scan(cfg, open_rows, pub_rows, wrapped, on_progress=on_progress)
 
     monkeypatch.setattr(geometry_cmd, "scan_series_cbzs", spy_scan)
 

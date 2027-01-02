@@ -369,9 +369,16 @@ def meta(ctx):
 def test_run_records_start_end_result_and_success(ctx):
     workflow.run_part(ctx, lambda _ctx: None)
     got = meta(ctx)
-    assert set(got) == {"process.last_start", "process.last_end", "process.last_result", "process.last_success"}
+    assert set(got) == {
+        "process.last_start",
+        "process.last_end",
+        "process.last_result",
+        "process.last_success",
+        "process.last_heartbeat",
+    }
     assert got["process.last_result"] == "ok"
     assert got["process.last_success"] == got["process.last_end"]
+    assert got["process.last_heartbeat"] == got["process.last_end"]
 
 
 @budget(load="db")
@@ -384,6 +391,86 @@ def test_unreachable_run_ends_with_its_result_and_no_success(ctx):
     got = meta(ctx)
     assert got["process.last_result"] == "unreachable: share"
     assert "process.last_success" not in got, "a run that could not reach the share is not a success"
+
+
+@budget(load="db")
+def test_heartbeat_throttles_swallows_lock_timeout_and_propagates_other_db_errors(ctx, monkeypatch, caplog):
+    clock = [100.0]
+    monkeypatch.setattr(workflow, "_hb_clock", lambda: clock[0])
+    hb = workflow.Heartbeat(ctx.conn, ctx.owner, interval_s=60.0)
+    assert hb.beat() is True
+    first = db.meta_get(ctx.conn, f"{ctx.owner}.last_heartbeat")
+    assert first is not None
+    clock[0] = 159.9
+    assert hb.beat() is False
+    clock[0] = 160.0
+    real_tx = workflow.db.transaction
+
+    def lock_busy(_conn):
+        msg = "write lock timeout"
+        raise db.LockNotAvailable(msg)
+
+    monkeypatch.setattr(workflow.db, "transaction", lock_busy)
+    with caplog.at_level("WARNING", logger="manga_pipeline.workflow"):
+        assert hb.beat() is False
+    assert "heartbeat skipped (write lock busy)" in caplog.text
+
+    monkeypatch.setattr(workflow.db, "transaction", real_tx)
+    assert hb.beat() is False, "LockNotAvailable advances _last so callbacks wait for the next interval"
+    clock[0] = 220.0
+    assert hb.beat() is True
+
+    def conn_lost(_conn):
+        msg = "connection terminated"
+        raise db.OperationalError(msg)
+
+    clock[0] = 280.0
+    monkeypatch.setattr(workflow.db, "transaction", conn_lost)
+    with pytest.raises(db.OperationalError, match="connection terminated"):
+        hb.beat()
+
+
+@budget(load="db")
+def test_heartbeat_in_tx_only_updates_after_record_succeeds_and_targeted_writes_nothing(ctx, monkeypatch):
+    clock = [10.0]
+    monkeypatch.setattr(workflow, "_hb_clock", lambda: clock[0])
+    ch = claimed(ctx)
+    hb = workflow.Heartbeat(ctx.conn, ctx.owner, interval_s=60.0)
+    ctx_hb = dataclasses.replace(ctx, heartbeat=hb)
+
+    order: list[str] = []
+    real_in_tx = hb.in_tx
+
+    def track_in_tx(stamp: str) -> None:
+        order.append("in_tx")
+        real_in_tx(stamp)
+
+    monkeypatch.setattr(hb, "in_tx", track_in_tx)
+
+    def boom(_conn):
+        order.append("record-boom")
+        msg = "boom"
+        raise RuntimeError(msg)
+
+    failed = workflow.work(ctx_hb, ch, returns(Done(record=boom)))
+    assert isinstance(failed, Failed)
+    assert "boom" in failed.error
+    assert order == ["record-boom", "in_tx"], "in_tx is not called by the rolled-back Done(record=boom) tx"
+
+    order.clear()
+    ch2 = claimed(ctx)
+    with db.transaction(ctx.conn):
+        ctx.conn.execute("DELETE FROM meta WHERE key LIKE %s", (f"{ctx.owner}.%",))
+    clock[0] = 70.0
+    assert isinstance(workflow.work(ctx_hb, ch2, returns(Done(record=lambda _c: order.append("record-ok")))), Done)
+    assert order == ["record-ok", "in_tx"], "in_tx runs after outcome.record inside _finish"
+    assert db.meta_get(ctx.conn, f"{ctx.owner}.last_heartbeat") is not None
+
+    targeted = dataclasses.replace(ctx, target_series=(ch["series_id"],))
+    with db.transaction(targeted.conn):
+        targeted.conn.execute("DELETE FROM meta WHERE key LIKE %s", (f"{ctx.owner}.%",))
+    workflow.run_part(targeted, lambda c: c.beat())
+    assert meta(targeted) == {}
 
 
 @budget(load="db")

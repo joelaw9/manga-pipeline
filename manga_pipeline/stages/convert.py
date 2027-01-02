@@ -121,7 +121,11 @@ def _workers(count: int) -> Executor:
 
 
 @contextlib.contextmanager
-def encoder(cfg: config.Config) -> Generator[image.Encoder]:
+def encoder(
+    cfg: config.Config,
+    *,
+    on_progress: Callable[[], object] | None = None,
+) -> Generator[image.Encoder]:
     """Provide the image.Encoder of 1 chapter's (or 1 cover's) encodes.
 
     It holds the configured image tools, the process's loaded scorer and its page workers, both kept on leaving.
@@ -131,7 +135,7 @@ def encoder(cfg: config.Config) -> Generator[image.Encoder]:
     conv = cfg["convert"]
     scorer = loaded_scorer(vship.Scorer, config.abs_path(cfg["tools"]["vship"]), conv["gpu"], conv["score_threads"])
     try:
-        yield image.Encoder(_workers(conv["workers"]), scorer, tool_paths)
+        yield image.Encoder(_workers(conv["workers"]), scorer, tool_paths, on_progress=on_progress)
     except BaseException:
         close_pool()
         raise
@@ -338,7 +342,7 @@ def _convert(
     ctx: workflow.Context, chapter: db.Row, ch_edit: edit.Edit, *, scratch: Path
 ) -> workflow.Done | workflow.NeedsHuman:
     x_dir, out_dir = scratch / EXTRACTED, scratch / OUTPUT
-    with encoder(ctx.cfg) as enc:
+    with encoder(ctx.cfg, on_progress=ctx.beat) as enc:
         try:
             chapter_plan = _plan(ctx, chapter, ch_edit, x_dir, enc)
         except (plan.NeedsHuman, edit.EditError) as e:
@@ -592,13 +596,14 @@ def _pages(
     avif_first = chapter_plan.outcomes.avif is not None
     needs_inpaint = avif_first and any(b["mask"] is not None and not b["flat"] for b in chapter_plan.edits["blank"])
     inpainter = inpaint.for_config(cfg) if needs_inpaint else None
+    paint_each = functools.partial(image.on_pages, workers=cfg["convert"]["page_threads"], on_progress=enc.on_progress)
     painted = (
         image.paint_pages(
             chapter_plan,
             x_dir,
             scratch / "painted",
             inpainter=inpainter,
-            page_threads=cfg["convert"]["page_threads"],
+            each=paint_each,
         )
         if avif_first
         else {}

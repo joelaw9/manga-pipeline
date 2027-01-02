@@ -15,7 +15,6 @@ import math
 import os
 import shutil
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import Executor
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -260,12 +259,14 @@ class _Files:
             shutil.rmtree(d, ignore_errors=True)
 
 
-def _read_all(fs: _Files, to_read: Sequence[Path], pool: Executor, share_present: Callable[[], bool]) -> None:
+def _read_all(fs: _Files, to_read: Sequence[Path], encoder: image.Encoder, share_present: Callable[[], bool]) -> None:
     """Read the files in the page workers: each read kept, or left out (a missing one only while the share is mounted).
 
     share_present is asked here, in the parent: a callable cannot go to a page worker. Not mounted: Unreachable.
     """
-    got_read = image.results([pool.submit(_read, f, fs.folder(f)) for f in to_read])
+    got_read = image.results(
+        [encoder.pool.submit(_read, f, fs.folder(f)) for f in to_read], on_progress=encoder.on_progress
+    )
     for f, got in zip(to_read, got_read, strict=True):
         if isinstance(got, _Missing):
             with workflow.share_errors():
@@ -280,7 +281,7 @@ def _read_all(fs: _Files, to_read: Sequence[Path], pool: Executor, share_present
 
 
 def _pick(
-    fs: _Files, layout: plan.SeriesLayout | None, pool: Executor, share_present: Callable[[], bool]
+    fs: _Files, layout: plan.SeriesLayout | None, encoder: image.Encoder, share_present: Callable[[], bool]
 ) -> tuple[list[Path], plan.SeriesLayout] | None:
     """Return the 3 picked files, each with its units, and the layout; None when fewer than 3 files are left.
 
@@ -290,7 +291,7 @@ def _pick(
     """
     while len(fs.left) >= PICKED:
         picked = [fs.left[i] for i in spread(len(fs.left))]
-        _read_all(fs, [f for f in picked if f not in fs.read], pool, share_present)
+        _read_all(fs, [f for f in picked if f not in fs.read], encoder, share_present)
         if any(f not in fs.read for f in picked):
             continue
         if layout is None:
@@ -298,7 +299,10 @@ def _pick(
                 "pages", strip.page_aspect([_content_sizes(fs.read[f].measured) for f in picked])
             )
         to_plan = [f for f in picked if f not in fs.prepared]
-        got_units = image.results([pool.submit(_units, f, fs.read[f], fs.folder(f), layout) for f in to_plan])
+        got_units = image.results(
+            [encoder.pool.submit(_units, f, fs.read[f], fs.folder(f), layout) for f in to_plan],
+            on_progress=encoder.on_progress,
+        )
         for f, got in zip(to_plan, got_units, strict=True):
             if isinstance(got, Bad):
                 fs.leave_out(f, got)
@@ -376,7 +380,7 @@ def calibrate_series(
     scores: dict[str, calibrate.Scores] = {}
     tool_failed = False
     while True:
-        got = _pick(fs, known, encoder.pool, share_present)
+        got = _pick(fs, known, encoder, share_present)
         if got is None:
             return out
         picked, known = got

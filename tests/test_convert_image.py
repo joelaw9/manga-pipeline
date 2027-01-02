@@ -863,7 +863,9 @@ def test_2_overlapping_blanks_on_1_page_are_painted_in_order(tmp_path):
     ch = Chapter(tmp_path, [("001.jpg", jpeg(colour()))])
     second = {"op": "blank", "page": 0, "box": [20, 20, 50, 40], "fill": [0, 0, 255], "cause": _U}
     p = ch.plan(_ed(*BLANK["ops"], second))
-    blanked = image.paint_pages(p, ch.x, tmp_path / "blank", page_threads=2)
+    blanked = image.paint_pages(
+        p, ch.x, tmp_path / "blank", each=lambda fn, names: image.on_pages(fn, names, workers=2)
+    )
     assert list(blanked) == ["001.jpg"], "1 PNG per blanked page"
     assert filled(blanked["001.jpg"], [10, 10, 40, 20]), "the first box where the second does not cover it"
     assert filled(blanked["001.jpg"], [20, 20, 50, 40], [0, 0, 255]), "the second box painted over the first"
@@ -892,7 +894,13 @@ def test_infills_of_several_pages_are_painted_as_1_after_another(tmp_path):
         {"op": "infill", "page": page, "box": box, "mask": mask, "cause": _U}
         for (page, box), mask in zip(boxes, masks, strict=True)
     ]
-    painted = image.paint_pages(ch.plan(_ed(*ops)), ch.x, tmp_path / "painted", inpainter=fake_inpaint, page_threads=4)
+    painted = image.paint_pages(
+        ch.plan(_ed(*ops)),
+        ch.x,
+        tmp_path / "painted",
+        inpainter=fake_inpaint,
+        each=lambda fn, names: image.on_pages(fn, names, workers=4),
+    )
     want = list(sources)
     for (page, box), mask in zip(boxes, masks, strict=True):
         want[page] = images.inpaint_blank(want[page], box, mask, fill)
@@ -914,7 +922,13 @@ def test_a_masked_blank_is_inpainted_as_paint_blank_paints_it(tmp_path):
     mask[5:15, 5:25] = True
     text = images.mask_text(mask)
     p = ch.plan(_ed({"op": "infill", "page": 0, "box": BOX, "mask": text, "cause": _U}))
-    blanked = image.paint_pages(p, ch.x, tmp_path / "blank", inpainter=fake_inpaint, page_threads=2)
+    blanked = image.paint_pages(
+        p,
+        ch.x,
+        tmp_path / "blank",
+        inpainter=fake_inpaint,
+        each=lambda fn, names: image.on_pages(fn, names, workers=2),
+    )
     with Image.open(ch.x / "001.jpg") as src, Image.open(blanked["001.jpg"]) as got:
         want = images.inpaint_blank(np.asarray(src.convert("RGB")), BOX, text, fake_inpaint)
         assert np.array_equal(np.asarray(got.convert("RGB")), want), "convert inpaints the infill under its mask"
@@ -927,7 +941,9 @@ def test_a_flat_masked_blank_is_filled_under_its_mask(tmp_path):
     mask[5:15, 5:25] = True
     text = images.mask_text(mask)
     p = ch.plan(_ed({"op": "blank", "page": 0, "box": BOX, "fill": FILL, "mask": text, "cause": _U}))
-    blanked = image.paint_pages(p, ch.x, tmp_path / "blank", page_threads=2)
+    blanked = image.paint_pages(
+        p, ch.x, tmp_path / "blank", each=lambda fn, names: image.on_pages(fn, names, workers=2)
+    )
     with Image.open(ch.x / "001.jpg") as src, Image.open(blanked["001.jpg"]) as got:
         want = images.paint_blank(np.asarray(src.convert("RGB")), BOX, FILL, text, flat=True)
         assert np.array_equal(np.asarray(got.convert("RGB")), want), "convert fills a shape blank under its mask"
@@ -1000,7 +1016,9 @@ def test_a_blanked_page_keeps_its_alpha(tmp_path):
     im.putalpha(128)
     ch = Chapter(tmp_path, [("001.png", png(im))])
     p = ch.plan(_ed({"op": "blank", "page": 0, "box": BOX, "fill": FILL, "cause": _U}))
-    blanked = image.paint_pages(p, ch.x, tmp_path / "blank", page_threads=2)
+    blanked = image.paint_pages(
+        p, ch.x, tmp_path / "blank", each=lambda fn, names: image.on_pages(fn, names, workers=2)
+    )
     with Image.open(blanked["001.png"]) as out:
         assert out.mode == "RGBA", "alpha kept"
         assert out.getchannel("A").getextrema() == (128, 128), "alpha kept"
@@ -1859,3 +1877,76 @@ def test_a_page_worker_ends_when_its_parent_is_killed(tmp_path):
     size = beats.stat().st_size
     time.sleep(0.5)
     assert beats.stat().st_size == size, "the worker's job stopped with its parent"
+
+
+@budget(load="pool")
+def test_results_and_avif_pages_call_on_progress_on_calling_thread_and_cancel_on_error(tmp_path):
+    caller = threading.get_ident()
+    threads_seen: list[int] = []
+
+    def progress():
+        threads_seen.append(threading.get_ident())
+
+    got = image.on_pages(lambda i: i * 2, range(5), workers=3, on_progress=progress)
+    assert got == [0, 2, 4, 6, 8]
+    assert threads_seen
+    assert set(threads_seen) == {caller}, "on_progress runs strictly on the calling thread"
+
+    started: list[int] = []
+
+    def fail_first_and_slow(i):
+        started.append(i)
+        if i == 0:
+            msg = "first failure"
+            raise ValueError(msg)
+        if i == 1:
+            msg = "second failure"
+            raise RuntimeError(msg)
+        time.sleep(0.3)
+        return i
+
+    with pytest.raises(ValueError, match="first failure"):
+        image.on_pages(fail_first_and_slow, range(8), workers=2, on_progress=progress)
+
+    def boom():
+        msg = "db died"
+        raise ConnectionError(msg)
+
+    ended: list[int] = []
+
+    def slow(i):
+        time.sleep(0.05)
+        ended.append(i)
+        return i
+
+    with pytest.raises(ConnectionError, match="db died"):
+        image.on_pages(slow, range(6), workers=2, on_progress=boom)
+    assert len(ended) < 6, "queued jobs are cancelled when on_progress raises"
+
+    ch = Chapter(tmp_path, [(f"{i:03d}.png", png(colour(seed=i))) for i in range(1, 3)])
+    p = ch.plan(_ed())
+    tasks: list[image.PageTask] = [
+        {
+            "src": str(ch.x / f"{i:03d}.png"),
+            "out": str(tmp_path / f"{i:03d}.avif"),
+            "tmp": str(tmp_path),
+            "fmt": "PNG",
+            "cls": "colour",
+            "yuv": "444",
+            "jpeg_feed": False,
+            "q": 80,
+            "retry_q": None,
+        }
+        for i in (1, 2)
+    ]
+    avif_threads: list[int] = []
+    with fake.PicklingPool(2) as pool:
+        enc = image.Encoder(
+            pool, scorer(), tool_paths(), on_progress=lambda: avif_threads.append(threading.get_ident())
+        )
+        recs, failed = enc.avif_pages(tasks, stop_on_fail=False)
+    assert failed is None
+    assert len(recs) == 2
+    assert not p.render
+    assert avif_threads
+    assert set(avif_threads) == {caller}

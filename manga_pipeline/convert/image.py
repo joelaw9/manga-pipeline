@@ -220,19 +220,39 @@ def pool(workers: int) -> ProcessPoolExecutor:
     return ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"), initializer=_watch_parent)
 
 
-def results[T](jobs: Sequence[Future[T]]) -> list[T]:
+def results[T](
+    jobs: Sequence[Future[T]],
+    *,
+    on_progress: Callable[[], object] | None = None,
+) -> list[T]:
     """Return the jobs' results in order; on an error, cancel the queued ones, wait for the running ones, raise.
 
-    Of several errors the first in the jobs' order is raised.
+    Of several errors the first in the jobs' order is raised. `on_progress`, when given, runs strictly on the calling
+    thread as futures finish (never inside worker threads or future done-callbacks).
     """
     try:
-        wait(jobs, return_when=FIRST_EXCEPTION)
+        if on_progress is None:
+            wait(jobs, return_when=FIRST_EXCEPTION)
+        else:
+            pending: set[Future[T]] = set(jobs)
+            while pending:
+                done, pending = wait(pending, return_when=FIRST_COMPLETED)
+                if any(f.exception() is not None for f in done):
+                    break
+                on_progress()
     finally:
         wait([j for j in jobs if not j.cancel()])  # the running ones (a cancelled one is never waited for)
     return [j.result() for j in jobs if not j.cancelled()]
 
 
-def on_pages[T, R](fn: Callable[[T], R], items: Iterable[T], /, *, workers: int) -> list[R]:
+def on_pages[T, R](
+    fn: Callable[[T], R],
+    items: Iterable[T],
+    /,
+    *,
+    workers: int,
+    on_progress: Callable[[], object] | None = None,
+) -> list[R]:
     """Return fn of each item (1 page's work), in order, run in `workers` threads; errors as `results` raises them.
 
     Threads, not the page workers: an infill's model is loaded once, in this process.
@@ -242,7 +262,7 @@ def on_pages[T, R](fn: Callable[[T], R], items: Iterable[T], /, *, workers: int)
         raise ValueError(msg)
     Image.init()  # before the threads: Pillow's plugins register once, and a page opened meanwhile would miss some
     with ThreadPoolExecutor(workers) as threads:
-        return results([threads.submit(fn, item) for item in items])
+        return results([threads.submit(fn, item) for item in items], on_progress=on_progress)
 
 
 def _tmp(tmp: str | Path, src: str | Path, tag: str, ext: str = "png") -> Path:
@@ -363,17 +383,28 @@ class Encoder:
     tools: the Encoder gives each its own.
     """
 
-    def __init__(self, pool: Executor, scorer: vship.Scorer, tool_paths: dict[str, str]) -> None:
-        """Store the run's page workers (pool), the GPU scorer and the image tools' paths."""
-        self.pool, self.scorer, self.tool_paths = pool, scorer, tool_paths
+    def __init__(
+        self,
+        pool: Executor,
+        scorer: vship.Scorer,
+        tool_paths: dict[str, str],
+        *,
+        on_progress: Callable[[], object] | None = None,
+    ) -> None:
+        """Store the run's page workers (pool), the GPU scorer, tool paths, and optional progress callback."""
+        self.pool, self.scorer, self.tool_paths, self.on_progress = pool, scorer, tool_paths, on_progress
 
     def map[T, R](self, fn: Callable[[T], R], items: Iterable[T], /) -> list[R]:
         """Return fn of each item, in order, run in the page workers; an error is raised as `results` raises it."""
-        return results([self.pool.submit(fn, item) for item in items])
+        return results([self.pool.submit(fn, item) for item in items], on_progress=self.on_progress)
 
     def _score(self, ref: str, dec: str) -> tuple[float, float]:
         t0 = time.perf_counter()
         return self.scorer.score_files(ref, dec), time.perf_counter() - t0
+
+    def _progress(self) -> None:
+        if self.on_progress is not None:
+            self.on_progress()
 
     def avif_pages(
         self, tasks: Sequence[PageTask], *, stop_on_fail: bool = False
@@ -435,6 +466,7 @@ class Encoder:
                     if stop_on_fail and failed is None and not recs[i]["ok"]:
                         failed = recs[i]
                         _drop_queued(jobs)
+                self._progress()
         except BaseException:
             _cancel(jobs)
             raise
@@ -576,11 +608,11 @@ def paint_pages(
     out_dir: Path,
     *,
     inpainter: images.Inpainter | None = None,
-    page_threads: int,
+    each: Callable[[Callable[[str], Path], Sequence[str]], list[Path]],
 ) -> dict[str, Path]:
     """Apply the plan's lifts and blanks: {page name: its painted PNG in out_dir}, alpha kept ({} when it has none).
 
-    A page's lifts, then its blanks in the plan's order, go into 1 PNG; several pages are painted at once (on_pages).
+    A page's lifts, then its blanks in the plan's order, go into 1 PNG; `each` runs the pages (e.g. `on_pages`).
     """
     lifts, blanks = chapter_plan.edits["lift"], chapter_plan.edits["blank"]
 
@@ -607,7 +639,7 @@ def paint_pages(
         return path
 
     names = list(dict.fromkeys([one.page for one in lifts] + [b["page"] for b in blanks]))
-    return dict(zip(names, on_pages(paint, names, workers=page_threads), strict=True))
+    return dict(zip(names, each(paint, names), strict=True))
 
 
 def sources(chapter_plan: plan.ChapterPlan, x_dir: Path, painted: Mapping[str, Path], out_dir: Path) -> Path:

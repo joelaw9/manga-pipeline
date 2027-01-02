@@ -239,6 +239,7 @@ def compare(ctx: workflow.Context) -> None:
     ).fetchall()
     room = cap - open_count(conn)
     for series in candidates:
+        ctx.beat()
         if baseline.needed(series):
             continue
         if room <= 0:
@@ -1053,6 +1054,7 @@ def finish_all(ctx: workflow.Context) -> set[int]:
     ).fetchall()
     finished: set[int] = set()
     for row in rows:
+        ctx.beat()
         try:
             with workflow.share_errors():
                 finish(ctx, row)

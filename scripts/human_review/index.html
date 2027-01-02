@@ -2218,9 +2218,10 @@ function stSectionDefs(snap, charts, reach) {
   const now = snap.now;
   const r = reach || { count: 0, with_original: 0, without_original: 0, rebuild_max: 400, items: [] };
   const workers = stTable(
-    ["Owner", "State", "Running", "Last start", "Last end", "Result", "Last success", "Success age", "Claims", "Oldest claim"],
+    ["Owner", "State", "Running", "Check-in", "Last start", "Last end", "Result", "Last success", "Success age", "Claims", "Oldest claim"],
     snap.workers.map(w => [
       esc(w.owner), `<span class="st-pill st-${w.colour}">${esc(w.label)}</span>`, w.running ? "yes" : "no",
+      w.heartbeat_age_min == null ? "-" : `${w.heartbeat_age_min} min`,
       stv(w.last_start), stv(w.last_end), stv(w.last_result), stv(w.last_success),
       w.success_age_min === null ? "-" : `${w.success_age_min} min`, w.claims,
       w.oldest_claim_min === null ? "-" : `${w.oldest_claim_min} min`,
@@ -2251,7 +2252,7 @@ function stSectionDefs(snap, charts, reach) {
       title: "Workers",
       defaultSpan: 3,
       summary: `${snap.workers.filter(w => w.running).length}/${snap.workers.length} running`,
-      body: `<p class="st-note">running: holds its run lock now; watch has no row</p>${workers}`,
+      body: `<p class="st-note">running: holds its run lock now; stalled: running with no check-in in 15 min; interrupted: exited without recording end; watch has no row</p>${workers}`,
     },
     {
       id: "stages",
