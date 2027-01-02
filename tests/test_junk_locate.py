@@ -1239,13 +1239,71 @@ def test_picture_hits_on_1_page_are_apart_by_half_the_pictures_height():
 
 
 @budget(load="db")
-def test_a_picture_found_unit_with_every_line_covered_is_not_reported_as_covered(site, tmp_path, monkeypatch):
-    monkeypatch.setattr(locate, "_filter_template_covered", lambda *_a: ([], (7,)))
+def test_a_picture_found_unit_with_every_line_covered_reports_covered_by(site, tmp_path):
+    """A picture-found unit whose site lines are covered by an active template settles with covered_by."""
+    page = np.full((1200, 400, 3), 255, np.uint8)
+    page[500:660] = art(3)[500:660]
+    page[780:900] = art(3)[780:900]
+    page[700:744, 100:300] = _textured_stamp()
+    cbz = config.abs_path(site.cfg["paths"]["library"]) / "PicCov" / "PicCov.cbz"
+    orig = config.abs_path(site.cfg["paths"]["retention"]) / "src" / "PicCov" / "PicCov.cbz"
+    write_cbz(cbz, [("000.png", page)])
+    write_cbz(orig, [("000.png", page)])
+    name = keep_picture(site.cfg, page[500:900], name="pic-cov")
+    badge = badges.make(page, (90, 690, 310, 754), 400, None)
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with closing(db.connect(site.cfg)) as conn:
+        fid = publish(conn, site.cfg, cbz)
+        dec_id = _seed_search_decision(
+            conn, "PicCov", badge, {"kind": "paint", "fill": None, "shape": False, "infill": False}
+        )
+        it = _item_for("PicCov", fid, NO_UNIT_KEY)._replace(decision_images=name)
+        (f_lib,) = locate.locate(site.cfg, conn, [it], tmp_path / "w1", dest)
+        assert (f_lib.places, f_lib.total, f_lib.reason) == ((), 0, None)
+        assert f_lib.covered_by == (dec_id,)
+        assert f_lib.from_original is False
+        assert list(dest.iterdir()) == []
+
+        conn.execute("UPDATE published_file SET original = %s WHERE id = %s", (config.to_stored(site.cfg, orig), fid))
+        (f_orig,) = locate.locate(site.cfg, conn, [it], tmp_path / "w2", dest)
+        assert (f_orig.places, f_orig.total, f_orig.reason) == ((), 0, None)
+        assert f_orig.covered_by == (dec_id,)
+        assert f_orig.from_original is True
+        assert list(dest.iterdir()) == []
+
+
+@budget(load="db")
+def test_a_picture_found_unit_with_all_lines_removed_in_dossier_reports_not_found(site, tmp_path):
+    """Non-covered not-found reasons on a picture-found unit still name the picture's page and rows."""
     page = marked(3, PICTURE_MARK)
-    (found,) = locate_by_picture(site, tmp_path, [art(2), page], page[500:900])
-    assert not found.covered_by, "covered_by would settle the item with nobody looking"
-    assert found.reason is not None
-    assert found.reason.startswith("every site line of its kept picture is already covered; ")
+    cbz = config.abs_path(site.cfg["paths"]["library"]) / "Alpha" / "Alpha.cbz"
+    write_cbz(cbz, [("000.png", art(2)), ("001.png", page)])
+    digest = archive.pages_digest(cbz)
+    assert digest is not None
+    name = keep_picture(site.cfg, page[500:900], name="pic-removed")
+    dest = tmp_path / "dest"
+    dest.mkdir()
+    with closing(db.connect(site.cfg)) as conn:
+        fid = publish(conn, site.cfg, cbz)
+        op = {"op": "remove_rows", "page": 1, "rows": [690, 750], "cause": {"kind": "cleanup"}}
+        did = db.one_row(
+            conn,
+            """INSERT INTO dossier (
+                series_key, content_digest, decided_at,
+                rounds, units, proposals, natures, resolutions, segment_version, document
+            ) VALUES ('Alpha', %s, %s, 1, 1, 0, '{}', '{}', 1, %s) RETURNING id""",
+            (digest, db.now(conn), json.dumps({"edit": {"version": 1, "ops": [op]}})),
+        )[0]
+        conn.execute("UPDATE published_file SET junk_dossier = %s WHERE id = %s", (did, fid))
+        it = item(fid, NO_UNIT_KEY)._replace(decision_images=name)
+        (found,) = locate.locate(site.cfg, conn, [it], tmp_path / "work", dest)
+    assert found.covered_by == ()
+    assert found.places == ()
+    assert found.reason == (
+        "all site lines are already removed in its file's current dossier; "
+        "its kept picture was found on page 1 from page row 500 to 900"
+    )
 
 
 @budget(load="db")

@@ -1532,6 +1532,89 @@ def test_resolve_run_multifile_cluster_real_locate_reaches_unapplied_sibling(sit
         assert [str(r[0]) for r in attempts] == ["resolved"]
 
 
+@budget(load="db")
+def test_resolve_run_picture_found_covered_settles_without_claude(site, monkeypatch):
+    """Real locate finds a non-matching item by its kept picture; covering template settles it with reach."""
+    rng = np.random.default_rng(7)
+    page = np.full((1200, 400, 3), 255, np.uint8)
+    for top, bot in ((500, 660), (780, 900)):
+        small = rng.integers(60, 200, ((bot - top) // 8, 50), np.uint8)
+        page[top:bot] = np.stack([np.asarray(Image.fromarray(small).resize((400, bot - top)))] * 3, axis=-1)
+    stamp = np.full((44, 200, 3), 30, np.uint8)
+    for x in range(0, 200, 14):
+        stamp[:, x : x + 7] = 200
+    stamp[10:26, 20:180] = (255, 0, 0)
+    page[700:744, 100:300] = stamp
+    cbz_bytes = _cbz_bytes([page])
+    badge = badges.make(page, (90, 690, 310, 754), 400, (255, 255, 255))
+
+    dec_dir = config.abs_path(site.cfg["paths"]["candidates"]) / question_store.DECIDED / "pic-cov"
+    dec_dir.mkdir(parents=True)
+    Image.fromarray(page[500:900]).save(dec_dir / "unit.png")
+
+    other_small = np.random.default_rng(99).integers(60, 200, (12, 50), np.uint8)
+    other_img = Image.fromarray(np.stack([np.asarray(Image.fromarray(other_small).resize((400, 90)))] * 3, axis=-1))
+    no_unit_key = images.sig_to_str(images.signature(other_img))
+
+    with closing(db.connect(site.cfg)) as conn, db.transaction(conn):
+        _, pf_id, _ = _seed_series_and_file(conn, site.cfg, series_key="PicResolve", cbz_data=cbz_bytes)
+        at = db.now(conn)
+        act = decision_store.new_act(conn, "seed-pic-resolve", at)
+        kept_res = decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="PicResolve",
+                nature="contains junk",
+                determiner="claude",
+                decided_at=at,
+                keys=(decision_store.KeySpec("signature", no_unit_key),),
+                command="seed-kept",
+                images="pic-cov",
+            ),
+            act_id=act,
+        )
+        assert kept_res.decision_id is not None
+        search_res = decision_store.upsert(
+            conn,
+            decision_store.DecisionWrite(
+                series_key="PicResolve",
+                nature="junk",
+                determiner="human",
+                decided_at=at,
+                keys=(decision_store.KeySpec("template", badges.search_key(badge)),),
+                command="seed-search",
+                found_by="search",
+                geometry=json.dumps({"kind": "paint", "fill": [255, 255, 255], "shape": False}),
+            ),
+            act_id=act,
+        )
+        assert search_res.decision_id is not None
+        cov_dec = search_res.decision_id
+        _seed_dossier_with_kept(conn, "PicResolve", pf_id, "signature", no_unit_key, decision_id=kept_res.decision_id)
+
+    def _red_boxes(arr, *_a, **_kw):
+        im = np.asarray(arr)
+        red = (im[..., 0] > 200) & (im[..., 1] < 60) & (im[..., 2] < 60)
+        ys, xs = np.nonzero(red)
+        if not len(xs):
+            return []
+        return [((int(xs.min()), int(ys.min()), int(xs.max()) + 1, int(ys.max()) + 1), "READ AT EXAMPLE.COM")]
+
+    monkeypatch.setattr(ocr, "boxes", _red_boxes)
+    monkeypatch.setattr(review_run, "launch", lambda *_a, **_kw: pytest.fail("Claude must not launch"))
+    run_cfg = copy.deepcopy(site.cfg)
+    run_cfg["junk"]["claude_path"] = sys.executable
+    with closing(db.connect(run_cfg)) as conn:
+        resolve_run.run(run_cfg, conn)
+        assert (db.meta_get(conn, "junk-resolve.last_result") or "").startswith("ok:")
+        attempts = conn.execute("SELECT result FROM resolver_attempt").fetchall()
+        assert [str(r[0]) for r in attempts] == ["resolved"]
+        reached = {
+            (int(r[0]), int(r[1])) for r in conn.execute("SELECT published_file_id, decision_id FROM reach").fetchall()
+        }
+        assert reached == {(pf_id, cov_dec)}
+
+
 def _seed_distinct_alpha(conn, cfg, count: int) -> None:
     """Seed `count` distinct Alpha signature kept units across confirmed published files."""
     tiles, aspect = images.signature(Image.fromarray(_banner_page()))
