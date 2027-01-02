@@ -1190,9 +1190,14 @@ def test_resolve_prompt_contract():
         "flagged hits",
         "Prefer `--shape X,Y ...` over a rectangular box",
         "move the vertices outward",
+        "Never cut or blank a title card, official creator/staff credits",
+        "Never cut or blank anti-piracy lines bundled in the same unit or card",
+        "standalone anti-piracy line (not bundled in the same unit or card",
     ):
         assert required in flat, f"resolve_prompt.md missing {required!r}"
+    assert flat.count("Localization Produced by Kakao Ent.") == 2
     assert "at the bottom of this prompt" not in flat
+    assert "reader-etiquette lines ARE cuttable" not in flat
     assert "--fill" not in text
     assert "--solid" not in text
 

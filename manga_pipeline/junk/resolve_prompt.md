@@ -12,9 +12,13 @@ Rules:
 - NEVER use `--infill` on an item whose `determiner` is `ml` (refused).
 - If a cut or paint fails stage-2 checks, hits `staff_credits`, or cannot be placed cleanly without removing story art,
   do NOT force it: record `no_safe_geometry`.
-- Never cut a title card, official credits, official series notices (content warnings, hiatus or season
-  announcements), or the series' own logo. Anti-piracy, copyright-warning, and reader-etiquette lines ARE cuttable
-  when separated cleanly from official credits and art. `cut` does not check for art: it takes every row you give it.
+- Never cut or blank a title card, official creator/staff credits, studio/plain `©` lines, official series notices
+  (content warnings, hiatus or season announcements), or the series' own logo — including any anti-piracy,
+  copyright-warning, or reader-etiquette line bundled in the same unit or card, even with blank rows between them.
+  Standalone anti-piracy, copyright-warning, and reader-etiquette bands (at most a publisher logo, URL, or
+  localization-only credit line such as "Localization Produced by Kakao Ent.", with no named person, creator/staff
+  credits, studio/plain `©` line, or official end card) ARE cuttable or blankable when separated cleanly from story
+  art and official content. `cut` does not check for art: it takes every row you give it.
 - Execution discipline: run 1 `cut` or `blank` command at a time and wait for it to finish (foreground timeout is 30
   minutes; background tasks are disabled). NEVER use `run_in_background`, NEVER run concurrent `cut`/`blank` calls,
   and NEVER add shell redirection such as `2>/dev/null`.
@@ -78,8 +82,12 @@ This is a non-interactive headless run: never ask whether to continue, and proce
    Then, per item, follow this 3-branch geometry tree:
    - Branch 1 — Standalone banner or card apart from art (`cut`): draw seams around the place once, and verify on the
      seam sheet that `START:END` spans ONLY the junk rows (never invert to cut an adjacent title card or story panel).
-     For anti-piracy near official credits, studio lines, or `©`, try `cut` first when clear blank rows separate the
-     anti-piracy lines from the official credits (otherwise use Branch 2 plain `blank`). Never extend a `cut` into a
+     For a standalone anti-piracy band separated from story art and official content by clear blank rows (at most a
+     publisher logo, URL, or localization-only credit line such as "Localization Produced by Kakao Ent.", with no named
+     person, creator/staff credits, studio/plain `©` line, or official end card), try `cut` first (otherwise use Branch
+     2 plain `blank` if on uniform ground). Never cut or blank anti-piracy lines bundled in the same unit or card with
+     official creator/staff credits, studio/plain `©` lines, or an official end card, even with blank rows between
+     them. Never extend a `cut` into a
      story panel over an overlaid watermark (stop at the banner seam; handle compact overlaid marks separately with
      Branch 3 or leave intact). Pass `--box X0,Y0,X1,Y1` only when all rows inside `START:END` outside the box are blank.
      `cut --apply-if-clean` takes 2 or 3 calls of the exact same command. The 1st writes `matches:` sheets of every place
@@ -90,7 +98,9 @@ This is a non-interactive headless run: never ask whether to continue, and proce
      `matches:` sheets instead: `Read` them the same way, and give the command a 3rd time only if every grey row in
      every file is junk. If a call says the series check refused the cut, never repeat it: change the rows once or
      record `no_safe_geometry`.
-   - Branch 2 — Mark, URL, or anti-piracy line on a pure uniform single-color margin/gutter (NO art, shading, gradient,
+   - Branch 2 — Mark, URL, or standalone anti-piracy line (not bundled in the same unit or card with official
+     creator/staff credits, studio/plain `©` lines, or an official end card) on a pure uniform single-color
+     margin/gutter (NO art, shading, gradient,
      or panel line within ~15 px of the mark), OR `determiner=ml` -> plain `blank` (NO `--infill`): records in 1 call
      and keeps auto-ring flat fill, **unless another item in this session or another place of this item shows the same
      stamp on art** (and `determiner != ml`), in which case go straight to Branch 3 (`blank --infill`). If an `ml` item

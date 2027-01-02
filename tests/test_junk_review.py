@@ -409,11 +409,11 @@ def test_the_junk_command_prefix_is_posix_with_forward_slashes():
 
 
 @budget(load="pure")
-def test_the_prompt_is_version_25_determiner_only():
-    """Prompt v25 is determiner-only: picture-read rule, official-credit guard, overlaid-on-panel rule, batching."""
+def test_the_prompt_is_version_26_determiner_only():
+    """Prompt v26 is determiner-only: picture-read rule, official-credit guard, overlaid-on-panel rule, batching."""
     text = review_run.PROMPT.read_text(encoding="utf-8")
     flat = " ".join(text.split())
-    assert "prompt version 25" in text
+    assert "prompt version 26" in text
     assert "determiner only" in text
     assert "junk cut" not in text
     assert "junk settle" not in text
@@ -424,6 +424,14 @@ def test_the_prompt_is_version_25_determiner_only():
     assert "cut-off edge of a panel" in text
     assert "NEVER official credits" in text
     assert "MSTORYHUB" in text
+    assert "Localization Produced by Kakao Ent." in flat
+    assert (
+        "except a localization-only credit line on a standalone anti-piracy,"
+        " copyright-warning or reader-etiquette card or band, above"
+    ) in flat
+    assert "carrying an anti-piracy, copyright-warning or reader-etiquette notice" in flat
+    assert "is `content`, not `contains-junk`" in flat
+    assert "or anti-piracy lines bundled with official credits" not in flat
     assert "ALWAYS `contains-junk`" in flat
     assert "whereas a `spot` unit whose bounds hold only the mark stays `junk`" in flat
     assert "except the covered-head case directly above" in flat
