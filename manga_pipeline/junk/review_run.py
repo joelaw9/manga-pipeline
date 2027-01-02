@@ -38,8 +38,6 @@ TIMEOUT_S = 15 * 60  # the Claude process is killed after this
 STDERR_TAIL = 500  # max characters of Claude's stderr appended to an error result
 PROMPT = Path(__file__).with_name("review_prompt.md")
 CHILD_CONFIG_VARIABLE = "MANGA_JUNK_CHILD_CONFIG"
-OS_VARIABLES = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE")
-WINDOWS_VARIABLES = ("USERPROFILE", "SYSTEMROOT", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "COMSPEC", "PATHEXT")
 PATH_KEYS: tuple[tuple[Literal["logging"], Literal["dir"]], ...] = (("logging", "dir"),)
 
 
@@ -123,7 +121,7 @@ def base_env(
         msg = "junk.claude_token is not set: Claude cannot log in"
         raise ReviewError(msg)
     environ = os.environ if environ is None else environ
-    names = OS_VARIABLES + (WINDOWS_VARIABLES if os.name == "nt" else ())
+    names = config.OS_VARIABLES + (config.WINDOWS_VARIABLES if os.name == "nt" else ())
     env = {n: environ[n] for n in names if n in environ}
     env["PYTHONPATH"] = str(config.ROOT)
     env["CLAUDE_CODE_OAUTH_TOKEN"] = token

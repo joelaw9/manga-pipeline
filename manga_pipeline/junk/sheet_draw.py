@@ -12,6 +12,8 @@ from PIL import Image, ImageDraw, ImageFont
 from manga_pipeline import strip
 
 RED, GREY = (220, 0, 0), (128, 128, 128)
+SHEET_LONG_EDGE = 1568  # px: the model reads an image this long on its long edge without scaling it down
+SHEET_PIXELS = 1_150_000  # nor one of more pixels than this
 WASH = 0.5  # a removed row's pixels blended this far toward GREY
 FONT_PX = 14
 BAR_X, LABEL_X, LABEL_PAD = 4, 9, 4  # a label's bar lies BAR_X into its lane, its text LABEL_X, LABEL_PAD px after it

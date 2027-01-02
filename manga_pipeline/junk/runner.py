@@ -45,7 +45,7 @@ from manga_pipeline.replies import Json
 MAX_ROUNDS = 10  # at most 3 were seen across 428 chapters
 MAX_SUBSPLITS = 12  # caps proposal-time edge sub-splits per chapter so cascading splits stay bounded
 _MIN_SPLIT_CHILDREN = 2  # a sub-split must yield at least 2 signable child blocks
-PROACTIVE_MIN_NORM_HEIGHT = 800  # matches ocr.MAX_WEAK_PX; shorter strips stay on normal decisioning
+PROACTIVE_MIN_NORM_HEIGHT = ocr.MAX_WEAK_PX  # shorter strips stay on normal decisioning
 PROACTIVE_MAX_ML_PROB = 0.20  # rejects >98% of pure junk cards while passing 86% of contains-junk panels
 _OVERLAY_ID_GAP = 1_000_000  # keeps resegment_range unit IDs strictly disjoint from overlay IDs.
 

@@ -78,7 +78,7 @@ JUNK_TARGETS = (0.998, 0.995, 0.99, 0.985)
 KEEP_TARGETS = (0.98, 0.97, 0.96, 0.95)
 TODAY_KEEP = 0.95
 REPORT_KINDS = ("block", "leaf", "page_end")
-REWRITE_SOURCES = ("rewrite crop-page", "rewrite remove-pages", "rewrite cut-strip")
+REWRITE_SOURCES = legacy_info.REWRITE_SOURCES
 REST_REASON = "the rest of a block whose edge piece is junk"
 KEEP_SKIPPED_REASONS = (
     ml_scorer.OWN_SEMANTIC_REASON,
@@ -88,14 +88,6 @@ KEEP_SKIPPED_REASONS = (
     *REWRITE_SOURCES,
 )
 
-# A legacy info.json's `kind` as v3 unit_kind.
-_LEGACY_KIND_MAP: dict[str, str] = {
-    "block": "block",
-    "piece": "block",
-    "page": "leaf",
-    "band": "page_end",
-    "probe": "probe",
-}
 _DECISION_ROWS_SQL = """
 SELECT id, series_key, nature, determiner, command, decided_at, images, key_value
 FROM (
@@ -373,7 +365,7 @@ def _parse_block_rows_height(
 # A legacy `info.json` holds `kind`, `position.where` and `reason` in place of `unit_kind`, `zone` and `reasons`.
 def _parse_legacy_info(raw: Mapping[str, object], path: Path) -> ParsedInfo:
     raw_kind = str(raw.get("kind") or "")
-    unit_kind = _LEGACY_KIND_MAP.get(raw_kind, raw_kind)
+    unit_kind = legacy_info.KIND_MAP.get(raw_kind, raw_kind)
     pos_raw = raw.get("position")
     pos: Mapping[str, object] | None = pos_raw if _is_obj_dict(pos_raw) else None
     where = str(pos.get("where") or "").lower() if pos is not None else ""

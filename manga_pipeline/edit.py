@@ -15,7 +15,7 @@ from manga_pipeline import images
 from manga_pipeline.replies import Json
 
 EDIT_VERSION = 1
-RESLICE_MIN_N = 2  # local copy of strip.RESLICE_MIN_N so edit.py never imports strip
+RESLICE_MIN_N = 2  # minimum pages in a re-slice's stack (single owner; imported by strip.py)
 BOX_SIDES = 4
 ROW_BOUNDS = 2
 ROW_CLEANUP_REASONS = ("gap_trim", "blank_end", "inter_taken")

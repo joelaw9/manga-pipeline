@@ -25,6 +25,8 @@ SHARED = ROOT / "manga_pipeline" / "settings.yaml"  # the schema and starting va
 ENV_PREFIX = "MANGA_PIPELINE"
 LINK_FOLDER = "adopted"  # under paths.staging: hard links for adopted conversions and rebuilds
 OWNER_FILE = ".pipeline-owner"  # in paths.staging: holds the owning database's id (SPEC "State")
+OS_VARIABLES = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE")
+WINDOWS_VARIABLES = ("USERPROFILE", "SYSTEMROOT", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "COMSPEC", "PATHEXT")
 INT = re.compile(r"-?[0-9]+")
 DECIMAL = re.compile(r"-?[0-9]+(\.[0-9]+)?")
 # A paths.<key> that names a folder (paths.kavita_path_map is a mapping)
