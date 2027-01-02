@@ -8,12 +8,28 @@ from contextlib import closing
 from datetime import datetime, timedelta
 
 import pytest
+import yaml
 
-from manga_pipeline import cli, db, export, incidents, intake, notify, pause, process, rewrite, state, status, workflow
+from manga_pipeline import (
+    cli,
+    config,
+    db,
+    export,
+    incidents,
+    intake,
+    notify,
+    pause,
+    process,
+    rewrite,
+    state,
+    status,
+    workflow,
+)
 from manga_pipeline.clients import discord as discord_client
 from manga_pipeline.errors import Unreachable
 
-from tests.builders import add_chapter, add_series, config_file, loaded_cfg, running, site_cfg
+from tests import pg
+from tests.builders import add_chapter, add_series, config_file, loaded_cfg, running, shared_values, site_cfg
 from tests.fakes.discord import FakeDiscord
 from tests.timing import budget
 from tests.world import World
@@ -304,7 +320,7 @@ def test_incidents_are_sent_alone_before_a_digest_of_the_other_reports(cfg, disc
             for i in range(7):
                 notify.queue(conn, "series", i + 1, f"series {i + 1} (S{i}): source ids disagree", "retry")
         incidents.queue_key_refused(conn)
-        notify.send(conn, discord)
+        notify.send(conn, discord, digest_over=5)
     assert len(discord.posts) == 2, "SPEC 'Needs human': the incident alone, then the digest"
     assert discord.posts[0] == KEY_POST, "incidents are sent first"
     assert discord.posts[1].startswith("7 reports"), "the digest counts the other reports only"
@@ -320,7 +336,7 @@ def test_watch_refuses_to_run_without_a_webhook(cfg, tmp_path, capsys):
 @budget(load="db")
 def test_watch_runs_with_the_share_and_the_fleet_version_missing(cfg, tmp_path, discord):
     stamp = succeeded(cfg, "export", 25)  # cfg's site is not adopted: no owner file, no fleet version
-    path = config_file(tmp_path, {**cfg, "notify": {"discord_webhook": WEBHOOK}})
+    path = config_file(tmp_path, {**cfg, "notify": {**cfg["notify"], "discord_webhook": WEBHOOK}})
     assert cli.main(["--config", str(path), "watch"]) == 0
     assert rows(cfg, "SELECT kind FROM notification") == [("incident",)]
     assert discord.posts == [stall("export", stamp)], "SPEC 'Needs human': watch needs only the database and a webhook"
@@ -341,7 +357,7 @@ def test_an_unreachable_discord_stops_the_incidents_and_keeps_them_queued(cfg, d
             "SPEC 'Needs human': an unreachable Discord loses nothing"
         )
         discord.failure = None
-        notify.send(conn, discord)
+        notify.send(conn, discord, digest_over=5)
     assert discord.posts == [stall("export", first), stall("intake", second), "a -> retry 1", "b -> retry 2"], (
         "the incidents first, then the reports"
     )
@@ -436,6 +452,29 @@ def test_scheduled_watch_reports_long_pause_while_paused_without_stall_spam(cfg,
     assert discord.posts == [f"automation paused since {paused_at} -> {incidents.PAUSE_FIX}"], (
         "scheduled watch checks long pause while paused and does not spam stall alerts"
     )
+
+
+@budget(load="db")
+def test_scheduled_watch_while_paused_exits_4_without_nothing_run_when_shared_setting_missing(cfg, tmp_path, capsys):
+    with closing(db.connect(cfg)) as conn, db.transaction(conn):
+        db.meta_set(conn, pause.KEY, f"{ago(conn, 30)} lxc")
+    pg.store_settings(
+        cfg["database"]["name"],
+        {k: v for k, v in shared_values(cfg).items() if k != "notify.digest_over"},
+    )
+    path = tmp_path / "machine.yaml"
+    path.write_text(yaml.safe_dump(config.only_machine(cfg)), encoding="utf-8")
+    assert cli.main(["--config", str(path), "--scheduled", "watch"]) == 4
+    out, err = capsys.readouterr()
+    assert "nothing run" not in out
+    assert "notify.digest_over is not stored" in err
+
+
+@budget(load="db")
+def test_watch_preflight_refuses_invalid_digest_over_via_set(cfg, tmp_path, capsys):
+    cfg_path = str(config_file(tmp_path, {**cfg, "notify": {**cfg["notify"], "discord_webhook": WEBHOOK}}))
+    assert cli.main(["--config", cfg_path, "--set", "notify.digest_over=0", "watch"]) == 4
+    assert "notify.digest_over" in capsys.readouterr().err
 
 
 @budget(load="db")

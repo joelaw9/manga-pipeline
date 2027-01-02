@@ -609,7 +609,7 @@ def test_junk_resolve_series_drains_only_those_series(site, monkeypatch):
 @budget(load="pure")
 def test_resolve_command_allows_only_resolver_tools(tmp_path):
     cfg_data: Any = {
-        "junk": {"claude_path": sys.executable, "claude_model": ""},
+        "junk": {"claude_path": sys.executable, "claude_model": "", "resolve_model": ""},
         "paths": {"candidates": str(tmp_path / "candidates")},
     }
     resolve_dir = tmp_path / "resolve"
@@ -814,7 +814,7 @@ def test_resolve_run_timeout_batch_slice_outside_decided_and_unreachable(site, m
     )
     run_cfg = copy.deepcopy(site.cfg)
     run_cfg["junk"]["claude_path"] = sys.executable
-    run_cfg["junk"]["review_batch"] = 3
+    run_cfg["junk"]["resolve_batch"] = 3
     with closing(db.connect(run_cfg)) as conn:
         resolve_run.run(run_cfg, conn)
         assert (
@@ -856,7 +856,7 @@ def test_resolve_run_timeout_batch_slice_outside_decided_and_unreachable(site, m
 
 
 @budget(load="db")
-def test_resolve_run_caps_batch_at_resolve_batch_below_review_batch(site, monkeypatch):
+def test_resolve_run_uses_resolve_batch_independently_of_review_batch(site, monkeypatch):
     base_sig = images.signature(Image.fromarray(_banner_page()))
     tiles, aspect = base_sig
     distinct_sigs = [images.sig_to_str(((tiles[0] ^ (0xFF << (8 * k)), *tiles[1:]), aspect)) for k in range(1, 8)]
@@ -883,11 +883,11 @@ def test_resolve_run_caps_batch_at_resolve_batch_below_review_batch(site, monkey
     run_cfg = copy.deepcopy(site.cfg)
     run_cfg["junk"]["claude_path"] = sys.executable
     run_cfg["junk"]["review_batch"] = 20
-    assert resolve_run.RESOLVE_BATCH == 5
+    run_cfg["junk"]["resolve_batch"] = 5
     with closing(db.connect(run_cfg)) as conn:
         resolve_run.run(run_cfg, conn)
         assert len(seen_calls) == 2
-        assert seen_calls[0].manifest.count("series=Alpha") == resolve_run.RESOLVE_BATCH
+        assert seen_calls[0].manifest.count("series=Alpha") == 5
         assert seen_calls[1].manifest.count("series=Alpha") == 2
         attempts = conn.execute(
             "SELECT result FROM resolver_attempt WHERE series_key = 'Alpha' AND method_version = %s",
@@ -896,6 +896,28 @@ def test_resolve_run_caps_batch_at_resolve_batch_below_review_batch(site, monkey
         assert [str(r[0]) for r in attempts] == ["failed"] * 7
         remaining = resolver_store.worklist(conn, include_attempted=False)
         assert remaining == []
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("claude_model", "resolve_model", "want"),
+    [
+        ("", "", None),
+        ("sonnet", "", "sonnet"),
+        ("sonnet", "opus", "opus"),
+        ("", "opus", "opus"),
+    ],
+)
+def test_resolve_command_model_override_and_inheritance(tmp_path, claude_model, resolve_model, want):
+    cfg: Any = {
+        "junk": {"claude_path": sys.executable, "claude_model": claude_model, "resolve_model": resolve_model},
+        "paths": {"candidates": str(tmp_path / "candidates")},
+    }
+    argv = resolve_run.command(cfg, "mp junk", tmp_path)
+    if want is None:
+        assert "--model" not in argv
+    else:
+        assert argv[argv.index("--model") + 1] == want
 
 
 @budget(load="subprocess", seconds=10)

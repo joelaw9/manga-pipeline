@@ -29,6 +29,17 @@ export:
   retention_days: 7
   rewrites_open: 50
 
+notify:
+  digest_over: 5
+
+incidents:
+  stall_hours: 24
+  unmatched_hours: 24
+  pause_max_hours: 24
+  metadata_overdue_hours: 48
+  ml_retrain_decisions: 10000
+  kavita_write_fail_threshold: 5
+
 sources:
   ranking: []
   download_timeout_hours: 24
@@ -42,8 +53,12 @@ junk:
   review_batch: 20
   review_min: 0
   review_max_wait_minutes: 60
+  resolve_batch: 5
+  resolve_model: ""
   ml_model: ""
   ml_auto_junk: false
+  ml_audit_keep_every: 10
+  ml_audit_junk_every: 20
   keywords: [repost*, artlapsa*, discord, "*scans", scanlat*, translat*, typeset*, proofread*, clean*, redraw*, read on, support us, support the team, patreon, ko-fi, paypal, gg/, join us, join our, raw provider, recruit*, official domain, "*fastest", upload*, protected by copyright, protected under copyright, copyright law, unauthorized reproduction, unauthorized distribution, faster release*, latest updates, early access, raws, been detected, staffs, support tus, mangadex, asura, videos shopping, secure dns, all positions are paid, check out our other amazing, please read at, please read this series, your best library, best place to find, always follow us, for the latest chapters, visit our website, support our work, we are hiring, 저작권, 무단, 금합니다, 복제, .com, .net, .org, .io, .ink, .top, .me, .xyz]
   weak: [.com, .net, .org, .io, .ink, .top, .me, .xyz, "*scans"]
   paired: [join us, join our, support us]

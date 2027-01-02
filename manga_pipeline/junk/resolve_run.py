@@ -39,7 +39,6 @@ PROMPT = Path(__file__).with_name("resolve_prompt.md")
 SCRATCH = "junk-resolve"
 OWNER = "junk-resolve"
 RESOLVE_TIMEOUT_S = 3 * 3600  # under systemd TimeoutStartSec=4h; covers large-series pre-store checks (OP26)
-RESOLVE_BATCH = 5  # max worklist items per resolver session (each item takes multi-turn inspect/cut/blank calls)
 RUN_BUDGET_S = 50 * 60  # stop starting new sessions after 50 min: leaves 3h session + locate under TimeoutStartSec=4h
 _clock = time.monotonic  # drain budget clock (a test patches it)
 BASH_TIMEOUT_MS = "1800000"  # 30 min foreground Bash limit; prevents 120s auto-backgrounding
@@ -80,7 +79,8 @@ def command(cfg: config.Config, prefix: str, resolve_dir: Path) -> list[str]:
         f"Bash({prefix} inspect *)",
         f"Bash({prefix} resolve-record *)",
     ]
-    return review_run.claude_command(cfg, allowed, [resolve_dir, candidates_dir])
+    model = cfg["junk"]["resolve_model"].strip() or cfg["junk"]["claude_model"].strip()
+    return review_run.claude_command(cfg, allowed, [resolve_dir, candidates_dir], model=model)
 
 
 def _select_batch(
@@ -90,7 +90,7 @@ def _select_batch(
 
     series_keys: only these series' items; None: every series'.
     """
-    batch = min(int(cfg["junk"]["review_batch"]), RESOLVE_BATCH)
+    batch = int(cfg["junk"]["resolve_batch"])
     by_series: dict[str, list[resolver_store.WorklistItem]] = {}
     for item in resolver_store.worklist(conn, include_attempted=False):
         if item.key_kind == "template" or (series_keys is not None and item.series_key not in series_keys):

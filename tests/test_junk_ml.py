@@ -869,14 +869,16 @@ def test_bank_survives_head_retrain(tmp_path, monkeypatch):
 @budget(load="pure")
 def test_audited_is_deterministic_and_rate_bound():
     keys = [f"{i:016x}|1.0" for i in range(10_000)]
-    cases: list[tuple[Any, int]] = [("keep", ml_scorer.AUDIT_KEEP_EVERY), ("junk", ml_scorer.AUDIT_JUNK_EVERY)]
-    for verdict, every in cases:
-        picked = [k for k in keys if ml_scorer.audited("S", "block", k, verdict)]
+    for every in (10, 20):
+        picked = [k for k in keys if ml_scorer.audited("S", "block", k, every)]
         rate = len(picked) / len(keys)
-        assert abs(rate - 1 / every) < 0.01, f"{verdict} audit rate {rate:.4f} is not 1 in {every}"
-        again = [k for k in keys if ml_scorer.audited("S", "block", k, verdict)]
+        assert abs(rate - 1 / every) < 0.01, f"audit rate {rate:.4f} is not 1 in {every}"
+        again = [k for k in keys if ml_scorer.audited("S", "block", k, every)]
         assert picked == again, "the sample is the same on every call (and machine)"
-    assert ml_scorer.audited("S", "block", "x", "junk") is ml_scorer.audited("S", "block", "x", "junk")
+    assert ml_scorer.audited("S", "block", "x", 20) is ml_scorer.audited("S", "block", "x", 20)
+    assert [k for k in keys[:50] if ml_scorer.audited("S", "block", k, 0)] == []
+    with pytest.raises(ValueError, match="0 or more"):
+        ml_scorer.audited("S", "block", "x", -1)
 
 
 @budget(load="fs")
@@ -1127,7 +1129,7 @@ def test_status_ml_audit_counts(tmp_path):
 
 
 @budget(load="db")
-def test_incidents_queue_ml_retrain_deduplicates(tmp_path, monkeypatch):
+def test_incidents_queue_ml_retrain_deduplicates(tmp_path):
     base = site_cfg(tmp_path)
     models_dir = tmp_path / "ml-models"
     folder = _make_bundle(models_dir, model_id="clip_watch")
@@ -1138,9 +1140,9 @@ def test_incidents_queue_ml_retrain_deduplicates(tmp_path, monkeypatch):
     cfg: config.Config = {
         **base,
         "paths": {**base["paths"], "ml_models": str(models_dir)},
+        "incidents": {**base["incidents"], "ml_retrain_decisions": 2},
         "junk": {**base["junk"], "ml_model": "clip_watch"},
     }
-    monkeypatch.setattr(incidents, "ML_RETRAIN_DECISIONS", 2)
     with closing(db.connect(cfg)) as conn:
         with db.transaction(conn):
             decision_store.upsert(

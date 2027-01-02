@@ -172,10 +172,27 @@ class ReviewConfig(TypedDict):
     token: str | None
 
 
-class NotifyConfig(TypedDict):
-    """The notify section; discord_webhook is a secret, None = Discord off (SPEC "Needs human")."""
+class MachineNotifyConfig(TypedDict):
+    """The machine's own keys of the notify section; discord_webhook is a secret, None = Discord off."""
 
     discord_webhook: str | None
+
+
+class NotifyConfig(MachineNotifyConfig):
+    """The notify section (SPEC "Needs human")."""
+
+    digest_over: int
+
+
+class IncidentsConfig(TypedDict):
+    """The incidents section: thresholds for watch and export incidents (SPEC "Needs human")."""
+
+    stall_hours: int
+    unmatched_hours: int
+    pause_max_hours: int
+    metadata_overdue_hours: int
+    ml_retrain_decisions: int
+    kavita_write_fail_threshold: int
 
 
 class ExportConfig(TypedDict):
@@ -231,8 +248,12 @@ class JunkConfig(MachineJunkConfig):
     review_batch: int
     review_min: int
     review_max_wait_minutes: int
+    resolve_batch: int
+    resolve_model: str
     ml_model: str
     ml_auto_junk: bool
+    ml_audit_keep_every: int
+    ml_audit_junk_every: int
     keywords: list[str]
     weak: list[str]
     paired: list[str]
@@ -252,7 +273,7 @@ class MachineConfig(TypedDict):
     suwayomi: SuwayomiConfig
     kavita: ReadOnly[MachineKavitaConfig]
     review: ReviewConfig
-    notify: NotifyConfig
+    notify: ReadOnly[MachineNotifyConfig]
     tools: ToolsConfig
     convert: ConvertConfig
     junk: ReadOnly[MachineJunkConfig]
@@ -268,6 +289,8 @@ class Config(MachineConfig):
     kavita: KavitaConfig
     metadata: MetadataConfig
     export: ExportConfig
+    notify: NotifyConfig
+    incidents: IncidentsConfig
     sources: SourcesConfig
     validate: ValidateConfig
     junk: JunkConfig

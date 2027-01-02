@@ -174,6 +174,7 @@ class ConfigChanges(TypedDict, total=False):
     export: config.ExportConfig
     review: config.ReviewConfig
     notify: config.NotifyConfig
+    incidents: config.IncidentsConfig
     tools: config.ToolsConfig
     convert: config.ConvertConfig
     sources: config.SourcesConfig

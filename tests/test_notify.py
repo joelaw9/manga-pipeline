@@ -54,9 +54,9 @@ def test_queue_runs_only_inside_its_writer_s_transaction(conn):
 def test_up_to_5_reports_are_posted_1_each_and_never_again(conn):
     queued(conn, "a", "b", "c", "d", "e")
     discord = FakeDiscord()
-    notify.send(conn, discord)
-    notify.send(conn, discord)
-    notify.send(conn, discord)
+    notify.send(conn, discord, digest_over=5)
+    notify.send(conn, discord, digest_over=5)
+    notify.send(conn, discord, digest_over=5)
     assert discord.posts == [f"{t} -> retry 1" for t in "abcde"], "SPEC 'Needs human': each report once, oldest first"
     assert unsent(conn) == 0
 
@@ -65,7 +65,7 @@ def test_up_to_5_reports_are_posted_1_each_and_never_again(conn):
 def test_more_than_5_reports_go_as_1_digest_that_fits_discord(conn):
     queued(conn, *[f"series {i} (Name): {'a long reason ' * 60}" for i in range(7)])
     discord = FakeDiscord()
-    notify.send(conn, discord)
+    notify.send(conn, discord, digest_over=5)
     assert len(discord.posts) == 1, "SPEC 'Needs human': a burst is 1 digest"
     (text,) = discord.posts
     lines = text.split("\n")
@@ -76,15 +76,38 @@ def test_more_than_5_reports_go_as_1_digest_that_fits_discord(conn):
     assert lines[-1] == "The rest: `status`."
     assert units(text) <= notify.LIMIT, "Discord refuses a message over 2000"
     assert unsent(conn) == 2, "D4(a): only the 5 reports listed in the digest are claimed; the remaining 2 stay queued"
-    notify.send(conn, discord)
+    notify.send(conn, discord, digest_over=5)
     assert len(discord.posts) == 3, "the next send posts the remaining 2 reports individually"
     assert unsent(conn) == 0
 
 
 @budget(load="pure")
 def test_a_digest_of_rows_left_after_another_sender_lists_them_all():
-    text = notify.digest([db_row(text=t, fix="retry 1") for t in "ab"])
+    text = notify.digest([db_row(text=t, fix="retry 1") for t in "ab"], 5)
     assert text == "2 reports need a look:\n- a -> retry 1\n- b -> retry 1", "no 'the rest' when every row is listed"
+
+
+@budget(load="db")
+def test_digest_over_bounds_and_custom_limit(conn):
+    queued(conn, "a", "b", "c")
+    discord = FakeDiscord()
+    for bad in (0, -1, notify.MAX_DIGEST_OVER + 1):
+        with pytest.raises(ValueError, match=r"notify\.digest_over"):
+            notify.send(conn, discord, digest_over=bad)
+        with pytest.raises(ValueError, match=r"notify\.digest_over"):
+            notify.digest([db_row(text="a", fix="retry 1")], bad)
+    notify.send(conn, discord, digest_over=2)
+    assert len(discord.posts) == 1
+    assert discord.posts[0].startswith("3 reports need a look; the first 2:")
+    assert unsent(conn) == 1
+
+
+@budget(load="pure")
+def test_max_digest_over_fits_discord_limit_with_chapter_fix():
+    fix = "retry 1234, chapter use 1234 SUWAYOMI_CHAPTER_ID, chapter drop 1234"
+    rows = [db_row(text=f"chapter {i} (Title): {'reason ' * 50}", fix=fix) for i in range(notify.MAX_DIGEST_OVER)]
+    text = notify.digest(rows, notify.MAX_DIGEST_OVER, total=notify.MAX_DIGEST_OVER + 5)
+    assert units(text) <= notify.LIMIT, f"digest at MAX_DIGEST_OVER exceeded {notify.LIMIT} UTF-16 units"
 
 
 @budget(load="pure")
@@ -99,10 +122,10 @@ def test_an_unreachable_discord_leaves_the_reports_for_the_next_run(conn):
     queued(conn, "a", "b")
     discord = FakeDiscord()
     discord.failure = Unreachable("discord", "HTTP 503")
-    notify.send(conn, discord)
+    notify.send(conn, discord, digest_over=5)
     assert unsent(conn) == 2, "SPEC 'Needs human': a report Discord did not take is sent later"
     discord.failure = None
-    notify.send(conn, discord)
+    notify.send(conn, discord, digest_over=5)
     assert discord.posts == ["a -> retry 1", "b -> retry 1"]
 
 
@@ -112,7 +135,7 @@ def test_a_refused_webhook_or_a_failing_discord_stops_the_send_and_keeps_the_rep
     queued(conn, "a", "b")
     discord = FakeDiscord()
     discord.failure = http.HttpError(status, "discord webhook", b"")
-    notify.send(conn, discord)
+    notify.send(conn, discord, digest_over=5)
     assert unsent(conn) == 2, "SPEC 'Needs human': a wrong webhook or a failing Discord loses nothing"
 
 
@@ -127,7 +150,7 @@ def test_a_refused_message_is_marked_failed_and_the_rest_are_sent(conn):
             super().post(text)
 
     discord = RefusesA()
-    notify.send(conn, discord)
+    notify.send(conn, discord, digest_over=5)
     assert discord.posts == ["b -> retry 1"], "SPEC 'Needs human': 1 refused message never blocks the others"
     failed = one(conn, "SELECT failed FROM notification WHERE text = 'a'")
     assert failed.startswith("HTTP 400 from discord webhook"), "the refusal is kept for status"
@@ -139,14 +162,14 @@ def test_a_report_another_sender_claimed_is_not_posted(conn):
     with db.transaction(conn):
         conn.execute("UPDATE notification SET sent_at = %s WHERE text = 'a'", (db.now(conn),))
     discord = FakeDiscord()
-    notify.send(conn, discord)
+    notify.send(conn, discord, digest_over=5)
     assert discord.posts == ["b -> retry 1"], "a claimed report is posted by its claimer only"
 
 
 @budget(load="db")
 def test_discord_off_keeps_the_reports_queued(conn):
     queued(conn, "a")
-    notify.send(conn, None)
+    notify.send(conn, None, digest_over=5)
     assert unsent(conn) == 1, "SPEC 'Needs human': with no webhook, status still shows them"
 
 

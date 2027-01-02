@@ -161,7 +161,12 @@ CHECK_CHECKS = (*SHARE_READ_CHECKS, preflight.OCR_DEVICE, preflight.JUNK_WORD_LI
 VERSION_CHECKS = (preflight.PYTHON_VERSION, preflight.FREE_SPACE, preflight.IMAGE_TOOLS, preflight.SCORER)
 # watch takes no lock and touches no folder: it needs only the database and a webhook, so it still runs when every
 # part stops at its preflight.
-WATCH_CHECKS = (preflight.PYTHON_VERSION, preflight.DISCORD_SETTINGS, preflight.DISCORD_WEBHOOK)
+WATCH_CHECKS = (
+    preflight.PYTHON_VERSION,
+    preflight.INCIDENT_SETTINGS,
+    preflight.DISCORD_SETTINGS,
+    preflight.DISCORD_WEBHOOK,
+)
 # smoke takes no lock and touches no folder: it needs only what the clients and scope read.
 SMOKE_CHECKS = (preflight.WORKFLOW_SETTINGS, preflight.SERVICE_SETTINGS)
 DOCTOR_CHECKS = (*SMOKE_CHECKS, preflight.SHARE_FOLDERS_PRESENT, preflight.NAMING_OVERRIDES)
@@ -1850,9 +1855,18 @@ def _scheduled(
     with lock.held(pause_conn, (), automation=True):
         since = pause.paused(pause_conn)
         if since is not None:
-            print(f"automation paused since {since}: nothing run")
             if args.command == "watch":
-                incidents.watch_paused(cfg, pause_conn)
+                try:
+                    full_cfg = settings.load_on(pause_conn, cfg, args.set)
+                except (db.SchemaError, db.NoDatabaseError, db.CannotConnectError) as e:
+                    print(f"error: {e}", file=sys.stderr)
+                    return 4
+                except config.ConfigError as e:
+                    p.error(str(e))
+                print(f"automation paused since {since}: nothing run")
+                incidents.watch_paused(full_cfg, pause_conn)
+                return 0
+            print(f"automation paused since {since}: nothing run")
             return 0
         return _with_settings(p, cfg, command, args, conn)
 

@@ -56,6 +56,8 @@ def _opts(*, write_nothing: bool = True, max_rounds: int = runner.MAX_ROUNDS) ->
         words=_EMPTY_WORDS,
         write_nothing=write_nothing,
         max_rounds=max_rounds,
+        ml_audit_keep_every=10,
+        ml_audit_junk_every=20,
     )
 
 

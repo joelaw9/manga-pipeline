@@ -17,7 +17,7 @@ from typing import Protocol
 
 from PIL import features as pil_features
 
-from manga_pipeline import config, db, fleet, inpaint
+from manga_pipeline import config, db, fleet, inpaint, notify
 from manga_pipeline.clients import suwayomi
 from manga_pipeline.convert import tools, vship
 from manga_pipeline.junk import ml_scorer, ocr
@@ -203,9 +203,32 @@ def workflow_settings(cfg: config.Config) -> str | None:
     return "; ".join(problems) or None
 
 
+def incident_settings(cfg: config.Config) -> str | None:
+    """Check the incidents thresholds (>= 1) and notify.digest_over (1..notify.MAX_DIGEST_OVER)."""
+    problems: list[str] = []
+    inc = cfg["incidents"]
+    for name in (
+        "stall_hours",
+        "unmatched_hours",
+        "pause_max_hours",
+        "metadata_overdue_hours",
+        "ml_retrain_decisions",
+        "kavita_write_fail_threshold",
+    ):
+        value = inc[name]
+        if value < 1:
+            problems.append(f"incidents.{name} must be at least 1, got {value}")
+    digest_over = cfg["notify"]["digest_over"]
+    if not 1 <= digest_over <= notify.MAX_DIGEST_OVER:
+        problems.append(f"notify.digest_over must be between 1 and {notify.MAX_DIGEST_OVER}, got {digest_over}")
+    return "; ".join(problems) or None
+
+
 def shared_settings(cfg: config.Config) -> str | None:
     """Check the shared settings' minimums, complete_months above recent_months, and list element types."""
     problems: list[str] = []
+    if inc := incident_settings(cfg):
+        problems.append(inc)
     for key, low in (
         ("preflight.min_share_free_mb", 0),
         ("workflow.attempt_limit", 1),
@@ -219,6 +242,9 @@ def shared_settings(cfg: config.Config) -> str | None:
         ("junk.review_batch", 1),
         ("junk.review_min", 0),
         ("junk.review_max_wait_minutes", 1),
+        ("junk.resolve_batch", 1),
+        ("junk.ml_audit_keep_every", 0),
+        ("junk.ml_audit_junk_every", 0),
         *((f"metadata.{name}", 1) for name in cfg["metadata"]),
     ):
         section, name = key.split(".")
@@ -444,6 +470,7 @@ WORKFLOW_SETTINGS = Check("workflow settings", HARD, workflow_settings)
 SERVICE_SETTINGS = Check("service settings", HARD, service_settings)
 DISCORD_SETTINGS = Check("discord settings", HARD, discord_settings)
 DISCORD_WEBHOOK = Check("discord webhook", HARD, discord_webhook)
+INCIDENT_SETTINGS = Check("incident settings", HARD, incident_settings)
 SHARE_OWNERSHIP = Check("share ownership", HARD, share_ownership)
 OCR_DEVICE = Check("OCR device", HARD, ocr_device)
 INPAINT_MODEL = Check("inpaint model", HARD, inpaint_model)

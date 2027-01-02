@@ -33,10 +33,6 @@ log = logging.getLogger(__name__)
 MANIFEST_NAME = "manifest.json"
 SERVICE = "ml_model"
 MIN_BANK = 1000  # scoring refuses below this many bank rows: the kNN features would be the empty bank's
-# The audit sample (SPEC "Junk decisions", Candidates): 1 in AUDIT_KEEP_EVERY of the keeps Auto-KEEP would suppress
-# and 1 in AUDIT_JUNK_EVERY of the junk hits Auto-JUNK would write stay candidates for review.
-AUDIT_KEEP_EVERY = 10
-AUDIT_JUNK_EVERY = 20
 # Semantic CLIP candidate trigger thresholds (SPEC "Junk decisions", Candidates): candidate sourcing only, never direct
 # auto-junk. Strip blocks are capped at SEMANTIC_BLOCK_MAX_PX (unjoined only) so tall multi-panel chunks never squash.
 SEMANTIC_OTHER_MIN = 0.85
@@ -192,9 +188,13 @@ def record_predictions(conn: db.Connection, rows: Sequence[PredictionRow]) -> No
     )
 
 
-def audited(series_key: str, kind: str, key: str, verdict: Literal["junk", "keep", "content"]) -> bool:
-    """Whether a unit is in the audit sample for verdict: the same answer on every machine and every run."""
-    every = AUDIT_JUNK_EVERY if verdict == "junk" else AUDIT_KEEP_EVERY
+def audited(series_key: str, kind: str, key: str, every: int) -> bool:
+    """Whether a unit is in the 1-in-`every` audit sample (0 disables auditing); deterministic across machines."""
+    if every < 0:
+        msg = f"audit rate must be 0 or more, got {every}"
+        raise ValueError(msg)
+    if every == 0:
+        return False
     digest = hashlib.sha256(f"{series_key}|{kind}|{key}".encode()).digest()
     return int.from_bytes(digest) % every == 0
 

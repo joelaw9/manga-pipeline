@@ -171,7 +171,9 @@ def command(cfg: config.Config, prefix: str) -> list[str]:
     return claude_command(cfg, allowed, [candidates_dir])
 
 
-def claude_command(cfg: config.Config, allowed: Sequence[str], add_dirs: Sequence[Path]) -> list[str]:
+def claude_command(
+    cfg: config.Config, allowed: Sequence[str], add_dirs: Sequence[Path], *, model: str | None = None
+) -> list[str]:
     """Return a claude -p command line allowing `allowed` and reading `add_dirs`."""
     claude = shutil.which(cfg["junk"]["claude_path"])
     if claude is None:
@@ -197,8 +199,9 @@ def claude_command(cfg: config.Config, allowed: Sequence[str], add_dirs: Sequenc
         "--add-dir",
         *map(str, add_dirs),
     ]
-    if model := cfg["junk"]["claude_model"].strip():
-        argv.extend(["--model", model])
+    chosen = cfg["junk"]["claude_model"] if model is None else model
+    if chosen := chosen.strip():
+        argv.extend(["--model", chosen])
     return argv
 
 
