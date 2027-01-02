@@ -98,8 +98,8 @@ class StampProfile:
     `shape` (pill mode): the site mark's own outline, painted instead of the padded box; `anchor` then names the group
     `site`, the site's name in the address.
     `asura_bar`: the logo stands at either end of the address, so the shape is drawn as it is, mirrored about the
-    address's middle, or both ways when the page does not tell. This one is drawn for a plate that is clearly the purple
-    bar (`_asura_bar_side`), `shape` for any other (`_detect_asura_side`).
+    address from the site's name on, or both ways when the page does not tell. This one is drawn for a plate that is
+    clearly the purple bar (`_asura_bar_side`), `shape` for any other (`_detect_asura_side`).
     `banner`: the other lines of the site's banner, their middle above the address's box. All of them are painted with
     it, or nothing is.
     `require_companion`: an address read without a companion line is refused: an unread line would stay on the page with
