@@ -20,11 +20,6 @@ from manga_pipeline.junk import ml_embeddings, ml_scorer
 
 log = logging.getLogger(__name__)
 
-STALL = timedelta(hours=24)  # a part with no successful run for longer is stalled
-UNMATCHED = timedelta(hours=24)  # a download not taken for longer is reported
-PAUSE_MAX = timedelta(hours=24)  # an automation pause open for longer is reported
-METADATA_OVERDUE = timedelta(hours=48)  # a series whose metadata check is overdue for longer is reported
-ML_RETRAIN_DECISIONS = 10_000  # new non-ML signature image decisions since trained_at before watch alerts
 ML_RETRAIN_FIX = "retrain ML head, deploy its bundle, then settings set junk.ml_model=MODEL_ID"
 METADATA_OVERDUE_FIX = "check intake.log on the LXC"
 SUCCESS = ".last_success"  # meta: <owner>.last_success, written by every run that ended ok
@@ -35,7 +30,6 @@ REVIEW_FIX = "check junk-review.log on the LXC"
 RESOLVE_FIX = "check junk-resolve.log on the LXC"
 PAUSE_FIX = "state resume"
 KEY_REFUSED = "Kavita refuses the API key"
-KAVITA_WRITE_FAIL_THRESHOLD = 5
 KAVITA_WRITE_FAILING = "Kavita series field writes are failing"
 KAVITA_WRITE_FIX = "check export.log on the LXC"
 STUCK_REWRITE = "rewrite stuck for file "  # its text's start; the file id follows
@@ -54,13 +48,14 @@ def watch(cfg: config.Config, conn: db.Connection) -> None:
     series-write failure incidents (queued by intake or export) included.
     """
     limit = cfg["workflow"]["attempt_limit"]
+    inc = cfg["incidents"]
     found = (
-        queue_stalls(conn)
-        + queue_downloads(conn)
+        queue_stalls(conn, inc["stall_hours"])
+        + queue_downloads(conn, inc["unmatched_hours"])
         + queue_stuck_rewrites(conn, limit)
         + queue_failed_covers(conn, limit)
         + queue_review_errors(conn)
-        + queue_long_pause(conn)
+        + queue_long_pause(conn, inc["pause_max_hours"])
         + queue_ml_retrain(cfg, conn)
         + queue_overdue_checks(cfg, conn)
         + _fixed_open(conn, KEY_REFUSED)
@@ -70,26 +65,30 @@ def watch(cfg: config.Config, conn: db.Connection) -> None:
         log.warning("incident: %s", text)
     if not found:
         log.info("no open incident")
-    notify.send(conn, discord_client.from_config(cfg))
+    notify.send(conn, discord_client.from_config(cfg), digest_over=cfg["notify"]["digest_over"])
 
 
-def watch_paused(cfg: config.MachineConfig, conn: db.Connection) -> None:
+def watch_paused(cfg: config.Config, conn: db.Connection) -> None:
     """Check only long-pause incidents while automation is paused (`--scheduled watch`) and send any queued reports."""
-    found = queue_long_pause(conn)
+    if problem := preflight.incident_settings(cfg):
+        log.error("skipping watch while paused: %s", problem)
+        return
+    found = queue_long_pause(conn, cfg["incidents"]["pause_max_hours"])
     for text in found:
         log.warning("incident: %s", text)
     if found:
         if problem := preflight.discord_settings(cfg):
             log.error("skipping Discord send while paused: %s", problem)
             return
-        notify.send(conn, discord_client.from_config(cfg))
+        notify.send(conn, discord_client.from_config(cfg), digest_over=cfg["notify"]["digest_over"])
 
 
 def queue_ml_retrain(cfg: config.Config, conn: db.Connection) -> list[str]:
-    """Queue 1 incident when the active ML model has >= ML_RETRAIN_DECISIONS new image decisions since `trained_at`."""
+    """Queue 1 incident when the active ML model has >= incidents.ml_retrain_decisions new decisions."""
     model_id = cfg["junk"]["ml_model"].strip()
     if not model_id:
         return []
+    threshold = cfg["incidents"]["ml_retrain_decisions"]
     trained_at, _clip, manifest_err = ml_scorer.read_meta(cfg)  # share read outside transaction
     if manifest_err is not None:
         log.warning("ML retrain check skipped: %s", manifest_err)
@@ -98,11 +97,9 @@ def queue_ml_retrain(cfg: config.Config, conn: db.Connection) -> list[str]:
         return []
     with db.transaction(conn):
         since = ml_embeddings.decisions_since(conn, trained_at)
-        if since < ML_RETRAIN_DECISIONS:
+        if since < threshold:
             return []
-        text = (
-            f"ML model {model_id} has >= {ML_RETRAIN_DECISIONS:,} new decisions since {trained_at[:10]} (retrain due)"
-        )
+        text = f"ML model {model_id} has >= {threshold:,} new decisions since {trained_at[:10]} (retrain due)"
         notify.queue(conn, "incident", 0, text, ML_RETRAIN_FIX)
     return [text]
 
@@ -112,11 +109,12 @@ def _is_str(value: object) -> bool:
 
 
 def queue_overdue_checks(cfg: config.Config, conn: db.Connection) -> list[str]:
-    """Queue 1 consolidated incident when any in-scope ok series has next_check_at overdue past METADATA_OVERDUE."""
+    """Queue 1 incident when any in-scope ok series has next_check_at overdue past metadata_overdue_hours."""
     if not all(_is_str(name) for name in cfg["series"]["only"]):
         log.warning("overdue metadata check skipped: series.only holds a non-text entry")
         return []
-    cutoff = (datetime.fromisoformat(db.now(conn)) - METADATA_OVERDUE).isoformat(timespec="seconds")
+    overdue = timedelta(hours=cfg["incidents"]["metadata_overdue_hours"])
+    cutoff = (datetime.fromisoformat(db.now(conn)) - overdue).isoformat(timespec="seconds")
     row = conn.execute(
         sql.SQL("""SELECT s.id, s.name, k.next_check_at FROM series s
         JOIN series_check k ON k.series_id = s.id
@@ -133,20 +131,21 @@ def queue_overdue_checks(cfg: config.Config, conn: db.Connection) -> list[str]:
     return [text]
 
 
-def queue_stalls(conn: db.Connection) -> list[str]:
-    """Queue 1 incident per owner whose last success (or first start with no success) is over STALL old."""
+def queue_stalls(conn: db.Connection, stall_hours: int) -> list[str]:
+    """Queue 1 incident per owner whose last success (or first start with no success) is over stall_hours old."""
+    stall = timedelta(hours=stall_hours)
     found: list[str] = []
     with db.transaction(conn):
         now = datetime.fromisoformat(db.now(conn))
         meta = dict(conn.execute("SELECT key, value FROM meta ORDER BY key").fetchall())
         for key, value in meta.items():
-            if key.endswith(SUCCESS) and now - datetime.fromisoformat(value) > STALL:
+            if key.endswith(SUCCESS) and now - datetime.fromisoformat(value) > stall:
                 text = f"{key.removesuffix(SUCCESS)}: no successful run since {value}"
                 notify.queue(conn, "incident", 0, text, STALL_FIX)
                 found.append(text)
             elif key.endswith(FIRST_START):
                 owner = key.removesuffix(FIRST_START)
-                if f"{owner}{SUCCESS}" not in meta and now - datetime.fromisoformat(value) > STALL:
+                if f"{owner}{SUCCESS}" not in meta and now - datetime.fromisoformat(value) > stall:
                     text = f"{owner}: no successful run since first start {value}"
                     notify.queue(conn, "incident", 0, text, STALL_FIX)
                     found.append(text)
@@ -213,26 +212,28 @@ def queue_review_errors(conn: db.Connection) -> list[str]:
     return found
 
 
-def queue_long_pause(conn: db.Connection) -> list[str]:
-    """Queue 1 incident when the automation pause has been set for longer than PAUSE_MAX."""
+def queue_long_pause(conn: db.Connection, pause_max_hours: int) -> list[str]:
+    """Queue 1 incident when the automation pause has been set for longer than pause_max_hours."""
+    pause_max = timedelta(hours=pause_max_hours)
     found: list[str] = []
     with db.transaction(conn):
         value = pause.paused(conn)
         if value is not None:
             since, _, _ = value.partition(" ")
             now = datetime.fromisoformat(db.now(conn))
-            if now - datetime.fromisoformat(since) > PAUSE_MAX:
+            if now - datetime.fromisoformat(since) > pause_max:
                 text = f"automation paused since {value}"
                 notify.queue(conn, "incident", 0, text, PAUSE_FIX)
                 found.append(text)
     return found
 
 
-def queue_downloads(conn: db.Connection) -> list[str]:
-    """Queue 1 incident per folder whose oldest download not taken is over UNMATCHED old; return their texts.
+def queue_downloads(conn: db.Connection, unmatched_hours: int) -> list[str]:
+    """Queue 1 incident per folder whose oldest download not taken is over unmatched_hours old; return their texts.
 
     The reason stays out of the text: some carry a count that changes, and the text keeps the incident once.
     """
+    unmatched = timedelta(hours=unmatched_hours)
     oldest: dict[str, str] = {}
     found: list[str] = []
     with db.transaction(conn):
@@ -241,7 +242,7 @@ def queue_downloads(conn: db.Connection) -> list[str]:
             folder = str(PurePosixPath(path).parent)
             oldest[folder] = min(first_seen, oldest.get(folder, first_seen))  # stored times compare as text
         for folder, first_seen in sorted(oldest.items()):
-            if now - datetime.fromisoformat(first_seen) > UNMATCHED:
+            if now - datetime.fromisoformat(first_seen) > unmatched:
                 text = f"downloads not taken in {folder} since {first_seen}"
                 notify.queue(conn, "incident", 0, text, DOWNLOADS_FIX)
                 found.append(text)

@@ -19,7 +19,7 @@ from manga_pipeline.errors import Unreachable
 log = logging.getLogger(__name__)
 
 LIMIT = 2000  # Discord's message length, counted here in UTF-16 code units (never fewer than Discord counts)
-DIGEST_OVER = 5  # more unsent reports than this go as 1 digest of the first DIGEST_OVER
+MAX_DIGEST_OVER = 20  # max reports in 1 digest: leaves >= 95 UTF-16 units per line so clearing commands fit LIMIT
 CUT = "…"
 # A refusal of the webhook itself, not of the message: the row waits for a later run
 HOOK_REFUSED = frozenset({HTTPStatus.UNAUTHORIZED, HTTPStatus.FORBIDDEN, HTTPStatus.NOT_FOUND})
@@ -43,22 +43,29 @@ def queue(conn: db.Connection, kind: Kind, item_id: int, text: str, fix: str) ->
     )
 
 
-def send(conn: db.Connection, discord: discord_client.Discord | None) -> None:
-    """Post the unsent incidents, 1 message each, then the other reports: 1 message each, or 1 digest over DIGEST_OVER.
+def _check_digest_over(digest_over: int) -> None:
+    if not 1 <= digest_over <= MAX_DIGEST_OVER:
+        msg = f"notify.digest_over must be between 1 and {MAX_DIGEST_OVER}, got {digest_over}"
+        raise ValueError(msg)
+
+
+def send(conn: db.Connection, discord: discord_client.Discord | None, *, digest_over: int) -> None:
+    """Post the unsent incidents, 1 message each, then the other reports: 1 message each, or 1 digest over digest_over.
 
     Oldest first. Discord off (None): nothing. Never raises for Discord: unreachable or refusing the webhook ends the
     send with the row unsent (1 warning); a message Discord refuses is marked failed and the send goes on.
     """
+    _check_digest_over(digest_over)
     if discord is None:
         return
     while rows := _claim(conn, INCIDENTS, 1):  # none left (or another sender took the last): on to the reports
         if not _post(conn, discord, rows, message(rows[0]["text"], rows[0]["fix"])):
             return
     unsent = db.one_row(conn, sql.SQL("SELECT count(*) FROM notification WHERE {} AND {}").format(UNSENT, REPORTS))[0]
-    if unsent > DIGEST_OVER:
-        rows = _claim(conn, REPORTS, DIGEST_OVER)
+    if unsent > digest_over:
+        rows = _claim(conn, REPORTS, digest_over)
         if rows:
-            _post(conn, discord, rows, digest(rows, total=unsent))
+            _post(conn, discord, rows, digest(rows, digest_over, total=unsent))
         return
     for _ in range(unsent):
         rows = _claim(conn, REPORTS, 1)
@@ -72,18 +79,19 @@ def message(text: str, fix: str, limit: int = LIMIT) -> str:
     return _cut(text, limit - _units(suffix)) + suffix
 
 
-def digest(rows: Sequence[db.Row], *, total: int | None = None) -> str:
-    """Return 1 message for many reports: their count, the first DIGEST_OVER (each cut to its share), the rest.
+def digest(rows: Sequence[db.Row], digest_over: int, *, total: int | None = None) -> str:
+    """Return 1 message for many reports: their count, the first digest_over (each cut to its share), the rest.
 
     Fewer rows (another sender claimed some meanwhile) are listed whole, with no "the rest". When `total` is given,
-    it is the total unsent count before claiming only DIGEST_OVER rows.
+    it is the total unsent count before claiming only digest_over rows.
     """
-    count = len(rows) if total is None or len(rows) < DIGEST_OVER else max(total, len(rows))
-    more = count > DIGEST_OVER
-    head = f"{count} reports need a look" + (f"; the first {DIGEST_OVER}:" if more else ":")
+    _check_digest_over(digest_over)
+    count = len(rows) if total is None or len(rows) < digest_over else max(total, len(rows))
+    more = count > digest_over
+    head = f"{count} reports need a look" + (f"; the first {digest_over}:" if more else ":")
     foot = "The rest: `status`."
-    share = (LIMIT - _units(head) - _units(foot) - (DIGEST_OVER + 1)) // DIGEST_OVER  # each line ends in a newline
-    lines = [f"- {message(r['text'], r['fix'], share - _units('- '))}" for r in rows[:DIGEST_OVER]]
+    share = (LIMIT - _units(head) - _units(foot) - (digest_over + 1)) // digest_over  # each line ends in a newline
+    lines = [f"- {message(r['text'], r['fix'], share - _units('- '))}" for r in rows[:digest_over]]
     return "\n".join([head, *lines, foot] if more else [head, *lines])
 
 

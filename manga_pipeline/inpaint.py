@@ -19,7 +19,6 @@ from manga_pipeline import config, images
 
 MODEL_SUBDIR = "inpaint"
 MODEL_NAME = "inpainting_lama_2025jan.onnx"
-THREADS = 4
 _INTER_THREADS = 1
 _MASK_HALF = 0.5
 _MIN_CHANNELS = 3
@@ -40,7 +39,7 @@ class InpaintSession(Protocol):
 
 
 _cache_lock = threading.Lock()  # guards the loading only: 1 session runs several inferences at once
-_sessions: dict[Path, ort.InferenceSession] = {}
+_sessions: dict[tuple[Path, int], ort.InferenceSession] = {}
 
 
 def model_path(cfg: config.MachineConfig) -> Path:
@@ -67,9 +66,16 @@ def check_model(cfg: config.Config) -> str | None:
     return None
 
 
-def _load_session(path: Path) -> ort.InferenceSession:
+def _check_threads(threads: int) -> None:
+    if threads < 1:
+        msg = f"convert.inpaint_threads must be at least 1, got {threads}"
+        raise ValueError(msg)
+
+
+def _load_session(path: Path, threads: int) -> ort.InferenceSession:
+    _check_threads(threads)
     # Lexical normalization avoids an SMB GetFinalPathNameByHandleW round-trip per call.
-    key = Path(os.path.normpath(path.absolute()))
+    key = (Path(os.path.normpath(path.absolute())), threads)
     with _cache_lock:
         cached = _sessions.get(key)
         if cached is not None:
@@ -78,7 +84,7 @@ def _load_session(path: Path) -> ort.InferenceSession:
             msg = f"inpaint model missing: {path} (run python -m scripts.fetch_inpaint_model)"
             raise FileNotFoundError(msg)
         options = ort.SessionOptions()
-        options.intra_op_num_threads = THREADS
+        options.intra_op_num_threads = threads
         options.inter_op_num_threads = _INTER_THREADS
         # The arena would keep the memory of the most pages painted at once until the process ends.
         options.enable_cpu_mem_arena = False
@@ -147,15 +153,16 @@ def inpaint_patch(
     return np.ascontiguousarray(out_sq[:ph, :pw])
 
 
-def for_model(path: Path) -> images.Inpainter:
+def for_model(path: Path, *, threads: int) -> images.Inpainter:
     """Return a lazy `images.Inpainter` backed by `path` (loads and caches the ONNX session on first call)."""
+    _check_threads(threads)
 
     def _run(patch_rgb: NDArray[np.uint8], patch_mask: NDArray[np.bool_]) -> NDArray[np.uint8]:
-        return inpaint_patch(_load_session(path), patch_rgb, patch_mask)
+        return inpaint_patch(_load_session(path, threads), patch_rgb, patch_mask)
 
     return _run
 
 
 def for_config(cfg: config.Config) -> images.Inpainter:
     """Return a lazy `images.Inpainter` backed by `model_path(cfg)`."""
-    return for_model(model_path(cfg))
+    return for_model(model_path(cfg), threads=cfg["convert"]["inpaint_threads"])

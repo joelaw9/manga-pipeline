@@ -92,12 +92,12 @@ def read_output_pages(text: str) -> list[StagedPage]:
 
 
 @functools.cache
-def loaded_scorer(kind: type[vship.Scorer], path: Path) -> vship.Scorer:
-    """Return 1 loaded, GPU-checked scorer per library path for the process.
+def loaded_scorer(kind: type[vship.Scorer], path: Path, gpu: int, threads: int) -> vship.Scorer:
+    """Return 1 loaded, GPU-checked scorer per (class, path, gpu, threads) for the process.
 
     The library and its CUDA context are made once, not per chapter. kind: the scorer class (vship.Scorer).
     """
-    return kind(path)
+    return kind(path, gpu=gpu, threads=threads)
 
 
 _held: dict[tuple[Callable[[int], Executor], int], Executor] = {}  # the page workers kept, at most 1 pool
@@ -128,9 +128,10 @@ def encoder(cfg: config.Config) -> Generator[image.Encoder]:
     An error stops the workers, so none still writes into the work folders its caller then deletes.
     """
     tool_paths = {name: str(config.abs_path(cfg["tools"][name])) for name in tools.NAMES}
-    scorer = loaded_scorer(vship.Scorer, config.abs_path(cfg["tools"]["vship"]))
+    conv = cfg["convert"]
+    scorer = loaded_scorer(vship.Scorer, config.abs_path(cfg["tools"]["vship"]), conv["gpu"], conv["score_threads"])
     try:
-        yield image.Encoder(_workers(cfg["convert"]["workers"]), scorer, tool_paths)
+        yield image.Encoder(_workers(conv["workers"]), scorer, tool_paths)
     except BaseException:
         close_pool()
         raise
@@ -591,7 +592,17 @@ def _pages(
     avif_first = chapter_plan.outcomes.avif is not None
     needs_inpaint = avif_first and any(b["mask"] is not None and not b["flat"] for b in chapter_plan.edits["blank"])
     inpainter = inpaint.for_config(cfg) if needs_inpaint else None
-    painted = image.paint_pages(chapter_plan, x_dir, scratch / "painted", inpainter=inpainter) if avif_first else {}
+    painted = (
+        image.paint_pages(
+            chapter_plan,
+            x_dir,
+            scratch / "painted",
+            inpainter=inpainter,
+            page_threads=cfg["convert"]["page_threads"],
+        )
+        if avif_first
+        else {}
+    )
     rendered: list[Path]
     encoded: list[Path]
     rendered = encoded = []

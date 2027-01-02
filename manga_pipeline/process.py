@@ -48,7 +48,6 @@ def _convert(ctx: workflow.Context, chapter: db.Row) -> workflow.OUTCOMES:
 STAGES = {"junk": _junk, "convert": _convert}
 STAGED_KEEP_S = 24 * 3600  # a staged file no chapter names is deleted once this old
 WAIT_CHECK_S = 300  # a drain's wait passes are this far apart: a decision frees its chapters within about 5 minutes
-RUN_BUDGET_S = 3 * 3600  # a run stops claiming after this long: it ends before the machines' 4-hour kill
 _clock = time.monotonic  # the wait passes' and the run budget's clock (a test patches it)
 _BIGINT_MAX = (1 << 63) - 1
 
@@ -240,12 +239,14 @@ def work(ctx: workflow.Context) -> None:
     """Do the part's work: remove a killed run's leftovers, then drain with wait passes (SPEC "Parts").
 
     A wait pass runs before the first claim and again before a claim once WAIT_CHECK_S have passed since the last one
-    ended. Once RUN_BUDGET_S have passed since the run began, no chapter is claimed and the drain ends.
+    ended. Once `convert.run_budget_minutes` have passed since the run began, no chapter is claimed and the drain ends.
     """
     if ctx.target_series is not None:
         log.info("process: targeting series %s", ", ".join(map(str, ctx.target_series)))
     elif ctx.target_chapters is not None:
         log.info("process: targeting chapters %s", ", ".join(map(str, ctx.target_chapters)))
+    budget_min = ctx.cfg["convert"]["run_budget_minutes"]
+    budget_s = budget_min * 60
     start = _clock()
     with workflow.share_errors():
         clean_scratch(ctx.cfg)
@@ -254,8 +255,8 @@ def work(ctx: workflow.Context) -> None:
 
     def between() -> bool:
         nonlocal last
-        if _clock() - start >= RUN_BUDGET_S:
-            log.info("process: run budget of %d h spent: stopping before the next claim", RUN_BUDGET_S // 3600)
+        if _clock() - start >= budget_s:
+            log.info("process: run budget of %d min spent: stopping before the next claim", budget_min)
             return False
         if last is None or _clock() - last >= WAIT_CHECK_S:
             wait_pass(ctx)

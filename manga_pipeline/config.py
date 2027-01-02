@@ -25,6 +25,8 @@ SHARED = ROOT / "manga_pipeline" / "settings.yaml"  # the schema and starting va
 ENV_PREFIX = "MANGA_PIPELINE"
 LINK_FOLDER = "adopted"  # under paths.staging: hard links for adopted conversions and rebuilds
 OWNER_FILE = ".pipeline-owner"  # in paths.staging: holds the owning database's id (SPEC "State")
+OS_VARIABLES = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE")
+WINDOWS_VARIABLES = ("USERPROFILE", "SYSTEMROOT", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "COMSPEC", "PATHEXT")
 INT = re.compile(r"-?[0-9]+")
 DECIMAL = re.compile(r"-?[0-9]+(\.[0-9]+)?")
 # A paths.<key> that names a folder (paths.kavita_path_map is a mapping)
@@ -170,10 +172,27 @@ class ReviewConfig(TypedDict):
     token: str | None
 
 
-class NotifyConfig(TypedDict):
-    """The notify section; discord_webhook is a secret, None = Discord off (SPEC "Needs human")."""
+class MachineNotifyConfig(TypedDict):
+    """The machine's own keys of the notify section; discord_webhook is a secret, None = Discord off."""
 
     discord_webhook: str | None
+
+
+class NotifyConfig(MachineNotifyConfig):
+    """The notify section (SPEC "Needs human")."""
+
+    digest_over: int
+
+
+class IncidentsConfig(TypedDict):
+    """The incidents section: thresholds for watch and export incidents (SPEC "Needs human")."""
+
+    stall_hours: int
+    unmatched_hours: int
+    pause_max_hours: int
+    metadata_overdue_hours: int
+    ml_retrain_decisions: int
+    kavita_write_fail_threshold: int
 
 
 class ExportConfig(TypedDict):
@@ -197,6 +216,11 @@ class ConvertConfig(TypedDict):
 
     workers: int
     min_scratch_free_mb: int
+    gpu: int
+    score_threads: int
+    page_threads: int
+    inpaint_threads: int
+    run_budget_minutes: int
 
 
 class SourcesConfig(TypedDict):
@@ -219,6 +243,9 @@ class MachineJunkConfig(TypedDict):
     claude_path: str
     ocr_device: str
     ocr_workers: int
+    review_timeout_minutes: int
+    resolve_timeout_minutes: int
+    resolve_budget_minutes: int
 
 
 class JunkConfig(MachineJunkConfig):
@@ -229,8 +256,12 @@ class JunkConfig(MachineJunkConfig):
     review_batch: int
     review_min: int
     review_max_wait_minutes: int
+    resolve_batch: int
+    resolve_model: str
     ml_model: str
     ml_auto_junk: bool
+    ml_audit_keep_every: int
+    ml_audit_junk_every: int
     keywords: list[str]
     weak: list[str]
     paired: list[str]
@@ -250,7 +281,7 @@ class MachineConfig(TypedDict):
     suwayomi: SuwayomiConfig
     kavita: ReadOnly[MachineKavitaConfig]
     review: ReviewConfig
-    notify: NotifyConfig
+    notify: ReadOnly[MachineNotifyConfig]
     tools: ToolsConfig
     convert: ConvertConfig
     junk: ReadOnly[MachineJunkConfig]
@@ -266,6 +297,8 @@ class Config(MachineConfig):
     kavita: KavitaConfig
     metadata: MetadataConfig
     export: ExportConfig
+    notify: NotifyConfig
+    incidents: IncidentsConfig
     sources: SourcesConfig
     validate: ValidateConfig
     junk: JunkConfig

@@ -1571,7 +1571,7 @@ def test_intake_and_export_finally_still_run_on_unreachable(tmp_path, monkeypatc
             assert seen == ["key", "corrupt"]
         else:
             monkeypatch.setattr(export, "_work", lambda _ctx: (_ for _ in ()).throw(workflow.Unreachable("kavita")))
-            monkeypatch.setattr(notify, "send", lambda *_a: seen.append("notify"))
+            monkeypatch.setattr(notify, "send", lambda *_a, **_kw: seen.append("notify"))
             with pytest.raises(workflow.Unreachable):
                 export.work(ctx)
             assert seen == ["key", "notify"]

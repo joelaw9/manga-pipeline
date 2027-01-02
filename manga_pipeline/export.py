@@ -70,7 +70,7 @@ def work(ctx: workflow.Context) -> None:
         if not terminated:
             try:
                 incidents.check_key_refused(ctx.conn, ctx.kavita)
-                notify.send(ctx.conn, ctx.discord)
+                notify.send(ctx.conn, ctx.discord, digest_over=ctx.cfg["notify"]["digest_over"])
             except db.Error as e:
                 if not failed:
                     raise
@@ -134,12 +134,13 @@ def _work(ctx: workflow.Context) -> None:
         checked_restores = True
         # Kavita holds series writes while its scan runs: written by a run when no scan is awaited
         if scan_awaited(ctx) is None:
+            threshold = ctx.cfg["incidents"]["kavita_write_fail_threshold"]
 
             def _kavita_write_failing() -> None:
                 log.error(
                     "%s: %d Kavita series field writes failed; queuing incident",
                     ctx.part,
-                    incidents.KAVITA_WRITE_FAIL_THRESHOLD,
+                    threshold,
                 )
                 incidents.queue_kavita_write_failing(ctx.conn)
 
@@ -147,9 +148,9 @@ def _work(ctx: workflow.Context) -> None:
                 failed = kavita_write.run(
                     ctx,
                     on_threshold=_kavita_write_failing,
-                    threshold=incidents.KAVITA_WRITE_FAIL_THRESHOLD,
+                    threshold=threshold,
                 )
-            if failed is not None and failed < incidents.KAVITA_WRITE_FAIL_THRESHOLD:
+            if failed is not None and failed < threshold:
                 incidents.clear_kavita_write_failing(ctx.conn)
     else:
         log.info("%s: automation paused: skipping restore_all and kavita_write", ctx.owner)

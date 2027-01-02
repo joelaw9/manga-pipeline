@@ -99,7 +99,15 @@ class Chapter:
         """Execute `chapter_plan` on the extracted pages, without a cover; return image.process_chapter's record."""
         avif_first = chapter_plan.outcomes.avif is not None
         painted = (
-            image.paint_pages(chapter_plan, self.x, self.root / "painted", inpainter=inpainter) if avif_first else {}
+            image.paint_pages(
+                chapter_plan,
+                self.x,
+                self.root / "painted",
+                inpainter=inpainter,
+                page_threads=base_cfg()["convert"]["page_threads"],
+            )
+            if avif_first
+            else {}
         )
         src = image.sources(chapter_plan, self.x, painted, self.root / "sources")
         rendered = image.render(chapter_plan, src, self.rendered_dir, runs=1, each=map) if chapter_plan.render else []
@@ -120,4 +128,5 @@ def tool_paths():
 
 def scorer():
     """Return a vship.Scorer of the test config's vship tool."""
-    return vship.Scorer(base_cfg()["tools"]["vship"])
+    cfg = base_cfg()
+    return vship.Scorer(cfg["tools"]["vship"], gpu=cfg["convert"]["gpu"], threads=cfg["convert"]["score_threads"])

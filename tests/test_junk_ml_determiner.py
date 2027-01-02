@@ -144,12 +144,12 @@ def test_apply_ml_keep_holds_a_unit_naming_junk_even_when_audited(
     plain = _cand(_unit(1, "block", (0, 200), SIG_A), score=KEEP_SCORE)
     named = _cand(_unit(2, "block", (300, 500), SIG_B), score=KEEP_SCORE)._replace(junk_text=True)
     monkeypatch.setattr(ml_scorer, "audited", lambda *_: False)
-    preds, suppressed = determine.apply_ml_keep("S", [plain, named])
+    preds, suppressed = determine.apply_ml_keep("S", [plain, named], audit_every=10)
     assert [(p.key_value, p.outcome) for p in preds] == [(SIG_A, "acted"), (SIG_B, "held")]
     assert suppressed == {1}, "the unit naming junk stays proposed"
     assert ["junk ml:text-keep" in r.message for r in caplog.records] == [False, True], "each held unit is logged"
     monkeypatch.setattr(ml_scorer, "audited", lambda *_: True)
-    preds, _ = determine.apply_ml_keep("S", [named])
+    preds, _ = determine.apply_ml_keep("S", [named], audit_every=10)
     assert preds[0].outcome == "held", "the audit samples only what Auto-KEEP would have dropped"
 
 
@@ -273,6 +273,8 @@ def test_runner_d61_normalizes_strip_block_height_before_auto_junk_cap(
         words=words,
         ml_score_fn=lambda _inp: score,
         ml_auto_junk=auto_junk,
+        ml_audit_keep_every=10,
+        ml_audit_junk_every=20,
         write_nothing=True,
     )
     res = runner.run_chapter(seg, _near_only(blk["signature"]), opts)
@@ -296,6 +298,8 @@ def _run_keep(
         words={"keywords": [".com"], "weak": [".com"], "paired": [], "suppress": []},
         ocr_fn=lambda ims: [texts.get(im.height, "") for im in ims],
         ml_score_fn=lambda _inp: KEEP_SCORE,
+        ml_audit_keep_every=10,
+        ml_audit_junk_every=20,
         write_nothing=True,
     )
     return runner.run_chapter(seg, dec, opts)
@@ -358,7 +362,7 @@ def test_e2e_scratch_config_respects_ml_auto_junk_flag(tmp_path: Path):
 
 @budget(load="pure")
 def test_apply_ml_junk_retired_near_audit_and_symmetric_option_a_dedup(monkeypatch):
-    monkeypatch.setattr(ml_scorer, "audited", lambda _sk, _k, key, _v: key == SIG_A)
+    monkeypatch.setattr(ml_scorer, "audited", lambda _sk, _k, key, _every: key == SIG_A)
     u_aud = _unit(1, "block", (0, 100), SIG_A)
     u_near = _unit(2, "block", (100, 200), SIG_NEAR_A)
     u_ret = _unit(3, "block", (200, 300), SIG_B)
@@ -372,6 +376,7 @@ def test_apply_ml_junk_retired_near_audit_and_symmetric_option_a_dedup(monkeypat
         ml_retired_fn=lambda s: images.matches(s, retired_sig),
         acted_ml_sigs=(),
         next_placeholder_id=-1,
+        ml_audit_junk_every=20,
         chapter_id=7,
     )
     res = determine.apply_ml_junk(

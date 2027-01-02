@@ -3,8 +3,8 @@
 Runs `claude -p` in back-to-back sessions over unattempted worklist items (`resolver_store.worklist`), reusing
 `review_run`'s Claude command, child config, transcript logging, token scrubbing, and process-group kill. Stops before
 starting another session when the worklist is empty, when a `--scheduled` run sees an automation pause, when
-`RUN_BUDGET_S` have elapsed since the run started, or immediately after a session with stale-skipped covered items,
-`unreachable`, or an error.
+`junk.resolve_budget_minutes` have elapsed since the run started, or immediately after a session with stale-skipped
+covered items, `unreachable`, or an error.
 
 Environment sets `MANGA_JUNK_RESOLVE_ID`, `MANGA_JUNK_RESOLVE_DIR`, and `MANGA_JUNK_CHILD_CONFIG` (never
 `MANGA_JUNK_REVIEW_ID`).
@@ -38,9 +38,6 @@ log = logging.getLogger(__name__)
 PROMPT = Path(__file__).with_name("resolve_prompt.md")
 SCRATCH = "junk-resolve"
 OWNER = "junk-resolve"
-RESOLVE_TIMEOUT_S = 3 * 3600  # under systemd TimeoutStartSec=4h; covers large-series pre-store checks (OP26)
-RESOLVE_BATCH = 5  # max worklist items per resolver session (each item takes multi-turn inspect/cut/blank calls)
-RUN_BUDGET_S = 50 * 60  # stop starting new sessions after 50 min: leaves 3h session + locate under TimeoutStartSec=4h
 _clock = time.monotonic  # drain budget clock (a test patches it)
 BASH_TIMEOUT_MS = "1800000"  # 30 min foreground Bash limit; prevents 120s auto-backgrounding
 
@@ -80,7 +77,8 @@ def command(cfg: config.Config, prefix: str, resolve_dir: Path) -> list[str]:
         f"Bash({prefix} inspect *)",
         f"Bash({prefix} resolve-record *)",
     ]
-    return review_run.claude_command(cfg, allowed, [resolve_dir, candidates_dir])
+    model = cfg["junk"]["resolve_model"].strip() or cfg["junk"]["claude_model"].strip()
+    return review_run.claude_command(cfg, allowed, [resolve_dir, candidates_dir], model=model)
 
 
 def _select_batch(
@@ -90,7 +88,7 @@ def _select_batch(
 
     series_keys: only these series' items; None: every series'.
     """
-    batch = min(int(cfg["junk"]["review_batch"]), RESOLVE_BATCH)
+    batch = int(cfg["junk"]["resolve_batch"])
     by_series: dict[str, list[resolver_store.WorklistItem]] = {}
     for item in resolver_store.worklist(conn, include_attempted=False):
         if item.key_kind == "template" or (series_keys is not None and item.series_key not in series_keys):
@@ -407,7 +405,15 @@ def _run_session(cfg: config.Config, conn: db.Connection, session: _SessionCtx) 
         log.warning("junk resolve: unreachable (%s), session ended", e)
         return _SessionResult(f"unreachable: {e.service}", unreachable=True, scope_items=(), had_stale=had_stale)
     call = review_run.Call(
-        cmd, env, PROMPT, prefix, resolve_id, manifest, folder, resolve_dir, timeout_s=RESOLVE_TIMEOUT_S
+        cmd,
+        env,
+        PROMPT,
+        prefix,
+        resolve_id,
+        manifest,
+        folder,
+        resolve_dir,
+        timeout_s=cfg["junk"]["resolve_timeout_minutes"] * 60,
     )
     outcome = review_run.launch(call)
     return _SessionResult(outcome.status, unreachable=False, scope_items=scope_items, had_stale=had_stale)
@@ -462,6 +468,8 @@ def run(
     if scheduled and (since := pause.paused(conn)) is not None:
         log.info("junk resolve: automation paused since %s: stopping before starting", since)
         return
+    budget_min = cfg["junk"]["resolve_budget_minutes"]
+    budget_s = budget_min * 60
     run_start = _clock()
     folder = config.abs_path(cfg["paths"]["scratch"]) / SCRATCH
     shutil.rmtree(folder, ignore_errors=True)
@@ -473,10 +481,10 @@ def run(
             if scheduled and (since := pause.paused(conn)) is not None:
                 log.info("junk resolve: automation paused since %s: stopping after %d session(s)", since, sessions)
                 return
-            if _clock() - run_start >= RUN_BUDGET_S:
+            if _clock() - run_start >= budget_s:
                 log.info(
                     "junk resolve: run budget of %d min spent: stopping after %d session(s)",
-                    RUN_BUDGET_S // 60,
+                    budget_min,
                     sessions,
                 )
                 return

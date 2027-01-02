@@ -36,7 +36,6 @@ PASS_MIN = 15
 BATCH = 64
 WRITE_S = 60
 PLACES = 5
-REWRITE_SOURCES = ("rewrite crop-page", "rewrite remove-pages", "rewrite cut-strip")
 RECOVERED = "recovered"
 ROWS = db.sql.SQL(
     "SELECT DISTINCT ON (d.id) d.id, d.series_key, d.nature, d.command, d.images,"
@@ -52,14 +51,8 @@ UNIT_ROW = db.sql.SQL(
     " AND dk.key_kind = 'signature' AND d.{} ORDER BY d.id, dk.key_value"
 ).format(decision_store.ACTIVE)
 
-# A legacy `info.json`'s `kind` as unit_kind.
-_LEGACY_KIND_MAP: dict[str, str] = {
-    "block": "block",
-    "piece": "block",
-    "probe": "block",
-    "band": "page_end",
-    "page": "leaf",
-}
+# A legacy `info.json`'s `kind` as unit_kind (the review UI scores legacy probes as blocks).
+_LEGACY_KIND_MAP: dict[str, str] = {**legacy_info.KIND_MAP, "probe": "block"}
 _ROWS_PAIR_LEN = 2
 
 
@@ -293,7 +286,7 @@ def _row(model: Model, job: Job, inp: Inputs, lin: float, knn: NDArray[np.float3
     )
     ctx = (
         np.full(ml_features.CONTEXT_DIM, -1.0, dtype=np.float32)
-        if row["command"] in REWRITE_SOURCES
+        if row["command"] in legacy_info.REWRITE_SOURCES
         else ml_features.context_vector(inp.rows, inp.height, inp.removed, inp.chapters, inp.text)
     )
     return ml_scorer.head_row(tab, lin, knn, ctx, ml_features.text_score(inp.text, model.bundle.text))

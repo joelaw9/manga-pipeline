@@ -433,7 +433,13 @@ def test_every_ml_answer_is_shown_after_ml_removed_a_unit_too(tmp_path):
         calls.append(1)
         return ml_scorer.Score(0.99, "junk") if len(calls) == 1 or len(calls) > 6 else ml_scorer.Score(0.5, None)
 
-    opts = discord_opts(10_000, [])._replace(ocr_lines_fn=None, ml_score_fn=score, ml_auto_junk=True)
+    opts = discord_opts(10_000, [])._replace(
+        ocr_lines_fn=None,
+        ml_score_fn=score,
+        ml_auto_junk=True,
+        ml_audit_keep_every=10,
+        ml_audit_junk_every=20,
+    )
     res, text = reported(seg, NO_DECISIONS, opts)
     assert res.status == "waiting"
     assert text.count("ml junk, junk probability 0.990: [") == 1, text
@@ -521,3 +527,17 @@ def test_a_stage_range_runs_forwards_only():
     for text in ("outcome:propose", "nope", "propose:nope", ""):
         with pytest.raises(argparse.ArgumentTypeError):
             junk_stages.stage_range(text)
+
+
+@budget(load="db")
+def test_run_options_forwards_distinct_ml_audit_rates(site):
+    """stages/junk.py:run_options forwards ml_audit_keep_every and ml_audit_junk_every without swapping them."""
+    site.cfg["junk"]["ml_audit_keep_every"] = 7
+    site.cfg["junk"]["ml_audit_junk_every"] = 13
+    site.download("Alpha", 1, cbz())
+    run_part(site.cfg, intake)
+    with closing(db.connect(site.cfg)) as conn:
+        ch = db.one_row(conn, "SELECT * FROM chapter LIMIT 1")
+        rcfg = junk_stage.RunConfig(chapter=ch, key="Alpha", aspects=None, emb_ver=None)
+        opts = junk_stage.run_options(site.cfg, conn, rcfg, with_semantic=False)
+    assert (opts.ml_audit_keep_every, opts.ml_audit_junk_every) == (7, 13)

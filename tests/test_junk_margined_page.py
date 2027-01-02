@@ -123,6 +123,8 @@ def _run(
         words=WORDS,
         write_nothing=True,
         ml_auto_junk=True,
+        ml_audit_keep_every=10,
+        ml_audit_junk_every=20,
     )
     return runner.run_chapter(seg, decisions, opts._replace(**ML[ml], **more))
 

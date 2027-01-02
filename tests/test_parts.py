@@ -373,8 +373,15 @@ def test_a_decision_during_a_drain_frees_its_chapter_at_the_next_wait_pass(site,
 
 
 @budget(load="db", seconds=3)
-@pytest.mark.parametrize(("spent", "stopped"), [(process.RUN_BUDGET_S, True), (process.RUN_BUDGET_S - 1, False)])
-def test_a_process_run_stops_claiming_once_its_budget_is_spent_and_ends_ok(site, monkeypatch, caplog, spent, stopped):
+@pytest.mark.parametrize(
+    ("budget_min", "spent"),
+    [(180, 180 * 60), (180, 180 * 60 - 1), (90, 90 * 60)],
+)
+def test_a_process_run_stops_claiming_once_its_budget_is_spent_and_ends_ok(
+    site, monkeypatch, caplog, budget_min, spent
+):
+    stopped = spent >= budget_min * 60
+    site.cfg["convert"]["run_budget_minutes"] = budget_min
     site.download("Alpha", 1)
     site.download("Beta", 1)
     run_part(site.cfg, intake)
@@ -394,8 +401,8 @@ def test_a_process_run_stops_claiming_once_its_budget_is_spent_and_ends_ok(site,
         run_part(site.cfg, process)
     assert meta(site.cfg, "process")["process.last_result"] == "ok", "SPEC 'Parts': a run whose budget is spent ends ok"
     if stopped:
-        assert len(worked) == 1, "SPEC 'Parts': no chapter is claimed once the run has run 3 hours"
-        assert "process: run budget of 3 h spent: stopping before the next claim" in caplog.text
+        assert len(worked) == 1, "SPEC 'Parts': no chapter is claimed once the run budget is spent"
+        assert f"process: run budget of {budget_min} min spent: stopping before the next claim" in caplog.text
     else:
         assert len(set(worked)) == 2, "under the budget the drain goes on"
         assert "run budget" not in caplog.text

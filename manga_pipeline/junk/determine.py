@@ -106,6 +106,7 @@ class MlJunkContext(NamedTuple):
     ml_retired_fn: Callable[[images.Signature], bool] | None
     acted_ml_sigs: Sequence[tuple[images.Signature, int]]
     next_placeholder_id: int
+    ml_audit_junk_every: int
     chapter_id: int | None = None
 
 
@@ -423,7 +424,7 @@ def _classify_junk_hit(
         return MlPredictionDraft("signature", sig_str, cand.score.prob, "junk", "shadow"), []
     if _retired_any(cand, ctx.ml_retired_fn):
         return MlPredictionDraft("signature", sig_str, cand.score.prob, "junk", "held"), []
-    if ml_scorer.audited(ctx.series_key, cand.v3_kind, sig_str, "junk"):
+    if ml_scorer.audited(ctx.series_key, cand.v3_kind, sig_str, ctx.ml_audit_junk_every):
         _ml_log("audit-junk", ctx.chapter_id, cand)
         audit_sigs = [s for _, s in _candidate_sigs(sig_str, cand.sole_block_sig)]
         return MlPredictionDraft("signature", sig_str, cand.score.prob, "junk", "audit"), audit_sigs
@@ -483,6 +484,7 @@ def apply_ml_keep(
     series_key: str,
     candidates: Sequence[MlScoreCandidate],
     *,
+    audit_every: int,
     chapter_id: int | None = None,
 ) -> tuple[tuple[MlPredictionDraft, ...], frozenset[int]]:
     """Evaluate ML keep hits (suppresses units not recurring, own-semantic, naming junk in text, or audited)."""
@@ -503,7 +505,7 @@ def apply_ml_keep(
             preds.append(MlPredictionDraft("signature", sig_str, cand.score.prob, "content", "held"))
             _ml_log("text-keep", chapter_id, cand)
             continue
-        if ml_scorer.audited(series_key, cand.v3_kind, sig_str, "keep"):
+        if ml_scorer.audited(series_key, cand.v3_kind, sig_str, audit_every):
             preds.append(MlPredictionDraft("signature", sig_str, cand.score.prob, "content", "audit"))
             _ml_log("audit-keep", chapter_id, cand)
             continue

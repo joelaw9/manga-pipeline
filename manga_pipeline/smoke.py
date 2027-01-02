@@ -12,8 +12,6 @@ from manga_pipeline.metadata import sources
 
 SHOWN = 3  # chapter names and files reported
 CLAUDE_VERSION_TIMEOUT_S = 10
-_OS_VARIABLES = ("PATH", "HOME", "LANG", "LC_ALL", "LC_CTYPE")
-_WINDOWS_VARIABLES = ("USERPROFILE", "SYSTEMROOT", "TEMP", "TMP", "APPDATA", "LOCALAPPDATA", "COMSPEC", "PATHEXT")
 
 
 def run(cfg: config.Config, *, all_checks: bool = False) -> Iterator[str]:
@@ -55,7 +53,7 @@ def _meta_source(
 
 
 def _scrubbed_env() -> dict[str, str]:
-    wanted = _OS_VARIABLES + (_WINDOWS_VARIABLES if os.name == "nt" else ())
+    wanted = config.OS_VARIABLES + (config.WINDOWS_VARIABLES if os.name == "nt" else ())
     return {k: v for k, v in os.environ.items() if k in wanted}
 
 

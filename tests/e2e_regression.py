@@ -292,6 +292,8 @@ def e2e_scratch_config(
     raw["logging"]["dir"] = (scratch_dir / "logs").as_posix()
     raw["preflight"]["min_free_mb"] = 0
     raw["convert"]["min_scratch_free_mb"] = 0
+    raw["convert"]["gpu"] = machine_cfg["convert"]["gpu"]
+    raw["convert"]["score_threads"] = machine_cfg["convert"]["score_threads"]
     raw["junk"]["ocr_device"] = machine_cfg["junk"]["ocr_device"]
     raw["junk"]["ocr_workers"] = machine_cfg["junk"]["ocr_workers"]
     raw["junk"]["claude_path"] = machine_cfg["junk"]["claude_path"]

@@ -17,12 +17,12 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 from manga_pipeline import config, images
-from manga_pipeline.junk import question_store
+from manga_pipeline.junk import question_store, sheet_draw
 
 GROUP_DISTANCE = 10  # keys are near when every tile's pHash is within this many bits ...
 GROUP_ASPECT = 0.10  # ... and their aspects within this fraction
-SHEET_LONG_EDGE = 1568  # px: the model reads an image this long on its long edge without scaling it down
-SHEET_PIXELS = 1_150_000  # nor one of more pixels than this
+SHEET_LONG_EDGE = sheet_draw.SHEET_LONG_EDGE  # px: model long-edge bound
+SHEET_PIXELS = sheet_draw.SHEET_PIXELS  # model total-pixel bound
 PER_ROW = 4  # members side by side on a sheet
 LABEL_PX = 28  # px of the label row under each member
 SCRATCH_AGE = 86400  # s: an earlier call's scratch folder older than this is removed at the next call

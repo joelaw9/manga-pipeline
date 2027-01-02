@@ -63,6 +63,7 @@ def test_shipped_checks():
         "service settings": (HARD, preflight.service_settings),
         "discord settings": (HARD, preflight.discord_settings),
         "discord webhook": (HARD, preflight.discord_webhook),
+        "incident settings": (HARD, preflight.incident_settings),
         "share ownership": (HARD, preflight.share_ownership),
         "staging folder": (HARD, preflight.staging_folder),
         "image tools": (HARD, preflight.image_tools),
@@ -451,11 +452,36 @@ def test_share_ownership_applies_no_schema_step(tmp_path, monkeypatch):
         ("intake", "settle_minutes", 0, "intake.settle_minutes must be at least 1, got 0"),
         ("junk", "review_min", -1, "junk.review_min must be at least 0, got -1"),
         ("junk", "review_max_wait_minutes", 0, "junk.review_max_wait_minutes must be at least 1, got 0"),
+        ("junk", "resolve_batch", 0, "junk.resolve_batch must be at least 1, got 0"),
+        ("junk", "ml_audit_keep_every", -1, "junk.ml_audit_keep_every must be at least 0, got -1"),
+        ("junk", "ml_audit_junk_every", -1, "junk.ml_audit_junk_every must be at least 0, got -1"),
+        ("notify", "digest_over", 0, "notify.digest_over must be between 1 and 20, got 0"),
+        ("notify", "digest_over", 21, "notify.digest_over must be between 1 and 20, got 21"),
+        ("incidents", "stall_hours", 0, "incidents.stall_hours must be at least 1, got 0"),
+        ("incidents", "unmatched_hours", 0, "incidents.unmatched_hours must be at least 1, got 0"),
+        ("incidents", "pause_max_hours", 0, "incidents.pause_max_hours must be at least 1, got 0"),
+        ("incidents", "metadata_overdue_hours", 0, "incidents.metadata_overdue_hours must be at least 1, got 0"),
+        ("incidents", "ml_retrain_decisions", 0, "incidents.ml_retrain_decisions must be at least 1, got 0"),
+        (
+            "incidents",
+            "kavita_write_fail_threshold",
+            0,
+            "incidents.kavita_write_fail_threshold must be at least 1, got 0",
+        ),
     ],
 )
 def test_workflow_settings_check_the_rescan_retention_and_settle_periods(tmp_path, section, key, value, want):
     cfg = loaded_cfg(tmp_path, {**base_cfg(), section: {**base_cfg()[section], key: value}})
     assert preflight.workflow_settings(cfg) == want, "a period below its floor is refused"
+
+
+@budget(load="pure")
+def test_workflow_settings_accept_zero_ml_audit_rates(tmp_path):
+    cfg = loaded_cfg(
+        tmp_path,
+        {**base_cfg(), "junk": {**base_cfg()["junk"], "ml_audit_keep_every": 0, "ml_audit_junk_every": 0}},
+    )
+    assert preflight.workflow_settings(cfg) is None
 
 
 @budget(load="pure")
@@ -700,3 +726,60 @@ def test_workflow_settings_refuse_non_text_elements_in_list_keys(tmp_path, secti
     if section == "junk":
         word_problem = problem_text(preflight.junk_word_lists(cfg))
         assert f"junk.{key}" in word_problem, f"junk_word_lists must report non-text elements cleanly: {word_problem}"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("key", "value", "want"),
+    [
+        ("page_threads", 0, "convert.page_threads must be at least 1, got 0"),
+        ("run_budget_minutes", 0, "convert.run_budget_minutes must be between 1 and 230, got 0"),
+        ("run_budget_minutes", 231, "convert.run_budget_minutes must be between 1 and 230, got 231"),
+    ],
+)
+def test_workflow_settings_validate_page_threads_and_run_budget(key, value, want):
+    cfg = base_cfg()
+    cfg["convert"][key] = value
+    assert preflight.workflow_settings(cfg) == want
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("overrides", "want"),
+    [
+        ({"gpu": -1}, "convert.gpu must be 0 or more, got -1"),
+        ({"score_threads": 0}, "convert.score_threads must be at least 1, got 0"),
+        ({"gpu": -1, "score_threads": 0}, "convert.gpu must be 0 or more, got -1; convert.score_threads must be"),
+    ],
+)
+def test_scorer_validates_gpu_and_score_threads(overrides, want):
+    cfg = base_cfg()
+    cfg["convert"].update(overrides)
+    assert want in problem_text(preflight.scorer(cfg))
+
+
+@budget(load="pure")
+def test_inpaint_model_validates_inpaint_threads():
+    cfg: config.Config = {**base_cfg(), "convert": {**base_cfg()["convert"], "inpaint_threads": 0}}
+    assert preflight.inpaint_model(cfg) == "convert.inpaint_threads must be at least 1, got 0"
+
+
+@budget(load="pure")
+@pytest.mark.parametrize(
+    ("overrides", "want"),
+    [
+        ({"review_timeout_minutes": 0}, "junk.review_timeout_minutes must be between 1 and 230, got 0"),
+        ({"review_timeout_minutes": 231}, "junk.review_timeout_minutes must be between 1 and 230, got 231"),
+        ({"resolve_timeout_minutes": 0}, "junk.resolve_timeout_minutes must be at least 1, got 0"),
+        ({"resolve_budget_minutes": 0}, "junk.resolve_budget_minutes must be at least 1, got 0"),
+        (
+            {"resolve_timeout_minutes": 181, "resolve_budget_minutes": 50},
+            "junk.resolve_timeout_minutes + junk.resolve_budget_minutes must be at most 230, got 231",
+        ),
+    ],
+)
+def test_claude_settings_validates_timeouts_and_budget(overrides, want):
+    cfg = base_cfg()
+    cfg["junk"]["claude_path"] = sys.executable
+    cfg["junk"].update(overrides)
+    assert preflight.claude_settings(cfg) == want
