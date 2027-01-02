@@ -1160,6 +1160,8 @@ def test_resolve_prompt_contract():
         "decided_unit",
         "multi-line watermarks",
         "flagged hits",
+        "Prefer `--shape X,Y ...` over a rectangular box",
+        "move the vertices outward",
     ):
         assert required in flat, f"resolve_prompt.md missing {required!r}"
     assert "at the bottom of this prompt" not in flat
